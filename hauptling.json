@@ -1,0 +1,6 @@
+{
+  "install": ["npm", "ci", "--no-audit", "--no-fund"],
+  "test": ["node", "--test", "--test-reporter=junit", "--test-reporter-destination={junit}", "{selector}"],
+  "junit": "{junit}",
+  "host": ["npm", "run", "test:mod", "--", "--strict"]
+}

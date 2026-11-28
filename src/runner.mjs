@@ -5,7 +5,8 @@ import { detect, fill } from './detect.mjs';
 import { parseJunit } from './junit.mjs';
 
 /*
- * Deterministic test execution (no LLM), inside a fresh test container (`hauptling test-exec`).
+ * Deterministic test execution (no LLM), inside a fresh test container (`hauptling test-exec`), or on the host
+ * for an external runner and the broker's host jobs (src/host-runner.mjs).
  * The broker has already checked the sha out at /work; this runs the detected (or hauptling.json)
  * install and test commands, reads JUnit when available, collects artifacts and writes
  * /artifacts/report.json.
@@ -48,6 +49,11 @@ export function progressTracker(out, { onProgress = () => {}, every = 1000, now 
   };
 }
 
+/** Kill functions of the commands running now (a host job's child process kills them all when it is stopped). */
+const running = new Set();
+/** Kills every command `execTests` is running in this process, process groups included. */
+export function killRunning() { for (const kill of running) kill(); }
+
 function run(argv, { cwd, timeout, log, onData = () => {} }) {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -57,6 +63,7 @@ function run(argv, { cwd, timeout, log, onData = () => {} }) {
       ? spawn(argv.map(a => (/[\s"&|<>^]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a)).join(' '), [], { cwd, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], shell: true, windowsHide: true })
       : spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     const kill = () => { try { if (win) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); else process.kill(-child.pid, 'SIGKILL'); } catch {} };
+    running.add(kill);
     let out = '';
     // The log grows as output arrives, so the watchdog and the dashboard see a live job.
     const take = (d) => { out += d; if (out.length > 4 << 20) out = out.slice(-2 << 20); try { appendFileSync(log, d); } catch {} onData(String(d)); };
@@ -66,6 +73,7 @@ function run(argv, { cwd, timeout, log, onData = () => {} }) {
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeout * 1000);
     child.on('error', (e) => { out += `\n${e.message}`; });
     child.on('close', (code) => {
+      running.delete(kill);
       clearTimeout(timer);
       resolve({ code, timedOut, out, secs: (Date.now() - started) / 1000 });
     });
@@ -125,15 +133,18 @@ export function cgroupUsage(root = '/sys/fs/cgroup') {
   } catch { return {}; }
 }
 
-async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false }, out, progress) {
+async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false, host = false }, out, progress) {
   const log = join(out, 'test.log');
   const t0 = Date.now();
   const base = { passed: 0, failed: 0, skipped: 0, failures: [], artifacts: [], log_path: log };
   const step = async (argv, timeout) => run(argv, { cwd: dir, timeout, log, onData: progress.take });
   const finish = (report) => ({ ...report, artifacts: artifacts.length ? collectArtifacts(dir, artifacts, out) : [] });
   const cfg = detect(dir);
-  const testArgv = gpu ? cfg.gpu : cfg.test;
-  if (!testArgv) return { ...base, status: 'error', duration_s: 0, notes: gpu ? 'No "gpu": [argv] command in hauptling.json' : 'No test command detected; add hauptling.json with "test": [argv]' };
+  const testArgv = host ? cfg.host : gpu ? cfg.gpu : cfg.test;
+  if (!testArgv) {
+    const notes = host ? 'No "host": [argv] command in hauptling.json' : gpu ? 'No "gpu": [argv] command in hauptling.json' : 'No test command detected; add hauptling.json with "test": [argv]';
+    return { ...base, status: 'error', duration_s: 0, notes };
+  }
   let r;
   if (cfg.install) {
     progress.step('install');

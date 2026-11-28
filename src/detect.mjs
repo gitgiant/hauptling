@@ -4,10 +4,12 @@ import { join } from 'node:path';
 /*
  * Test commands for a checkout. hauptling.json (optional) overrides any field:
  *   { "install": [argv], "test": [argv], "junit": "path", "gpu": [argv], "gpuMemMB": 6144, "gateGpu": false, "pushToMain": false,
- *     "testConcurrency": 1 }
+ *     "testConcurrency": 1, "host": [argv] }
  * "gpu" is the command for `test request --gpu` (never auto-detected); "gpuMemMB" the free VRAM a GPU job
  * waits for; "gateGpu" makes the merge gate run "gpu" after "test". "testConcurrency" is how many of the repo's
  * CPU test jobs may run at once at most (read from the base branch; unset: as many as the host has room for).
+ * "host" is a suite that must run on the host, not in a container (PRD "Host tests in the gate"): the gate and
+ * `test request --host` run it there, for repos the host's config.json allows ("hostTests").
  * Placeholders in argv: {selector} (dropped when empty), {junit} (absolute report path).
  * Without junit the result comes from the exit code alone.
  */

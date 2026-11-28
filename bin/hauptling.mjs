@@ -27,7 +27,8 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   queue [--delegator ID]                   queued agents in the order they start
   queue move AGENT --before OTHER | --after OTHER | --top | --bottom
   attach AGENT | reply AGENT <text> | kill AGENT | merge AGENT   (merge: local repos, or when automerge is off)
-  test request --sha S [--selector X] [--gpu] [--timeout S] | test wait ID | test get ID | test report ID FILE
+  test request --sha S [--selector X] [--gpu|--host] [--timeout S] | test wait ID | test get ID | test report ID FILE
+  host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
   test scale                               what the host has free and what each repo's test jobs are counted as
   dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link; --host: link via H, e.g. your Tailscale name)
   usage refresh                            read every vendor's current 5h/week usage now (no model tokens; once per 30 s)
@@ -37,7 +38,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
 Worker (inside a slot; HAUPTLING_AGENT is set):
   report <≤300 chars>                      finish: hauptling pushes, opens the PR, gates the merge
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
-  test request [--selector X] [--gpu] [--timeout S]   then: test wait ID (--gpu runs hauptling.json "gpu")
+  test request [--selector X] [--gpu|--host] [--timeout S]   then: test wait ID (--gpu runs hauptling.json "gpu", --host its "host" on the host)
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
   mail peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]
@@ -257,7 +258,7 @@ async function main() {
       }
       if (sub === 'request') {
         if (!/^[0-9a-f]{4,40}$/i.test(args.sha || '')) throw new Error(`test request needs --sha <commit> (got ${JSON.stringify(args.sha ?? '')})`);
-        const r = await call('test.request', { sha: args.sha, selector: args.selector || '', gpu: Boolean(args.gpu), artifacts: args.artifacts || [], timeout_s: Number(args.timeout || 1800), repo: args.repo && normalizeRepo(args.repo) });
+        const r = await call('test.request', { sha: args.sha, selector: args.selector || '', gpu: Boolean(args.gpu), ...(args.host ? { host: true } : {}), artifacts: args.artifacts || [], timeout_s: Number(args.timeout || 1800), repo: args.repo && normalizeRepo(args.repo) });
         return out(`${r.id} (round ${r.round})`);
       }
       if (sub === 'wait') return out(fmtTest(await call('test.wait', { id, timeout: Math.min(Number(args.timeout || 270), 280) })));
@@ -274,6 +275,20 @@ async function main() {
       const { platform } = await import('../src/platform/index.mjs');
       (await platform()).openUrl(link);
       return out(`Opening ${base}/ (sign-in link: hauptling dashboard --print)`);
+    }
+    case 'host-tests': {
+      // PRD "Host tests in the gate": the host's own allowlist, written here, never by a repo or a worker.
+      if (process.env.HAUPTLING_AGENT) throw new Error('host-tests runs on the host, not in a worker');
+      const { hostTests, setHostTests } = await import('../src/docker.mjs');
+      const [sub, repo] = args._;
+      if (sub === 'allow' || sub === 'deny') {
+        if (!repo) throw new Error(`host-tests ${sub} <repo> (GitHub owner/name or a local repo's path)`);
+        const list = setHostTests(normalizeRepo(repo), sub === 'allow');
+        return out(`${sub === 'allow' ? 'Allowed' : 'Denied'}: ${normalizeRepo(repo)}. Host tests run for: ${list.join(', ') || 'no repo'}`);
+      }
+      if (sub) throw new Error('host-tests [allow|deny <repo>]');
+      const list = hostTests();
+      return out(list.length ? `Host tests ("host" in hauptling.json) run on this host for:\n${list.map(r => `  ${r}`).join('\n')}` : 'Host tests run for no repo. Allow one: hauptling host-tests allow <repo>');
     }
     case 'gpu': {
       const sub = args._[0];
@@ -493,9 +508,10 @@ function board(agents, { hosts = false } = {}) {
 }
 
 function fmtTest(t) {
-  if (!t.report) return `${t.id}: ${t.state}${t.note ? ` — ${t.note}` : ''}`;
+  const where = t.on_host ? ' (host)' : '';
+  if (!t.report) return `${t.id}${where}: ${t.state}${t.note ? ` — ${t.note}` : ''}`;
   const r = t.report;
-  const lines = [`${t.id} ${r.status} on ${r.sha.slice(0, 8)}: ${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped in ${Math.round(r.duration_s)}s (round ${t.round})`];
+  const lines = [`${t.id}${where} ${r.status} on ${r.sha.slice(0, 8)}: ${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped in ${Math.round(r.duration_s)}s (round ${t.round})`];
   for (const f of r.failures || []) lines.push(`- ${f.test_id}${f.loc ? ` (${f.loc})` : ''}: ${f.message}${f.excerpt ? `\n${f.excerpt.split('\n').map(l => `    ${l}`).join('\n')}` : ''}`);
   if (r.notes) lines.push(`notes: ${r.notes}`);
   lines.push(`log: ${r.log_path}`);
