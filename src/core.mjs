@@ -614,7 +614,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     // start_from names a branch.
     if (branch !== a.branch) db.prepare('UPDATE agents SET start_from = ? WHERE start_from = ? AND id != ?').run(branch, a.branch, id);
-    for (const key of ['screen', 'held-gate', 'held-land', 'stall']) db.prepare('UPDATE kv SET key = ? WHERE key = ?').run(`${key}:${id}`, `${key}:${old}`);
+    for (const key of ['screen', 'held-gate', 'held-land', 'held-merge', 'stall']) db.prepare('UPDATE kv SET key = ? WHERE key = ?').run(`${key}:${id}`, `${key}:${old}`);
     db.prepare('INSERT INTO aliases (old, new) VALUES (?, ?)').run(old, id);
     return { id, branch };
   }
@@ -1051,6 +1051,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `screen:${a.id}`);
     kvDel(db, `held-gate:${a.id}`);
     kvDel(db, `held-land:${a.id}`);
+    kvDel(db, `held-merge:${a.id}`);
     update(a.id, { state, idle: 0, paused_state: null, parked: 0 });
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
     await startQueued(a.delegator);
@@ -1141,6 +1142,41 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     update(id, { ...fields, state: 'working' });
   }
 
+  // ---------- brought back after its report (PRD "Merge gate" → "Brought back after its report") ----------
+  const heldMerge = (id) => kvGet(db, `held-merge:${id}`);
+  /** Reported, its gate and merge still to come: `done`, `parked`, or paused from either. */
+  const awaitingMerge = (a) => (REPORTED.includes(a.state) || (a.state === 'paused' && REPORTED.includes(a.paused_state))) && a.gate !== 'none';
+
+  /**
+   * A reported worker is given more to do (mail, restart): its report's pending gate jobs are cancelled and its
+   * merge held until it reports again; GitHub's auto-merge goes off. A merge already under way wins (see cleanup).
+   */
+  async function holdMerge(id, why) {
+    const a = agentRow(id);
+    if (!a || !awaitingMerge(a) || heldMerge(id)) return;
+    kvSet(db, `held-merge:${id}`, JSON.stringify({ sha: a.sha, why: String(why).slice(0, 160) }));
+    kvDel(db, `held-gate:${id}`);
+    kvDel(db, `held-land:${id}`);
+    cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose = 'gate' AND state IN ('queued', 'running')").all(id), 'worker brought back');
+    if (merging.has(id)) return; // too late to stop: the merge wins
+    emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
+    const slug = githubSlug(a.repo);
+    if (slug && a.gate === 'ci' && a.pr_number) {
+      await Promise.resolve(github.prAutoMergeOff?.(slug, a.pr_number)).catch(e => log(`auto-merge off ${id}: ${e.message}`));
+    }
+  }
+
+  /** Merging an agent that something brought back (the race): what it never acted on, for `[merged-unread]`; else null. */
+  function unreadNote(a) {
+    const held = heldMerge(a.id);
+    const rows = db.prepare('SELECT sender, text FROM mail WHERE recipient = ? AND seen_at IS NULL ORDER BY id').all(a.id);
+    if (!held && !rows.length) return null;
+    let what = rows.map(m => `${m.sender}: "${m.text.slice(0, 120)}"`).join('; ');
+    if (!what) try { what = JSON.parse(held).why; } catch { what = 'more work'; }
+    return `${a.id} merged before it acted on ${what}; spawn a new task if it still matters`.slice(0, 600);
+  }
+  const emitUnread = (a, note) => { if (note) emit(a.delegator, a.id, 'merged-unread', note); };
+
   // ---------- mail wake ----------
   /** Idle worker with unread mail: type the mail into its TUI (it can't be pushed any other way). */
   async function wake(id) {
@@ -1172,7 +1208,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (a && a.host !== 'hub' && hub) {
         db.prepare('UPDATE mail SET seen_at = ? WHERE recipient = ? AND seen_at IS NULL').run(now(), r);
         hub.command(a.host, 'mail', { agent: r, from, text });
-      } else await wake(r).catch(e => log(`wake ${r} failed: ${e.message}`));
+      } else {
+        if (a) await holdMerge(r, `mail from ${from}: "${String(text).slice(0, 120)}"`);
+        await wake(r).catch(e => log(`wake ${r} failed: ${e.message}`));
+      }
     }
     return sent;
   }
@@ -1231,7 +1270,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       await cleanup(a, 'handed-off');
       return { sha, pushed: true, branch: a.branch, committed, note: 'Spec tests handed to the implementer. You are done; this session will close.' };
     }
-    update(a.id, { state: 'done', report: body, sha, idle: 0 });
+    kvDel(db, `held-merge:${a.id}`); // reported again: gate and merge start afresh on this head
+    update(a.id, { state: 'done', report: body, sha, idle: 0, gate: ahead ? null : 'none' });
     setStatus(a.id, `done: ${a.title}`.slice(0, STATUS_MAX));
     emit(a.delegator, a.id, 'report', `${a.id}: ${body}\n  spent: ${spend(a)}`);
     if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
@@ -1251,7 +1291,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     let a = agentRow(id);
     const d = delegatorRow(a.delegator);
     const slug = githubSlug(a.repo);
-    if (slug && (await repoConfig(a)).pushToMain) {
+    const pushToMain = slug && (await repoConfig(a)).pushToMain;
+    if (heldMerge(id)) return; // brought back meanwhile: its next report gates again
+    if (pushToMain) {
       // Per-repo opt-in: no PR; a passing gate test pushes straight to the base branch.
       update(id, { gate: 'push' });
       if (!d.gate) return land(agentRow(id));
@@ -1263,6 +1305,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (!pr) pr = await github.prCreate(slug, a.branch, a.base, a.title, `${a.report}\n\nWorker: ${a.id} (hauptling)`);
       update(id, { pr_url: pr.url, pr_number: pr.number });
       const checks = await github.requiredChecks(slug, a.base);
+      if (heldMerge(id)) return;
       if (checks.length) {
         update(id, { gate: 'ci' });
         if (d.automerge) await mergeNow(agentRow(id));
@@ -1281,6 +1324,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   /** The gate is passed or off: merge now, or stop at [ready] when the delegator turned auto-merge off. */
   async function land(a) {
+    if (heldMerge(a.id)) return;
     if (a.state === 'paused' || a.state === 'restarting') {
       kvSet(db, `held-land:${a.id}`, a.sha);
       return;
@@ -1316,8 +1360,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         await sendMail('hauptling', a.id, `Tests passed, but your branch no longer applies on ${a.base}. Rebase onto origin/${a.base}, fix conflicts, commit, report again.`);
         return `pushing to ${a.base} failed: ${e.message}`;
       }
+      const note = unreadNote(a);
       await cleanup(a, 'merged');
       emit(a.delegator, a.id, 'merged', `${a.id} pushed to ${a.base} (pushToMain)`);
+      emitUnread(a, note);
     } else if (slug) {
       try {
         if (a.gate === 'ci') await github.prAutoMerge(slug, a.pr_number); // GitHub's required checks still apply
@@ -1341,8 +1387,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         if (checkedOut) await hostGit(['merge', '--abort']).catch(() => {});
         return mergeFailed(a, e.message);
       }
+      const note = unreadNote(a);
       await cleanup(a, 'merged');
       emit(a.delegator, a.id, 'merged', `${a.id} merged into ${a.base}`);
+      emitUnread(a, note);
     }
     return null;
   }
@@ -2037,7 +2085,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   async function gateResult(a, t, r) {
-    if (a.sha !== t.sha || ENDED.includes(a.state)) return;
+    if (a.sha !== t.sha || ENDED.includes(a.state) || heldMerge(a.id)) return;
     if (['paused', 'restarting'].includes(a.state)) {
       kvSet(db, `held-gate:${a.id}`, t.id);
       return;
@@ -2054,6 +2102,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       const cfg = await repoConfig(a);
       const gpu = cfg.gateGpu && Array.isArray(cfg.gpu) && await host.gpuAvailable?.();
       const current = agentRow(a.id);
+      if (heldMerge(a.id)) return;
       if (current.state !== a.state || current.sha !== t.sha) return gateResult(current, t, r);
       if (gpu) {
         gpuRequest({ agent: a.id, requester: 'hauptling', sha: t.sha, purpose: 'gate' }, cfg);
@@ -2252,6 +2301,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   });
 
   const restart = ({ agent }) => lifecycle(agent, async a => {
+    await holdMerge(a.id, 'restart');
     if (a.state === 'parked' || (isHeld(a) && (a.paused_state !== 'queued' || a.unpark))) {
       // No container: unpark it (front of the queue, any free slot); its saved session resumes.
       unpark(a, 'restart');
@@ -2313,6 +2363,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   async function merge({ agent }) {
     const a = mustAgent(agent);
     if (!REPORTED.includes(a.state)) throw new Error(`${a.id} is ${a.state}; merge works after it reports`);
+    if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
     if (githubSlug(a.repo) && !a.pr_number && a.gate !== 'push') throw new Error(`${a.id} has no PR yet`);
     if (delegatorRow(a.delegator).gate && a.gate !== 'ci') {
       const t = db.prepare("SELECT report FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? AND state = 'done'").get(a.id, a.sha);
@@ -2410,9 +2461,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         if (pr.state === 'MERGED' || pr.state === 'CLOSED') {
           const state = pr.state.toLowerCase();
           await lifecycle(a.id, async current => {
+            const note = state === 'merged' ? unreadNote(current) : null;
             await cleanup(current, state, { resumeQueue: false });
             const message = state === 'merged' ? `merged: ${a.pr_url}` : 'PR closed without merge';
             emit(a.delegator, a.id, state, `${a.id} ${message}`);
+            emitUnread(a, note);
           });
           continue;
         }

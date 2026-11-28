@@ -212,8 +212,8 @@ test('reply to a parked worker unparks it; the reply is delivered once it runs',
   assert.equal(row(a).slot, 'hl-w1');
   assert.equal(host.starts.at(-1).unread, 1);
   const ev = (await core.call('wait', { timeout: 0 })).events;
-  assert.deepEqual(ev.map(e => e.kind), ['unparked']);
-  assert.match(ev[0].text, /session resumed\): mail arrived/);
+  assert.deepEqual(ev.map(e => e.kind), ['held', 'unparked']); // its earlier report no longer merges
+  assert.match(ev[1].text, /session resumed\): mail arrived/);
   const ctx = await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: `sess-${a}` }, who(a));
   assert.match(ctx.context, /also update the README/);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(a).n, 0);
@@ -418,4 +418,97 @@ test('a paused reported worker that gives way is an ordinary parked one', async 
   assert.equal(s.row(next).state, 'working');
   await s.core.call('unpause', { agent: a });
   assert.equal(s.row(a).state, 'parked');
+});
+
+// Brought back after its report (PRD "Merge gate" → "Brought back after its report").
+const gatePass = (core, runner, job) => core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 3, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
+
+test('report → reply → the running gate passes → no merge, [held] once; the next report gates and merges the new head', async () => {
+  const { host, gh, core, row, who, kinds, runner, parked, claim, db } = await setup();
+  const a = await parked();
+  const job = await claim(); // the first report's gate job is running
+  assert.equal(job.sha, 'abc1234def');
+  await kinds();
+  await core.call('reply', { agent: a, text: 'host tests show 1 failure, fix X' });
+  await settle();
+  assert.equal(row(a).state, 'working');
+  await core.call('reply', { agent: a, text: 'and Y' });
+  await assert.rejects(gatePass(core, runner, job), /already reported/); // cancelled: a late pass is dropped
+  assert.equal(JSON.parse(db.prepare('SELECT report FROM tests WHERE id = ?').get(job.id).report).status, 'cancelled');
+  await core.poll();
+  assert.equal(gh.merged, false);
+  assert.equal(row(a).state, 'working');
+  const ev = (await core.call('wait', { timeout: 0 })).events;
+  assert.deepEqual(ev.filter(e => e.kind === 'held').map(e => e.text), [`${a}: merge held, the worker was given more work; it merges after its next report`]);
+  assert.ok(!ev.some(e => ['gate-passed', 'merged'].includes(e.kind)), ev.map(e => e.kind).join());
+
+  // The fix: a new head, reported again.
+  assert.match((await core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, who(a))).context, /fix X[\s\S]*and Y/);
+  host.state.head = 'fedcba9876';
+  await core.call('report', { text: 'fixed X and Y' }, who(a));
+  await settle();
+  const next = await claim();
+  assert.equal(next.sha, 'fedcba9876');
+  await gatePass(core, runner, next);
+  await settle();
+  assert.equal(gh.merged, true);
+  assert.equal(row(a).state, 'merged');
+  const kinds2 = await kinds();
+  assert.ok(kinds2.includes('gate-passed') && kinds2.includes('merged') && !kinds2.includes('held') && !kinds2.includes('merged-unread'), kinds2.join());
+});
+
+test('restart of a reported worker holds its merge too; manual merge refuses while held', async () => {
+  const { core, row, kinds, parked, db } = await setup();
+  await core.call('delegator.set', { delegator: db.prepare('SELECT id FROM delegators').get().id, automerge: false });
+  const a = await parked();
+  await kinds();
+  await core.call('restart', { agent: a });
+  await settle();
+  assert.deepEqual((await kinds()).filter(k => k === 'held'), ['held']);
+  db.prepare("UPDATE agents SET state = 'done' WHERE id = ?").run(a); // stopped without reporting again
+  await assert.rejects(core.call('merge', { agent: a }), /given more work after its report/);
+});
+
+test('required checks: GitHub auto-merge goes off when the worker is brought back and on again at its next report', async () => {
+  const { host, gh, core, row, who, kinds, parked } = await setup();
+  const calls = [];
+  gh.requiredChecks = async () => ['ci'];
+  gh.prAutoMerge = async (s, n) => { calls.push(['auto', n]); };
+  gh.prAutoMergeOff = async (s, n) => { calls.push(['off', n]); };
+  const a = await parked();
+  assert.equal(row(a).gate, 'ci');
+  assert.deepEqual(calls, [['auto', 5]]);
+  await kinds();
+  await core.call('mail.send', { from: 'user', to: a, text: 'review notes: rename foo' });
+  await settle();
+  assert.deepEqual(calls, [['auto', 5], ['off', 5]]);
+  assert.deepEqual((await kinds()).filter(k => k === 'held'), ['held']);
+  host.state.head = 'fedcba9876';
+  await core.call('report', { text: 'renamed' }, who(a));
+  await settle();
+  assert.deepEqual(calls, [['auto', 5], ['off', 5], ['auto', 5]]);
+});
+
+test('mail racing a merge already under way: the merge wins and the delegator hears the mail was never acted on', async () => {
+  const { gh, core, row, who, runner, claim } = await setup();
+  const { id: a } = await core.call('spawn', { brief: 'a', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  await core.call('report', { text: 'done' }, who(a)); // still finishing its turn: mail waits for its Stop hook
+  await settle();
+  let release;
+  gh.prMerge = () => new Promise(r => { release = () => { gh.merged = true; r(); }; });
+  const job = await claim();
+  const passing = gatePass(core, runner, job);
+  await settle();
+  assert.ok(release, 'merge under way');
+  await core.call('reply', { agent: a, text: 'wait, also fix Z' });
+  release();
+  await passing;
+  await settle();
+  assert.equal(row(a).state, 'merged');
+  const ev = (await core.call('wait', { timeout: 0 })).events;
+  assert.ok(!ev.some(e => e.kind === 'held'));
+  const kinds = ev.map(e => e.kind);
+  assert.ok(kinds.indexOf('merged') < kinds.indexOf('merged-unread'), kinds.join());
+  assert.match(ev.find(e => e.kind === 'merged-unread').text, new RegExp(`^${a} merged before it acted on user: "wait, also fix Z"; spawn a new task`));
 });

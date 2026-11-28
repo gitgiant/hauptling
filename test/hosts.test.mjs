@@ -479,6 +479,27 @@ test('a spawn on a satellite runs there; report, gate-passed and merged reach th
   await waitFor(() => !hub.db.prepare('SELECT 1 FROM commands WHERE acked_at IS NULL').get(), 'spawn acknowledged');
 });
 
+test('a reply from the hub to a reported satellite worker holds its merge there; its next report merges', async (t) => {
+  const { hub, sat, spawn, hubRow, satRow, events } = await twoHosts(t);
+  const { id } = await spawn();
+  const pass = sat.host.runTestJob;
+  let release;
+  sat.host.runTestJob = (job) => new Promise(r => { release = () => r(pass(job)); });
+  const who = sat.core.authenticate(satRow(id).token, 'x');
+  await sat.core.call('report', { text: 'did it' }, who);
+  await waitFor(() => release, 'gate job running on sat1');
+  await hub.api('reply', { agent: id, text: 'host tests show 1 failure, fix X' });
+  await waitFor(async () => (await events()).some(e => e.kind === 'held'), '[held] on the hub');
+  release();
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(satRow(id).state, 'done');
+  assert.deepEqual(sat.github.log, [['create', `hl/${id}`]], 'no merge for the first report');
+  sat.host.runTestJob = pass;
+  await sat.core.call('report', { text: 'fixed X' }, who);
+  await waitFor(() => hubRow(id).state === 'merged', 'merged after the next report');
+  assert.equal((await events()).filter(e => e.kind === 'held').length, 0, 'no second [held] (the first was read above)');
+});
+
 test('a reported worker parks on its satellite, the hub mirrors it, and a reply from the hub unparks it there', async (t) => {
   const { hub, sat, d, spawn, hubRow, satRow, events } = await twoHosts(t);
   await hub.api('delegator.set', { delegator: d, automerge: false }); // stays reported after its gate
