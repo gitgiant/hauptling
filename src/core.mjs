@@ -12,6 +12,9 @@ import { checkKeys } from './terminal.mjs';
 import { SESSION_RE } from './delegators.mjs';
 import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, now, sanitizeModel, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
+import { createReconciler, startLimit } from './reconcile.mjs';
+
+export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
 /*
  * Broker logic. Everything that touches the outside world is injected, so tests can fake it:
@@ -45,12 +48,6 @@ export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
 const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
 const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report']);
-/**
- * How long a start may sit at one step before the watchdog fails it, in minutes (PRD "Starts never stay stuck").
- * 'launching' covers "launching <vendor> CLI"; '' is a start not yet at a step.
- */
-export const START_LIMITS = { 'building worker image': 60, cloning: 20, 'starting container': 25, 'preparing CodeGraph': 35, launching: 5, 'sending brief': 5, 'resuming session': 5, '': 10 };
-export const startLimit = (step) => START_LIMITS[step || ''] ?? START_LIMITS[String(step).split(' ')[0]] ?? START_LIMITS[''];
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
 const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
 /** Why a worker recorded as working has no CLI at all (`host.cliState`). */
@@ -59,7 +56,7 @@ const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
-const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error'];
+const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'stuck'];
 /** Test job columns mirrored to the hub (`test` events). */
 const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
 /** What a satellite's spawn command carries of the hub's agent row. */
@@ -1189,6 +1186,53 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` continues it (clone and branch kept), or spawn it again.`);
       await startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
     }
+  }
+
+  // ---------- standing checks (PRD "Standing checks") ----------
+  /** A worker whose container is gone: relaunched by the `restart` path; if that throws, `failed` with the reason. */
+  const relaunch = (a) => restart({ agent: a.id }).catch(e => {
+    if (/lifecycle action in progress/.test(e.message)) return log(`reconcile ${a.id}: relaunch skipped: ${e.message}`);
+    const cur = agentRow(a.id);
+    if (!cur || [...ENDED, 'failed'].includes(cur.state)) return;
+    log(`reconcile ${a.id}: relaunch failed: ${e.message}`);
+    failAgent(cur, `container gone; relaunch failed: ${e.message}`, `${a.id} failed: its container was gone and relaunching it failed: ${shortError(e.message)}. \`hauptling restart ${a.id}\` tries again (clone and branch kept), or spawn it again.`);
+  });
+  /** `failed` with the reason, its status line, tests cancelled, `[failed]`, the slot to the next queued agent. */
+  function failAgent(a, why, text) {
+    failStart(a, why, text);
+    setStatus(a.id, `failed: ${a.title}`.slice(0, STATUS_MAX));
+  }
+  const reconciler = createReconciler({
+    db, host, log, emit, agentRow, update, synced, isHeld,
+    busy: (id) => launching.has(id) || changing.has(id) || merging.has(id),
+    relaunch, fail: failAgent, startQueued, git,
+    blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
+    heldMerge: (id) => heldMerge(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
+  });
+  /** A queued agent pinned to another host waits for it (placement). */
+  function pinnedNote(a) {
+    const pin = a.unpark ? null : a.want_host || delegatorRow(a.delegator)?.host;
+    return pin && pin !== 'hub' ? `waiting for ${pin}` : null;
+  }
+  const reconcile = (at) => reconciler.reconcile(at);
+
+  /**
+   * A worker's report, ask or test request that is refused or throws: the delegator hears it once while the same call
+   * keeps failing the same way (PRD "[report-failed]"); a success of that call clears it.
+   */
+  function callFailed(id, name, error) {
+    const a = agentRow(id);
+    if (!a) return;
+    const key = `callfail:${id}`;
+    const sig = `${name}:${error}`;
+    if (kvGet(db, key) === sig) return;
+    kvSet(db, key, sig);
+    const what = name === 'report' ? '' : `${name === 'test.request' ? 'test request' : name}: `;
+    emit(a.delegator, id, 'report-failed', `${id}: ${what}${error}`);
+  }
+  function callOk(id, name) {
+    const key = `callfail:${id}`;
+    if (kvGet(db, key)?.startsWith(`${name}:`)) kvDel(db, key);
   }
 
   async function launch(a) {
@@ -2758,7 +2802,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     await refreshUsage({ force: true }).catch(e => log(`usage: ${e.message}`));
     // A usage window may have reset: queued spawns that were waiting for it can start.
     endHeadroomStretch();
-    for (const { id } of db.prepare("SELECT DISTINCT delegator id FROM agents WHERE state = 'queued' AND host = 'hub'").all()) await startQueued(id).catch(e => log(`start ${id}: ${e.message}`));
+    // The reconciler also starts every queue (PRD "Standing checks").
+    await reconcile().catch(e => log(`reconcile: ${e.message}`));
     await watch();
     await watchTests().catch(e => log(`test watchdog: ${e.message}`));
     syncTests();
@@ -3115,10 +3160,17 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (who.role === 'runner' && !RUNNER_CALLS.has(name)) throw new Error(`${name} is not allowed for the test runner`);
     if (who.role === 'agent' && PROOF_CALLS.has(name)) await proofOfLife(who.agent);
     if (who.role === 'agent' && ['report', 'ask', 'test.request'].includes(name)) {
-      return lifecycle(who.agent, a => {
-        if (!PAUSABLE.includes(a.state)) throw new Error(`Agent is ${a.state}`);
-        return fn(args, who);
-      });
+      try {
+        const r = await lifecycle(who.agent, a => {
+          if (!PAUSABLE.includes(a.state)) throw new Error(`Agent is ${a.state}`);
+          return fn(args, who);
+        });
+        callOk(who.agent, name);
+        return r;
+      } catch (e) {
+        callFailed(who.agent, name, String(e.message).slice(0, 400));
+        throw e;
+      }
     }
     return fn(args, who);
   }
@@ -3135,5 +3187,5 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, keyOut, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor };
+  return { call, authenticate, emit, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor };
 }

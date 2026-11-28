@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { brokerAlive, readBrokerFile } from './brokerfile.mjs';
+import { brokerAlive, lockHolder, readBrokerFile } from './brokerfile.mjs';
 import { BROKER_PORT } from './util.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/hauptling.mjs', import.meta.url));
@@ -24,14 +24,16 @@ async function spawnBroker() {
  * A broker whose process is alive but misses a health check is busy: it is retried with backoff for `graceMs`,
  * and no second one is spawned while it lives.
  */
-export async function ensureBroker({ graceMs = 30e3, spawn: start = spawnBroker } = {}) {
+export async function ensureBroker({ graceMs = 30e3, spawn: start = spawnBroker, holder = lockHolder } = {}) {
   let info = readBrokerFile();
   if (info && await healthy(info.port)) return info;
   if (process.env.HAUPTLING_AGENT) throw new Error('Broker unreachable; workers do not start it (ask the user to check `hauptling broker status`)');
   const deadline = Date.now() + graceMs;
-  for (let delay = 200; brokerAlive(info); delay = Math.min(delay * 2, 2000)) {
+  // A live lock holder is a broker too (one still starting has written no broker file yet): wait for it as well.
+  const live = () => (brokerAlive(info) ? info.pid : (holder() && brokerAlive({ pid: holder() }) ? holder() : null));
+  for (let delay = 200, pid; (pid = live()); delay = Math.min(delay * 2, 2000)) {
     const left = deadline - Date.now();
-    if (left <= 0) throw new Error(`Broker (pid ${info.pid}) is running but has not answered /health for ${Math.round(graceMs / 1000)} s; see ~/.hauptling/broker.log (if it is stuck: kill ${info.pid})`);
+    if (left <= 0) throw new Error(`Broker (pid ${pid}) is running but has not answered /health for ${Math.round(graceMs / 1000)} s; see ~/.hauptling/broker.log (if it is stuck: kill ${pid})`);
     await sleep(Math.min(delay, left));
     info = readBrokerFile();
     if (info && await healthy(info.port, Math.max(100, Math.min(1500, deadline - Date.now())))) return info;

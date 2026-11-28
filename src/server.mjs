@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { brokerFile, readBrokerFile } from './brokerfile.mjs';
+import { acquireLock, brokerFile, readBrokerFile } from './brokerfile.mjs';
 import { openDb } from './db.mjs';
 import { createCore } from './core.mjs';
 import { createDashboard } from './dashboard.mjs';
@@ -97,11 +97,15 @@ export const usageReadings = (db) => {
 /** Runs the broker in this process (normally started detached by `ensureBroker`). */
 export async function runBroker({ port = BROKER_PORT } = {}) {
   mkdirSync(home(), { recursive: true, mode: 0o700 });
+  const logPath = join(home(), 'broker.log');
+  const log = (m) => appendFileSync(logPath, `${new Date().toISOString()} ${m}\n`);
+  // One broker per host: the lock comes before the store and the port (PRD "One broker per host").
+  let unlock;
+  try { unlock = acquireLock(); } catch (e) { log(`broker ${process.pid} not started: ${e.message}`); throw e; }
+  process.on('exit', unlock);
   const prev = readBrokerFile() || {};
   const adminToken = prev.adminToken || token();
   const runnerToken = prev.runnerToken || token();
-  const logPath = join(home(), 'broker.log');
-  const log = (m) => appendFileSync(logPath, `${new Date().toISOString()} ${m}\n`);
   const dbPath = join(home(), 'hauptling.db');
   const db = openDb(dbPath);
   const plat = await platform();

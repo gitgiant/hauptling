@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { restartBroker } from '../src/broker-control.mjs';
+
+// The broker lock is read from home(): never this host's live broker's.
+process.env.HAUPTLING_HOME = mkdtempSync(join(tmpdir(), 'hl-ctl-'));
 
 test('broker restart when not running just starts', async () => {
   const events = [];

@@ -9,6 +9,7 @@ import { testProgress } from './progress.js';
 import { updateView, afterHello } from './update.js';
 import { movable, canDrop, dropSide, keyMove } from './queue.js';
 import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
+import { newStuck, stuckLines } from './stuck.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey } from './layout.js';
@@ -306,6 +307,8 @@ const splitters = Object.fromEntries([...document.querySelectorAll('.splitter[da
 $('#history-expand').addEventListener('click', () => { splitters.history.expand(); $('#history-q').focus(); });
 
 // ---------- state ----------
+/** [stuck] texts on the last board, so each is toasted once (PRD "Standing checks"). */
+const stuckSeen = { primed: false, texts: new Set() };
 const state = { board: null, selected: null, sub: 'terminal', view: 'board', histSelected: null, hello: null, update: null };
 
 // ---------- views ----------
@@ -345,6 +348,7 @@ function connect() {
   es.addEventListener('board', (e) => {
     state.board = JSON.parse(e.data);
     render();
+    for (const text of newStuck(stuckSeen, state.board)) toast(text, true, 12000);
     if (state.pending) { const id = state.pending; state.pending = null; select(id); }
   });
   es.addEventListener('host', (e) => { state.host = JSON.parse(e.data); renderSys(); });
@@ -598,7 +602,7 @@ function card(a) {
     h('span', { class: 'title', title: a.headline || a.title, text: a.headline || a.title }),
     h('span', { class: 'elapsed', title: `started ${clock(a.created_at)}`, text: ago(a.created_at) }),
     a.headline ? h('div', { class: 'prompt', title: `Prompt: ${a.title}`, text: a.title }) : null,
-    wheel(h, a), startFailure(h, a),
+    wheel(h, a), startFailure(h, a), stuckLines(h, a),
     h('div', { class: 'meta' }, movable(a) ? queueBadge(a, () => el) : null, meta),
   );
   if (movable(a)) dragSource(el, a);
@@ -868,7 +872,7 @@ function renderDetailHead(a, el) {
   put(head, 
     h('h2', { text: a.headline || a.title }),
     a.headline ? h('p', { class: 'prompt', title: 'Prompt (spawn title)', text: a.title }) : null,
-    wheel(h, a), startFailure(h, a),
+    wheel(h, a), startFailure(h, a), stuckLines(h, a),
     h('div', { class: 'meta' },
       h('span', { class: 'aid' }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })), hostChip(a), h('span', { text: a.host_state ? `host ${a.host_state}` : a.state }), h('span', { text: `${a.vendor} · ${a.model}${a.billing ? ` · ${a.billing === 'api' ? 'API' : 'plan'}` : ''}` }),
       h('span', { class: 'mono', text: `${a.branch} → ${a.base}` }), h('span', { class: 'mono', text: a.repo }),

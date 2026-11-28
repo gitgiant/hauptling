@@ -1,0 +1,410 @@
+// PRD "Standing checks": the reconciler, state budgets, [stuck] once per cause, [report-failed].
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openDb, kvGet } from '../src/db.mjs';
+import { createCore, STATE_BUDGETS, START_LIMITS } from '../src/core.mjs';
+import { createReconciler } from '../src/reconcile.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels } from '../src/models.mjs';
+
+/**
+ * Fake worker host with a Docker listing. `containers`: agent id → { cli, slot }; `trees`: clone dirs that are git
+ * work trees; `branches`: dir → checked-out branch. `docker = false` makes the listing throw (Docker not answering).
+ */
+function fakeHost() {
+  const calls = [];
+  const containers = new Map();
+  const trees = new Set();
+  const branches = new Map();
+  let pushFails = null;
+  return {
+    calls, containers, trees, branches, workRoot: '/hl/work', docker: true,
+    failPush(msg) { pushFails = msg; },
+    async run(slot, argv) {
+      calls.push(argv.join(' '));
+      if (argv[0] === 'git' && argv[1] === 'clone') { trees.add(argv.at(-1)); return { stdout: '' }; }
+      if (argv[0] === 'rm') { trees.delete(argv.at(-1)); return { stdout: '' }; }
+      if (argv[0] === 'test') { if (!trees.has(argv.at(-1))) throw new Error('missing'); return { stdout: '' }; }
+      if (argv[0] === 'cat') throw new Error('no file');
+      const g = argv[0] === 'git' ? argv.slice(3) : null;
+      if (g?.[1] === '--is-inside-work-tree') { if (!trees.has(argv[2])) throw new Error('not a git repository'); return { stdout: 'true\n' }; }
+      if (g?.[1] === '--abbrev-ref') return { stdout: `${branches.get(argv[2]) || 'main'}\n` };
+      if (g?.[0] === 'push' && pushFails) throw new Error(pushFails);
+      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
+      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
+      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
+      return { stdout: '' };
+    },
+    async startWorker(o) {
+      calls.push(`start ${o.id}`);
+      o.onStep('starting container');
+      this.containers.set(o.id, { cli: 'up', slot: o.slot });
+      o.onStep('sending brief');
+    },
+    async restartWorker(o) {
+      calls.push(`restartWorker ${o.id}`);
+      const c = this.containers.get(o.id);
+      if (!c) return false;
+      c.cli = 'up';
+      return true;
+    },
+    async stopWorker(slot, id) { calls.push(`stop ${id}`); this.containers.delete(id); },
+    async pauseWorker() {},
+    async workerContainers() {
+      if (!this.docker) throw new Error('Cannot connect to the Docker daemon');
+      return [...this.containers].map(([agent, c]) => ({ agent, slot: c.slot, name: `hl-${agent}`, state: 'running' }));
+    },
+    async cliState(slot, id) { return this.containers.get(id)?.cli ?? 'missing'; },
+    async tmuxAlive(slot, id) { return this.containers.get(id)?.cli === 'up'; },
+    async tmuxCapture() { return ''; },
+    async tmuxType() {},
+    async hostGit() { return 'main'; },
+  };
+}
+
+const github = {
+  gitAuthEnv: async () => ({}),
+  prFind: async () => null,
+  prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }),
+  requiredChecks: async () => [],
+  prAutoMerge: async () => {},
+  prMerge: async () => {},
+  prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
+};
+const settle = () => new Promise(r => setTimeout(r, 20));
+const MIN = 60e3;
+
+async function setup({ max = 3 } = {}) {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const logs = [];
+  const core = createCore({ db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', log: (m) => logs.push(m) });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max });
+  const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
+  const events = (x, kind) => db.prepare(`SELECT kind, text FROM events WHERE agent = ?${kind ? ' AND kind = ?' : ''} ORDER BY id`).all(...(kind ? [x, kind] : [x]));
+  const spawn = async (brief = 'task') => { const { id } = await core.call('spawn', { brief, vendor: 'claude', mode: 'cheapest' }); await settle(); return id; };
+  const who = (x) => core.authenticate(row(x).token, 'ADMIN');
+  const set = (x, fields) => db.prepare(`UPDATE agents SET ${Object.keys(fields).map(k => `${k} = ?`).join(', ')} WHERE id = ?`).run(...Object.values(fields), x);
+  const report = async (x) => { await core.call('report', { text: 'done' }, who(x)); await settle(); };
+  const reconcile = async (at = Date.now()) => { const r = await core.reconcile(at); await Promise.all(r.relaunched.map(x => x.run)); await settle(); return r; };
+  return { db, host, core, d, row, events, spawn, who, set, logs, report, reconcile };
+}
+const nothingDone = (r) => assert.deepEqual({ ...r, relaunched: r.relaunched.map(x => x.id) }, { relaunched: [], failed: [], removed: [], started: [], filled: [], stuck: [] });
+
+test('the budget table sits beside the start limits and covers every waiting state; paused is exempt', () => {
+  for (const k of ['gate queued', 'gate running', 'merge pending', 'parked awaiting a gate', 'unparking']) assert.equal(typeof STATE_BUDGETS[k], 'number', k);
+  assert.equal(STATE_BUDGETS.restarting, 'start');
+  assert.equal(STATE_BUDGETS.paused, null);
+  assert.equal(START_LIMITS.cloning, 20);
+});
+
+test('a healthy system: no repairs, no events, no flags', async () => {
+  const env = await setup({ max: 2 });
+  const a = await env.spawn('one');
+  const b = await env.spawn('two');
+  const q = await env.spawn('three'); // held back: max_agents 2
+  await env.report(b);
+  assert.equal(env.row(b).state, 'done');
+  assert.equal(env.row(q).state, 'queued');
+  const before = env.db.prepare('SELECT COUNT(*) n FROM events').get().n;
+  for (const at of [Date.now(), Date.now() + 30 * MIN]) nothingDone(await env.reconcile(at));
+  assert.equal(env.db.prepare('SELECT COUNT(*) n FROM events').get().n, before);
+  assert.equal(env.row(a).stuck, null);
+  assert.deepEqual(env.logs.filter(l => l.startsWith('reconcile')), []);
+});
+
+test('working or blocked with no container → relaunched from its clone; a relaunch that throws → failed', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  const b = await env.spawn('two');
+  env.set(b, { state: 'blocked' });
+  env.host.containers.delete(a);
+  env.host.containers.delete(b);
+  const r = await env.reconcile();
+  assert.deepEqual(r.relaunched.map(x => x.id).sort(), [a, b].sort());
+  assert.equal(env.row(a).state, 'working');
+  assert.ok(env.host.containers.has(a) && env.host.containers.has(b));
+  assert.equal(env.events(a, 'restarted').length, 1);
+  assert.ok(env.logs.some(l => l === `reconcile ${a}: working, but its container is gone: relaunching from its clone`));
+  nothingDone(await env.reconcile()); // idempotent
+
+  env.host.containers.delete(a);
+  env.host.startWorker = async () => { throw new Error('docker run: no space left on device'); };
+  await env.reconcile();
+  assert.equal(env.row(a).state, 'failed');
+  assert.match(env.events(a, 'failed').at(-1).text, /container was gone and relaunching it failed: .*no space left/);
+});
+
+test('paused with no container → failed with the reason; a held (parked) pause is left alone', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  const b = await env.spawn('two');
+  await env.core.call('pause', { agent: a });
+  env.host.containers.delete(a);
+  env.set(b, { state: 'paused', paused_state: 'parked' });
+  env.host.containers.delete(b);
+  const r = await env.reconcile();
+  assert.deepEqual(r.failed, [a]);
+  assert.equal(env.row(a).state, 'failed');
+  assert.match(env.events(a, 'failed')[0].text, /container is gone while it was paused.*hauptling restart/);
+  assert.equal(env.row(b).state, 'paused');
+});
+
+test('worker containers of ended, failed or unknown agents are removed (freeing the slot\'s credentials); exited keeps its own', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  const b = await env.spawn('two');
+  const c = await env.spawn('three');
+  env.set(a, { state: 'killed' });
+  env.set(b, { state: 'exited' });
+  env.set(c, { state: 'failed' });
+  env.host.containers.set('claude_ghost_00000', { cli: 'up', slot: 'hl-w3' });
+  const r = await env.reconcile();
+  assert.deepEqual(r.removed.sort(), [a, c, 'claude_ghost_00000'].sort());
+  assert.deepEqual([...env.host.containers.keys()], [b]);
+  assert.ok(env.host.calls.includes(`stop ${a}`));
+  assert.equal(env.events(a).filter(e => e.kind === 'stuck').length, 0);
+  nothingDone(await env.reconcile());
+});
+
+test('Docker not answering: container checks are skipped, nothing is relaunched or removed', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  env.host.containers.delete(a);
+  env.host.docker = false;
+  nothingDone(await env.reconcile());
+  assert.equal(env.row(a).state, 'working');
+  assert.ok(env.logs.some(l => /docker not answering/.test(l)));
+});
+
+test('a launch or restart in progress is never touched', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  env.host.containers.delete(a);
+  let release;
+  env.host.startWorker = async function (o) { o.onStep('starting container'); await new Promise(r => { release = r; }); this.containers.set(o.id, { cli: 'up', slot: o.slot }); };
+  const restarting = env.core.call('restart', { agent: a });
+  await settle();
+  assert.equal(env.row(a).state, 'restarting');
+  nothingDone(await env.reconcile(Date.now() + 2 * MIN));
+  release();
+  await restarting;
+  assert.equal(env.row(a).state, 'working');
+  assert.equal(env.events(a, 'restarted').length, 1);
+});
+
+test('free slot and a queue nothing started → started; queued with no stated reason past its budget → [stuck]', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  env.set(a, { state: 'queued', slot: null, dir: null }); // as if its start never ran
+  env.host.containers.delete(a);
+  const r = await env.reconcile();
+  assert.deepEqual(r.started, [a]);
+  assert.equal(env.row(a).state, 'working');
+  assert.ok(env.logs.some(l => l === `reconcile queue ${env.d}: started ${a}`));
+
+  // A queue the core can't start and gives no reason for (the reconciler alone, the core's parts faked).
+  const db = openDb(':memory:');
+  db.prepare("INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, created_at, updated_at) VALUES ('q1', 'd1', 'claude', 'm', 'r', '', 'hl/q1', 'b', 't', 'queued', 'tok', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')").run();
+  const emitted = [];
+  let reason = null;
+  const rec = createReconciler({
+    db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
+    agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
+    busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [], git: async () => '',
+    blocker: () => reason, heldMerge: () => null, delegatorRow: () => ({ gate: 1, automerge: 1 }), github: () => true,
+  });
+  const t0 = Date.now();
+  await rec.reconcile(t0);
+  await rec.reconcile(t0 + 9 * MIN);
+  assert.deepEqual(emitted, []);
+  await rec.reconcile(t0 + 10 * MIN);
+  assert.equal(emitted.length, 1);
+  assert.deepEqual(emitted[0].slice(0, 3), ['d1', 'q1', 'stuck']);
+  assert.match(emitted[0][3], /^q1 stuck: queued with nothing in the way for 10 min; nothing recorded holds it back/);
+  reason = 'waiting for a free claude slot (hl-w1 busy: x)';
+  await rec.reconcile(t0 + 11 * MIN);
+  assert.equal(db.prepare("SELECT stuck FROM agents WHERE id = 'q1'").get().stuck, null, 'a stated reason clears it');
+  assert.equal(emitted.length, 1);
+});
+
+test('empty base, branch or dir: filled from the clone; what nothing tells is flagged', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  const b = await env.spawn('two');
+  const dir = env.row(a).dir;
+  env.host.branches.set(dir, env.row(a).branch);
+  const branch = env.row(a).branch;
+  env.set(a, { base: '', branch: '', dir: null });
+  env.set(b, { base: '' });
+  env.host.trees.delete(env.row(b).dir); // no clone left to ask
+  const r = await env.reconcile();
+  assert.deepEqual(r.filled, [a]);
+  assert.equal(env.row(a).dir, dir);
+  assert.equal(env.row(a).branch, branch);
+  assert.equal(env.row(a).base, 'main');
+  assert.deepEqual(r.stuck, [{ id: b, cause: 'missing fields' }]);
+  assert.match(env.events(b, 'stuck')[0].text, new RegExp(`^${b} stuck: no base recorded for 0 min; it has no clone: \`hauptling restart ${b}\``));
+  nothingDone({ ...(await env.reconcile()), stuck: [] });
+  assert.equal(env.events(b, 'stuck').length, 1, 'once per cause');
+});
+
+test('parked with a container, and reported with nothing pending, are flagged', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  const b = await env.spawn('two');
+  await env.report(a);
+  env.set(a, { state: 'parked' }); // its container stayed
+  await env.report(b);
+  env.db.prepare("DELETE FROM tests WHERE agent = ?").run(b); // the gate job is lost
+  const t0 = Date.now();
+  await env.reconcile(t0);
+  assert.equal(env.events(a, 'stuck').length, 0);
+  const r = await env.reconcile(t0 + 5 * MIN);
+  assert.deepEqual(r.stuck.sort((x, y) => x.id.localeCompare(y.id)), [{ id: a, cause: 'parked with its container' }, { id: b, cause: 'reported with nothing pending' }].sort((x, y) => x.id.localeCompare(y.id)));
+  assert.match(env.events(a, 'stuck')[0].text, new RegExp(`parked with its container still there for 5 min; \`docker rm -f hl-${a}\``));
+  assert.match(env.events(b, 'stuck')[0].text, /reported with nothing pending \(no gate job for abc1234d\) for 5 min; `hauptling merge/);
+  assert.equal(JSON.parse(env.row(b).stuck)[0].cause, 'reported with nothing pending');
+});
+
+test('budgets: gate queued, then running past its timeout, then merge pending; once per cause, cleared on progress', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  await env.report(a);
+  const t = env.db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate'").get(a);
+  assert.equal(t.state, 'queued');
+  const t0 = Date.parse(t.created_at);
+  await env.reconcile(t0 + 59 * MIN);
+  assert.equal(env.events(a, 'stuck').length, 0);
+  await env.reconcile(t0 + 61 * MIN);
+  await env.reconcile(t0 + 62 * MIN);
+  const stuck = env.events(a, 'stuck');
+  assert.equal(stuck.length, 1);
+  assert.match(stuck[0].text, new RegExp(`^${a} stuck: gate queued for 61 min; gate job ${t.id} has not started`));
+  assert.equal(JSON.parse(env.row(a).stuck)[0].text, stuck[0].text);
+  assert.ok(kvGet(env.db, `stuck:${a}`));
+
+  // Progress: the gate starts. The cause clears; running gets its own budget (timeout_s + 15 min).
+  const claimed = new Date(t0 + 63 * MIN).toISOString();
+  env.db.prepare("UPDATE tests SET state = 'running', claimed_at = ?, timeout_s = 600 WHERE id = ?").run(claimed, t.id);
+  await env.reconcile(t0 + 64 * MIN);
+  assert.equal(env.row(a).stuck, null);
+  await env.reconcile(t0 + 63 * MIN + 24 * MIN);
+  assert.equal(env.events(a, 'stuck').length, 1);
+  await env.reconcile(t0 + 63 * MIN + 25 * MIN);
+  assert.match(env.events(a, 'stuck').at(-1).text, /gate running past its 10 min timeout for 25 min; `hauptling test get/);
+
+  // The gate passed but nothing merged: merge pending after a passed gate, 60 min after it finished.
+  const done = t0 + 90 * MIN;
+  env.db.prepare("UPDATE tests SET state = 'done', done_at = ?, report = ? WHERE id = ?").run(new Date(done).toISOString(), JSON.stringify({ status: 'pass', passed: 3, failed: 0 }), t.id);
+  await env.reconcile(done + 59 * MIN);
+  assert.equal(env.row(a).stuck, null);
+  await env.reconcile(done + 60 * MIN);
+  assert.match(env.events(a, 'stuck').at(-1).text, /merge pending after a passed gate for 60 min; see broker.log; `hauptling merge/);
+  assert.equal(env.events(a, 'stuck').length, 3);
+  // Merged: everything clears.
+  env.set(a, { state: 'merged' });
+  await env.reconcile(done + 61 * MIN);
+  assert.equal(env.row(a).stuck, null);
+  assert.equal(kvGet(env.db, `stuck:${a}`), null);
+});
+
+test('budgets: parked awaiting a gate, unparking; paused is exempt', async () => {
+  const env = await setup({ max: 1 });
+  const a = await env.spawn('one');
+  await env.report(a);
+  const t = env.db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate'").get(a);
+  const t0 = Date.parse(t.created_at);
+  env.host.containers.delete(a);
+  env.set(a, { state: 'parked' });
+  await env.reconcile(t0 + 119 * MIN);
+  assert.equal(env.events(a, 'stuck').length, 0, 'no "gate queued" for a parked agent: it has its own row');
+  await env.reconcile(t0 + 120 * MIN);
+  assert.match(env.events(a, 'stuck')[0].text, /parked awaiting its gate \(queued\) for 120 min/);
+
+  // Unparking, held by the slot another worker has.
+  const b = await env.spawn('two');
+  env.set(a, { state: 'queued', unpark: 'mail arrived' });
+  env.db.prepare("UPDATE tests SET state = 'done', report = ? WHERE id = ?").run(JSON.stringify({ status: 'cancelled' }), t.id);
+  const t1 = Date.now();
+  await env.reconcile(t1);
+  assert.equal(env.row(a).state, 'queued');
+  await env.reconcile(t1 + 30 * MIN);
+  assert.match(env.events(a, 'stuck').at(-1).text, new RegExp(`unparking \\(mail arrived\\) for 30 min; waiting: ${env.d} is at max_agents 1`));
+
+  // Paused: exempt from every budget, and its flags clear.
+  await env.core.call('pause', { agent: a });
+  await env.reconcile(t1 + 31 * MIN);
+  assert.equal(env.row(a).stuck, null);
+  await env.core.call('pause', { agent: b });
+  await env.reconcile(t1 + 500 * MIN);
+  assert.equal(env.events(b, 'stuck').length, 0);
+});
+
+test('[stuck] reaches the delegator through wait', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  env.host.trees.delete(env.row(a).dir);
+  env.set(a, { base: '' });
+  await env.core.call('wait', { delegator: env.d, timeout: 0 }); // drain the spawn's events
+  const waiting = env.core.call('wait', { delegator: env.d, timeout: 5 });
+  await env.reconcile();
+  const { events } = await waiting;
+  assert.equal(events.length, 1);
+  assert.equal(events[0].kind, 'stuck');
+  assert.match(events[0].text, new RegExp(`^${a} stuck: no base recorded`));
+});
+
+test('[report-failed]: a refused or failing report reaches the delegator once per error, the worker still gets it', async () => {
+  const env = await setup();
+  const a = await env.spawn('one');
+  env.host.failPush('remote: Permission to gitgiant/demo.git denied');
+  await assert.rejects(env.core.call('report', { text: 'done' }, env.who(a)), /Permission .* denied/);
+  await assert.rejects(env.core.call('report', { text: 'done' }, env.who(a)), /Permission .* denied/);
+  let ev = env.events(a, 'report-failed');
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].text, `${a}: remote: Permission to gitgiant/demo.git denied`);
+
+  env.host.failPush('fatal: unable to access github.com');
+  await assert.rejects(env.core.call('report', { text: 'done' }, env.who(a)));
+  assert.equal(env.events(a, 'report-failed').length, 2, 'a new error is told');
+
+  env.host.failPush(null);
+  await env.core.call('report', { text: 'done' }, env.who(a));
+  assert.equal(env.row(a).state, 'done');
+  assert.equal(kvGet(env.db, `callfail:${a}`), null, 'the report went through: cleared');
+
+  // Refused: an agent that isn't in a state to report.
+  env.set(a, { state: 'parked' });
+  await assert.rejects(env.core.call('ask', { question: 'Which?' }, env.who(a)), /Agent is parked/);
+  ev = env.events(a, 'report-failed');
+  assert.equal(ev.at(-1).text, `${a}: ask: Agent is parked`);
+});
+
+test('on a satellite, [stuck] and the open causes go to the hub', async () => {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const sent = [];
+  const core = createCore({ db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN',
+    satellite: { queue: (id, kind, text) => sent.push({ id, kind, text }) } });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  db.prepare("UPDATE agents SET base = '' WHERE id = ?").run(id);
+  host.trees.clear();
+  sent.length = 0;
+  await core.reconcile();
+  assert.match(sent.find(s => s.kind === 'stuck').text, new RegExp(`^${id} stuck: no base recorded`));
+  assert.equal(JSON.parse(JSON.parse(sent.find(s => s.kind === 'state').text).stuck)[0].cause, 'missing fields');
+});
+
+test('docker host: the worker container listing reads labels, and skips names that are not the agent\'s', async () => {
+  const { dockerHost } = await import('../src/docker.mjs');
+  const runs = [];
+  const out = 'claude_a_1\thl-w1\thl-claude_a_1\trunning\ncodex_b_2\thl-w2\tsomething-else\texited\n\t\thl-x\trunning\n';
+  const host = dockerHost({ docker: async (args) => { runs.push(args); return { stdout: out }; } });
+  assert.deepEqual(await host.workerContainers(), [{ agent: 'claude_a_1', slot: 'hl-w1', name: 'hl-claude_a_1', state: 'running' }]);
+  assert.deepEqual(runs[0].slice(0, 4), ['ps', '-a', '--filter', 'label=hauptling.agent']);
+});

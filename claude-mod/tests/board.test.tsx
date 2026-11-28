@@ -202,6 +202,19 @@ describe('toasts', () => {
     expect(newAlerts([], now).length).toBe(4)
     expect(alertsOf(board([ask]), new Set(['d_other']), NOW)).toEqual([])
   })
+
+  test('a [stuck] cause, once per cause; a new cause toasts again', async () => {
+    const cause = (c: string, text: string) => ({ cause: c, text, since: iso(600e3) })
+    const queued = cause('gate queued', 'claude_opus-5-5_x stuck: gate queued for 61 min; gate job t_1 has not started')
+    const gate = agent({ title: 'Speed: cache', state: 'done', stuck: JSON.stringify([queued]) })
+    const first = alertsOf(board([gate]), new Set(['d_111111']), NOW)
+    expect(first.map(a => a.text)).toEqual(['claude·cache stuck: gate queued for 61 min; gate job t_1 has not started'])
+    expect(newAlerts(first.map(a => a.key), alertsOf(board([gate]), new Set(['d_111111']), NOW))).toEqual([])
+    const running = cause('gate running', 'claude_opus-5-5_x stuck: gate running past its 30 min timeout for 45 min; `hauptling test get t_1`')
+    const later = alertsOf(board([{ ...gate, stuck: JSON.stringify([running]) }]), new Set(['d_111111']), NOW)
+    expect(newAlerts(first.map(a => a.key), later).map(a => a.text)).toEqual(['claude·cache stuck: gate running past its 30 min timeout for 45 min; `hauptling test get t_1`'])
+    expect(alertsOf(board([{ ...gate, stuck: 'not json' }]), new Set(['d_111111']), NOW)).toEqual([])
+  })
 })
 
 describe('wire formats', () => {
