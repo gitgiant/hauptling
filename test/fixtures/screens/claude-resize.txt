@@ -1,0 +1,4 @@
+ Bash command
+
+ This terminal is too short. Make it taller to choose Yes, or choose No.
+ Do you want to proceed?

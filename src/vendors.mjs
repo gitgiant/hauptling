@@ -12,8 +12,9 @@ import { detect } from './detect.mjs';
  * agy ~/.gemini/config/hooks.json (agy has no UserPromptSubmit; PreInvocation runs before each model call).
  */
 
+/** Events each vendor's hooks call `hauptling hook` on; every call is the worker's activity heartbeat. */
 export const HOOK_EVENTS = {
-  claude: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'],
+  claude: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'],
   codex: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'],
   agy: ['SessionStart', 'PreInvocation', 'PostToolUse', 'Stop'],
 };
@@ -172,6 +173,7 @@ export function hookOutput(vendor, event, { context, block }) {
 /** Events at which a vendor can receive injected text (mail is only claimed there). */
 export function canInject(vendor, event) {
   if (event === 'Stop') return true;
+  if (event === 'PreToolUse') return false; // heartbeat only: mail waits for the PostToolUse after it
   if (vendor === 'agy') return event === 'SessionStart' || event === 'PreInvocation';
   return true;
 }

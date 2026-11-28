@@ -369,7 +369,7 @@ test('placement: a bound delegator, a spawn --host override, and auto-placement 
   assert.equal(cmd.type, 'spawn');
   assert.equal(cmd.body.agent.id, a.id);
   assert.equal(cmd.body.agent.repo, 'gitgiant/demo');
-  assert.deepEqual(cmd.body.delegator, { id: bound.id, gate: true, automerge: true });
+  assert.deepEqual(cmd.body.delegator, { id: bound.id, gate: true, automerge: true, nudge: true });
   assert.equal(p.row(a.id).slot, null, 'no hub slot for a remote agent');
 
   const here = await p.spawn({ delegator: bound.id, host: 'hub' });

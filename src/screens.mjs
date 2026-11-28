@@ -1,0 +1,84 @@
+import { createHash } from 'node:crypto';
+
+/*
+ * What a worker's screen says about it (PRD "No stuck agents, part 2"): known prompts and notices at the bottom of a
+ * vendor TUI, and the marker for work left running in the background. Wording is from the CLIs' binaries only
+ * (claude 2.1.332, codex 0.172.0, agy 1.5.19, read 2026-11-28); an empty row means the text is unknown.
+ * Sign-in loss and out-of-credit have their own tables in usage.mjs (they trigger recovery, not a block).
+ */
+
+/** Lines from the bottom of the screen a prompt must sit in. */
+export const BOTTOM_LINES = 15;
+
+/** What each kind of prompt is called in `blocked: <what>` and the `[stuck]` event. */
+export const PROMPT_NAMES = {
+  resize: 'terminal too small', // first: it hides the prompt it comes with
+  trust: 'trust-this-folder dialog',
+  login: 'login prompt',
+  limit: 'usage-limit notice',
+  permission: 'permission prompt',
+};
+
+// The older generic prompt words (any vendor): a fallback for permission prompts whose real wording is unknown.
+const GENERIC_PERMISSION = /(Run this command\?|Allow this|Do you want to|Requesting permission|\(y\/n\)|Approve|Press enter to continue)/i;
+
+/** Per vendor: prompt kind → patterns, and `background` → patterns for the "work still running" marker. */
+export const SCREENS = {
+  claude: {
+    permission: [/Do you want to proceed\?/],
+    trust: [/Quick safety check: Is this a project you created or one you trust\?/i, /Yes, I trust this folder/, /To trust this folder, first make the window taller/],
+    login: [/Select login method:/],
+    limit: [/You['’]ve hit your limit/, /You['’]re out of extra usage/, /Usage is paused for your organization/],
+    resize: [/This terminal is too (?:short|narrow|small)\b/],
+    // The footer pill: "1 shell", "2 shells", "1 monitor", "1 background agent".
+    background: [/\b\d+ (?:shells?|monitors?|background agents?)\b/],
+  },
+  codex: {
+    permission: [/Would you like to run the following command\?/, /Would you like to make the following edits\?/, /Would you like to grant these permissions\?/],
+    trust: [], // prepare marks the clone trusted; the dialog's wording is unknown
+    login: [/Follow these steps to sign in with ChatGPT/, /^[\s>›❯*\d.]*Sign in with ChatGPT\s*$/m],
+    limit: [/You['’]ve hit your usage limit/],
+    resize: [],
+    // "2 background terminals running · /ps to view · /stop to close"
+    background: [/\b\d+ background terminals? running\b/],
+  },
+  agy: {
+    permission: [/Yes, grant permission for /],
+    trust: [/Do you trust the contents of this project\?/, /Yes, I trust this folder/],
+    login: [],
+    limit: [],
+    resize: [],
+    background: [],
+  },
+};
+
+/** The last `n` non-empty lines of a screen, joined. */
+export function bottom(screen, n = BOTTOM_LINES) {
+  return String(screen || '').split('\n').filter(l => l.trim()).slice(-n).join('\n');
+}
+
+/**
+ * What the bottom of a screen shows: `{ prompt: kind|null, what: name|null, background: bool }`.
+ * Kinds are checked in PROMPT_NAMES order; the generic permission words count only when no vendor pattern matched.
+ */
+export function readScreen(vendor, screen) {
+  const tail = bottom(screen);
+  const table = SCREENS[vendor] || {};
+  let prompt = Object.keys(PROMPT_NAMES).find(k => (table[k] || []).some(re => re.test(tail))) || null;
+  if (!prompt && GENERIC_PERMISSION.test(tail)) prompt = 'permission';
+  const background = (table.background || []).some(re => re.test(tail));
+  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, background };
+}
+
+/** A short hash of a screen, for "unchanged since". */
+export const screenHash = (screen) => createHash('sha1').update(String(screen || '')).digest('hex').slice(0, 16);
+
+/**
+ * Minutes a working agent may go without a heartbeat before it counts as stuck, by what its screen shows
+ * (`stallMinutes`/`idleMinutes` in createCore cover the unchanged-screen and idle cases).
+ */
+export const QUIET_BUDGETS = {
+  prompt: 2, // a known prompt on an unchanged screen
+  busy: 45, // the screen still changes: a long foreground command
+  background: 60, // a background-work marker on screen (idle or not)
+};

@@ -1,0 +1,9 @@
+⏺ Bash(npm test > /tmp/test.log 2>&1)
+  ⎿  Running in the background (↓ to manage)
+
+⏺ The suite runs in the background; I'll check its log when it finishes.
+
+╭──────────────────────────────────────────────────────────────────╮
+│ >                                                                │
+╰──────────────────────────────────────────────────────────────────╯
+  ⏵⏵ auto mode on (shift+tab to cycle) · 2 shells · ↓ to manage

@@ -1,0 +1,10 @@
+> carry on with the tests
+
+⏺ I'll run the suite now.
+  ⎿  You've hit your limit · resets 4pm (UTC)
+     /upgrade to increase your usage limit.
+
+╭──────────────────────────────────────────────────────────────────╮
+│ >                                                                │
+╰──────────────────────────────────────────────────────────────────╯
+  ⏵⏵ auto mode on (shift+tab to cycle)

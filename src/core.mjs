@@ -4,6 +4,7 @@ import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
 import { checkTier, effortFor, enabledVendors, findModel, launchArgv, loadModels, nextVendor, pick, preferOf, setPrefer, shortModel, tierName } from './models.mjs';
 import { canInject } from './vendors.mjs';
+import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
 import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel } from './usage.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
@@ -52,16 +53,20 @@ const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send
 const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
 /** Why a worker recorded as working has no CLI at all (`host.cliState`). */
 const NO_CLI = { missing: 'no container', stopped: 'container not running', none: 'no tmux session' };
+/** Hook events that only mean "a tool ran": the heartbeat, written at most once per HEARTBEAT_MS (PRD "No stuck agents, part 2"). */
+const TOOL_EVENTS = new Set(['PreToolUse', 'PostToolUse']);
+const HEARTBEAT_MS = 10e3;
+const NUDGE_TEXT = 'You went idle without reporting. Run `hauptling report "<what you did>"`, or `hauptling ask "<question>" --choice …` if you are blocked.';
 const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
-const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'stuck'];
+const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck'];
 /** Test job columns mirrored to the hub (`test` events). */
 const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
 /** What a satellite's spawn command carries of the hub's agent row. */
 const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'branch', 'brief', 'title', 'test_writer', 'role', 'depends_on', 'start_from', 'effort', 'gpu'];
-const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge' };
+const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick' };
 
 const HANDOFF_PCT = 85;
 /** A vendor with a usage window at this % or more is skipped by the rotation (`headroomPct` in config.json). */
@@ -398,7 +403,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         if (!a) return null;
         if (place.name !== 'hub') {
           db.prepare("UPDATE agents SET state = 'spawning', host = ?, step = NULL, step_at = ?, step_error = NULL, updated_at = ? WHERE id = ?").run(place.name, now(), now(), a.id);
-          hub.command(place.name, 'spawn', { agent: Object.fromEntries(SPAWN_FIELDS.map(k => [k, a[k] ?? null])), delegator: { id: d, gate: Boolean(drow.gate), automerge: Boolean(drow.automerge) } });
+          hub.command(place.name, 'spawn', { agent: Object.fromEntries(SPAWN_FIELDS.map(k => [k, a[k] ?? null])), delegator: { id: d, gate: Boolean(drow.gate), automerge: Boolean(drow.automerge), nudge: Boolean(drow.nudge) } });
           return { ...a, remote: place.name };
         }
         const slot = slotsFor(a)[0];
@@ -1000,6 +1005,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     await host.run(a.slot, ['git', 'clone', '--quiet', cloneUrl(a), a.dir], { env: await authEnv(a) });
     let base = a.base;
     if (!base) base = await git(a, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    // Saved as soon as it is known: a start cut short after this still leaves a row report and recovery can use.
+    if (base !== a.base && agentRow(a.id)?.base !== base) update(a.id, { base });
     let from = `origin/${a.start_from || base}`;
     if (restart) {
       const branch = await git(a, ['branch', '--remotes', '--list', `origin/${a.branch}`]);
@@ -1208,6 +1215,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     relaunch, fail: failAgent, startQueued, git,
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
+    watched: (a) => watched(a),
   });
   /** A queued agent pinned to another host waits for it (placement). */
   function pinnedNote(a) {
@@ -1235,12 +1243,16 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (kvGet(db, key)?.startsWith(`${name}:`)) kvDel(db, key);
   }
 
+  /** A fresh start. What is known is saved as it becomes known (base by the clone, usage at launch); `state` last. */
   async function launch(a) {
     a = await cloneWorker(a);
     if (await ended(a.id)) return;
-    await host.startWorker(await workerOptions(a));
+    const options = await workerOptions(a);
+    const usageStart = JSON.stringify(windowSnapshot(db, a.vendor, a.model));
+    update(a.id, { usage_start: usageStart });
+    await host.startWorker(options);
     if (!(await stillStarting(a))) return;
-    update(a.id, { ...STARTED, state: 'working', base: a.base, idle: 0, usage_start: JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+    update(a.id, { ...STARTED, state: 'working', base: a.base, idle: 0, usage_start: usageStart });
     setStatus(a.id, `working: ${a.title}`.slice(0, STATUS_MAX));
   }
 
@@ -1255,6 +1267,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `held-gate:${a.id}`);
     kvDel(db, `held-land:${a.id}`);
     kvDel(db, `held-merge:${a.id}`);
+    kvDel(db, `nudged:${a.id}`);
+    screens.delete(a.id);
+    kvDel(db, `watch:${a.id}`);
     update(a.id, { state, idle: 0, paused_state: null, parked: 0 });
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
     await startQueued(a.delegator);
@@ -1338,6 +1353,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    */
   function reworkAgent(id, why, fields = {}) {
     const cur = agentRow(id);
+    kvDel(db, `nudged:${id}`);
+    kvDel(db, `watch:${id}`);
     if (cur.state === 'parked') { if (Object.keys(fields).length) update(id, fields); unpark(cur, why); return; }
     if (cur.state === 'queued' && cur.unpark) { if (Object.keys(fields).length) update(id, fields); return; } // already coming back
     if (cur.state === 'paused' || cur.state === 'restarting') {
@@ -1429,11 +1446,18 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       identity = who.agent;
       const a = agentRow(identity);
       if (a.state === 'paused') return {};
+      // Heartbeat (PRD "No stuck agents, part 2"): a tool call from a busy agent within 10 s of the last write writes nothing.
+      if (TOOL_EVENTS.has(event) && a.state === 'working' && !a.idle && (!sessionId || a.session_id === sessionId)
+        && Date.now() - Date.parse(a.last_activity_at || 0) < HEARTBEAT_MS) {
+        return canInject(vendor, event) && mail.unread(db, identity) ? { context: mail.take(db, identity).join('\n') } : {};
+      }
       if (sessionId && a.session_id !== sessionId) update(identity, { session_id: sessionId });
       mail.touch(db, identity);
+      update(identity, { last_activity_at: now() });
       if (a.state === 'restarting') return {};
       // Activity after a stall (e.g. you answered a permission prompt in the TUI): back to working.
       if (a.state === 'blocked' && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(identity)) {
+        kvDel(db, `watch:${identity}`);
         update(identity, { state: 'working' });
         setStatus(identity, `working: ${a.title}`.slice(0, STATUS_MAX));
       }
@@ -1477,6 +1501,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       return { sha, pushed: true, branch: a.branch, committed, note: 'Spec tests handed to the implementer. You are done; this session will close.' };
     }
     kvDel(db, `held-merge:${a.id}`); // reported again: gate and merge start afresh on this head
+    kvDel(db, `nudged:${a.id}`);
+    kvDel(db, `watch:${a.id}`);
     update(a.id, { state: 'done', report: body, sha, idle: 0, gate: ahead ? null : 'none' });
     setStatus(a.id, `done: ${a.title}`.slice(0, STATUS_MAX));
     emit(a.delegator, a.id, 'report', `${a.id}: ${body}\n  spent: ${spend(a)}`);
@@ -1671,6 +1697,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const a = agentRow(who.agent);
     const q = bounded(question, MAIL_MAX, 'Question');
     const opts = choices.map(c => bounded(c, 80, 'Choice'));
+    kvDel(db, `nudged:${a.id}`); // an ask ends the idle episode (PRD "No stuck agents, part 2")
+    kvDel(db, `watch:${a.id}`);
     update(a.id, { state: 'blocked' });
     setStatus(a.id, `blocked: ${q}`.slice(0, STATUS_MAX));
     const id = postAsk(a, q, opts);
@@ -2626,6 +2654,67 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { resumed: a.id };
   });
 
+  /**
+   * `hauptling unstick <agent>` (PRD "No stuck agents, part 2"): the recovery and repair for one agent, and what it
+   * found and did. A starting agent is adopted or its start continued; a running one gets its fields repaired, a
+   * relaunch when it has no CLI, and its screen read; a blocked one with no prompt on screen and no open question
+   * goes back to working.
+   */
+  async function unstick({ agent }) {
+    const a = mustAgent(agent);
+    const found = [];
+    const did = [];
+    const result = () => ({ agent: a.id, state: agentRow(a.id).state, found, did: did.length ? did : ['nothing wrong'] });
+    if (isStarting(a.state)) {
+      if (launching.has(a.id)) {
+        found.push(`starting: ${a.step || 'no step yet'} for ${Math.round((Date.now() - Date.parse(a.step_at || a.updated_at)) / 1000)} s, in this broker`);
+        return result();
+      }
+      const r = await lifecycle(a.id, async () => { const x = await resumeStart(a); await x.run; return x; });
+      if (r.adopted) did.push(`adopted: its ${a.vendor} CLI was up; now ${r.state}`);
+      else if (r.failed) did.push('failed: no slot or clone dir recorded; spawn it again');
+      else did.push(`relaunched: start continued on ${a.slot} (CLI ${r.cli})`);
+      return result();
+    }
+    if (!['working', 'blocked'].includes(a.state) || !a.slot) {
+      found.push(`${a.state}: no running worker to check`);
+      return result();
+    }
+    const fix = {};
+    if (!a.base && a.dir) { const base = await baseOf(a).catch(() => null); if (base) fix.base = base; }
+    if (a.step || a.step_at || a.step_error) Object.assign(fix, STARTED);
+    if (Object.keys(fix).length) {
+      update(a.id, fix);
+      did.push(`fields repaired: ${Object.keys(fix).join(', ')}`);
+    }
+    const cli = await cliState(a);
+    if (!['up', 'unknown'].includes(cli)) {
+      found.push(`no ${a.vendor} CLI (${NO_CLI[cli] || 'it quit'})`);
+      await restart({ agent: a.id });
+      did.push(`relaunched on its clone and branch: now ${agentRow(a.id).state}`);
+      return result();
+    }
+    const view = readScreen(a.vendor, await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '');
+    if (view.prompt) {
+      found.push(`${view.what} on screen`);
+      did.push(`still blocked on ${view.what}: \`hauptling attach ${a.id}\` to answer it`);
+      return result();
+    }
+    if (view.background) found.push('background work running');
+    const open = db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id);
+    if (open) found.push('waiting for your answer to its question');
+    else if (a.state === 'blocked') {
+      refreshAgent(a, 'working'); // its quiet clock starts again
+      did.push('back to working: no prompt on screen and no open question');
+    }
+    kvDel(db, `stall:${a.id}`);
+    kvDel(db, `watch:${a.id}`); // the next reconcile pass clears its [stuck] causes
+    return result();
+  }
+  /** Agents on this host with open stuck causes (`hauptling doctor`). */
+  const stuckList = () => db.prepare(`SELECT id, state, vendor, stuck FROM agents WHERE stuck IS NOT NULL AND state NOT IN (${ENDED.map(x => `'${x}'`).join(', ')}) ORDER BY id`).all()
+    .map(r => ({ id: r.id, state: r.state, vendor: r.vendor, stuck: JSON.parse(r.stuck) })).filter(r => r.stuck.length);
+
   const restart = ({ agent }) => lifecycle(agent, async a => {
     await holdMerge(a.id, 'restart');
     if (a.state === 'parked' || (isHeld(a) && (a.paused_state !== 'queued' || a.unpark))) {
@@ -2648,6 +2737,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const slot = a.slot && free.includes(a.slot) ? a.slot : free[0];
     if (!slot) throw new Error(`No slot free for ${a.vendor}`);
     if (!ACTIVE.includes(a.state) && workerCount(a.id) >= maxWorkers()) throw new Error(`maxWorkers (${maxWorkers()}) workers are running; free one first`);
+    kvDel(db, `nudged:${a.id}`);
+    kvDel(db, `watch:${a.id}`);
     update(a.id, { state: 'restarting', slot, idle: 0, step: null, step_at: now(), step_error: null });
     let newClone = false;
     let attempted = false;
@@ -2712,12 +2803,38 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { merged: a.id };
   }
 
+  /** Per running agent: its screen's hash and since when it has been unchanged (in memory; a broker restart starts over). */
+  const screens = new Map();
+  function rememberScreen(id, screen, at) {
+    const hash = screenHash(screen);
+    const prev = screens.get(id);
+    if (prev?.hash === hash) return { changed: false, since: prev.since };
+    screens.set(id, { hash, since: at });
+    return { changed: true, since: at };
+  }
+  /** The last sign of life: a hook call (heartbeat) or any other worker call. */
+  const lastActive = (a) => Math.max(Date.parse(a.seen_at) || 0, Date.parse(a.last_activity_at) || 0);
   /**
-   * Every minute: a worker whose TUI exited is marked `exited`; one with no hook activity for
-   * `stallMinutes` while not idle is probably stuck on its vendor's own permission prompt, so you
-   * are notified once (attach to answer it).
+   * A working agent that stopped making progress: `blocked: <status>` and one notification now; the watcher's verdict
+   * (kv `watch:<agent>`) is what the reconciler's screen checks report as `[stuck]` (src/reconcile.mjs `CHECKS`).
    */
-  const PROMPT = /(Run this command\?|Allow this|Do you want to|Requesting permission|\(y\/n\)|Approve|Press enter to continue)/i;
+  function stuckBlock(a, cause, f, status, body, title = `${a.id} may be stuck`) {
+    kvSet(db, `watch:${a.id}`, JSON.stringify({ cause, ...f })); // cleared when it leaves blocked (hook, report, ask, restart, unstick, end)
+    update(a.id, { state: 'blocked' });
+    setStatus(a.id, `blocked: ${status}`.slice(0, STATUS_MAX));
+    toast(a.id, { title, body, choices: [], links: null, dashboard: `${publicUrl}/` });
+    log(`stuck ${a.id}: ${status}`);
+  }
+  /** The watcher's open verdict on a blocked agent, for the reconciler (null once it moved on). */
+  function watched(a) {
+    if (a.state !== 'blocked') return null;
+    try { return JSON.parse(kvGet(db, `watch:${a.id}`) || 'null'); } catch { return null; }
+  }
+  /**
+   * Every minute: a worker whose TUI exited is marked `exited` (no CLI at all: `failed`); each running worker's screen
+   * is read once (PRD "No stuck agents, part 2"): a known prompt, a stall (no heartbeat, screen unchanged), a long
+   * quiet spell, or idling without a report (after one nudge) blocks it with `[stuck]` and one notification.
+   */
   async function watch(at = Date.now()) {
     await watchStarts(at).catch(e => log(`start watchdog: ${e.message}`));
     // Reported workers whose TUI has been quiet for `parkMinutes` give up their container (PRD "Parking").
@@ -2758,41 +2875,63 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
           await startQueued(a.delegator);
           continue;
         }
+        // One capture a minute serves every screen check (PRD "No stuck agents, part 2").
+        const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
+        if (!unchanged()) continue;
+        const shot = rememberScreen(a.id, screen, at);
         if (a.billing === 'api') {
-          const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
-          if (!unchanged()) continue;
           if (outOfCredit(a.vendor, screen) && apiOut(a)) continue;
         } else if (host.signinStamp && at - Date.parse(a.seen_at) >= SIGNIN_QUIET_MS) {
           // A worker that lost its sign-in makes no hook calls: only quiet ones are looked at.
-          const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
-          if (!unchanged()) continue;
           if (signedOut(a.vendor, screen)) { await signinLost(a); continue; }
         }
-        if (a.state === 'working' && a.idle) {
-          // Ended its turn without `hauptling report` (e.g. asked a question in plain text).
-          if (at - Date.parse(a.seen_at) < idleMinutes * 60e3) continue;
-          if (kvGet(db, `stall:${a.id}`) === a.seen_at) continue; // already notified this idle period
-          const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
-          if (!unchanged()) continue;
-          kvSet(db, `stall:${a.id}`, a.seen_at);
-          const tail = screen.split('\n').map(l => l.trim()).filter(Boolean).slice(-3).join(' | ');
-          update(a.id, { state: 'blocked' });
-          setStatus(a.id, 'blocked: idle without report');
-          toast(a.id, { title: `${a.id} is idle without reporting`, body: `${tail ? `${tail}\n` : ''}Run: hauptling attach ${a.id}`, choices: [], links: null, dashboard: `${publicUrl}/` });
-          log(`idle ${a.id}`);
+        if (a.state !== 'working') continue;
+        const view = readScreen(a.vendor, screen);
+        const quiet = at - lastActive(a);
+        const min = (ms) => Math.max(0, Math.floor(ms / 60e3));
+        const look = `\`hauptling unstick ${a.id}\` checks and repairs it; \`hauptling attach ${a.id}\` to look`;
+        const once = () => { if (kvGet(db, `stall:${a.id}`) === a.seen_at) return false; kvSet(db, `stall:${a.id}`, a.seen_at); return true; };
+        if (view.prompt && !shot.changed && quiet >= QUIET_BUDGETS.prompt * 60e3) {
+          // A prompt waits for you: named, never answered for the worker.
+          if (once()) {
+            stuckBlock(a, 'prompt on screen', { what: `${view.what} on screen`, todo: `\`hauptling attach ${a.id}\` to answer it (nothing is answered for it)`, since: lastActive(a), minutes: QUIET_BUDGETS.prompt },
+              view.what, `${view.what} on screen for ${min(quiet)} min. Run: hauptling attach ${a.id} to answer it`);
+          }
           continue;
         }
-        if (a.state !== 'working' || a.idle || at - Date.parse(a.seen_at) < stallMinutes * 60e3) continue;
-        if (kvGet(db, `stall:${a.id}`) === a.seen_at) continue; // already reported this stall
-        const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
-        if (!unchanged()) continue;
-        kvSet(db, `stall:${a.id}`, a.seen_at);
-        const prompt = PROMPT.test(screen);
-        const why = prompt ? `waiting on a ${a.vendor} permission prompt` : `no activity for ${stallMinutes} min`;
-        update(a.id, { state: 'blocked' });
-        setStatus(a.id, `blocked: ${why}`.slice(0, STATUS_MAX));
-        toast(a.id, { title: `${a.id} may be stuck`, body: `${why}. Run: hauptling attach ${a.id}`, choices: [], links: null, dashboard: `${publicUrl}/` });
-        log(`stall ${a.id}: ${why}`);
+        if (a.idle) {
+          // Ended its turn without `hauptling report` (e.g. asked a question in plain text), unless it waits on background work.
+          if (view.background) {
+            if (quiet >= QUIET_BUDGETS.background * 60e3 && once()) {
+              stuckBlock(a, 'background work', { what: 'idle with background work running', todo: look, since: lastActive(a), minutes: QUIET_BUDGETS.background },
+                'idle with background work running', `Idle with background work running for ${min(quiet)} min. Run: hauptling attach ${a.id}`);
+            }
+            continue;
+          }
+          const nudged = kvGet(db, `nudged:${a.id}`);
+          if (at - Math.max(lastActive(a), nudged ? Date.parse(nudged) : 0) < idleMinutes * 60e3) continue;
+          if (kvGet(db, `stall:${a.id}`) === a.seen_at) continue; // already notified this idle period
+          if (!nudged && delegatorRow(a.delegator)?.nudge !== 0 && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) {
+            // One canned mail per idle episode (the episode ends with a report, an ask, a restart or rework).
+            kvSet(db, `nudged:${a.id}`, new Date(at).toISOString());
+            await sendMail('hauptling', a.id, NUDGE_TEXT);
+            log(`nudged ${a.id}: idle without report for ${min(quiet)} min`);
+            continue;
+          }
+          once();
+          const tail = screen.split('\n').map(l => l.trim()).filter(Boolean).slice(-3).join(' | ');
+          stuckBlock(a, 'idle without report', { what: `idle without report${nudged ? ' (reminded once)' : ''}`, todo: look, since: lastActive(a), minutes: idleMinutes },
+            'idle without report', `${tail ? `${tail}\n` : ''}Run: hauptling attach ${a.id}`, `${a.id} is idle without reporting`);
+          continue;
+        }
+        // Busy (not idle) with no heartbeat: an unchanged screen is a stall; a changing one a long command; background work gets longest.
+        const still = at - shot.since >= stallMinutes * 60e3;
+        const budget = view.background ? QUIET_BUDGETS.background : still ? stallMinutes : QUIET_BUDGETS.busy;
+        if (quiet < budget * 60e3 || !once()) continue;
+        const why = view.background ? `no activity for ${budget} min with background work running`
+          : still ? `no activity for ${budget} min, screen unchanged` : `no activity for ${budget} min (screen still changing)`;
+        stuckBlock(a, view.background ? 'background work' : still ? 'stalled' : 'quiet', { what: why.replace(` for ${budget} min`, ''), todo: look, since: lastActive(a), minutes: budget },
+          why, `${why}. Run: hauptling attach ${a.id}`);
       } catch (e) { log(`watch ${a.id}: ${e.message}`); }
     }
   }
@@ -2857,11 +2996,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * Changes a delegator's merge settings. Turning the gate off lands its reported agents whose gate job is
    * still queued or running (the job is cancelled); turning it on affects later reports only.
    */
-  async function delegatorSet({ delegator, gate, automerge, host: bind }) {
+  async function delegatorSet({ delegator, gate, automerge, nudge, host: bind }) {
     const d = delegatorId(delegator);
     if (bind != null) db.prepare('UPDATE delegators SET host = ? WHERE id = ?').run(checkHost(bind, delegatorRow(d).repo), d);
     if (gate != null) db.prepare('UPDATE delegators SET gate = ? WHERE id = ?').run(gate ? 1 : 0, d);
     if (automerge != null) db.prepare('UPDATE delegators SET automerge = ? WHERE id = ?').run(automerge ? 1 : 0, d);
+    if (nudge != null) db.prepare('UPDATE delegators SET nudge = ? WHERE id = ?').run(nudge ? 1 : 0, d);
     if (gate === false) {
       const waiting = db.prepare("SELECT DISTINCT a.id FROM agents a JOIN tests t ON t.agent = a.id WHERE a.delegator = ? AND a.host = 'hub' AND a.state IN ('done', 'parked') AND t.purpose = 'gate' AND t.state IN ('queued', 'running') AND t.sha = a.sha").all(d);
       for (const { id } of waiting) {
@@ -2871,14 +3011,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       }
     }
     const row = delegatorRow(d);
-    if (hub && (gate != null || automerge != null)) {
+    if (hub && (gate != null || automerge != null || nudge != null)) {
       // Satellites running its agents keep their own copy of the merge settings.
       for (const { host: h } of db.prepare(`SELECT DISTINCT host FROM agents WHERE delegator = ? AND host != 'hub' AND (state IN (${ACTIVE.map(() => '?').join(',')}) OR state = 'queued')`).all(d, ...ACTIVE)) {
-        hub.command(h, 'delegator', { delegator: { id: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge) } });
+        hub.command(h, 'delegator', { delegator: { id: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), nudge: Boolean(row.nudge) } });
       }
     }
     if (bind != null) placeSoon();
-    return { delegator: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), ...(row.host ? { host: row.host } : {}) };
+    return { delegator: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), nudge: Boolean(row.nudge), ...(row.host ? { host: row.host } : {}) };
   }
 
   /** Marks a delegator ended, so commands without --delegator stop considering it. Refused while it has live agents. */
@@ -3032,19 +3172,20 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       case 'park': return { parked: await lifecycle(agent, a => parkPaused(a.id, c.for)).then(async (done) => { await startAll(); return done; }) };
       case 'resume': return unpause({ agent });
       case 'restart': return restart({ agent });
+      case 'unstick': return unstick({ agent });
       case 'merge': return merge({ agent });
       case 'reply': return reply({ agent, text: c.text });
       case 'answer': return answer({ ask: c.ask, text: c.text });
       case 'mail': return { sent: await sendMail(c.from, agent, c.text) };
       case 'test-run': return testRunNow({ id: c.test });
-      case 'delegator': copyDelegator(c.delegator); return delegatorSet({ delegator: c.delegator.id, gate: c.delegator.gate, automerge: c.delegator.automerge });
+      case 'delegator': copyDelegator(c.delegator); return delegatorSet({ delegator: c.delegator.id, gate: c.delegator.gate, automerge: c.delegator.automerge, nudge: c.delegator.nudge });
       default: throw new Error(`Unknown command ${c.type}`);
     }
   }
   /** The satellite's copy of a hub delegator: inactive (no local CLI uses it), no limit of its own (the hub counts). */
   function copyDelegator(d) {
-    db.prepare(`INSERT INTO delegators (id, max_agents, active, created_at, gate, automerge) VALUES (?, 1000, 0, ?, ?, ?)
-      ON CONFLICT (id) DO UPDATE SET gate = excluded.gate, automerge = excluded.automerge`).run(d.id, now(), d.gate ? 1 : 0, d.automerge ? 1 : 0);
+    db.prepare(`INSERT INTO delegators (id, max_agents, active, created_at, gate, automerge, nudge) VALUES (?, 1000, 0, ?, ?, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET gate = excluded.gate, automerge = excluded.automerge, nudge = excluded.nudge`).run(d.id, now(), d.gate ? 1 : 0, d.automerge ? 1 : 0, d.nudge === false ? 0 : 1);
   }
   /** `spawn` on a satellite: the hub's agent row, with this host's own worker token; started like a local spawn. */
   async function accept({ agent: x, delegator: d }) {
@@ -3070,7 +3211,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     report: (a, who) => report(who, a),
     ask: (a, who) => ask(who, a),
     answer, reply, spawn, wait, agents, poll,
-    pause: onItsHost('pause', pause), unpause: onItsHost('unpause', unpause), restart: onItsHost('restart', restart), kill: onItsHost('kill', kill), merge: onItsHost('merge', merge),
+    pause: onItsHost('pause', pause), unpause: onItsHost('unpause', unpause), restart: onItsHost('restart', restart), unstick: onItsHost('unstick', unstick), 'stuck.list': () => stuckList(), kill: onItsHost('kill', kill), merge: onItsHost('merge', merge),
     'queue.list': queueList, 'queue.move': queueMove,
     'agent.get': ({ agent }) => { const { token: _t, ...r } = mustAgent(agent); return r; },
     // What the CLI was given → the agent's id now; `renamed`: it was an old one.

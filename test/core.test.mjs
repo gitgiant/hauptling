@@ -361,9 +361,10 @@ test('watch: stuck on a permission prompt → blocked + notified once; activity 
   assert.equal((await core.call('wait', { timeout: 1 })).events.at(-1).kind, 'exited');
 });
 
-test('watch: idle without reporting → blocked + notified once; under threshold or already reported → untouched', async () => {
+test('watch: idle without reporting (nudge off) → blocked + notified once; under threshold or already reported → untouched', async () => {
   const { db, core, host, toasts } = setup();
   await core.call('delegator.start', { repo: 'x/y' });
+  await core.call('delegator.set', { nudge: false });
   const a = (await core.call('spawn', { brief: 'task', vendor: 'agy', mode: 'cheapest' })).id;
   const b = (await core.call('spawn', { brief: 'task', vendor: 'agy', mode: 'cheapest' })).id;
   const c = (await core.call('spawn', { brief: 'task', vendor: 'agy', mode: 'cheapest' })).id;
@@ -786,7 +787,7 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
   const { id: d2 } = await ctx.core.call('delegator.start', { repo: 'gitgiant/demo' });
   const a2 = await spawnReport(ctx, d2, 'aaaa111');
   assert.deepEqual(gateJobs(ctx.db), ['queued']);
-  assert.deepEqual(await ctx.core.call('delegator.set', { delegator: d2, gate: false }), { delegator: d2, gate: false, automerge: true });
+  assert.deepEqual(await ctx.core.call('delegator.set', { delegator: d2, gate: false }), { delegator: d2, gate: false, automerge: true, nudge: true });
   assert.deepEqual(gateJobs(ctx.db), ['done']);
   assert.equal(JSON.parse(ctx.db.prepare("SELECT report FROM tests WHERE purpose = 'gate'").get().report).status, 'cancelled');
   assert.deepEqual(ctx.gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);

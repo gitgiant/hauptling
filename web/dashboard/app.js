@@ -56,7 +56,7 @@ async function act(name, args, done) {
   try {
     const r = (await api.post(`/dash/do/${name}`, args))?.result;
     // An agent on a satellite that is offline: the hub stored it as a command (PRD "Several hosts").
-    toast(r?.queued ? `Queued: will run when ${r.host} reconnects` : done);
+    toast(r?.queued ? `Queued: will run when ${r.host} reconnects` : typeof done === 'function' ? done(r) : done);
   } catch (e) { toast(`${name}: ${e.message}`, true); }
 }
 
@@ -895,6 +895,8 @@ function renderDetailHead(a, el) {
           ? h('button', { onclick: () => act('pause', { agent: a.id }, `${a.id} paused`) }, 'Pause') : null,
       ['working', 'blocked', 'done', 'parked', 'paused', 'exited', 'failed', 'restarting'].includes(a.state) && a.slot
         ? h('button', { onclick: () => confirm(`Restart ${a.id}? Its branch and working tree will be kept.`) && act('restart', { agent: a.id }, `${a.id} restarted`) }, 'Restart') : null,
+      ['blocked', 'spawning', 'restarting'].includes(a.state) || a.stuck?.length
+        ? h('button', { title: 'Check this agent (start, fields, CLI, screen) and repair what can be repaired', onclick: () => act('unstick', { agent: a.id }, r => `${a.id}: ${[...(r?.found || []), ...(r?.did || [])].join('; ')}`) }, 'Unstick') : null,
       h('button', { class: 'danger', onclick: () => confirm(`Kill ${a.id}? Its container and clone are removed.`) && act('kill', { agent: a.id }, `${a.id} killed`) }, 'Kill'),
       h('span', { class: 'mono empty', text: `hauptling attach ${a.id}` })),
     a.host_state && !a.ended ? h('p', { class: 'resets hosthint', text: `${a.host} is ${a.host_state}: kill, pause, restart, run now and replies will run when ${a.host} reconnects.` }) : null,

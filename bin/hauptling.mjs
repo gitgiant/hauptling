@@ -9,9 +9,10 @@ const USAGE = `hauptling — delegate coding tasks to Claude, Codex and agy work
 Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   (optional when only one delegator is active; required when several are)
   delegator start [--repo R] [--cli claude|codex|agy] [--max 3] [--no-gate] [--no-automerge] [--host H]   new delegator session
-  delegator set [--delegator ID] [--gate on|off] [--automerge on|off] [--host H|auto]   gate off: reports merge with no test job
+  delegator set [--delegator ID] [--gate on|off] [--automerge on|off] [--nudge on|off] [--host H|auto]   gate off: reports merge with no test job
                                            (cancels a queued gate and merges); automerge off: stop at [ready]
                                            --host: run its agents on H (hub = this machine, or a satellite); auto: place each
+                                           --nudge off: no reminder mail before an idle worker is marked blocked
   delegator run [--repo R] [--cli claude|codex|agy]   run the CLI with /delegator in Hauptling's tmux (R: path or
                                            owner/name, cloned if needed; default: here, claude) and attach; the dashboard shows it
   delegator attach ID|SESSION              attach to a delegator started with \`delegator run\` (detach: Ctrl-b d)
@@ -30,6 +31,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   queue [--delegator ID]                   queued agents in the order they start
   queue move AGENT --before OTHER | --after OTHER | --top | --bottom
   attach AGENT | reply AGENT <text> | kill AGENT | merge AGENT   (merge: local repos, or when automerge is off)
+  unstick AGENT                            check one agent (start, fields, CLI, screen), repair what it can, say what it did
   test request --sha S [--selector X] [--gpu|--host] [--timeout S] | test wait ID | test get ID | test report ID FILE
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
   test scale                               what the host has free and what each repo's test jobs are counted as
@@ -141,8 +143,8 @@ async function main() {
       if (args._[0] === 'end') { const r = await call('delegator.end', { delegator: args.delegator }); return out(`Delegator ${r.delegator} ended.`); }
       if (args._[0] === 'set') {
         const onoff = (k) => { if (args[k] == null) return undefined; if (!['on', 'off'].includes(args[k])) throw new Error(`--${k} takes on or off`); return args[k] === 'on'; };
-        const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), host: args.host });
-        return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
+        const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), host: args.host });
+        return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, nudge ${r.nudge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
       }
       if (args._[0] === 'run') return delegatorRun(call, args);
       if (args._[0] === 'attach') {
@@ -216,6 +218,10 @@ async function main() {
     }
     case 'reply': { const [agent, ...t] = args._; return out(await call('reply', { agent: await target(agent), text: t.join(' ') })); }
     case 'pause': case 'unpause': case 'restart': case 'kill': case 'merge': return out(await call(cmd, { agent: await target(args._[0]) }));
+    case 'unstick': {
+      const r = await call('unstick', { agent: await target(args._[0]) });
+      return out([`${r.agent}: ${r.state}`, ...r.found.map(f => `  found: ${f}`), ...r.did.map(d => `  ${d}`)].join('\n'));
+    }
 
     case 'queue': {
       let r;
@@ -397,7 +403,11 @@ async function main() {
       if (!good) process.exitCode = 1;
       return;
     }
-    case 'doctor': { const { doctor } = await import('../src/setup.mjs'); if (!await doctor({ vendors: args.vendors ? args.vendors.split(',') : undefined })) process.exitCode = 1; return; }
+    case 'doctor': {
+      const { doctor } = await import('../src/setup.mjs');
+      if (!await doctor({ vendors: args.vendors ? args.vendors.split(',') : undefined })) process.exitCode = 1;
+      return stuckReport(call);
+    }
     case 'key': {
       const keys = await import('../src/keys.mjs');
       const { ceilingTier, loadModels, tierName } = await import('../src/models.mjs');
@@ -554,6 +564,17 @@ function fmtTest(t) {
   if (r.notes) lines.push(`notes: ${r.notes}`);
   lines.push(`log: ${r.log_path}`);
   return lines.join('\n');
+}
+
+/** `hauptling doctor`'s last part: agents with open [stuck] causes, from the broker when one runs (never started for it). */
+async function stuckReport(call) {
+  const { healthy } = await import('../src/client.mjs');
+  const { readBrokerFile } = await import('../src/brokerfile.mjs');
+  const info = readBrokerFile();
+  if (!info || !await healthy(info.port)) return out('\nStuck agents: broker not running, not checked.');
+  const rows = await call('stuck.list');
+  if (!rows.length) return out('\nStuck agents: none.');
+  out(['\nStuck agents (`hauptling unstick <agent>` checks and repairs one):', ...rows.flatMap(r => r.stuck.map(x => `  ${r.id} (${r.state}): ${x.text} since ${x.since.slice(0, 16).replace('T', ' ')}`))].join('\n'));
 }
 
 /** Hook entry: never breaks the agent. Errors go to stderr; exit code stays 0. */
