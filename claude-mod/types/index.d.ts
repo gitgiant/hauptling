@@ -50,6 +50,8 @@ export type Agent = {
   host_state?: string
   paused_state?: string | null
   billing?: string | null
+  /** Open [stuck] causes (PRD "Standing checks"): JSON `[{ cause, text, since }]`, null when none. */
+  stuck?: string | null
 }
 
 /** An active delegator session. */

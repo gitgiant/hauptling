@@ -272,9 +272,18 @@ const clip = (s: string, n = 120) => {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t
 }
 
+/** An agent's open [stuck] causes (PRD "Standing checks"); a malformed value is none. */
+export function stuckOf(a: Agent): { cause: string; text: string; since: string }[] {
+  if (!a.stuck) return []
+  try {
+    const v: unknown = JSON.parse(a.stuck)
+    return Array.isArray(v) ? v.filter(s => s && typeof s.text === 'string' && typeof s.cause === 'string') : []
+  } catch { return [] }
+}
+
 /**
  * What deserves a toast now, for these delegators' agents (PRD "Extras"): an open ask, a block, a report, a
- * failed gate. Each key stands for one event: the same key on the next board is the same event.
+ * [stuck] cause, a failed gate. Each key stands for one event: the same key on the next board is the same event.
  */
 export function alertsOf(board: Board | null, delegators: ReadonlySet<string>, now: number): Alert[] {
   const out: Alert[] = []
@@ -285,6 +294,7 @@ export function alertsOf(board: Board | null, delegators: ReadonlySet<string>, n
     if (a.ask) out.push({ key: `ask:${a.ask.id}`, text: `${who} asks: ${clip(a.ask.question)}` })
     else if (a.state === 'blocked') out.push({ key: `block:${a.id}`, text: `${who} is stuck: ${clip(a.headline ?? a.status ?? 'blocked')}` })
     if (a.report) out.push({ key: `report:${a.id}:${hash(a.report)}`, text: `${who} reported: ${clip(a.report)}` })
+    for (const s of stuckOf(a)) out.push({ key: `stuck:${a.id}:${s.cause}:${s.since}`, text: `${who} ${clip(s.text.replace(/^\S+ stuck: /, 'stuck: '), 160)}` })
     const t = a.test
     if (t?.purpose === 'gate' && (t.status === 'fail' || t.status === 'error')) {
       const total = (t.passed ?? 0) + (t.failed ?? 0)

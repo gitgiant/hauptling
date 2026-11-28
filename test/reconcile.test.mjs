@@ -382,3 +382,29 @@ test('[report-failed]: a refused or failing report reaches the delegator once pe
   ev = env.events(a, 'report-failed');
   assert.equal(ev.at(-1).text, `${a}: ask: Agent is parked`);
 });
+
+test('on a satellite, [stuck] and the open causes go to the hub', async () => {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const sent = [];
+  const core = createCore({ db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN',
+    satellite: { queue: (id, kind, text) => sent.push({ id, kind, text }) } });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  db.prepare("UPDATE agents SET base = '' WHERE id = ?").run(id);
+  host.trees.clear();
+  sent.length = 0;
+  await core.reconcile();
+  assert.match(sent.find(s => s.kind === 'stuck').text, new RegExp(`^${id} stuck: no base recorded`));
+  assert.equal(JSON.parse(JSON.parse(sent.find(s => s.kind === 'state').text).stuck)[0].cause, 'missing fields');
+});
+
+test('docker host: the worker container listing reads labels, and skips names that are not the agent\'s', async () => {
+  const { dockerHost } = await import('../src/docker.mjs');
+  const runs = [];
+  const out = 'claude_a_1\thl-w1\thl-claude_a_1\trunning\ncodex_b_2\thl-w2\tsomething-else\texited\n\t\thl-x\trunning\n';
+  const host = dockerHost({ docker: async (args) => { runs.push(args); return { stdout: out }; } });
+  assert.deepEqual(await host.workerContainers(), [{ agent: 'claude_a_1', slot: 'hl-w1', name: 'hl-claude_a_1', state: 'running' }]);
+  assert.deepEqual(runs[0].slice(0, 4), ['ps', '-a', '--filter', 'label=hauptling.agent']);
+});
