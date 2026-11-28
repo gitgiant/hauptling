@@ -3,7 +3,7 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { Board } from '../types'
 import {
   ageText, claudePrompt, confirmStep, diffDetail, diffTone, eventsDetail, headerOf, hostChoices, moveOf, paneAgents,
-  replyError, replyLimit, rowsOf, selectedOf, usageOf, usageText, windowShort,
+  replyError, replyLimit, rowsOf, selectedOf, usageOf, usageText, windowShort, worksOnEnded,
 } from '../hooks/pane-model'
 import { NOW, agent, board, delegator, iso } from './fixtures'
 
@@ -13,7 +13,7 @@ describe('rows and selection', () => {
     const old = agent({ id: 'claude_x_bbbbb', title: 'Fog', created_at: iso(5e6), state: 'merged', ended: true, updated_at: iso(3600e3) })
     const b = board([live, old])
     expect(paneAgents(b, 'd_111111', NOW, false).map(a => a.id)).toEqual([live.id])
-    expect(paneAgents(b, 'd_111111', NOW, true).map(a => a.id)).toEqual([old.id, live.id])
+    expect(paneAgents(b, 'd_111111', NOW, true).map(a => a.id)).toEqual([live.id, old.id])
     expect(selectedOf([live, old], old.id)?.id).toBe(old.id)
     expect(selectedOf([live, old], 'gone')?.id).toBe(live.id)
     expect(selectedOf([], null)).toBeNull()
@@ -24,6 +24,17 @@ describe('rows and selection', () => {
     const [r] = rowsOf([a], a.id, NOW)
     expect(r).toMatchObject({ n: 1, name: 'claude·sky', rest: 'opus-5-5 · 42% · paused · #7 · 3h', isSelected: true })
     expect(r?.circle.glyph).toBe('‖')
+  })
+
+  test('a finished row: its result, the age since it finished, the PR as a link', async () => {
+    const a = agent({
+      title: 'Sky', state: 'merged', ended: true, headline: 'Merged into main', created_at: iso(5 * 3600e3), updated_at: iso(12 * 60e3),
+      pr_number: 7, pr_url: 'u',
+    })
+    const [r] = rowsOf([a], null, NOW)
+    expect(r).toMatchObject({ ended: true, rest: 'opus-5-5 · 42% · Merged into main · 12m', link: { href: 'u', label: '#7' } })
+    expect(rowsOf([agent({ title: 'Fog', pr_url: 'u' })], null, NOW)[0]).toMatchObject({ ended: false, link: null })
+    expect((['diff', 'events', 'kill', 'terminal', 'suggest', 'up'] as const).map(worksOnEnded)).toEqual([true, true, false, false, false, false])
   })
 
   test('ages', async () => {

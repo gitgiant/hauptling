@@ -9,15 +9,15 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On, SessionStartInput } from 'claude-code'
 
-import type { PanePending, PaneView } from '../types'
+import type { Agent, PanePending, PaneView } from '../types'
 import { act, diff as fetchDiff, events as fetchEvents, move, usage as fetchUsage } from './client'
 import { poll } from './live'
 import {
   KEYS, claudePrompt, diffDetail, errorText, eventsDetail, headerOf, hostChoices, isConfirmed, confirmStep, moveOf,
-  paneAgents, replyError, replyLimit, rowsOf, selectedOf, shownDelegator, usageOf,
+  paneAgents, replyError, replyLimit, rowsOf, selectedOf, shownDelegator, usageOf, worksOnEnded,
 } from './pane-model'
 import type { PaneKey } from './pane-model'
-import { shortNames } from './board'
+import { COUNT_KEY, endedText, isEnded, shortNames } from './board'
 import { closeTerminal, followAgent, openTerminal, renderTerminal, terminalAgent } from './terminal'
 import { answerView, detailView, optionsView, suggestView, tableView } from './views'
 import type { Els, PaneActs, PaneModel } from './views'
@@ -53,6 +53,21 @@ export async function openAgent($: $, agent: string | null): Promise<void> {
   await update($, pendingState, () => null)
   await $.ui.open({ id: PANE, title: 'Hauptling', focus: true })
   void loadUsage($)
+}
+
+/** The band's merged count: the pane at its Completed section, the newest finished agent selected and ringed. */
+export async function openCompleted($: $): Promise<void> {
+  const s = await scene($)
+  const newest = s ? paneAgents(s.b, s.d.id, await $.clock.now(), false).find(isEnded) : undefined
+  await openAgent($, newest?.id ?? null)
+  // The ring brings the row into view; it waits for the pane's drawing, so the press doesn't.
+  if (newest) void ringRow($, newest.id)
+}
+
+async function ringRow($: $, agent: string): Promise<void> {
+  try {
+    await $.ui.focus({ requestId: PANE, key: `row:${agent}` })
+  } catch { /* the pane is not drawn: the row is selected all the same */ }
 }
 
 /** At session start: read the usage while the pane is open. */
@@ -113,9 +128,19 @@ async function run($: $, doing: string, call: () => Promise<unknown>, done: stri
   return true
 }
 
+/** Says so when the agent has finished (it may have while a question or a field was up). */
+async function refuseEnded($: $, a: Agent | null | undefined, name: string): Promise<boolean> {
+  if (!a || !isEnded(a)) return false
+  await update($, pendingState, () => null)
+  await say($, endedText(name, a), true)
+  return true
+}
+
 /** Kill, restart or merge, once confirmed. */
 async function confirmed($: $, p: PanePending): Promise<void> {
   await update($, pendingState, () => null)
+  const now = (await read($, boardState))?.agents.find(x => x.id === p.agent)
+  if (await refuseEnded($, now, p.name)) return
   const verb = { kill: 'Killing', restart: 'Restarting', merge: 'Merging' }[p.action]
   const done = { kill: 'killed', restart: 'restarted', merge: 'merged' }[p.action]
   await run($, `${verb} ${p.name}`, () => act($, p.action, { agent: p.agent }), `${p.name} ${done}`)
@@ -152,6 +177,7 @@ export async function pressKey($: $, key: PaneKey): Promise<void> {
   }
 
   if (!a) { await say($, 'no agent selected', true); return }
+  if (!worksOnEnded(key) && (await refuseEnded($, a, name))) return
   switch (key) {
     case 'kill':
     case 'restart':
@@ -222,6 +248,7 @@ async function selectAgent($: $, agent: string): Promise<void> {
 /** Picks one of an open ask's choices. */
 async function answerChoice($: $, choice: number): Promise<void> {
   const s = await scene($)
+  if (await refuseEnded($, s?.a, s?.name ?? '')) return
   const ask = s?.a?.ask
   if (!s?.a || !ask) { await say($, 'no open question', true); return }
   const label = ask.choices[choice] ?? String(choice)
@@ -232,6 +259,7 @@ async function answerChoice($: $, choice: number): Promise<void> {
 async function sendReply($: $, text: string): Promise<void> {
   const s = await scene($)
   if (!s?.a) { await say($, 'no agent selected', true); return }
+  if (await refuseEnded($, s.a, s.name)) return
   const bad = replyError(text, replyLimit(s.a))
   if (bad) {
     await update($, draftState, () => text)
@@ -249,6 +277,7 @@ async function sendReply($: $, text: string): Promise<void> {
 async function sendClaude($: $, text: string): Promise<void> {
   const s = await scene($)
   if (!s?.a) { await say($, 'no agent selected', true); return }
+  if (await refuseEnded($, s.a, s.name)) return
   if (!text.trim()) { await say($, 'nothing to suggest', true); return }
   const prompt = claudePrompt(s.name, s.a.id, text)
   if (await run($, 'Handing it to Claude', () => $.prompt.submit({ text: prompt, asUser: true }), 'handed to Claude as a prompt')) await setView($, 'table')
@@ -317,7 +346,7 @@ export function registerPane(on: On): void {
   // The selection follows the band's focus ring (PRD "Placement"), and the pane's own ring over its rows.
   on('ui.focus', { component: 'AbovePrompt' }, async ($, e, next) => {
     const r = await next(e)
-    if (!r.deny && e.element && !e.element.startsWith('tab:')) await selectAgent($, e.element)
+    if (!r.deny && e.element && e.element !== COUNT_KEY && !e.element.startsWith('tab:')) await selectAgent($, e.element)
     return r
   }).catch(($, e, next) => next(e))
   on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {

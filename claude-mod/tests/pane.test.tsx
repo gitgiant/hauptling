@@ -137,6 +137,41 @@ test('table: a row per listed agent, the header line, selection by row and "show
   await ui.unmount()
 })
 
+test('sections: active first, then Completed newest first; "show all" extends it', async ($, on) => {
+  const [a, b, c, d] = agents()
+  const done = (id: string, title: string, ago: number, state = 'merged') =>
+    agent({ id, title, state, ended: true, created_at: iso(2 * 3600e3), updated_at: iso(ago) })
+  const failed = agent({ id: 'claude_x_fffff', title: 'Broken', state: 'failed', created_at: iso(20 * 60e3) })
+  world(on, fullBoard([d!, done('claude_x_eeeee', 'Earlier', 20 * 60e3, 'killed'), a!, b!, c!, done('claude_x_lllll', 'Latest', 60e3), failed]))
+  await start($, on)
+  const ui = await $.ui.mount(PANE)
+  const keys = async () => (await ui.findAll({ type: 'Button' })).map(r => String(r.key)).filter(k => k.startsWith('row:'))
+  const active = [A, B, C, 'claude_x_fffff'].map(id => `row:${id}`)
+  expect(await keys()).toEqual([...active, 'row:claude_x_lllll', 'row:claude_x_eeeee'])
+  expect(await texts(ui)).toContain('Completed')
+  await ui.press({ key: 'key:all' })
+  expect(await keys()).toEqual([...active, 'row:claude_x_lllll', 'row:claude_x_eeeee', `row:${D}`])
+  await ui.unmount()
+})
+
+test('a finished agent: actions say it has ended; diff, events and the PR link work', async ($, on) => {
+  const done = agent({ id: D, title: 'Old: cleanup', state: 'merged', ended: true, pr_number: 3, pr_url: 'https://github.com/acme/app/pull/3' })
+  const w = world(on, fullBoard([done]))
+  await start($, on)
+  const ui = await $.ui.mount(PANE)
+  expect((await ui.find({ type: 'Link' }))?.props.href).toBe('https://github.com/acme/app/pull/3')
+  for (const k of ['kill', 'kill', 'pause', 'restart', 'merge', 'answer', 'suggest', 'claude', 'terminal', 'up']) {
+    await ui.press({ key: `key:${k}` })
+    expect(await texts(ui)).toContain('claude·cleanup has ended (merged)')
+  }
+  expect(w.posts).toEqual([])
+  await ui.press({ key: 'key:diff' })
+  expect(w.gets).toContain(`/dash/agent/${D}/diff`)
+  await ui.press({ key: 'key:events' })
+  expect(w.gets).toContain(`/dash/agent/${D}/events`)
+  await ui.unmount()
+})
+
 test('each key sends its call', async ($, on) => {
   const w = world(on, fullBoard())
   await start($, on)

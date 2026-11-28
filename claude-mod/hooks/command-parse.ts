@@ -1,7 +1,7 @@
 // Pure logic for the `/h` slash commands (PRD "Slash commands"): no `$`, so parsing, naming an agent, queue
 // moves and the answer texts are tested directly. commands.ts runs what `parseCommand` returns.
 import type { Agent } from '../types'
-import { cellWidth, circleOf, ctxText, idSuffix, shortModel, titleWord } from './board'
+import { cellWidth, circleOf, ctxText, idSuffix, isEnded, shortModel, titleWord } from './board'
 import type { Name } from './board'
 
 /** The longest message the broker mails (`MAIL_MAX` in src/util.mjs). */
@@ -80,8 +80,8 @@ export function parseCommand(args: string): Command {
 }
 
 /**
- * The agent `who` names among the listed ones (the band's order and names): its list number, ID, short name,
- * word, `vendor·word` or initials. An ambiguous or unknown name gives the message to answer, with candidates.
+ * The agent `who` names among the listed ones (the band's order and names, then the finished ones): its list
+ * number, ID, short name, word, `vendor·word` or initials. An ambiguous or unknown name gives the message to answer, with candidates.
  */
 export function resolveAgent(agents: readonly Agent[], names: ReadonlyMap<string, Name>, who: string): { agent: Agent } | { error: string } {
   const w = who.toLowerCase()
@@ -139,7 +139,7 @@ export function queueMove(agents: readonly Agent[], agent: Agent, to: MoveDirect
   return to === 'up' ? { before: other.id } : { after: other.id }
 }
 
-/** `/h status`: a heading, then a row per agent in the band's order, an open question under its agent. */
+/** `/h status`: a heading, then a row per agent (the band's order, then finished ones), an open question under its agent. */
 export function statusText(d: { id: string; repo: string | null; gate: boolean; automerge: boolean }, agents: readonly Agent[], names: ReadonlyMap<string, Name>): string {
   const head = `${d.id} · ${d.repo} · gate ${d.gate ? 'on' : 'off'} · automerge ${d.automerge ? 'on' : 'off'}`
   if (!agents.length) return `${head}\nNo agents.`
@@ -150,7 +150,7 @@ export function statusText(d: { id: string; repo: string | null; gate: boolean; 
   const widths = rows[0]!.map((_, col) => Math.max(...rows.map(r => cellWidth(r[col]!))))
   const lines = rows.flatMap((r, i) => {
     const line = r.map((v, col) => v + ' '.repeat(widths[col]! - cellWidth(v))).join('  ').trimEnd()
-    const ask = agents[i]!.ask
+    const ask = isEnded(agents[i]!) ? null : agents[i]!.ask
     if (!ask) return [line]
     const choices = ask.choices.map((c, n) => `${n + 1}) ${c}`).join('  ')
     return [line, `    asks: ${ask.question.replace(/\s+/g, ' ')}${choices ? `  ${choices}` : ''}`]

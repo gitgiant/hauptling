@@ -1,5 +1,5 @@
-// The band above the prompt (PRD "Placement", "Columns", "Navigation"): one row, one Button per agent of this
-// repo's delegator, a tab per delegator when there are several. Hidden while no delegator matches or the broker
+// The band above the prompt (PRD "Placement", "Columns", "Navigation"): one row, one Button per unfinished agent
+// of this repo's delegator, a count of the merged ones, a tab per delegator when there are several. Hidden while no delegator matches or the broker
 // does not answer.
 //
 // Focus is the engine's: ctrl+x tab (or a click) focuses the band, ←/→ walk its Buttons, Enter presses the
@@ -7,10 +7,9 @@
 import { atom, read, update } from 'claude-code'
 import type { On } from 'claude-code'
 
-import { bandModel } from './board'
+import { COUNT_KEY, bandModel, countText, tabText } from './board'
 import type { BandModel } from './board'
-import { tabText } from './board'
-import { openAgent } from './pane'
+import { openAgent, openCompleted } from './pane'
 
 // This file's `$.state` atoms (contract: types/index.d.ts). The scan reads an atom only from a const of the
 // file that uses it, so each file declares its own: keep the initial value and shape tag the same everywhere.
@@ -59,6 +58,11 @@ export function registerBand(on: On): void {
           )
         })}
         {m.more > 0 && <Text dimColor>+{m.more}</Text>}
+        {m.merged > 0 && (
+          <Button key={COUNT_KEY} label={countText(m.merged)} plain onPress={() => openCompleted($)}>
+            <Text dimColor>{countText(m.merged)}</Text>
+          </Button>
+        )}
       </Box>
     )
   })
@@ -66,7 +70,7 @@ export function registerBand(on: On): void {
   // The agent under the band's focus ring: what `/h` and the pane treat as "selected".
   on('ui.focus', { component: 'AbovePrompt' }, async ($, e, next) => {
     const r = await next(e)
-    if (!r.deny && e.element && !e.element.startsWith(TAB)) await update($, focusedState, () => e.element ?? null)
+    if (!r.deny && e.element && e.element !== COUNT_KEY && !e.element.startsWith(TAB)) await update($, focusedState, () => e.element ?? null)
     return r
   }).catch(($, e, next) => next(e))
 }

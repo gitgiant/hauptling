@@ -35,4 +35,10 @@ export function delegator(over: Partial<Delegator> = {}): Delegator {
   return { id: 'd_111111', repo: 'acme/app', cli: 'claude', gate: true, automerge: true, created_at: iso(7200e3), handoff_waiting: false, ...over }
 }
 
+/** `n` merged agents, started before the live ones; the first finished the longest ago. */
+export const merged = (n: number): Agent[] => Array.from({ length: n }, (_, i) => agent({
+  id: `claude_opus-5-5_m000${i + 1}`, title: `Old: done${i + 1}`, state: 'merged', ended: true,
+  created_at: iso(7000e3 - i * 1000), updated_at: iso((n - i) * 60e3),
+}))
+
 export const board = (agents: Agent[], delegators: Delegator[] = [delegator()]): Board => ({ agents, delegators })

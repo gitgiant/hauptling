@@ -5,7 +5,7 @@ import { atom, read } from 'claude-code'
 import type { EngineInterface, On, SessionStartInput } from 'claude-code'
 
 import type { Agent, Board } from '../types'
-import { delegatorsHere, listed, shortNames } from './board'
+import { delegatorsHere, endedText, isEnded, listed, shortNames } from './board'
 import { act, board as fetchBoard, move } from './client'
 import type { ActionCall } from './client'
 import { ANSWER_MAX, HELP, REPLY_MAX, answerBody, parseCommand, queueMove, resolveAgent, statusText, tooLong } from './command-parse'
@@ -69,6 +69,7 @@ async function answerCommand($: $, c: Command): Promise<string> {
   if ('error' in found) return found.error
   const a: Agent = found.agent
   const name = s.names.get(a.id)?.name ?? a.id
+  if (isEnded(a)) return `${endedText(name, a)}.`
   switch (c.kind) {
     case 'agent':
       return run($, c.verb, { agent: a.id }, `${DONE[c.verb]} ${name}.`)
@@ -87,7 +88,7 @@ async function answerCommand($: $, c: Command): Promise<string> {
       return run($, 'answer', body, `Answered ${name}: ${value}`)
     }
     case 'move': {
-      if (a.queue == null || a.ended) return `${name} is ${a.state}; only queued agents can be moved.`
+      if (a.queue == null) return `${name} is ${a.state}; only queued agents can be moved.`
       const to = queueMove(s.board.agents, a, c.to)
       if (!to) return `${name} is already ${c.to === 'up' || c.to === 'top' ? 'first' : 'last'} in the queue.`
       await move($, a.id, to)
