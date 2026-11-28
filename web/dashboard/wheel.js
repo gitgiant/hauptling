@@ -23,6 +23,8 @@ export function wheel(h, a, { centred = false, now = Date.now() } = {}) {
 /** Where a start failed and why, for an agent it left failed or exited; else null. */
 export function startFailure(h, a) {
   if (!a.step_error || !['failed', 'exited'].includes(a.state)) return null;
+  // The watchdog's "stuck at <step> for N min" / "stuck in working with no … CLI" already names where.
+  if (/^stuck /.test(a.step_error)) return h('div', { class: 'startfail', text: `✕ ${a.step_error}` });
   return h('div', { class: 'startfail', text: `✕ failed while ${a.step || 'starting'}: ${a.step_error}` });
 }
 

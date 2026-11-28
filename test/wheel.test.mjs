@@ -101,6 +101,7 @@ test('a failed start shows the step and error instead of the wheel', () => {
   const a = { state: 'failed', step: 'cloning', step_error: 'repository not found' };
   assert.equal(startFailure(h, a).text, '✕ failed while cloning: repository not found');
   assert.equal(startFailure(h, { ...a, state: 'working' }), null);
+  assert.equal(startFailure(h, { ...a, step_error: 'stuck at cloning for 21 min' }).text, '✕ stuck at cloning for 21 min');
 });
 
 test('ticking advances the seconds', () => {

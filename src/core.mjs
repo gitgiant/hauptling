@@ -42,6 +42,18 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
 const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report']);
+/** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
+const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report']);
+/**
+ * How long a start may sit at one step before the watchdog fails it, in minutes (PRD "Starts never stay stuck").
+ * 'launching' covers "launching <vendor> CLI"; '' is a start not yet at a step.
+ */
+export const START_LIMITS = { 'building worker image': 60, cloning: 20, 'starting container': 25, 'preparing CodeGraph': 35, launching: 5, 'sending brief': 5, 'resuming session': 5, '': 10 };
+export const startLimit = (step) => START_LIMITS[step || ''] ?? START_LIMITS[String(step).split(' ')[0]] ?? START_LIMITS[''];
+/** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
+const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
+/** Why a worker recorded as working has no CLI at all (`host.cliState`). */
+const NO_CLI = { missing: 'no container', stopped: 'container not running', none: 'no tmux session' };
 const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
@@ -63,6 +75,8 @@ const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.m
 
 export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000 }) {
   const changing = new Set();
+  /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
+  const launching = new Set();
   const merging = new Set();
   /** Paused agents on satellites asked to park, until their state comes back. */
   const yielding = new Set();
@@ -401,12 +415,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       }
       started.push(next.id);
       if (next.remote) { log(`placed ${next.id} on ${next.remote}`); continue; }
-      (next.unpark ? unparkLaunch(next) : launch(next)).catch(e => {
-        update(next.id, { state: 'failed', report: `spawn failed: ${e.message}`.slice(0, 600), step_error: shortError(e.message) });
-        cancelAgentTests(next.id, 'failed');
-        emit(next.delegator, next.id, 'failed', `${next.id} failed to start: ${e.message}`);
-        startQueued(d).catch(() => {});
-      });
+      tracked(next, () => (next.unpark ? unparkLaunch(next) : launch(next)));
     }
   }
 
@@ -1034,9 +1043,156 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl } };
   }
 
+  // ---------- starts that never stay stuck (PRD "Starts never stay stuck") ----------
+  const isStarting = (state) => state === 'spawning' || state === 'restarting';
+  /** Runs a start in the background, known to this process; a start that throws fails the agent (unless it moved on meanwhile). */
+  function tracked(a, fn) { // never rejects
+    launching.add(a.id);
+    return Promise.resolve().then(fn).catch(async e => {
+      const cur = agentRow(a.id);
+      if (!isStarting(cur?.state)) {
+        log(`start ${a.id} (${cur?.state} meanwhile): ${e.message}`);
+        if (cur && [...ENDED, 'failed'].includes(cur.state)) await abandon(cur);
+        return;
+      }
+      failStart(cur, `spawn failed: ${e.message}`, `${a.id} failed to start: ${e.message}`, shortError(e.message));
+    }).finally(() => launching.delete(a.id));
+  }
+  /** A start that can't go on: `failed`, its tests cancelled, `[failed]` to the delegator, the slot to the next queued agent. */
+  function failStart(a, why, text, stepError = shortError(why)) {
+    update(a.id, { state: 'failed', report: String(why).slice(0, 600), step_error: stepError, idle: 0 });
+    cancelAgentTests(a.id, 'failed');
+    emit(a.delegator, a.id, 'failed', text);
+    startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
+  }
+  /** A start that ran on after its agent was failed (watchdog) or killed: the container it made goes, and a killed one's clone. */
+  async function abandon(a) {
+    log(`start of ${a.id} ran on after it was ${a.state}: removing its container`);
+    if (!a.slot) return;
+    await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
+    if (a.state === 'killed' && a.dir) await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
+  }
+  /** Before a start's next step: true (and cleaned up) when the agent was failed or killed meanwhile. */
+  async function ended(id) {
+    const cur = agentRow(id);
+    if (![...ENDED, 'failed'].includes(cur.state)) return false;
+    await abandon(cur);
+    return true;
+  }
+  /** After a start's last step: may it mark the agent up? Not when it was failed or killed, or proven alive (and moved on) meanwhile. */
+  async function stillStarting(a) {
+    const cur = agentRow(a.id);
+    if (isStarting(cur.state)) return true;
+    if ([...ENDED, 'failed'].includes(cur.state)) await abandon(cur);
+    else update(a.id, { ...STARTED, base: cur.base || a.base });
+    return false;
+  }
+  /** The base branch: the row's, else the clone's default branch (a start cut short before it was recorded). */
+  async function baseOf(a) {
+    if (a.base) return a.base;
+    const ref = await git(a, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '');
+    return ref.replace(/^origin\//, '') || a.base;
+  }
+  /** A starting agent whose CLI is up: `working` (`blocked` with an open question), start fields cleared. */
+  async function promote(a) {
+    const open = db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id);
+    const state = open ? 'blocked' : 'working';
+    update(a.id, { ...STARTED, state, unpark: null, parked: 0, idle: 0, base: await baseOf(a), usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+    mail.touch(db, a.id);
+    setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
+    return state;
+  }
+  /** up | dead (CLI quit) | none (no tmux session) | stopped | missing (no container) | unknown (Docker not answering). */
+  async function cliState(a) {
+    if (host.cliState) return host.cliState(a.slot, a.id).catch(() => 'unknown');
+    return (await Promise.resolve(host.tmuxAlive(a.slot, a.id)).catch(() => false)) ? 'up' : 'missing';
+  }
+  /** Proof of life: a worker call from an agent still recorded as starting moves it to `working` first. */
+  async function proofOfLife(id) {
+    const a = agentRow(id);
+    // A restart in flight here: the old CLI may still be talking; the restart decides.
+    if (!a || !isStarting(a.state) || changing.has(id)) return;
+    const state = await promote(a);
+    log(`${id} was ${a.state} (${a.step || 'no step'}) but its worker called in: now ${state}`);
+    if (a.state === 'restarting') await releaseHeldWork(id);
+  }
+  /**
+   * An agent left starting by another broker process (or `restart` of a stuck spawn): CLI up → adopted, no event;
+   * else the start continues on its slot in the background (`run`); no slot or dir → failed.
+   */
+  async function resumeStart(a) {
+    if (!a.slot || !a.dir) {
+      failStart(a, `start lost: no ${a.slot ? 'dir' : 'slot'} recorded`, `${a.id} failed: its start was cut short (broker restart) and can't be continued: no ${a.slot ? 'clone dir' : 'slot'} recorded. Spawn it again.`);
+      return { failed: a.id };
+    }
+    const cli = await cliState(a);
+    if (cli === 'up') {
+      const state = await promote(a);
+      log(`recovered ${a.id}: its ${a.vendor} CLI runs on ${a.slot}; adopted as ${state}`);
+      if (a.state === 'restarting') await releaseHeldWork(a.id);
+      return { adopted: a.id, state };
+    }
+    log(`recovering ${a.id}: ${a.state}${a.unpark ? ' (unpark)' : ''} at ${a.step || 'no step'}, CLI ${cli}; continuing the start on ${a.slot}`);
+    return { continued: a.id, cli, run: tracked(a, () => continueStart(a, cli)) };
+  }
+  /** The rest of a start cut short: the clone reused, one container (its fixed name), the CLI started. */
+  async function continueStart(a, cli) {
+    if (a.state === 'spawning' && a.unpark) return unparkLaunch(a);
+    const restart = a.state === 'restarting';
+    let newClone = false;
+    const tree = await git(a, ['rev-parse', '--is-inside-work-tree']).then(() => true, () => false);
+    if (!restart && (!a.step || a.step === 'cloning' || !tree)) {
+      a = await cloneWorker(a); // no work in it yet: a half-made clone is cloned again
+      newClone = true;
+    } else if (!tree) {
+      const exists = await host.run(a.slot, ['test', '-e', a.dir]).then(() => true, () => false);
+      if (exists) throw new Error(`${a.dir} is not a git work tree`);
+      a = await cloneWorker(a, { restart: true });
+      newClone = true;
+    } else a = { ...a, base: await baseOf(a) };
+    if (await ended(a.id)) return;
+    const options = await workerOptions(a, { restart, newClone });
+    const prepared = ['dead', 'none'].includes(cli) && PREPARED.test(a.step || '');
+    const reused = prepared && await host.restartWorker(options);
+    if (!reused) await host.startWorker(options);
+    if (!(await stillStarting(a))) return;
+    update(a.id, { ...STARTED, base: a.base, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+    refreshAgent(a, 'working', 0);
+    log(`recovered ${a.id}: start continued on ${a.slot}`);
+    if (restart) {
+      emit(a.delegator, a.id, 'restarted', `${a.id} restarted`);
+      await releaseHeldWork(a.id);
+    }
+  }
+  /** Broker start: every agent on this host left starting by the process before. */
+  async function recoverStarts() {
+    const out = [];
+    for (const a of db.prepare("SELECT * FROM agents WHERE host = 'hub' AND state IN ('spawning', 'restarting')").all()) {
+      if (launching.has(a.id) || changing.has(a.id)) continue;
+      out.push(await resumeStart(a).catch(e => { log(`recover ${a.id}: ${e.message}`); return { error: a.id }; }));
+    }
+    return out;
+  }
+  /** The minute watchdog: a start past its step's limit fails, its container goes, its clone stays (for `restart`). */
+  async function watchStarts(at) {
+    for (const a of db.prepare("SELECT * FROM agents WHERE host = 'hub' AND state IN ('spawning', 'restarting')").all()) {
+      const since = Date.parse(a.step_at || a.updated_at);
+      if (!(at - since >= startLimit(a.step) * 60e3)) continue;
+      const why = `stuck at ${a.step || 'starting'} for ${Math.floor((at - since) / 60e3)} min`;
+      log(`watchdog ${a.id}: ${why}`);
+      update(a.id, { state: 'failed', report: `start failed: ${why}`, step_error: why, idle: 0 });
+      cancelAgentTests(a.id, 'failed');
+      if (a.slot) await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
+      emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` continues it (clone and branch kept), or spawn it again.`);
+      await startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
+    }
+  }
+
   async function launch(a) {
     a = await cloneWorker(a);
+    if (await ended(a.id)) return;
     await host.startWorker(await workerOptions(a));
+    if (!(await stillStarting(a))) return;
     update(a.id, { ...STARTED, state: 'working', base: a.base, idle: 0, usage_start: JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
     setStatus(a.id, `working: ${a.title}`.slice(0, STATUS_MAX));
   }
@@ -1117,12 +1273,15 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
     const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: Boolean(a.parked) } });
     if (!restored.length) options.resumeArgv = undefined; // nothing to resume: a fresh launch with the parked preamble
-    await host.startWorker(options);
+    if (await ended(a.id)) return;
     const why = agentRow(a.id).unpark || 'needed again';
-    // One paused while it waited for your answer still does.
-    const state = a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id) ? 'blocked' : 'working';
-    update(a.id, { ...STARTED, state, unpark: null, parked: 0, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
-    setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
+    await host.startWorker(options);
+    if (await stillStarting(a)) {
+      // One paused while it waited for your answer still does.
+      const state = a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id) ? 'blocked' : 'working';
+      update(a.id, { ...STARTED, state, unpark: null, parked: 0, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+      setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
+    } else if ([...ENDED, 'failed'].includes(agentRow(a.id).state)) return; // else its worker called in first (proof of life): still unparked
     emit(a.delegator, a.id, 'unparked', `${a.id} unparked on ${a.slot} (${options.resumeArgv ? 'session resumed' : 'fresh launch: no saved session'}): ${why}`);
   }
 
@@ -1936,9 +2095,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * requeue the rest first in line and remove their containers.
    */
   async function recover() {
-    const ended = [...ENDED, 'failed', 'exited'];
+    const starts = await recoverStarts();
+    const over = [...ENDED, 'failed', 'exited'];
     const agents = db.prepare(`SELECT DISTINCT a.id, a.state FROM agents a JOIN tests t ON t.agent = a.id
-      WHERE a.host = 'hub' AND a.state IN (${ended.map(() => '?').join(',')}) AND t.state IN ('queued', 'running')`).all(...ended);
+      WHERE a.host = 'hub' AND a.state IN (${over.map(() => '?').join(',')}) AND t.state IN ('queued', 'running')`).all(...over);
     for (const a of agents) cancelAgentTests(a.id, a.state, { resumeQueue: false });
     const adopted = [];
     let requeued = 0;
@@ -1959,7 +2119,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const run = ({ job, collect }) => runJob(job, collect).catch(e => log(`test run ${job.id}: ${e.message}`));
     for (const x of adopted.filter(x => !x.job.gpu)) run(x);
     if (gpu.length) Promise.all(gpu.map(run)).then(() => { pumping.gpu = false; return pump(); }).catch(e => log(`test pump: ${e.message}`));
-    return { requeued, ...(adopted.length ? { adopted: adopted.length } : {}) };
+    return { requeued, ...(adopted.length ? { adopted: adopted.length } : {}), ...(starts.length ? { starts } : {}) };
   }
 
   async function agentTestRequest(who, args) {
@@ -2309,6 +2469,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (a.state === 'paused') await releaseHeldWork(a.id);
       return { restarted: a.id, state: agentRow(a.id).state };
     }
+    if (a.state === 'spawning' && a.host === 'hub') {
+      if (launching.has(a.id)) throw new Error(`${a.id} is starting: ${a.step || 'no step yet'} for ${Math.round((Date.now() - Date.parse(a.step_at || a.updated_at)) / 1000)} s; wait, or kill it`);
+      const r = await resumeStart(a);
+      await r.run;
+      return { restarted: a.id, state: agentRow(a.id).state, ...(r.adopted ? { adopted: true } : {}) };
+    }
     if (![...PAUSABLE, 'paused', 'exited', 'failed', 'restarting'].includes(a.state) || !a.dir) throw new Error(`${a.id} is ${a.state}; no worker to restart`);
     await readPlanSlots();
     // A plan worker restarted above the ceiling still needs a signed-in slot.
@@ -2335,6 +2501,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       const reused = a.slot === slot && await host.restartWorker(options);
       if (!reused) await host.startWorker(options);
     } catch (e) {
+      if (agentRow(a.id).state !== 'restarting') { // failed by the watchdog, or proven alive, meanwhile
+        if (await ended(a.id)) log(`restart ${a.id}: ${e.message}`);
+        throw e;
+      }
       if (!attempted) {
         update(a.id, { state: a.state, slot: a.slot, idle: a.idle, session_id: a.session_id });
         if (a.state !== 'paused') await releaseHeldWork(a.id);
@@ -2345,6 +2515,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       update(a.id, { step_error: shortError(e.message) });
       throw e;
     }
+    if (!(await stillStarting({ ...a, slot }))) return { restarted: a.id, state: agentRow(a.id).state };
     update(a.id, { ...STARTED, base: a.base });
     refreshAgent(a, 'working', 0);
     emit(a.delegator, a.id, 'restarted', `${a.id} restarted`);
@@ -2382,6 +2553,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    */
   const PROMPT = /(Run this command\?|Allow this|Do you want to|Requesting permission|\(y\/n\)|Approve|Press enter to continue)/i;
   async function watch(at = Date.now()) {
+    await watchStarts(at).catch(e => log(`start watchdog: ${e.message}`));
     // Reported workers whose TUI has been quiet for `parkMinutes` give up their container (PRD "Parking").
     for (const a of db.prepare("SELECT a.id, i.seen_at FROM agents a JOIN identities i ON i.identity = a.id WHERE a.state = 'done' AND a.slot IS NOT NULL AND a.host = 'hub'").all()) {
       if (at - Date.parse(a.seen_at) >= parkMinutes * 60e3) await park(a.id).catch(e => log(`park ${a.id}: ${e.message}`));
@@ -2396,6 +2568,21 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         if (!unchanged()) continue;
         const alive = await host.tmuxAlive(a.slot, a.id);
         if (!unchanged()) continue;
+        if (!alive && host.cliState) {
+          // No CLI at all (as opposed to one that quit, below): nothing to attach to, so the delegator restarts or respawns.
+          const cli = await cliState(a);
+          if (!unchanged() || cli === 'up' || cli === 'unknown') continue;
+          if (NO_CLI[cli]) {
+            const why = `stuck in ${a.state} with no ${a.vendor} CLI (${NO_CLI[cli]}) for ${Math.max(0, Math.floor((at - Date.parse(a.seen_at)) / 60e3))} min`;
+            update(a.id, { state: 'failed', report: why, step: null, step_error: why, idle: 0 });
+            setStatus(a.id, `failed: ${a.title}`.slice(0, STATUS_MAX));
+            cancelAgentTests(a.id, 'failed');
+            await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
+            emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` starts it again on its branch, or spawn it again.`);
+            await startQueued(a.delegator);
+            continue;
+          }
+        }
         if (!alive) {
           const tail = (await host.tmuxCapture?.(a.slot, a.id, 8).catch(() => '') || '').trim().split('\n').slice(-3).join(' | ');
           if (!unchanged()) continue;
@@ -2779,6 +2966,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (!fn) throw new Error(`Unknown call ${name}`);
     if (who.role === 'agent' && !AGENT_CALLS.has(name)) throw new Error(`${name} is not allowed for workers`);
     if (who.role === 'runner' && !RUNNER_CALLS.has(name)) throw new Error(`${name} is not allowed for the test runner`);
+    if (who.role === 'agent' && PROOF_CALLS.has(name)) await proofOfLife(who.agent);
     if (who.role === 'agent' && ['report', 'ask', 'test.request'].includes(name)) {
       return lifecycle(who.agent, a => {
         if (!PAUSABLE.includes(a.state)) throw new Error(`Agent is ${a.state}`);
