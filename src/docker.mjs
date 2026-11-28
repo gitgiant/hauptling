@@ -10,6 +10,7 @@ import { BROKER_PORT, home, shellLine } from './util.mjs';
 import { workerKeyEnv, workerKeyMounts, isConsole } from './keys.mjs';
 import { INSTALL_TIMEOUT_S } from './vendors.mjs';
 import * as codegraph from './codegraph.mjs';
+import { runHostJob } from './host-runner.mjs';
 import * as sessions from './sessions.mjs';
 import { PROBE } from './usage-refresh.mjs';
 
@@ -561,6 +562,20 @@ export function signinSlot(slot, vendor, cfg = config()) {
 /** The dir holding the vendor's config dirs for a worker slot: its sign-in slot's dir. */
 export const vendorRoot = (slot, vendor) => slotDir(signinSlot(slot, vendor));
 /** Sets a vendor's number of sign-ins in ~/.hauptling/config.json, keeping everything else in it. */
+/** Repos whose host tests this host runs (`hostTests` in config.json; PRD "Host tests in the gate"). */
+export const hostTests = (cfg = config()) => (Array.isArray(cfg.hostTests) ? cfg.hostTests.filter(r => typeof r === 'string') : []);
+/** Adds a repo to `hostTests` in ~/.hauptling/config.json (allow) or removes it (deny), keeping everything else. */
+export function setHostTests(repo, allow) {
+  if (!repo) throw new Error('host-tests allow|deny <repo>');
+  const p = join(home(), 'config.json');
+  const c = existsSync(p) ? JSON.parse(readFileSync(p, 'utf8') || '{}') : {};
+  const list = hostTests(c).filter(r => r !== repo);
+  c.hostTests = allow ? [...list, repo] : list;
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, JSON.stringify(c, null, 2) + '\n');
+  return c.hostTests;
+}
+
 export function setSignins(vendor, n) {
   if (!CREDS[vendor]) throw new Error(`Unknown vendor ${vendor}`);
   if (!Number.isInteger(n) || n < 1 || n > 64) throw new Error('sign-ins: a whole number from 1');
@@ -975,6 +990,9 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     gpuConfig: () => { const c = config(); return { memMB: c.gpuMemMB, waitMinutes: c.gpuWaitMinutes, concurrency: c.gpuConcurrency }; },
     /** "host": GPU jobs wait for `hauptling runner --gpu` (test.claim) instead of a `--gpus all` container. */
     gpuRunner: () => (config().gpuRunner === 'host' ? 'host' : 'container'),
+    /** Repos allowed to run host jobs; a host job runs in a child process, its checkout under ~/.hauptling/host-tests. */
+    hostTests: () => hostTests(),
+    runHostJob: (job, opts) => runHostJob(job, { root: join(home(), 'host-tests'), ...opts }),
     testConcurrency: () => config().testConcurrency,
     /** `"testScaling": "fixed"` in config.json turns resource-based admission off (fixed limits as before). */
     testScaling: () => config().testScaling,

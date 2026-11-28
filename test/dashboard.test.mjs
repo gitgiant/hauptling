@@ -315,6 +315,22 @@ test('dashboard: CPU test queue in the header, queue position in the headline, R
   s.done();
 });
 
+test('dashboard: a host job is its own chip, marked host, not in the CPU queue', async () => {
+  const s = await setup();
+  const gate = (await s.core.call('test.request', { agent: s.id, sha: 'abc', purpose: 'gate' })).id;
+  const hostJob = 't_host1';
+  s.db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at, on_host)
+    VALUES (?, ?, 'hauptling', 'gitgiant/demo', 'abc', '', 0, '[]', 1800, 1, 'gate', 'queued', ?, 1)`).run(hostJob, s.id, new Date().toISOString());
+  const b = (await s.req('/dash/board')).json;
+  assert.equal(b.tests.queued, 1, 'the CPU queue counts the container job only');
+  const a = b.agents.find(x => x.id === s.id);
+  assert.equal(a.test.id, gate);
+  assert.equal(a.test.host, undefined);
+  assert.deepEqual([a.host_test.id, a.host_test.host, a.host_test.position], [hostJob, true, 1]);
+  assert.match(headline({ state: 'done', gate: 'tests', test: a.host_test }), /^Host merge gate queued, 1st in line/);
+  s.done();
+});
+
 test('report endpoints: need the header, scrub tokens, run gh with the stubbed argv', async () => {
   const s = await setup();
   const calls = [];

@@ -516,7 +516,7 @@ function progressBar(t) {
 
 /** "Run now" for a queued CPU test job: starts it past the concurrency limit. */
 function runNow(t) {
-  if (t?.state !== 'queued' || t.gpu) return null;
+  if (t?.state !== 'queued' || t.gpu || t.host) return null;
   return h('button', { title: `Start ${t.id} now, past the test concurrency limit`, onclick: (e) => { e.stopPropagation(); act('test.run', { id: t.id }, `${t.id} started`); } }, 'Run now');
 }
 
@@ -587,6 +587,7 @@ function card(a) {
     a.gate ? h('span', { text: `gate: ${a.gate}` }) : null,
     a.ci_note ? h('span', { class: 'chip fail', text: `CI failed ${a.ci_note.slice(0, 7)}` }) : null,
     testChip(a.test),
+    testChip(a.host_test),
     a.ended || ['paused', 'restarting'].includes(a.state) ? null : runNow(a.test),
     usageChips(a.usage),
   ];
@@ -672,9 +673,12 @@ function queueBadge(a, card) {
 $('#board').addEventListener('dragover', (e) => { if (drag && dragOver(e.clientX, e.clientY)) e.preventDefault(); });
 $('#board').addEventListener('drop', (e) => { if (drag) { e.preventDefault(); dragEnd(true); } });
 
+/** "gate", "GPU test", "host gate" (a host job: the repo's "host" suite run on the host, PRD "Host tests in the gate"). */
+const testLabel = (t) => `${t.host ? 'host ' : t.gpu ? 'GPU ' : ''}${t.purpose === 'gate' ? 'gate' : 'test'}`;
+
 function testChip(t) {
   if (!t) return null;
-  const label = `${t.gpu ? 'GPU ' : ''}${t.purpose === 'gate' ? 'gate' : 'test'}`;
+  const label = testLabel(t);
   if (t.state === 'running') return h('span', { class: 'chip run', title: testProgress(t).tip }, `${label} `, progressBar(t));
   if (!t.status) return h('span', { class: 'chip run', text: `${label} ${t.state}` });
   return h('span', { class: `chip ${t.status}`, title: `${t.id} ${clock(t.at)}`, text: `${label} ${t.status} ${t.passed ?? 0}/${(t.passed ?? 0) + (t.failed ?? 0)}` });
@@ -684,7 +688,7 @@ function testChip(t) {
 function testRunning(t) {
   const p = testProgress(t);
   return h('div', { class: 'testrun' },
-    h('div', {}, h('b', { text: `${t.gpu ? 'GPU ' : ''}${t.purpose === 'gate' ? 'gate' : 'test'} ${p.step || 'running'} ` }), progressBar(t)),
+    h('div', {}, h('b', { text: `${testLabel(t)} ${p.step || 'running'} ` }), progressBar(t)),
     p.line ? h('div', { class: 'mono tline', title: p.line, text: p.line }) : null);
 }
 
@@ -864,6 +868,7 @@ function renderDetailHead(a, el) {
       h('div', { class: 'choices' }, a.ask.choices.map((c, i) => h('button', { class: 'primary', onclick: () => act('answer', { ask: a.ask.id, choice: i }, `Answered: ${c}`) }, c)))) : null,
     a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null,
     a.test?.state === 'running' ? testRunning(a.test) : null,
+    a.host_test?.state === 'running' ? testRunning(a.host_test) : null,
     a.spend ? h('div', { class: 'resets', title: 'Tokens, cost, usage-window points this task used, test rounds', text: `Spent: ${a.spend}` }) : null,
     a.ended ? null : reply,
     a.ended ? null : h('div', { class: 'actions' },

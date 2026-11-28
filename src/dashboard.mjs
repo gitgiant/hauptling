@@ -54,7 +54,7 @@ export function headline(a) {
   const pr = a.pr_number ? `PR #${a.pr_number}` : null;
   const total = (t?.passed ?? 0) + (t?.failed ?? 0);
   const score = t?.status && total ? ` (${t.passed ?? 0}/${total})` : '';
-  const kind = t ? `${t.gpu ? 'GPU ' : ''}${t.purpose === 'gate' ? 'merge gate' : 'tests'}` : 'tests';
+  const kind = t ? `${t.host ? 'host ' : t.gpu ? 'GPU ' : ''}${t.purpose === 'gate' ? 'merge gate' : 'tests'}` : 'tests';
   const pending = t && !t.status ? (t.state === 'running' ? `Running ${kind}${t.retry ? `, ${t.retry}` : ''}` : t.retry ? `${cap(kind)} ${t.retry}${t.position ? `, ${ordinal(t.position)} in line` : ''}` : t.position ? `${cap(kind)} queued, ${ordinal(t.position)} in line` : `Waiting to run ${kind}`) : null;
   const why = (a.status || '').replace(/^[a-z-]+:\s*/, '');
   if (a.host_state === 'lost') return `Host lost: ${a.host} (offline over 24 h)`;
@@ -291,20 +291,20 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
   }
 
   /** Typical run time in seconds for a repo's CPU or GPU jobs with this selector: the median of the last 5 finished, or null. */
-  function expectedSecs(repo, gpu, selector) {
-    const d = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND COALESCE(selector, '') = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 5").all(repo, gpu ? 1 : 0, selector || '')
+  function expectedSecs(repo, gpu, selector, onHost = 0) {
+    const d = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = ? AND COALESCE(selector, '') = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 5").all(repo, gpu ? 1 : 0, onHost ? 1 : 0, selector || '')
       .map(r => { try { const j = JSON.parse(r.report); return ['pass', 'fail'].includes(j.status) ? Number(j.duration_s) : NaN; } catch { return NaN; } })
       .filter(n => n > 0).sort((a, b) => a - b);
     return d.length ? Math.round(d[Math.floor(d.length / 2)]) : null;
   }
   /** Live fields for a running job: progress (step, latest line, results so far) and the typical run time. */
-  const live = (t) => ({ claimed_at: t.claimed_at, progress: core.testProgress?.(t.id, t.claimed_at) ?? null, expect_s: expectedSecs(t.repo, t.gpu, t.selector) });
+  const live = (t) => ({ claimed_at: t.claimed_at, progress: core.testProgress?.(t.id, t.claimed_at) ?? null, expect_s: expectedSecs(t.repo, t.gpu, t.selector, t.on_host) });
 
-  /** CPU test queue for the header: running jobs and queued ids in line order (GPU jobs are in gpu.status). */
+  /** CPU test queue for the header: running jobs and queued ids in line order (GPU jobs are in gpu.status; host jobs apart). */
   function testQueue() {
-    const running = db.prepare("SELECT t.id, t.agent, t.repo, t.selector, t.purpose, t.claimed_at, t.attempt, t.retry_note FROM tests t WHERE state = 'running' AND gpu = 0 ORDER BY claimed_at").all()
+    const running = db.prepare("SELECT t.id, t.agent, t.repo, t.selector, t.purpose, t.claimed_at, t.attempt, t.retry_note FROM tests t WHERE state = 'running' AND gpu = 0 AND on_host = 0 ORDER BY claimed_at").all()
       .map(({ attempt, retry_note, ...r }) => ({ ...r, ...live({ ...r, gpu: 0 }), retry: retryLabel({ state: 'running', attempt, retry_note }) }));
-    const queuedRows = db.prepare("SELECT id, agent, repo, purpose, attempt, retry_note FROM tests WHERE state = 'queued' AND gpu = 0 ORDER BY created_at, rowid").all();
+    const queuedRows = db.prepare("SELECT id, agent, repo, purpose, attempt, retry_note FROM tests WHERE state = 'queued' AND gpu = 0 AND on_host = 0 ORDER BY created_at, rowid").all();
     const retrying = queuedRows.filter(r => r.attempt > 1).map(({ attempt, retry_note, ...r }) => ({ ...r, retry: retryLabel({ state: 'queued', attempt, retry_note }) }));
     return { running, queued: queuedRows.length, retrying, limit: core.testScale?.().cpuLimit ?? Math.max(1, Number(host.testConcurrency?.() ?? 3) || 3), auto: Boolean(core.testScale?.().scaling), line: queuedRows.map(r => r.id) };
   }
@@ -312,6 +312,16 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
   async function snapshot() {
     const tq = testQueue();
     const gpuLine = db.prepare("SELECT id FROM tests WHERE state = 'queued' AND gpu = 1 ORDER BY created_at, rowid").all().map(r => r.id);
+    const hostLine = db.prepare("SELECT id FROM tests WHERE state = 'queued' AND on_host = 1 ORDER BY created_at, rowid").all().map(r => r.id);
+    const COLS = 'id, sha, state, gpu, on_host, purpose, repo, selector, report, created_at, claimed_at, done_at, attempt, retry_note';
+    /** A test row as the card shows it (`host` marks a host job). */
+    const testOf = (t) => {
+      if (!t) return null;
+      const r = t.report ? JSON.parse(t.report) : null;
+      return { id: t.id, state: t.state, gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), purpose: t.purpose, status: r?.status || null, passed: r?.passed ?? null, failed: r?.failed ?? null, at: t.done_at || t.created_at,
+        position: t.state === 'queued' ? ((t.on_host ? hostLine : t.gpu ? gpuLine : tq.line).indexOf(t.id) + 1 || null) : null, retry: retryLabel(t),
+        ...(t.state === 'running' ? live(t) : {}) };
+    };
     const since = new Date(Date.now() - 24 * 3600e3).toISOString();
     const rows = db.prepare(`SELECT * FROM agents WHERE state NOT IN (${ENDED.map(s => `'${s}'`).join(',')}) OR updated_at >= ? ORDER BY created_at`).all(since);
     // With satellites: agents on a host that is offline (or lost) say so instead of their last state.
@@ -324,8 +334,10 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
       places.set(q.id, counts.get(q.delegator));
     }
     const agents = rows.map(a => {
-      const t = db.prepare('SELECT id, state, gpu, purpose, repo, selector, report, created_at, claimed_at, done_at, attempt, retry_note FROM tests WHERE agent = ? ORDER BY created_at DESC LIMIT 1').get(a.id);
-      const r = t?.report ? JSON.parse(t.report) : null;
+      // The latest container job, and the agent's latest host job beside it when it is newer or for the same sha.
+      const t = db.prepare(`SELECT ${COLS}, rowid FROM tests WHERE agent = ? AND on_host = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(a.id);
+      const ht = db.prepare(`SELECT ${COLS}, rowid FROM tests WHERE agent = ? AND on_host = 1 ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(a.id);
+      const hostTest = ht && (!t || ht.rowid > t.rowid || ht.sha === t.sha) ? ht : null;
       const ask = db.prepare('SELECT id, question, choices, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1').get(a.id);
       return {
         ...pub(a),
@@ -337,9 +349,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         headroom: core.headroomNote?.(a) ?? null,
         blocker: core.blockerNote?.(a) ?? null,
         status: db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text || null,
-        test: t ? { id: t.id, state: t.state, gpu: Boolean(t.gpu), purpose: t.purpose, status: r?.status || null, passed: r?.passed ?? null, failed: r?.failed ?? null, at: t.done_at || t.created_at,
-          position: t.state === 'queued' ? ((t.gpu ? gpuLine : tq.line).indexOf(t.id) + 1 || null) : null, retry: retryLabel(t),
-          ...(t.state === 'running' ? live(t) : {}) } : null,
+        test: testOf(t) || testOf(hostTest),
+        host_test: t && hostTest ? testOf(hostTest) : null,
         ask: ask ? { id: ask.id, question: ask.question, choices: JSON.parse(ask.choices), at: ask.at } : null,
         ...(down.has(a.host) && HOST_LIVE.includes(a.state) ? { host_state: down.get(a.host) } : {}),
       };
@@ -419,9 +430,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         { at: q.at, kind: 'ask', text: q.question },
         ...(q.answered_at ? [{ at: q.answered_at, kind: 'answer', text: q.answer }] : []),
       ]),
-      ...db.prepare('SELECT id, gpu, purpose, state, report, created_at FROM tests WHERE agent = ?').all(a.id).map(t => {
+      ...db.prepare('SELECT id, gpu, on_host, purpose, state, report, created_at FROM tests WHERE agent = ?').all(a.id).map(t => {
         const r = t.report ? JSON.parse(t.report) : null;
-        return { at: t.created_at, kind: t.gpu ? 'test:gpu' : 'test', text: `${t.id} ${t.purpose} ${r ? `${r.status}: ${r.passed} passed, ${r.failed} failed${r.notes ? ` — ${r.notes}` : ''}` : t.state}`, test: t.id };
+        return { at: t.created_at, kind: t.gpu ? 'test:gpu' : 'test', text: `${t.id}${t.on_host ? ' host' : ''} ${t.purpose} ${r ? `${r.status}: ${r.passed} passed, ${r.failed} failed${r.notes ? ` — ${r.notes}` : ''}` : t.state}`, test: t.id };
       }),
     ].map(i => ({ ...i, text: mask(i.text) }));
     return { items: items.sort((x, y) => (x.at < y.at ? 1 : -1)).slice(0, 500), report: a.report, brief: a.brief };

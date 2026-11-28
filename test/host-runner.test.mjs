@@ -87,3 +87,87 @@ test('runner loop: heartbeats carry the job id and its progress (step, latest li
   assert.equal(last.progress.results, 2);
   assert.equal(last.progress.line, 'ok   two');
 });
+
+// ---------- host jobs (PRD "Host tests in the gate") ----------
+import { hostJobEnv, runHostJob } from '../src/host-runner.mjs';
+
+/** A git repo whose hauptling.json has the given "host" command (and a container "test" that must not run). */
+function hostRepo(host, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-hostjob-repo-'));
+  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' }).trim();
+  g('init', '-q');
+  writeFileSync(join(dir, 'hauptling.json'), JSON.stringify({ test: ['node', '-e', 'process.exit(9)'], host, ...extra }));
+  g('add', '.');
+  g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'one');
+  return { dir, sha: g('rev-parse', 'HEAD') };
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('host env: an allowlist, nothing named like a token, key or Hauptling setting', () => {
+  const env = hostJobEnv({ PATH: '/bin', HOME: '/h', LANG: 'C', HAUPTLING_TOKEN: 't', HAUPTLING_BROKER: 'b', ANTHROPIC_API_KEY: 'k', OPENAI_API_KEY: 'k', GH_TOKEN: 'g', GIT_CONFIG_VALUE_0: 'Authorization: x', AWS_SECRET_ACCESS_KEY: 's', NODE_OPTIONS: '--require x', SSH_AUTH_SOCK: '/s' });
+  assert.deepEqual(env, { PATH: '/bin', HOME: '/h', LANG: 'C' });
+});
+
+test('host job: runs the "host" command in a child with no tokens in its environment; git credentials reach the clone only', async () => {
+  const check = "const bad = Object.keys(process.env).filter(k => /TOKEN|KEY|HAUPTLING|GIT_CONFIG|SECRET/i.test(k)); if (bad.length) { console.error('leaked: ' + bad.join(',')); process.exit(1); } require('fs').writeFileSync('ran.txt', 'host')";
+  const r = hostRepo(['node', '-e', check]);
+  const root = mkdtempSync(join(tmpdir(), 'hl-hostjob-'));
+  const saved = { ...process.env };
+  Object.assign(process.env, { HAUPTLING_TOKEN: 'secret', HAUPTLING_AGENT: 'a', ANTHROPIC_API_KEY: 'sk-x', GH_TOKEN: 'gh' });
+  const progress = [];
+  let report;
+  try {
+    report = await runHostJob({ id: 't_h1', url: r.dir, sha: r.sha, timeout_s: 60, artifacts: ['ran.txt'], host: true },
+      { root, gitEnv: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraheader', GIT_CONFIG_VALUE_0: 'Authorization: Basic c2VjcmV0' }, onProgress: (p) => progress.push(p) });
+  } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; }
+  assert.equal(report.status, 'pass', `${report.notes} ${JSON.stringify(report.failures)}`);
+  assert.equal(report.id, 't_h1');
+  assert.equal(readFileSync(join(root, 't_h1-artifacts', 'ran.txt'), 'utf8'), 'host', 'the "host" command ran, not "test"');
+  assert.ok(progress.some(p => p.step === 'tests'), 'progress reaches the parent');
+  assert.equal(existsSync(join(root, 't_h1')), false, 'checkout removed');
+});
+
+test('host job: a hanging command is killed at its timeout (timeout report, process gone)', async () => {
+  const pidFile = join(mkdtempSync(join(tmpdir(), 'hl-hostjob-pid-')), 'pid');
+  const r = hostRepo(['node', '-e', `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`]);
+  const root = mkdtempSync(join(tmpdir(), 'hl-hostjob-'));
+  const t0 = Date.now();
+  const report = await runHostJob({ id: 't_hang', url: r.dir, sha: r.sha, timeout_s: 2, host: true }, { root });
+  assert.equal(report.status, 'timeout', report.notes);
+  assert.ok(Date.now() - t0 < 20e3);
+  assert.equal(alive(Number(readFileSync(pidFile, 'utf8'))), false, 'the hanging command was killed');
+});
+
+test('host job: a child that outlives timeout + slack is killed (here: a hanging install)', async () => {
+  const pidFile = join(mkdtempSync(join(tmpdir(), 'hl-hostjob-pid-')), 'pid');
+  const hang = ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`];
+  const r = hostRepo(['true'], { install: hang });
+  const root = mkdtempSync(join(tmpdir(), 'hl-hostjob-'));
+  const report = await runHostJob({ id: 't_slack', url: r.dir, sha: r.sha, timeout_s: 1, host: true }, { root, slackS: 1, killGraceMs: 500 });
+  assert.equal(report.status, 'timeout');
+  assert.match(report.notes, /host job killed after 2s/);
+  await new Promise(res => setTimeout(res, 200));
+  assert.equal(alive(Number(readFileSync(pidFile, 'utf8'))), false, 'the hanging install was killed with the child');
+  assert.equal(existsSync(join(root, 't_slack')), false, 'checkout removed');
+});
+
+test('host job: cancelling kills the child and its commands', async () => {
+  const pidFile = join(mkdtempSync(join(tmpdir(), 'hl-hostjob-pid-')), 'pid');
+  const r = hostRepo(['node', '-e', `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); console.log('started'); setInterval(() => {}, 1000)`]);
+  const root = mkdtempSync(join(tmpdir(), 'hl-hostjob-'));
+  const ac = new AbortController();
+  const poll = setInterval(() => { if (existsSync(pidFile)) { clearInterval(poll); ac.abort(); } }, 20);
+  const report = await runHostJob({ id: 't_cancel', url: r.dir, sha: r.sha, timeout_s: 60, host: true }, { root, signal: ac.signal });
+  assert.equal(report.status, 'error');
+  assert.equal(report.notes, 'cancelled');
+  await new Promise(res => setTimeout(res, 200));
+  assert.equal(alive(Number(readFileSync(pidFile, 'utf8'))), false, 'the command of a cancelled job was killed');
+  assert.equal(existsSync(join(root, 't_cancel')), false, 'checkout removed');
+});
+
+test('host job: a repo without a "host" command is an error, not a pass', async () => {
+  const r = hostRepo(undefined);
+  const report = await runHostJob({ id: 't_none', url: r.dir, sha: r.sha, timeout_s: 30, host: true }, { root: mkdtempSync(join(tmpdir(), 'hl-hostjob-')) });
+  assert.equal(report.status, 'error');
+  assert.match(report.notes, /No "host"/);
+});

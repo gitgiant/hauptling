@@ -100,6 +100,8 @@ export function openDb(path) {
   for (const col of ['attempt INTEGER NOT NULL DEFAULT 1', 'retry_note TEXT']) {
     try { db.exec(`ALTER TABLE tests ADD COLUMN ${col}`); } catch {}
   }
+  // Host jobs (PRD "Host tests in the gate"): on_host = 1 runs the repo's "host" command on the host, not in a container.
+  try { db.exec('ALTER TABLE tests ADD COLUMN on_host INTEGER NOT NULL DEFAULT 0'); } catch {}
   // Per-delegator merge settings: gate (hauptling test job before merging), automerge (broker merges rather than stopping at [ready]).
   for (const col of ['gate INTEGER NOT NULL DEFAULT 1', 'automerge INTEGER NOT NULL DEFAULT 1']) {
     try { db.exec(`ALTER TABLE delegators ADD COLUMN ${col}`); } catch {}

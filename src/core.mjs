@@ -225,7 +225,7 @@ ${a.brief.trim()}
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch} if you can; anything left uncommitted is committed for you by \`hauptling report\` and \`hauptling test request\`. Do not push (hauptling pushes for you).
-- Write and fix your own tests. Run them with your usual commands; \`hauptling test request --selector "<tests>"\` then \`hauptling test wait <id>\` runs them on a clean checkout of your HEAD. GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself.${a.start_from ? `
+- Write and fix your own tests. Run them with your usual commands; \`hauptling test request --selector "<tests>"\` then \`hauptling test wait <id>\` runs them on a clean checkout of your HEAD. GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself. Suites hauptling.json lists under "host" (they can't run in a container): \`--host\` runs them on the host, as the merge gate does, if the user allows that repo.${a.start_from ? `
 - Spec tests from a test writer are already committed on your branch (files/suites named "spec"). Make them pass; do not weaken or delete them. If one contradicts the spec, \`hauptling ask\` the user.` : ''}
 ${common} Keep the session open afterwards: CI failures and review notes arrive as messages.`;
   }
@@ -1456,7 +1456,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       // Per-repo opt-in: no PR; a passing gate test pushes straight to the base branch.
       update(id, { gate: 'push' });
       if (!d.gate) return land(agentRow(id));
-      requestTest({ agent: id, requester: 'hauptling', sha: a.sha, purpose: 'gate' });
+      await requestGate(agentRow(id));
       return;
     }
     if (slug) {
@@ -1476,8 +1476,48 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (a.gate === 'push') return;
     if (!delegatorRow(a.delegator).gate) { update(id, { gate: 'off' }); return land(agentRow(id)); }
     update(id, { gate: 'tests' });
-    requestTest({ agent: id, requester: 'hauptling', sha: a.sha, purpose: 'gate' });
+    await requestGate(agentRow(id));
   }
+
+  /**
+   * The gate's test jobs for the agent's head: the container job, and a host job when the repo has a host suite
+   * this host runs (else the one-time note). Decided before either is queued, so both start together.
+   */
+  async function requestGate(a) {
+    const suite = await hostSuite(a).catch(e => { log(`host tests ${a.id}: ${e.message}`); return null; });
+    if (heldMerge(a.id) || agentRow(a.id).sha !== a.sha) return;
+    requestTest({ agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate' });
+    if (suite === 'run') requestTest({ agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', onHost: true });
+    else if (suite) hostTestsNote(a, suite);
+  }
+
+  // ---------- host tests (PRD "Host tests in the gate") ----------
+  /** The repo is on the host's allowlist (`hostTests` in config.json): GitHub owner/name, or a local repo's path. */
+  const hostTestsAllowed = (repo) => { const list = host.hostTests?.() || []; return list.includes(repo) || list.includes(githubSlug(repo)); };
+  /**
+   * Whether the agent's repo has a host suite ("host" in hauptling.json on the base branch, read host-side, or
+   * in the agent's head) and what happens to it here: 'run', 'not-allowed', 'satellite', or null (none).
+   */
+  async function hostSuite(a) {
+    let declared = Array.isArray((await repoConfig(a)).host);
+    if (!declared) declared = Array.isArray((await baseConfig(a.repo, a.base))?.host);
+    if (!declared) return null;
+    if (satellite || !host.runHostJob) return 'satellite';
+    return hostTestsAllowed(a.repo) ? 'run' : 'not-allowed';
+  }
+  /** Once per delegator and repo: the repo's host tests are configured but don't run here. */
+  function hostTestsNote(a, why) {
+    const key = `host-tests-note:${a.delegator}:${a.repo}`;
+    if (kvGet(db, key)) return;
+    kvSet(db, key, now());
+    const name = githubSlug(a.repo) || a.repo;
+    emit(a.delegator, a.id, 'host-tests', why === 'satellite'
+      ? `${name} has host tests ("host" in hauptling.json), but they run only for agents on the hub; ${a.id}'s gate runs the container tests only`
+      : `${name} has host tests ("host" in hauptling.json), but this host doesn't run them, so the gate runs the container tests only. To run them here (the repo's code then runs unsandboxed on this host): hauptling host-tests allow ${name}`);
+  }
+  const hostRefusal = (a, why) => (why === 'satellite'
+    ? 'Host tests run only for agents on the hub'
+    : `Host tests aren't allowed for ${githubSlug(a.repo) || a.repo} on this host; the user can allow them with \`hauptling host-tests allow ${githubSlug(a.repo) || a.repo}\``);
 
   const emitReady = (a, why = '') => emit(a.delegator, a.id, 'ready', `${a.id} ready to merge${why}${a.pr_url ? ` (${a.pr_url})` : ''}: run \`hauptling merge ${a.id}\` (or the dashboard's Merge button)`);
 
@@ -1617,13 +1657,13 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   // ---------- tests ----------
   const testRoundAsk = () => Math.max(1, Math.floor(Number(host.testRoundAsk?.() ?? TEST_ROUND_ASK)) || TEST_ROUND_ASK);
-  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo }) {
+  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false }) {
     const a = agent ? agentRow(agent) : null;
     const round = a && purpose === 'agent' ? db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'agent'").get(a.id).n + 1 : 1;
     if (a && purpose === 'gate') supersedeGates(a.id, sha);
     const id = `t_${hex(4)}`;
-    db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)`).run(id, a?.id ?? null, requester, repo || a.repo, sha, branch || a?.branch || null, selector, gpu ? 1 : 0, JSON.stringify(artifacts), Number(timeout_s), round, purpose, now());
+    db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at, on_host)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(id, a?.id ?? null, requester, repo || a.repo, sha, branch || a?.branch || null, selector, gpu ? 1 : 0, JSON.stringify(artifacts), Number(timeout_s), round, purpose, now(), onHost ? 1 : 0);
     testSynced(id);
     if (a && round % testRoundAsk() === 0 && PAUSABLE.includes(a.state)) {
       const q = `${a.id} is on test round ${round}. Keep iterating?`;
@@ -1648,7 +1688,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       kvDel(db, `gpu:need:${id}`);
       kvDel(db, `gpu:wait:${id}`);
       bus.emit(`test:${id}`);
-      if (state === 'running') Promise.resolve(host.killTestJob?.(id)).catch(e => log(`kill test ${id}: ${e.message}`));
+      if (state === 'running' && hostRuns.has(id)) hostRuns.get(id).abort();
+      else if (state === 'running') Promise.resolve(host.killTestJob?.(id)).catch(e => log(`kill test ${id}: ${e.message}`));
     }
     if (rows.length && resumeQueue) pump().catch(e => log(`test pump: ${e.message}`));
   }
@@ -1709,7 +1750,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const cores = Math.max(...runs.map(r => r.cores ?? cpuMax));
     return { memMB: Math.min(memMax, Math.ceil(Math.max(...runs.map(r => r.mem)) * 1.2) + 128), cores: Math.min(cpuMax, Math.max(0.5, Math.round(cores * 12) / 10)), measured: true };
   }
-  const localTests = () => db.prepare("SELECT id, repo, gpu, claimed_at FROM tests WHERE state = 'running' AND host = 'hub'").all();
+  const localTests = () => db.prepare("SELECT id, repo, gpu, claimed_at FROM tests WHERE state = 'running' AND host = 'hub' AND on_host = 0").all();
   /**
    * What the host is short of for this job beside the running ones ({ what, need, have }), or null when it fits.
    * It always fits as the first job. RAM: what is free now, less a margin and the estimates of jobs too young to
@@ -1766,12 +1807,44 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { scaling: scaling(), host: host.resources?.() ?? null, cpuLimit: concurrency(), gpuLimit: gpuLimit() === Infinity ? null : gpuLimit(), running: localTests().length, repos };
   }
   const pumping = { gpu: false };
-  async function pump() { await Promise.all([pumpCpu(), pumpGpu()]); }
+  async function pump() { await Promise.all([pumpCpu(), pumpGpu(), pumpHost()]); }
+
+  // ---------- host jobs (PRD "Host tests in the gate") ----------
+  /** Running host jobs: id → AbortController (cancelTests aborts it: the child and its commands are killed). */
+  const hostRuns = new Map();
+  /** One host job at a time, oldest first, run by the broker itself in a child process (host.runHostJob). */
+  async function pumpHost() {
+    if (!host.runHostJob || satellite) return;
+    const t = tx(db, () => {
+      if (db.prepare("SELECT 1 FROM tests WHERE state = 'running' AND on_host = 1 AND host = 'hub'").get()) return null;
+      const q = db.prepare(`SELECT q.* FROM tests q WHERE q.state = 'queued' AND q.on_host = 1 AND q.host = 'hub' AND ${TEST_ELIGIBLE} ORDER BY q.created_at, q.rowid LIMIT 1`).get();
+      if (!q) return null;
+      q.claimed_at = now();
+      db.prepare("UPDATE tests SET state = 'running', claimed_at = ? WHERE id = ?").run(q.claimed_at, q.id);
+      return q;
+    });
+    if (!t) return;
+    bus.emit('tests');
+    runHost(jobFor(t)).catch(e => log(`host job ${t.id}: ${e.message}`));
+  }
+  async function runHost(job) {
+    const ac = new AbortController();
+    hostRuns.set(job.id, ac);
+    let report;
+    try {
+      const gitEnv = job.url.startsWith('https://github.com/') ? await github.gitAuthEnv() : {};
+      report = await host.runHostJob(job, { gitEnv, signal: ac.signal, onProgress: ({ step, line, results }) => kvSet(db, `test:progress:${job.id}`, JSON.stringify({ step, line, results, at: Date.now() })) });
+    } catch (e) { report = errorReport(job, e.message); }
+    finally { if (hostRuns.get(job.id) === ac) hostRuns.delete(job.id); }
+    const row = db.prepare('SELECT state, claimed_at FROM tests WHERE id = ?').get(job.id);
+    if (!ac.signal.aborted && row?.state === 'running' && row.claimed_at === job.claimed_at) await testReport({ id: job.id, report }).catch(e => log(`test report ${job.id}: ${e.message}`));
+    pump().catch(e => log(`test pump: ${e.message}`));
+  }
   async function pumpCpu() {
     if (!host.runTestJob) return;
     const loading = loadLimits();
     if (loading) await loading;
-    while (db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub'").get().n < concurrency()) {
+    while (db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0").get().n < concurrency()) {
       const t = grab(false);
       if (!t) break;
       runJob(jobFor(t)).catch(e => log(`test run ${t.id}: ${e.message}`));
@@ -1828,6 +1901,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * included), so that is never asked. Missing or invalid: null (the default applies).
    */
   async function readLimit(repo, base) {
+    const n = (await baseConfig(repo, base))?.testConcurrency;
+    return Number.isInteger(n) && n >= 1 ? n : null;
+  }
+
+  /** hauptling.json on the base branch, read host-side (never the worker's clone); null when absent or invalid. */
+  async function baseConfig(repo, base) {
     const slug = githubSlug(repo);
     let text;
     try {
@@ -1836,9 +1915,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (/404|does not exist|exists on disk, but not in/i.test(e.message)) return null;
       throw e;
     }
-    let n;
-    try { n = JSON.parse(text).testConcurrency; } catch { return null; }
-    return Number.isInteger(n) && n >= 1 ? n : null;
+    try { const c = JSON.parse(text); return c && typeof c === 'object' ? c : null; } catch { return null; }
   }
 
   /**
@@ -1847,8 +1924,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    */
   function loadLimits() {
     const rows = db.prepare(`SELECT q.repo, COALESCE(a.base, '') base FROM tests q LEFT JOIN agents a ON a.id = q.agent
-      WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub'
-      AND (SELECT COUNT(*) FROM tests r WHERE r.repo = q.repo AND r.gpu = 0 AND r.host = 'hub' AND r.state IN ('queued', 'running')) > 1`).all();
+      WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND q.on_host = 0
+      AND (SELECT COUNT(*) FROM tests r WHERE r.repo = q.repo AND r.gpu = 0 AND r.host = 'hub' AND r.on_host = 0 AND r.state IN ('queued', 'running')) > 1`).all();
     const waits = [];
     for (const { repo, base } of rows) {
       const key = limitKey(repo, base);
@@ -1934,6 +2011,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (t.state !== 'queued') throw new Error(`Test ${id} is ${t.state}, not queued`);
     if (t.agent && ['paused', 'restarting'].includes(agentRow(t.agent)?.state)) throw new Error(`Agent ${t.agent} is paused or restarting`);
     if (t.gpu) throw new Error('GPU jobs run one at a time; use the GPU queue controls');
+    if (t.on_host) throw new Error('Host jobs run one at a time, in line');
     if (!host.runTestJob) throw new Error('No local test runner');
     t.claimed_at = now();
     db.prepare("UPDATE tests SET state = 'running', claimed_at = ? WHERE id = ? AND state = 'queued'").run(t.claimed_at, id);
@@ -2104,7 +2182,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     let requeued = 0;
     for (const t of db.prepare("SELECT * FROM tests WHERE state = 'running' AND host = 'hub'").all()) {
       const job = jobFor(t);
-      const found = await host.adoptTestJob?.(job).catch(e => { log(`adopt test ${t.id}: ${e.message}`); return null; });
+      const found = !t.on_host && await host.adoptTestJob?.(job).catch(e => { log(`adopt test ${t.id}: ${e.message}`); return null; });
       if (found) { adopted.push({ job, collect: found.collect }); continue; }
       db.prepare("UPDATE tests SET state = 'queued', claimed_at = NULL WHERE id = ?").run(t.id);
       testSynced(t.id);
@@ -2124,19 +2202,26 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   async function agentTestRequest(who, args) {
     const a = agentRow(who.agent);
+    if (args.host && args.gpu) throw new Error('--host and --gpu: pick one');
+    if (args.host) {
+      const suite = await hostSuite(a);
+      if (!suite) throw new Error('No "host": [argv] command in hauptling.json');
+      if (suite !== 'run') throw new Error(hostRefusal(a, suite));
+    }
     const cfg = args.gpu ? await repoConfig(a) : null;
     if (args.gpu) await checkGpu(cfg);
     await commitFor(a, `wip: ${a.title}`);
     const head = await pushBranch(a);
     if (args.sha && !head.startsWith(args.sha)) throw new Error(`--sha ${args.sha} is not your HEAD (${head})`);
-    const req = { ...args, agent: a.id, requester: a.id, sha: head };
+    const { host: onHost, ...rest } = args;
+    const req = { ...rest, agent: a.id, requester: a.id, sha: head, onHost: Boolean(onHost) };
     return args.gpu ? gpuRequest(req, cfg) : requestTest(req);
   }
 
   /** The oldest queued CPU job whose repo runs fewer CPU jobs than its limit. */
   function nextCpuJob() {
-    const running = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND repo = ?");
-    const queue = db.prepare(`SELECT q.*, a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND ${TEST_ELIGIBLE} ORDER BY q.created_at, q.rowid`).all();
+    const running = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0 AND repo = ?");
+    const queue = db.prepare(`SELECT q.*, a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND q.on_host = 0 AND ${TEST_ELIGIBLE} ORDER BY q.created_at, q.rowid`).all();
     const at = Date.now();
     for (const t of queue) {
       if (running.get(t.repo).n >= repoLimit(t)) continue;
@@ -2158,7 +2243,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const external = 'waits for an external runner (`hauptling runner`)';
     for (const gpu of [0, 1]) {
       const all = db.prepare(`SELECT q.*, a.base, a.state agent_state FROM tests q LEFT JOIN agents a ON a.id = q.agent
-        WHERE q.state = 'queued' AND q.gpu = ? AND q.host = 'hub' ORDER BY q.created_at, q.rowid`).all(gpu);
+        WHERE q.state = 'queued' AND q.gpu = ? AND q.host = 'hub' AND q.on_host = 0 ORDER BY q.created_at, q.rowid`).all(gpu);
       if (!all.length) continue;
       const t = all.find(q => !['paused', 'restarting'].includes(q.agent_state));
       const first = t || all[0];
@@ -2182,13 +2267,19 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         }
       } else {
         const s = shortOf(t, at);
-        const cpu = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub'").get().n;
-        const mine = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND repo = ?").get(t.repo).n;
+        const cpu = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0").get().n;
+        const mine = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0 AND repo = ?").get(t.repo).n;
         if (cpu >= concurrency()) reason = `all ${concurrency()} CPU job slots are in use`;
         else if (mine >= repoLimit(t)) reason = `${t.repo} already runs its limit of ${repoLimit(t)}`;
         else if (s) reason = short(s);
       }
       out.push({ queue: gpu ? 'gpu' : 'cpu', id: first.id, repo: first.repo, agent: first.agent, waited_s: Math.max(0, Math.round((at - Date.parse(first.created_at)) / 1000)), queued: all.length, reason: reason || 'nothing: it starts on the next check' });
+    }
+    const hostQueued = db.prepare("SELECT * FROM tests WHERE state = 'queued' AND on_host = 1 AND host = 'hub' ORDER BY created_at, rowid").all();
+    if (hostQueued.length) {
+      const first = hostQueued[0], busy = db.prepare("SELECT id FROM tests WHERE state = 'running' AND on_host = 1 AND host = 'hub'").get();
+      const reason = busy ? `host jobs run one at a time; ${busy.id} is running` : !host.runHostJob ? 'this broker runs no host jobs' : null;
+      out.push({ queue: 'host', id: first.id, repo: first.repo, agent: first.agent, waited_s: Math.max(0, Math.round((at - Date.parse(first.created_at)) / 1000)), queued: hostQueued.length, reason: reason || 'nothing: it starts on the next check' });
     }
     return out;
   }
@@ -2205,7 +2296,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   });
   function jobFor(t) {
     const a = t.agent ? agentRow(t.agent) : null;
-    return { id: t.id, url: cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
+    return { id: t.id, url: cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
   }
 
   async function claim({ wait = 25, gpu = false } = {}) {
@@ -2244,32 +2335,60 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { ok: true };
   }
 
+  /**
+   * The gate jobs of the agent's latest gating of `sha` (from its latest container CPU job on; cancelled ones left
+   * out), each with its parsed report (null while queued or running).
+   */
+  function gateRound(agentId, sha) {
+    const rows = db.prepare("SELECT rowid, id, gpu, on_host, state, report FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? ORDER BY rowid").all(agentId, sha);
+    const start = rows.findLast(x => !x.gpu && !x.on_host)?.rowid ?? 0;
+    return rows.filter(x => x.rowid >= start).map(x => ({ ...x, report: x.report ? JSON.parse(x.report) : null })).filter(x => x.report?.status !== 'cancelled');
+  }
+  const gateKind = (t) => (t.on_host ? 'host gate' : t.gpu ? 'GPU gate' : 'gate');
+  const gateSummary = (r) => `${r.status}: ${r.passed} passed, ${r.failed} failed${r.failures?.length ? ` — ${r.failures.slice(0, 2).map(f => f.test_id).join('; ')}` : ''}`;
+
+  /**
+   * A gate job finished. Order-independent over the report's gate jobs (container, GPU when `gateGpu`, host): the
+   * first failure fails the gate (the others are cancelled); a passing container job queues the GPU gate; it
+   * merges once every one passed.
+   */
   async function gateResult(a, t, r) {
     if (a.sha !== t.sha || ENDED.includes(a.state) || heldMerge(a.id)) return;
     if (['paused', 'restarting'].includes(a.state)) {
       kvSet(db, `held-gate:${a.id}`, t.id);
       return;
     }
-    const summary = `${r.status}: ${r.passed} passed, ${r.failed} failed${r.failures?.length ? ` — ${r.failures.slice(0, 2).map(f => f.test_id).join('; ')}` : ''}`;
-    if (r.status !== 'pass') {
+    if (!REPORTED.includes(a.state)) return; // back at work (a sibling job failed the gate first)
+    const round = gateRound(a.id, t.sha);
+    const failed = round.find(x => x.id === t.id && x.report && x.report.status !== 'pass') || round.find(x => x.report && x.report.status !== 'pass');
+    if (failed) {
+      const pending = round.filter(x => !x.report);
+      if (pending.length) cancelTests(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
+      const kind = gateKind(failed), summary = gateSummary(failed.report);
       reworkAgent(a.id, 'gate failed');
-      emit(a.delegator, a.id, 'gate-failed', `${a.id} gate tests ${summary}`);
-      await sendMail('hauptling', a.id, `Gate test job ${t.id} on ${t.sha.slice(0, 8)} ${summary}. \`hauptling test get ${t.id}\` for details. Fix, commit, then report again.`.slice(0, MAIL_MAX));
+      emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`);
+      await sendMail('hauptling', a.id, `${kind[0].toUpperCase()}${kind.slice(1)} test job ${failed.id} on ${t.sha.slice(0, 8)} ${summary}. \`hauptling test get ${failed.id}\` for details. Fix, commit, then report again.`.slice(0, MAIL_MAX));
       return;
     }
-    if (!t.gpu) {
+    const cpu = round.find(x => !x.gpu && !x.on_host);
+    if (cpu?.report?.status === 'pass' && !round.some(x => x.gpu)) {
       // Per-repo opt-in ("gateGpu": true): the GPU command must pass too before merging.
       const cfg = await repoConfig(a);
       const gpu = cfg.gateGpu && Array.isArray(cfg.gpu) && await host.gpuAvailable?.();
       const current = agentRow(a.id);
       if (heldMerge(a.id)) return;
       if (current.state !== a.state || current.sha !== t.sha) return gateResult(current, t, r);
-      if (gpu) {
+      if (gpu && !gateRound(a.id, t.sha).some(x => x.gpu)) {
         gpuRequest({ agent: a.id, requester: 'hauptling', sha: t.sha, purpose: 'gate' }, cfg);
         setStatus(a.id, 'gate: waiting for GPU');
-        emit(a.delegator, a.id, 'gate-cpu-passed', `${a.id} gate tests ${summary}; GPU gate queued`);
+        emit(a.delegator, a.id, 'gate-cpu-passed', `${a.id} gate tests ${gateSummary(cpu.report)}; GPU gate queued`);
         return;
       }
+    }
+    const pending = gateRound(a.id, t.sha).filter(x => !x.report);
+    if (pending.length) {
+      setStatus(a.id, `gate: waiting for ${[...new Set(pending.map(x => (x.on_host ? 'host tests' : x.gpu ? 'GPU' : 'tests')))].join(' and ')}`);
+      return;
     }
     if (!delegatorRow(a.delegator).automerge) return emitReady(a, ' (gate tests passed)');
     if (a.gate === 'push') return mergeNow(a);
@@ -2537,8 +2656,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
     if (githubSlug(a.repo) && !a.pr_number && a.gate !== 'push') throw new Error(`${a.id} has no PR yet`);
     if (delegatorRow(a.delegator).gate && a.gate !== 'ci') {
-      const t = db.prepare("SELECT report FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? AND state = 'done'").get(a.id, a.sha);
-      if (!t || JSON.parse(t.report).status !== 'pass') throw new Error('No passing gate test job for the reported sha');
+      const round = gateRound(a.id, a.sha);
+      if (!round.length || round.some(x => x.report?.status !== 'pass')) throw new Error('No passing gate test job for the reported sha (every gate job of the report, host tests included, must pass)');
     }
     const failed = await mergeNow(a);
     if (failed) throw new Error(`Merge of ${a.id} failed: ${failed}`);
@@ -2921,6 +3040,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'mail.prune': ({ hours = 12, force = false }) => mail.prune(db, Number(hours), Date.now(), force),
     'test.request': async (a, who) => {
       if (who.role === 'agent') return agentTestRequest(who, a);
+      if (a.host) throw new Error('--host is for workers (the merge gate runs host tests itself)');
       if (!a.gpu) return requestTest({ requester: 'user', ...a });
       await checkGpu(null);
       return gpuRequest({ requester: 'user', ...a }, null);
