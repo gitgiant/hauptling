@@ -358,7 +358,7 @@ test('dashboard: options, create with progress, board pairing, terminal frames, 
   assert.match((await r.post(`/dash/term/${p.sid}/keys`, { keys: [{ t: 'lit', v: 'x' }] })).json.error, /Input is off/);
   assert.equal((await r.post(`/dash/term/${p.sid}/input`, { on: true })).json.input, true);
   await r.post(`/dash/term/${p.sid}/keys`, { keys: [{ t: 'lit', v: 'go on' }, { t: 'key', v: 'Enter' }] });
-  assert.deepEqual(tmuxSession.keys, [['-l', 'go on'], ['Enter']]);
+  assert.deepEqual(tmuxSession.keys, [['-l', '--', 'go on'], ['Enter']], 'text after --: a leading - is not a flag');
   assert.match((await r.post(`/dash/term/${p.sid}/keys`, { keys: [{ t: 'key', v: 'kill-server' }] })).json.error, /Bad key/);
   // Its window follows a web viewer (the size lease), like an agent's.
   const viewer = events(st.body, 'viewer')[0].id;
