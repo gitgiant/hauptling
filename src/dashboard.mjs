@@ -205,8 +205,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
   const probeState = new Map();
   const imageState = { has: false, at: 0, value: null, running: false };
   /**
-   * Computes `host.imageTag()` off the request path and reuses its answer for 60 s: `baseImageTag()` walks and
-   * hashes the checkout synchronously, so running it inline would block the event loop. Cold callers get `null`
+   * Computes `host.imageTag()` off the request path and reuses its answer for 60 s: it walks (and, after a
+   * change, hashes) the checkout, too slow for the reply. Cold callers get `null`
    * with `pending: true` and schedule one deferred computation after replying; stale callers get the previous
    * tag immediately and refresh in the background.
    */

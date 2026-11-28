@@ -1,6 +1,8 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir, availableParallelism, freemem, loadavg, totalmem, networkInterfaces, release, uptime } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -268,34 +270,79 @@ deb.nodesource.com
 
 // ---------- images ----------
 
+/** Files under `dir` in a stable order (no node_modules, no dotfiles). */
 function walk(dir, out = []) {
   for (const name of readdirSync(dir).sort()) {
     if (name === 'node_modules' || name.startsWith('.')) continue;
-    const p = join(dir, name);
-    if (statSync(p).isDirectory()) walk(p, out); else out.push(p);
+    const p = join(dir, name), st = statSync(p);
+    if (st.isDirectory()) walk(p, out); else out.push({ path: p, st });
   }
   return out;
 }
 
+/** `walk` off the event loop (a checkout on /mnt/c takes hundreds of ms to list). */
+async function walkAsync(dir) {
+  const names = (await readdir(dir)).sort().filter(n => n !== 'node_modules' && !n.startsWith('.'));
+  return (await Promise.all(names.map(async (name) => {
+    const p = join(dir, name), st = await stat(p);
+    return st.isDirectory() ? walkAsync(p) : [{ path: p, st }];
+  }))).flat();
+}
+
+const FIND_AGY = ['sh', ['-c', 'command -v agy'], { encoding: 'utf8' }];
+
 function agyBinary() {
   try {
-    const p = execFileSync('sh', ['-c', 'command -v agy'], { encoding: 'utf8' }).trim();
+    const p = execFileSync(...FIND_AGY).trim();
     return p ? realpathSync(p) : null;
+  } catch { return null; }
+}
+
+async function agyBinaryAsync() {
+  try {
+    const p = (await promisify(execFile)(...FIND_AGY)).stdout.trim();
+    return p ? await realpath(p) : null;
   } catch { return null; }
 }
 
 /** The checkout's paths the golden image is built from (`hauptling update` rebuilds it when one changed). */
 export const IMAGE_INPUTS = ['bin', 'src', 'skills', 'docker', 'models.json', 'package.json'];
 
-/** Golden image tag: hash of hauptling's own files, the Dockerfile and the agy binary. */
-export function baseImageTag() {
+/** root → { sig, tag }: the last tag, reused while no input's mtime or size changed. */
+const tags = new Map();
+const signature = (files, agy, agyStat) => [...files, ...(agy ? [{ path: agy, st: agyStat }] : [])].map(({ path, st }) => `${path}\0${st.size}\0${st.mtimeMs}`).join('\n');
+
+function hashTag(root, files, contents, agy, agyStat) {
   const h = createHash('sha256');
-  for (const f of IMAGE_INPUTS.flatMap(p => (statSync(join(ROOT, p)).isDirectory() ? walk(join(ROOT, p)) : [join(ROOT, p)]))) {
-    h.update(f.slice(ROOT.length)); h.update(readFileSync(f));
-  }
-  const agy = agyBinary();
-  if (agy) h.update(`${agy}:${statSync(agy).size}:${statSync(agy).mtimeMs}`);
+  files.forEach((f, i) => { h.update(f.path.slice(root.length)); h.update(contents[i]); });
+  if (agy) h.update(`${agy}:${agyStat.size}:${agyStat.mtimeMs}`);
   return `hauptling-worker:${h.digest('hex').slice(0, 12)}`;
+}
+
+/** Golden image tag: hash of hauptling's own files, the Dockerfile and the agy binary. The broker uses `baseImageTagAsync`. */
+export function baseImageTag(root = ROOT) {
+  const files = IMAGE_INPUTS.flatMap((p) => { const full = join(root, p), st = statSync(full); return st.isDirectory() ? walk(full) : [{ path: full, st }]; });
+  const agy = agyBinary(), agyStat = agy && statSync(agy);
+  const sig = signature(files, agy, agyStat);
+  const hit = tags.get(root);
+  if (hit?.sig === sig) return hit.tag;
+  const tag = hashTag(root, files, files.map(f => readFileSync(f.path)), agy, agyStat);
+  tags.set(root, { sig, tag });
+  return tag;
+}
+
+/** `baseImageTag` without blocking the event loop; both share the cache. */
+export async function baseImageTagAsync(root = ROOT) {
+  const files = (await Promise.all(IMAGE_INPUTS.map(async (p) => { const full = join(root, p), st = await stat(full); return st.isDirectory() ? walkAsync(full) : [{ path: full, st }]; }))).flat();
+  const agy = await agyBinaryAsync(), agyStat = agy && await stat(agy);
+  const sig = signature(files, agy, agyStat);
+  const hit = tags.get(root);
+  if (hit?.sig === sig) return hit.tag;
+  const contents = [];
+  for (const f of files) contents.push(await readFile(f.path));
+  const tag = hashTag(root, files, contents, agy, agyStat);
+  tags.set(root, { sig, tag });
+  return tag;
 }
 
 const imageExists = async (tag) => docker(['image', 'inspect', tag], { timeout: 30e3 }).then(() => true, () => false);
@@ -324,19 +371,23 @@ async function buildOnce(tag, exists, build, onBuild) {
 }
 
 export async function ensureBaseImage({ log = () => {}, stdio, onBuild } = {}) {
-  const tag = baseImageTag();
-  return buildOnce(tag, imageExists, () => buildBaseImage(tag, { log, stdio }), onBuild);
+  const tag = await baseImageTagAsync();
+  return buildOnce(tag, imageExists, () => (contextFree = contextFree.catch(() => {}).then(() => buildBaseImage(tag, { log, stdio }))), onBuild);
 }
+
+/** Base image builds share one context dir: one at a time. */
+let contextFree = Promise.resolve();
 
 async function buildBaseImage(tag, { log, stdio }) {
   const ctx = join(home(), 'build', 'worker');
-  rmSync(ctx, { recursive: true, force: true });
-  mkdirSync(join(ctx, 'hauptling'), { recursive: true });
-  for (const p of ['bin', 'src', 'skills', 'models.json', 'package.json']) cpSync(join(ROOT, p), join(ctx, 'hauptling', p), { recursive: true });
-  const agy = agyBinary();
-  if (agy) cpSync(agy, join(ctx, 'agy'));
-  else writeFileSync(join(ctx, 'agy'), '#!/bin/sh\necho "agy is not installed in this image (install the Antigravity CLI on the host and rerun setup)" >&2\nexit 127\n');
-  cpSync(join(ROOT, 'docker', 'worker.Dockerfile'), join(ctx, 'Dockerfile'));
+  // All async: the agy binary alone is hundreds of MB (seconds of blocked event loop if copied synchronously).
+  await rm(ctx, { recursive: true, force: true });
+  await mkdir(join(ctx, 'hauptling'), { recursive: true });
+  for (const p of ['bin', 'src', 'skills', 'models.json', 'package.json']) await cp(join(ROOT, p), join(ctx, 'hauptling', p), { recursive: true });
+  const agy = await agyBinaryAsync();
+  if (agy) await cp(agy, join(ctx, 'agy'));
+  else await writeFile(join(ctx, 'agy'), '#!/bin/sh\necho "agy is not installed in this image (install the Antigravity CLI on the host and rerun setup)" >&2\nexit 127\n');
+  await cp(join(ROOT, 'docker', 'worker.Dockerfile'), join(ctx, 'Dockerfile'));
   log(`building ${tag} (first time takes a few minutes)`);
   const argv = dockerArgv(['build', '-t', tag, '-t', 'hauptling-worker:latest', ctx]);
   await new Promise((resolve, reject) => {
@@ -681,7 +732,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       const mcpFile = mcpPath(id);
       mkdirSync(dirname(mcpFile), { recursive: true });
       writeFileSync(mcpFile, JSON.stringify(mcp, null, 2));
-      if (codegraphCache) codegraph.seed(codegraphCache, dir);
+      if (codegraphCache) await codegraph.seed(codegraphCache, dir);
       await docker(['rm', '-f', container(id)]).catch(() => {});
       // An API worker on the Console sign-in: an empty credential file hides the slot's subscription sign-in from it.
       let credsMask = null;
@@ -693,7 +744,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
         // Before the agent starts, so the saved index is the base commit's. A failure only costs the index.
         onStep('preparing CodeGraph');
         const t0 = Date.now();
-        try { await exec(id, codegraph.SETUP, { timeout: 1800e3 }); codegraph.save(dir, codegraphCache); log(`codegraph ${id}: index ready in ${Math.round((Date.now() - t0) / 1000)} s`); }
+        try { await exec(id, codegraph.SETUP, { timeout: 1800e3 }); await codegraph.save(dir, codegraphCache); log(`codegraph ${id}: index ready in ${Math.round((Date.now() - t0) / 1000)} s`); }
         catch (e) { log(`codegraph ${id}: ${e.message}`); }
       }
       onStep(`launching ${vendor} CLI`);
@@ -895,8 +946,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       const d = JSON.parse(l);
       return { type: d.Type, count: Number(d.TotalCount) || 0, active: Number(d.Active) || 0, sizeMB: sizeMB(d.Size), reclaimMB: sizeMB(d.Reclaimable) };
     })),
-    /** Golden worker image tag for the host info panel, cached for 60 s (`baseImageTag()` stays fresh for spawns/builds). */
-    imageTag: cached(60e3, () => baseImageTag()),
+    /** Golden worker image tag for the host info panel, cached for 60 s (spawns/builds always check the inputs). */
+    imageTag: cached(60e3, () => baseImageTagAsync()),
     /** Last `token_count` payload of the newest Codex session log in the slot written since `since` (ISO), or null. */
     async codexUsage(slot, since, sessionId = null) {
       // codex: subscription sign-in; codex-key: API key mode (separate CODEX_HOME).
@@ -935,7 +986,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       // The image of this checkout if it is built; else the last one built: the probe only runs the vendor's CLI,
       // so it must not wait for a spawn or `hauptling image` after every change to Hauptling's own sources.
       const has = (t) => dockerCmd(['image', 'inspect', t], { timeout: 30e3 }).then(() => true, () => false);
-      let tag = baseImageTag();
+      let tag = await baseImageTagAsync();
       if (!await has(tag)) tag = 'hauptling-worker:latest';
       if (!await has(tag)) throw new Error('worker image not built: run `hauptling image`');
       const name = `hauptling-usage-${slot}-${vendor}`;

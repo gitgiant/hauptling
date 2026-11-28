@@ -5,8 +5,8 @@ import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { BROKER_PORT, VENDORS, home } from './util.mjs';
+import { restartBroker as restartRunningBroker } from './broker-control.mjs';
 import { call, ensureBroker } from './client.mjs';
-import { readBrokerFile } from './brokerfile.mjs';
 import { isHeld } from './db.mjs';
 import { platform } from './platform/index.mjs';
 import { getBudget, getUpTo, keyHints } from './keys.mjs';
@@ -169,13 +169,7 @@ function gitIdentity() {
 }
 
 async function restartBroker() {
-  const info = readBrokerFile();
-  if (info) {
-    await fetch(`http://127.0.0.1:${info.port}/api/shutdown`, { method: 'POST', headers: { authorization: `Bearer ${info.adminToken}` } }).catch(() => {});
-    await new Promise(r => setTimeout(r, 500));
-  }
-  const i = await ensureBroker();
-  ok(`broker ${i.pid} on 127.0.0.1:${i.port}`);
+  ok(await restartRunningBroker());
 }
 
 /**

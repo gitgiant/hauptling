@@ -4,7 +4,8 @@
  * the per-agent Claude MCP config (managed-mcp.json: exclusive, so the repo's own .mcp.json servers load
  * only when hauptling.json "mcp" names them).
  */
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cp, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { home } from './util.mjs';
 
@@ -40,26 +41,38 @@ export function mcpConfig({ codegraph, repoCfg = {}, repoMcp = {} }) {
 /** Host cache directory for a repo (GitHub slug or local path). */
 export const cacheDir = (repo) => join(home(), 'codegraph', String(repo).replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, ''));
 
+/** cache dir → the last copy from or to it: the copies are async, so they take turns. */
+const busy = new Map();
+function locked(cache, f) {
+  const p = (busy.get(cache) || Promise.resolve()).catch(() => {}).then(f);
+  busy.set(cache, p);
+  return p;
+}
+
 /** Copies the cached index into a clone (no-op without a cache) and keeps .codegraph/ out of git. */
-export function seed(cache, dir) {
+export async function seed(cache, dir) {
   const dst = join(dir, '.codegraph');
   mkdirSync(dst, { recursive: true });
   writeFileSync(join(dst, '.gitignore'), '*\n');
   try { appendFileSync(join(dir, '.git', 'info', 'exclude'), '.codegraph/\n'); } catch { /* not a clone: .gitignore covers it */ }
-  if (!existsSync(cache)) return false;
-  const files = readdirSync(cache).filter(f => FILES.test(f));
-  for (const f of files) cpSync(join(cache, f), join(dst, f));
-  return files.includes('codegraph.db');
+  return locked(cache, async () => {
+    if (!existsSync(cache)) return false;
+    const files = (await readdir(cache)).filter(f => FILES.test(f));
+    for (const f of files) await cp(join(cache, f), join(dst, f));
+    return files.includes('codegraph.db');
+  });
 }
 
 /** Saves a clone's freshly synced index as the repo's cache (temp dir + rename: concurrent spawns never see half a copy). */
-export function save(dir, cache) {
+export async function save(dir, cache) {
   const src = join(dir, '.codegraph');
   if (!existsSync(join(src, 'codegraph.db'))) return false;
-  const tmp = `${cache}.tmp-${process.pid}-${Date.now()}`;
-  mkdirSync(tmp, { recursive: true });
-  for (const f of readdirSync(src).filter(f => FILES.test(f))) cpSync(join(src, f), join(tmp, f));
-  rmSync(cache, { recursive: true, force: true });
-  renameSync(tmp, cache);
-  return true;
+  return locked(cache, async () => {
+    const tmp = `${cache}.tmp-${process.pid}-${Date.now()}`;
+    await mkdir(tmp, { recursive: true });
+    for (const f of (await readdir(src)).filter(f => FILES.test(f))) await cp(join(src, f), join(tmp, f));
+    await rm(cache, { recursive: true, force: true });
+    await rename(tmp, cache);
+    return true;
+  });
 }
