@@ -1274,13 +1274,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: Boolean(a.parked) } });
     if (!restored.length) options.resumeArgv = undefined; // nothing to resume: a fresh launch with the parked preamble
     if (await ended(a.id)) return;
-    await host.startWorker(options);
-    if (!(await stillStarting(a))) return;
     const why = agentRow(a.id).unpark || 'needed again';
-    // One paused while it waited for your answer still does.
-    const state = a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id) ? 'blocked' : 'working';
-    update(a.id, { ...STARTED, state, unpark: null, parked: 0, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
-    setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
+    await host.startWorker(options);
+    if (await stillStarting(a)) {
+      // One paused while it waited for your answer still does.
+      const state = a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id) ? 'blocked' : 'working';
+      update(a.id, { ...STARTED, state, unpark: null, parked: 0, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+      setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
+    } else if ([...ENDED, 'failed'].includes(agentRow(a.id).state)) return; // else its worker called in first (proof of life): still unparked
     emit(a.delegator, a.id, 'unparked', `${a.id} unparked on ${a.slot} (${options.resumeArgv ? 'session resumed' : 'fresh launch: no saved session'}): ${why}`);
   }
 
