@@ -12,6 +12,9 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   delegator set [--delegator ID] [--gate on|off] [--automerge on|off] [--host H|auto]   gate off: reports merge with no test job
                                            (cancels a queued gate and merges); automerge off: stop at [ready]
                                            --host: run its agents on H (hub = this machine, or a satellite); auto: place each
+  delegator run [--repo R] [--cli claude|codex|agy]   run the CLI with /delegator in Hauptling's tmux (R: path or
+                                           owner/name, cloned if needed; default: here, claude) and attach; the dashboard shows it
+  delegator attach ID|SESSION              attach to a delegator started with \`delegator run\` (detach: Ctrl-b d)
   delegator end [--delegator ID]           mark it ended (refused while it has agents)
   delegator list                           all delegators
   resume [--repo R | --delegator ID] [--cli C]  state + handoff for a new CLI (--repo: only that repo's delegator)
@@ -141,13 +144,19 @@ async function main() {
         const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), host: args.host });
         return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
       }
+      if (args._[0] === 'run') return delegatorRun(call, args);
+      if (args._[0] === 'attach') {
+        if (!args._[1]) throw new Error('delegator attach ID|SESSION');
+        const s = await call('delegator.session', { target: args._[1] });
+        return attachSession(s.sid);
+      }
       if (args._[0] !== 'start') { const list = await call('delegator.list'); return out(list.map(d => `${d.id} ${d.active ? 'active' : 'ended'} ${d.cli || ''} ${d.repo || ''} max ${d.max_agents}${d.host ? ` host ${d.host}` : ''}`).join('\n') || 'none'); }
-      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args['no-gate'], automerge: !args['no-automerge'], host: args.host });
+      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args['no-gate'], automerge: !args['no-automerge'], host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
       return out(`Delegator ${r.id} started${r.host ? ` on ${r.host}` : ''}. Pass --delegator ${r.id} on every spawn, wait, status, handoff and resume.`);
     }
     case 'resume': {
       const names = args.repo ? repoNames(args.repo) : null;
-      const r = await call('resume', { delegator: args.delegator, cli: args.cli, repo: names });
+      const r = await call('resume', { delegator: args.delegator, cli: args.cli, repo: names, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
       const d = r.delegator;
       // Suggest the GitHub owner/name when there is one, so workers get PRs.
       if (!d) return out(`No active delegator for ${r.repo}. Start one: hauptling delegator start --repo ${names.at(-1)} --cli <claude|codex|agy>`);
@@ -478,6 +487,35 @@ async function main() {
 /** ", api" | ", plan" | ", plan (above API ceiling)" for a spawned agent; nothing while its billing is open. */
 function bill(r) {
   return r.billing ? `, ${r.billing}${r.aboveCeiling ? ' (above API ceiling)' : ''}` : '';
+}
+
+/**
+ * `delegator run`: the broker prepares the repo and starts the CLI in its host tmux (src/delegators.mjs), printing
+ * each step as it comes; then this terminal attaches.
+ */
+async function delegatorRun(call, args) {
+  const raw = args.repo || '.';
+  const repo = /^[\w.-]+\/[\w.-]+$/.test(raw) && !existsSync(raw) ? raw : resolve(raw);
+  const { launch } = await call('delegator.launch', { repo, cli: args.cli || 'claude', strict: false });
+  let shown = 0, p;
+  for (;;) {
+    p = await call('delegator.progress', { launch });
+    for (const s of p.steps.slice(shown)) out(`${s.note ? '!' : '✓'} ${s.text}`);
+    shown = p.steps.length;
+    if (p.done) break;
+    await new Promise(r => setTimeout(r, 400));
+  }
+  if (p.error) throw new Error(p.error);
+  return attachSession(p.sid);
+}
+
+/** Attaches this terminal to a host tmux session of Hauptling's (none when stdin isn't a terminal: says how). */
+function attachSession(sid) {
+  const argv = ['tmux', '-L', 'hauptling', 'attach-session', '-t', sid];
+  if (!process.stdin.isTTY) return out(`Running in tmux session ${sid}. Attach from a terminal: hauptling delegator attach ${sid}  (or ${argv.join(' ')})`);
+  out(`Attaching to ${sid} (detach: Ctrl-b d; it keeps running, and the dashboard shows it)…`);
+  const { TMUX: _t, ...env } = process.env; // from inside another tmux too
+  spawnSync(argv[0], argv.slice(1), { stdio: 'inherit', env });
 }
 
 function normalizeRepo(r) {

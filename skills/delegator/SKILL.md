@@ -9,6 +9,8 @@ You think; the `hauptling` CLI does everything mechanical. All state lives in th
 
 ## Start
 
+To run a delegator where the dashboard can show it and type into it, start it with `hauptling delegator run --repo <path|owner/name> [--cli claude|codex|agy]` (or the dashboard's "New delegator"); it then starts this skill with the repo named.
+
 Other delegator sessions may run at the same time. Once you have your delegator id (`d_…`), pass `--delegator <id>` on **every** `spawn`, `wait`, `status`, `handoff` and `resume`; without it a command is refused when several delegators are active, and could act for another session.
 
 1. Settle the repo first: the one the user names; otherwise, if the current directory is a git repo, confirm with the user that it's the target. Never assume another repo's work.

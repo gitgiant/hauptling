@@ -106,6 +106,8 @@ export function openDb(path) {
   for (const col of ['gate INTEGER NOT NULL DEFAULT 1', 'automerge INTEGER NOT NULL DEFAULT 1']) {
     try { db.exec(`ALTER TABLE delegators ADD COLUMN ${col}`); } catch {}
   }
+  // Delegators on the dashboard: the host tmux session its CLI runs in (src/delegators.mjs), when it runs under Hauptling.
+  try { db.exec('ALTER TABLE delegators ADD COLUMN tmux TEXT'); } catch {}
   // Several hosts: where an agent or test job runs ('hub' = this machine).
   for (const t of ['agents', 'tests']) {
     try { db.exec(`ALTER TABLE ${t} ADD COLUMN host TEXT NOT NULL DEFAULT 'hub'`); } catch {}

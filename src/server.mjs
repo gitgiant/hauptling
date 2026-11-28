@@ -9,7 +9,8 @@ import { createDashboard } from './dashboard.mjs';
 import { createHub } from './hub.mjs';
 import { createSatellite, readSatellite } from './satellite.mjs';
 import { platform } from './platform/index.mjs';
-import { config as dockerConfig, dockerHost, gpuAvailable, vendorRoot, signinSlot, signOutSlot, WORKER_BROKER_URL } from './docker.mjs';
+import { createDelegatorSessions } from './delegators.mjs';
+import { ensureBaseImage, config as dockerConfig, dockerHost, gpuAvailable, vendorRoot, signinSlot, signOutSlot, WORKER_BROKER_URL } from './docker.mjs';
 import { logins } from './setup.mjs';
 import { createUpdater } from './update.mjs';
 import { signingIn, stopSignin } from './terminal.mjs';
@@ -125,10 +126,12 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
     // rpc: the hub's dashboard asking for one of this host's agents' terminal, diff or timeline (PRD "Part 3").
     satellite = createSatellite({ db, config: joined, capabilities, onCommand: (c) => core.command(c), onRpc: (op, args) => dash.remote(op, args), log });
   }
-  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, log });
+  // Delegator CLIs in the host tmux (PRD "Delegators on the dashboard"); the worker image is built if missing.
+  const sessions = createDelegatorSessions({ db, log, ensureImage: async () => { let built = false; await ensureBaseImage({ log, onBuild: () => { built = true; } }); return built ? 'built' : 'ready'; } });
+  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, log });
   const updater = createUpdater({ log, announce: (from, to) => core.call('update.announce', { from, to }) });
   // The dashboard's host features (Hosts panel, relayed terminal/diff) are the hub's; a joined satellite has none.
-  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, updater, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
+  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
 
   // Recovery acts on containers and the queue, so it waits for the port: a second broker must fail before touching anything.
   let bound;

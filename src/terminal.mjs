@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join as pathJoin } from 'node:path';
 import { HELD, isHeld } from './db.mjs';
 import { shellLine } from './util.mjs';
+import { SESSION_RE as DELEGATOR_RE, SESSION_SIZE as DELEGATOR_SIZE } from './delegators.mjs';
 
 /*
  * Web terminal sessions (phase 4b), no pty: frames come from `tmux capture-pane -e` (screen with
@@ -12,8 +13,10 @@ import { shellLine } from './util.mjs';
  *                    the host, not containers), in tmux on a private socket, slot credentials via env
  *   remote sessions: `<agent id>` of an agent on a satellite (part 3): its screen and keys go through the hub's
  *                    `rpc` (`term.screen`, `term.keys`); the input switch stays here, on the hub.
+ *   delegator sessions: `dlg-<repo>-<hash>`  a delegator's CLI in the host tmux (src/delegators.mjs; PRD "Delegators
+ *                    on the dashboard"); sized like an agent's window.
  * Input is off until switched on and turns itself off 10 minutes after the last key.
- * Agent windows follow the smallest viewer that asks for a size (PRD "Web terminal size"); sign-in sessions don't.
+ * Agent and delegator windows follow the smallest viewer that asks for a size (PRD "Web terminal size"); sign-in sessions don't.
  */
 
 export const INPUT_IDLE_MS = 10 * 60e3;
@@ -88,7 +91,7 @@ export function clampSize(size) {
 }
 
 /** `rpc(host, op, args)`: on the hub, a request to a satellite over its link (hub.rpc); null elsewhere. */
-export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot, loginTmux = tmux, hold = () => () => {}, rpc = null, log = () => {}, now = () => Date.now(), later = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); } }) {
+export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot, loginTmux = tmux, hostTmux = tmux, listDelegators = async () => [], hold = () => () => {}, rpc = null, log = () => {}, now = () => Date.now(), later = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); } }) {
   const inputUntil = new Map(); // session → epoch ms
   /** session → { views: viewer → size|null, sent: last applied key, held: a web size may be in force, at, busy, cancel, fails } */
   const sizing = new Map();
@@ -99,6 +102,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
   function resolve(sid) {
     const m = LOGIN_RE.exec(sid);
     if (m) return { kind: 'login', sid, slot: m[1], vendor: m[2] };
+    if (DELEGATOR_RE.test(sid)) return { kind: 'delegator', sid };
     const a = agentRow(sid);
     if (!a || !a.slot || !LIVE.includes(a.state) || isHeld(a)) throw new Error(`No live session ${sid}`);
     if (a.host && a.host !== 'hub') {
@@ -126,9 +130,10 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
       const [text, history, alive] = await Promise.all([host.tmuxScreen(s.slot, s.id), Promise.resolve(host.tmuxHistory?.(s.slot, s.id)).catch(() => null), host.tmuxAlive(s.slot, s.id)]);
       return { text, history: history ?? null, alive };
     }
-    const dead = await tmux(['display-message', '-p', '-t', `${sid}:`, '#{pane_dead}']).then(o => o.trim() === '1', () => null);
+    const t = s.kind === 'delegator' ? hostTmux : tmux;
+    const dead = await t(['display-message', '-p', '-t', `${sid}:`, '#{pane_dead}']).then(o => o.trim() === '1', () => null);
     if (dead === null) return { text: '', history: null, alive: false, gone: true };
-    const [text, history] = await Promise.all([tmux(['capture-pane', '-p', '-e', '-t', `${sid}:`]), tmux(['capture-pane', '-p', '-e', '-t', `${sid}:`, '-S', '-500', '-E', '-1']).catch(() => null)]);
+    const [text, history] = await Promise.all([t(['capture-pane', '-p', '-e', '-t', `${sid}:`]), t(['capture-pane', '-p', '-e', '-t', `${sid}:`, '-S', '-500', '-E', '-1']).catch(() => null)]);
     return { text, history, alive: !dead };
   }
 
@@ -163,7 +168,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     for (const k of batch) {
       const args = k.t === 'lit' ? ['-l', k.v] : [k.v];
       if (s.kind === 'agent') await host.tmuxKeys(s.slot, s.id, args);
-      else await tmux(['send-keys', '-t', `${sid}:`, ...args]);
+      else await (s.kind === 'delegator' ? hostTmux : tmux)(['send-keys', '-t', `${sid}:`, ...args]);
     }
     return inputState(sid);
   }
@@ -241,6 +246,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     if (want) z.held = true;
     z.busy = (async () => {
       if (s.kind === 'remote') await rpc(s.host, 'term.resize', { agent: s.id, size: want });
+      else if (s.kind === 'delegator') await delegatorResize(sid, want);
       else await host.tmuxResize(s.slot, s.id, want);
     })().then(() => {
       z.busy = null; z.sent = key; z.fails = 0;
@@ -270,10 +276,24 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     return { ok: true };
   }
 
-  /** At broker start nobody is watching yet: this host's agents get their default size back. */
+  /**
+   * A delegator session's window, as `host.tmuxResize` does in a container: an attached tmux client (`delegator
+   * attach`) wins; null gives back the default size.
+   */
+  async function delegatorResize(sid, size) {
+    const attached = (await hostTmux(['list-clients', '-t', sid]).catch(() => '')).trim() !== '';
+    const auto = ['set-option', '-u', '-w', '-t', `${sid}:`, 'window-size'];
+    const to = ({ cols, rows }) => ['resize-window', '-t', `${sid}:`, '-x', String(cols), '-y', String(rows)];
+    if (size) await hostTmux(attached ? auto : to(size));
+    else { if (!attached) await hostTmux(to(DELEGATOR_SIZE)); await hostTmux(auto); }
+  }
+
+  /** At broker start nobody is watching yet: this host's agents and delegator sessions get their default size back. */
   async function restoreSizes() {
     const rows = db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND (host IS NULL OR host = 'hub') AND state IN ('spawning','working','blocked','done')`).all();
     await Promise.all(rows.filter(a => !sizing.has(a.id)).map(a => Promise.resolve(host.tmuxResize?.(a.slot, a.id, null)).catch(e => log(`terminal size ${a.id}: ${e.message}`))));
+    const sessions = await listDelegators().catch(() => []);
+    await Promise.all(sessions.filter(d => d.alive && !sizing.has(d.sid)).map(d => delegatorResize(d.sid, null).catch(e => log(`terminal size ${d.sid}: ${e.message}`))));
   }
 
   /** Starts a vendor sign-in on the host in tmux, input on. Same env as `hauptling login`. */
@@ -311,7 +331,10 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     await tmux(['kill-session', '-t', sid]).catch(() => {});
   }
 
-  return { resolve, screen, input, inputState, keys, relayKeys, join, resize, leave, sync, relayResize, restoreSizes, startLogin, stopLogin, runningOn };
+  /** A closed session: its input switch and size state go. */
+  function forget(sid) { inputUntil.delete(sid); drop(sid); }
+
+  return { resolve, screen, input, inputState, keys, relayKeys, join, resize, leave, sync, relayResize, restoreSizes, startLogin, stopLogin, runningOn, forget };
 }
 
 /** A sign-in session left open this long after its credentials were written is over (PRD "Sign-in sessions end"). */

@@ -10,6 +10,7 @@ import { updateView, afterHello } from './update.js';
 import { movable, canDrop, dropSide, keyMove } from './queue.js';
 import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
+import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
 
@@ -391,7 +392,8 @@ function render() {
   renderGpu(b.gpu, b.tests);
   renderSys();
   renderBoard(b);
-  if (state.selected && renamedTo(state.selected)) select(state.selected);
+  if (isDelegatorSel(state.selected)) renderDelegator();
+  else if (state.selected && renamedTo(state.selected)) select(state.selected);
   else if (state.selected) {
     const a = b.agents.find(x => x.id === state.selected);
     if (a) {
@@ -753,8 +755,15 @@ function renderBoard(b) {
   for (const d of active.values()) {
     if (!withAgents.has(d.id)) groups.set(`${d.id}|${d.repo ?? ''}`, []);
   }
-  const out = [];
-  if (!groups.size) out.push(h('p', { class: 'empty', text: 'No active delegators. Start Claude, Codex or agy and run /delegator.' }));
+  const out = [h('div', { class: 'board-actions' }, h('button', { type: 'button', class: 'newdlg', title: 'Start a delegator CLI here, in Hauptling\'s tmux', onclick: openNewDelegator }, '+ New delegator'))];
+  const loose = b.sessions || [];
+  if (!groups.size && !loose.length) out.push(h('p', { class: 'empty', text: 'No active delegators. Press “New delegator”, or start Claude, Codex or agy and run /delegator.' }));
+  // Sessions whose CLI has not run `delegator start` yet (or whose delegator ended).
+  for (const s of loose) {
+    out.push(h('div', { class: 'group', 'data-key': `${DLG}${s.sid}` },
+      h('h2', {}, h('span', { class: 'mono', text: s.repo || 'No repo' }), ' · ', h('span', { text: s.alive ? `${s.cli || 'CLI'} starting` : `${s.cli || 'CLI'} exited` }),
+        terminalButton(h, { session: s }, { selected: state.selected === `${DLG}${s.sid}`, onclick: () => select(`${DLG}${s.sid}`) }))));
+  }
   for (const [key, list] of groups) {
     const d = key.slice(0, key.indexOf('|')), repo = key.slice(key.indexOf('|') + 1);
     const idle = list.length === 0;
@@ -770,7 +779,8 @@ function renderBoard(b) {
       h('h2', {}, h('button', { class: 'gtoggle', type: 'button', 'aria-expanded': String(!shut), title: toggleTitle, onclick: () => toggleGroup(key) },
         h('span', { class: 'caret', 'aria-hidden': 'true', text: '▾' }), h('span', { class: 'mono', text: repo || 'No repo' }), ' · ', h('span', { class: 'mono', text: d }), shut && !idle ? h('span', { class: 'count', text: ` (${list.length})` }) : null),
       mergeToggle(d, delegator, 'gate'),
-      mergeToggle(d, delegator, 'automerge')),
+      mergeToggle(d, delegator, 'automerge'),
+      terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
       idle
         ? (shut ? null : h('p', { class: 'empty', text: `No agents running · started ${ago(delegator.created_at)} ago${delegator.handoff_waiting ? ' · handoff waiting' : ''}` }))
         : shut
@@ -825,6 +835,7 @@ new ResizeObserver(() => miniMore()).observe($('#board'));
 const renamedTo = (id) => state.board?.agents.find(x => x.aliases?.includes(id))?.id;
 
 function select(wanted) {
+  if (isDelegatorSel(wanted)) return selectDelegator(wanted);
   const id = renamedTo(wanted) || wanted;
   closeTerm();
   state.selected = id;
@@ -885,6 +896,76 @@ function renderDetailHead(a, el) {
     a.host_state && !a.ended ? h('p', { class: 'resets hosthint', text: `${a.host} is ${a.host_state}: kill, pause, restart, run now and replies will run when ${a.host} reconnects.` }) : null,
   );
   if (hadFocus) reply.text.focus();
+}
+
+// ---------- delegators (PRD "Delegators on the dashboard") ----------
+/** Shows a delegator's CLI in the detail pane: head, then its terminal (also the last screen of an exited CLI). */
+function selectDelegator(sel) {
+  closeTerm();
+  state.selected = sel;
+  state.dlgTerm = null;
+  location.hash = `agent=${sel}`;
+  renderBoard(state.board);
+  put($('#detail'), h('div', { class: 'dhead' }), h('div', { class: 'body' }));
+  renderDelegator();
+}
+/** Re-renders the selected delegator on each board update; the terminal only when its session or state changed. */
+function renderDelegator() {
+  const el = $('#detail');
+  const v = delegatorView(state.board, state.selected);
+  if (!v) { closeTerm(); state.dlgTerm = null; put(el, h('p', { class: 'empty', text: 'That delegator is not on the board: it ended, or its session was closed.' })); return; }
+  if (!el.querySelector('.dhead')) put(el, h('div', { class: 'dhead' }), h('div', { class: 'body' }));
+  const sid = v.session?.sid;
+  const onRestart = () => sessionAction(sid, 'restart', `${v.cli || 'CLI'} started again`);
+  const onClose = () => confirm(`Close ${sid}? Its tmux session and last screen go.`) && sessionAction(sid, 'close', `${sid} closed`);
+  put(el.querySelector('.dhead'), ...delegatorHead(h, v, { onRestart, onClose }));
+  const key = terminalKey(v);
+  if (key === state.dlgTerm) return;
+  state.dlgTerm = key;
+  closeTerm();
+  const body = el.querySelector('.body');
+  if (v.state === 'outside') put(body);
+  else state.term = openTerminal(body, sid);
+}
+async function sessionAction(sid, what, done) {
+  try { await api.post(`/dash/delegators/${encodeURIComponent(sid)}/${what}`); toast(done); }
+  catch (e) { toast(e.message, true); }
+}
+/** "New delegator": the form in the detail pane, then the launch's steps, then the new session's terminal. */
+async function openNewDelegator() {
+  closeTerm();
+  state.selected = null; state.dlgTerm = null;
+  location.hash = '';
+  renderBoard(state.board);
+  const el = $('#detail');
+  const draw = (opts) => {
+    const typed = el.querySelector('input[name=repo]')?.value;
+    put(el, ...newDelegatorForm(h, opts, { onSubmit: launchDelegator, onCancel: () => put(el, h('p', { class: 'empty', text: 'Pick an agent.' })) }));
+    const input = el.querySelector('input[name=repo]');
+    if (typed) input.value = typed;
+    input.focus();
+  };
+  draw(null);
+  try { draw(await api.get('/dash/delegators/options')); } catch (e) { toast(e.message, true); }
+}
+async function launchDelegator({ repo, cli }) {
+  const el = $('#detail');
+  let launch;
+  try { ({ launch } = await api.post('/dash/delegators/new', { repo, cli })); } catch (e) { return toast(e.message, true); }
+  const box = h('div');
+  put(el, h('h2', { text: `Starting ${cli} for ${repo}` }), box);
+  for (;;) {
+    let p;
+    try { p = await api.get(`/dash/delegators/launch/${encodeURIComponent(launch)}`); } catch (e) { put(box, h('p', { class: 'empty', text: e.message })); return; }
+    if (state.selected) return; // the user moved on
+    put(box, launchSteps(h, p, spinner));
+    if (p.error) return toast(p.error, true);
+    if (p.done) {
+      try { state.board = await api.get('/dash/board'); } catch {} // the new session, without waiting for the next tick
+      return selectDelegator(`${DLG}${p.sid}`);
+    }
+    await new Promise(r => setTimeout(r, 500));
+  }
 }
 
 const TERMINAL_STATES = ['spawning', 'restarting', 'paused', 'working', 'blocked', 'done'];

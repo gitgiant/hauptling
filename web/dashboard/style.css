@@ -172,6 +172,20 @@ body.resizing { user-select: none; }
 .gtoggle .caret { display: inline-grid; place-items: center; width: 1.5rem; height: 1.5rem; font-size: 20px; line-height: 1; border-radius: 4px; transition: rotate .15s; }
 .gtoggle:hover .caret { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
 .group.shut .caret { rotate: -90deg; }
+/* Delegators on the dashboard: the group's terminal button, "New delegator", its form and launch steps. */
+.group > h2 .gterm { all: unset; box-sizing: border-box; cursor: pointer; display: inline-grid; place-items: center; vertical-align: middle; min-width: 1.5rem; height: 1.5rem; padding: 0 .25rem; margin-left: .15rem; border-radius: 4px; font: 600 11px/1 ui-monospace, monospace; letter-spacing: 0; color: var(--accent); }
+.group > h2 .gterm:hover { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.group > h2 .gterm:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.group > h2 .gterm.selected { background: color-mix(in srgb, var(--accent) 25%, transparent); }
+.group > h2 .gterm.outside, .group > h2 .gterm.ended { color: var(--muted); }
+.board-actions { display: flex; justify-content: flex-end; margin-bottom: .5rem; }
+.split.in-strip .board-actions { display: none; }
+.newdlg-form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .75rem 0; }
+.newdlg-form input[name=repo] { min-width: min(24rem, 70vw); }
+.launch-steps { list-style: none; padding: 0; margin: .5rem 0; display: grid; gap: .3rem; }
+.launch-steps .note { color: var(--warn); }
+.launch-steps .err { color: var(--bad); }
+.launch-steps .busy { display: flex; align-items: center; gap: .4rem; color: var(--muted); }
 .dots { display: flex; flex-wrap: wrap; gap: .25rem; }
 .dotbtn { display: inline-grid; place-items: center; width: 1.6rem; height: 1.6rem; padding: 0; border-radius: 50%; background: var(--panel); }
 .dotbtn.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
