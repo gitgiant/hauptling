@@ -770,6 +770,21 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       opts.onStep?.(opts.resumeArgv ? 'resuming session' : 'sending brief');
       return true;
     },
+    /**
+     * What runs of a worker's CLI (PRD "Starts never stay stuck"): up | dead (it quit; pane kept) | none (container
+     * runs, no tmux session) | stopped (container not running) | missing (no container) | unknown (Docker not answering).
+     */
+    async cliState(_slot, id) {
+      let state;
+      try { state = await workerState(id); } catch { return 'unknown'; }
+      if (state === 'missing') return 'missing';
+      if (state !== 'running') return 'stopped';
+      try {
+        const { stdout } = await exec(id, ['sh', '-c', 'tmux display-message -p -t main: "#{pane_dead}" 2>/dev/null || echo none'], { timeout: 15e3 });
+        const out = stdout.trim();
+        return out === '0' ? 'up' : out === 'none' ? 'none' : 'dead';
+      } catch { return 'unknown'; }
+    },
     async tmuxAlive(_slot, id) {
       try { return (await exec(id, ['tmux', 'display-message', '-p', '-t', 'main:', '#{pane_dead}'], { timeout: 15e3 })).stdout.trim() === '0'; } catch { return false; }
     },

@@ -1,0 +1,265 @@
+// PRD "Starts never stay stuck": recovery on broker start, the start watchdog, proof of life, restart/kill mid-start.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openDb } from '../src/db.mjs';
+import { createCore, startLimit } from '../src/core.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels } from '../src/models.mjs';
+
+/**
+ * Fake worker host. `containers`: agent id → { cli } (up | none | dead); `trees`: clone dirs that are git work
+ * trees. `hold()` makes the next startWorker hang until the returned function is called.
+ */
+function fakeHost() {
+  const calls = [];
+  const containers = new Map();
+  const trees = new Set();
+  let held = null;
+  return {
+    calls, containers, trees, workRoot: '/hl/work',
+    hold() { let release; held = new Promise(r => { release = r; }); return () => release(); },
+    async run(slot, argv) {
+      calls.push(argv.join(' '));
+      if (argv[0] === 'git' && argv[1] === 'clone') { trees.add(argv.at(-1)); return { stdout: '' }; }
+      if (argv[0] === 'rm') { trees.delete(argv.at(-1)); return { stdout: '' }; }
+      if (argv[0] === 'test') { if (!trees.has(argv.at(-1))) throw new Error('missing'); return { stdout: '' }; }
+      if (argv[0] === 'cat') throw new Error('no file');
+      const g = argv[0] === 'git' ? argv.slice(3) : null;
+      if (g?.[1] === '--is-inside-work-tree') { if (!trees.has(argv[2])) throw new Error('not a git repository'); return { stdout: 'true\n' }; }
+      if (g?.[1] === '--abbrev-ref') return { stdout: 'main\n' };
+      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
+      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
+      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
+      return { stdout: '' };
+    },
+    async startWorker(o) {
+      calls.push(`start ${o.id}`);
+      o.onStep('starting container');
+      this.containers.set(o.id, { cli: 'none' });
+      if (held) { const h = held; held = null; await h; }
+      o.onStep(`launching ${o.vendor} CLI`);
+      const c = this.containers.get(o.id);
+      if (c) c.cli = 'up';
+      o.onStep('sending brief');
+    },
+    async restartWorker(o) {
+      calls.push(`restartWorker ${o.id}`);
+      const c = this.containers.get(o.id);
+      if (!c) return false;
+      c.cli = 'up';
+      return true;
+    },
+    async stopWorker(slot, id) { calls.push(`stop ${id}`); this.containers.delete(id); },
+    async cliState(slot, id) { return this.containers.get(id)?.cli ?? 'missing'; },
+    async tmuxAlive(slot, id) { return this.containers.get(id)?.cli === 'up'; },
+    async tmuxCapture() { return ''; },
+    async tmuxType() {},
+    async hostGit() { return 'main'; },
+  };
+}
+
+const github = {
+  gitAuthEnv: async () => ({}),
+  prFind: async () => null,
+  prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }),
+  requiredChecks: async () => [],
+  prAutoMerge: async () => {},
+  prMerge: async () => {},
+  prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
+};
+const settle = () => new Promise(r => setTimeout(r, 20));
+
+function broker(db, host) {
+  return createCore({ db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+}
+
+/** A broker that dies mid-launch: the agent's row stays `spawning`; a new core on the same db plays the restarted broker. */
+async function cutShort({ max = 1 } = {}) {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const old = broker(db, host);
+  await old.call('delegator.start', { repo: 'gitgiant/demo', max });
+  host.hold(); // never released: the old process is gone
+  const { id } = await old.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const row = (x = id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
+  assert.equal(row().state, 'spawning');
+  assert.equal(row().step, 'starting container');
+  host.calls.length = 0;
+  const events = (x = id) => db.prepare('SELECT kind, text FROM events WHERE agent = ?').all(x);
+  return { db, host, id, row, events, fresh: () => broker(db, host) };
+}
+
+test('broker restart: container and CLI up → adopted as working, no second container, no event', async () => {
+  const env = await cutShort();
+  env.host.containers.get(env.id).cli = 'up';
+  const core = env.fresh();
+  const r = await core.recover();
+  assert.deepEqual(r.starts, [{ adopted: env.id, state: 'working' }]);
+  assert.equal(env.row().state, 'working');
+  assert.equal(env.row().step, null);
+  assert.equal(env.row().base, 'main');
+  assert.ok(env.row().usage_start);
+  assert.deepEqual(env.host.calls.filter(c => /^(start|restartWorker|stop) /.test(c)), []);
+  assert.deepEqual(env.events(), []);
+});
+
+test('broker restart: container without CLI → the launch continues (CLI started in it), clone reused', async () => {
+  const env = await cutShort();
+  env.db.prepare("UPDATE agents SET step = 'launching claude CLI' WHERE id = ?").run(env.id);
+  const core = env.fresh();
+  const r = await core.recover();
+  assert.equal(r.starts[0].cli, 'none');
+  await r.starts[0].run;
+  assert.equal(env.row().state, 'working');
+  assert.deepEqual(env.host.calls.filter(c => /^(start|restartWorker) |clone/.test(c)), [`restartWorker ${env.id}`]);
+  assert.equal(env.host.containers.size, 1);
+  assert.equal(env.host.containers.get(env.id).cli, 'up');
+});
+
+test('broker restart: no container → relaunched on the slot it holds, clone reused; no slot recorded → failed', async () => {
+  const env = await cutShort();
+  env.host.containers.clear();
+  const slot = env.row().slot;
+  const core = env.fresh();
+  const r = await core.recover();
+  assert.equal(r.starts[0].cli, 'missing');
+  await r.starts[0].run;
+  assert.equal(env.row().state, 'working');
+  assert.equal(env.row().slot, slot);
+  assert.deepEqual(env.host.calls.filter(c => /^(start|restartWorker) |clone/.test(c)), [`start ${env.id}`]);
+  assert.equal(env.host.containers.size, 1);
+
+  env.db.prepare("UPDATE agents SET state = 'spawning', slot = NULL WHERE id = ?").run(env.id);
+  const again = await env.fresh().recover();
+  assert.deepEqual(again.starts, [{ failed: env.id }]);
+  assert.equal(env.row().state, 'failed');
+  assert.match(env.events().at(-1).text, /can't be continued: no slot recorded/);
+});
+
+test('broker restart: cut short while cloning → cloned again', async () => {
+  const env = await cutShort();
+  env.host.containers.clear();
+  env.db.prepare("UPDATE agents SET step = 'cloning' WHERE id = ?").run(env.id);
+  const r = await env.fresh().recover();
+  await r.starts[0].run;
+  assert.equal(env.row().state, 'working');
+  assert.equal(env.host.calls.filter(c => c.startsWith('git clone')).length, 1);
+});
+
+test('broker restart: an unparking agent resumes its unpark; with its CLI up it is adopted', async () => {
+  const env = await cutShort();
+  env.host.containers.clear();
+  env.db.prepare("UPDATE agents SET unpark = 'mail arrived', report = 'done before' WHERE id = ?").run(env.id);
+  const r = await env.fresh().recover();
+  await r.starts[0].run;
+  assert.equal(env.row().state, 'working');
+  assert.equal(env.row().unpark, null);
+  assert.equal(env.events().at(-1).kind, 'unparked');
+  assert.deepEqual(env.host.calls.filter(c => /^start |clone/.test(c)), [`start ${env.id}`]);
+
+  env.db.prepare("UPDATE agents SET state = 'spawning', unpark = 'mail arrived' WHERE id = ?").run(env.id);
+  const n = env.events().length;
+  const again = await env.fresh().recover();
+  assert.equal(again.starts[0].adopted, env.id);
+  assert.equal(env.row().unpark, null);
+  assert.equal(env.events().length, n);
+});
+
+test('proof of life: a report from an agent recorded as spawning is accepted', async () => {
+  const env = await cutShort();
+  const core = env.fresh();
+  const who = core.authenticate(env.row().token, 'ADMIN');
+  await core.call('hook', { vendor: 'claude', event: 'PostToolUse', sessionId: 's1' }, who);
+  assert.equal(env.row().state, 'working');
+  assert.equal(env.row().base, 'main');
+  env.db.prepare("UPDATE agents SET state = 'spawning' WHERE id = ?").run(env.id);
+  const r = await core.call('report', { text: 'did it' }, who);
+  assert.ok(r);
+  assert.equal(env.row().state, 'done');
+});
+
+test('watchdog: a start past its step limit fails with "stuck at …", frees the slot, and a late finish removes its container', async () => {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const core = broker(db, host);
+  await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
+  const release = host.hold();
+  const { id } = await core.call('spawn', { brief: 'task one', vendor: 'claude', mode: 'cheapest' });
+  const { id: next } = await core.call('spawn', { brief: 'task two', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
+  assert.equal(row(next).state, 'queued');
+  await assert.rejects(core.call('restart', { agent: id }), /is starting: starting container/);
+
+  await core.watch(Date.now() + (startLimit('starting container') - 1) * 60e3);
+  assert.equal(row(id).state, 'spawning');
+  await core.watch(Date.now() + 26 * 60e3);
+  assert.equal(row(id).state, 'failed');
+  assert.equal(row(id).step_error, 'stuck at starting container for 26 min');
+  const ev = db.prepare("SELECT text FROM events WHERE agent = ? AND kind = 'failed'").all(id);
+  assert.equal(ev.length, 1);
+  assert.match(ev[0].text, /stuck at starting container for 26 min.*hauptling restart/);
+  assert.ok(host.calls.includes(`stop ${id}`));
+  await settle();
+  assert.notEqual(row(next).state, 'queued', 'the freed slot goes to the next queued agent');
+
+  release(); // the hung launch finishes after all
+  await settle();
+  assert.equal(row(id).state, 'failed');
+  assert.equal(host.containers.has(id), false);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE agent = ? AND kind = 'failed'").get(id).n, 1);
+});
+
+test('watchdog: a worker in working with no CLI at all fails with an event; one whose CLI quit is exited', async () => {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const core = broker(db, host);
+  await core.call('delegator.start', { repo: 'gitgiant/demo', max: 2 });
+  const { id } = await core.call('spawn', { brief: 'task one', vendor: 'claude', mode: 'cheapest' });
+  const { id: other } = await core.call('spawn', { brief: 'task two', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
+  db.prepare("UPDATE agents SET idle = 1 WHERE id = ?").run(id);
+  host.containers.delete(id);
+  host.containers.get(other).cli = 'dead';
+  await core.watch(Date.now() + 3 * 60e3);
+  assert.equal(row(id).state, 'failed');
+  assert.match(row(id).step_error, /^stuck in working with no claude CLI \(no container\) for 3 min$/);
+  assert.match(db.prepare("SELECT text FROM events WHERE agent = ? AND kind = 'failed'").get(id).text, /stuck in working/);
+  assert.equal(row(other).state, 'exited');
+});
+
+test('restart on a stuck spawn re-runs recovery; kill mid-start removes the container and clone', async () => {
+  const env = await cutShort();
+  env.host.containers.get(env.id).cli = 'up';
+  const core = env.fresh();
+  const r = await core.call('restart', { agent: env.id });
+  assert.deepEqual(r, { restarted: env.id, state: 'working', adopted: true });
+
+  const env2 = await cutShort();
+  env2.host.containers.clear();
+  const r2 = await env2.fresh().call('restart', { agent: env2.id });
+  assert.equal(r2.state, 'working');
+  assert.ok(env2.host.calls.includes(`start ${env2.id}`));
+
+  // Kill while this broker is still launching it: container and clone go, and the launch cleans up after itself.
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const live = broker(db, host);
+  await live.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
+  const release = host.hold();
+  const { id } = await live.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const dir = db.prepare('SELECT dir FROM agents WHERE id = ?').get(id).dir;
+  await live.call('kill', { agent: id });
+  assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state, 'killed');
+  assert.equal(host.containers.has(id), false);
+  assert.equal(host.trees.has(dir), false);
+  release();
+  await settle();
+  assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state, 'killed');
+  assert.equal(host.containers.has(id), false);
+});
