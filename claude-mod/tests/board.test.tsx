@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import {
-  alertsOf, bandModel, cellSize, circleOf, ctxText, fit, isListed, listed, newAlerts, parseSignIn, repoMatches,
-  repoSlug, shortNames, sseParser, titleWord,
+  alertsOf, bandModel, cellSize, circleOf, ctxText, fit, isEnded, isListed, listed, newAlerts, parseSignIn,
+  repoMatches, repoSlug, shortNames, sseParser, titleWord,
 } from '../hooks/board'
-import { NOW, agent, board, delegator, iso } from './fixtures'
+import { NOW, agent, board, delegator, iso, merged } from './fixtures'
 
 const HERE = { slug: 'acme/app', root: '/home/me/app' }
 
@@ -41,11 +41,64 @@ describe('which agents', () => {
     expect(isListed(agent({ title: 'x', state: 'killed', ended: true, updated_at: iso(31 * 60e3) }), NOW)).toBe(false)
   })
 
+  test('unfinished in start order, then finished newest first; "all" adds the older ones', async () => {
+    const old = agent({ title: 'old', state: 'killed', ended: true, created_at: iso(90e3), updated_at: iso(2 * 3600e3) })
+    const first = agent({ title: 'first', state: 'merged', ended: true, created_at: iso(80e3), updated_at: iso(20 * 60e3) })
+    const failed = agent({ title: 'failed', state: 'failed', created_at: iso(70e3), updated_at: iso(2 * 3600e3) })
+    const last = agent({ title: 'last', state: 'closed', ended: true, created_at: iso(60e3), updated_at: iso(60e3) })
+    const live = agent({ title: 'live', created_at: iso(50e3) })
+    const b = board([live, last, failed, first, old])
+    expect(listed(b, 'd_111111', NOW).map(a => a.title)).toEqual(['failed', 'live', 'last', 'first'])
+    expect(listed(b, 'd_111111', NOW, true).map(a => a.title)).toEqual(['failed', 'live', 'last', 'first', 'old'])
+    expect([failed, last].map(isEnded)).toEqual([false, true])
+  })
+
   test('only the delegator’s, in start order', async () => {
     const late = agent({ title: 'late', created_at: iso(10e3) })
     const early = agent({ title: 'early', created_at: iso(20e3) })
     const other = agent({ title: 'other', delegator: 'd_222222' })
     expect(listed(board([late, early, other]), 'd_111111', NOW).map(a => a.title)).toEqual(['early', 'late'])
+  })
+})
+
+describe('finished agents leave the band', () => {
+  const model = (agents: Parameters<typeof board>[0], columns = 200) => bandModel(board(agents), HERE, { now: NOW, columns })!
+  const sky = agent({ id: 'claude_x_aaaaa', title: 'Sky', created_at: iso(20e3) })
+  const fog = agent({ id: 'claude_x_bbbbb', title: 'Fog', created_at: iso(10e3) })
+
+  test('2 live and 5 merged: two cells and a count of 5', async () => {
+    const m = model([...merged(5), sky, fog])
+    expect(m.cells.map(c => [c.n, c.id])).toEqual([[1, sky.id], [2, fog.id]])
+    expect(m.merged).toBe(5)
+    expect(m.more).toBe(0)
+  })
+
+  test('a merged agent leaves on the next board and the numbers close up', async () => {
+    expect(model([sky, fog]).merged).toBe(0)
+    const m = model([{ ...sky, state: 'merged', ended: true, updated_at: iso(0) }, fog])
+    expect(m.cells.map(c => [c.n, c.id])).toEqual([[1, fog.id]])
+    expect(m.merged).toBe(1)
+  })
+
+  test('failed and exited stay; killed, closed and handed off leave uncounted, as do old merges', async () => {
+    const as = ['failed', 'exited'].map(state => agent({ title: state, state }))
+    const gone = ['killed', 'closed', 'handed-off'].map(state => agent({ title: state, state, ended: true }))
+    const old = agent({ title: 'old', state: 'merged', ended: true, updated_at: iso(31 * 60e3) })
+    const m = model([...as, ...gone, old])
+    expect(m.cells.map(c => c.id)).toEqual(as.map(a => a.id))
+    expect(m.merged).toBe(0)
+  })
+
+  test('the count takes room in the row', async () => {
+    const agents = [sky, fog, ...merged(5)]
+    const need = model(agents).cells.reduce((w, c, i) => w + (i ? 2 : 0) + cellSize(c, 'full'), 0) + 5 // the gap, `✓ 5`
+    expect(model(agents, need).mode).toBe('full')
+    expect(model(agents, need - 1).mode).toBe('short')
+  })
+
+  test('a finished agent with an unanswered ask does not blink', async () => {
+    const a = agent({ title: 'x', state: 'killed', ended: true, ask: { id: 1, question: 'q', choices: [], at: iso(0) } })
+    expect(circleOf(a)).toEqual(expect.objectContaining({ glyph: '✗', blink: false }))
   })
 })
 

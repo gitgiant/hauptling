@@ -8,6 +8,7 @@ Design: `PRD.md`, section "Claude CLI mod".
 
 ## Band
 
+The band shows unfinished agents; `✓ N` counts the merged ones and opens the pane's Completed section.
 ctrl+x tab focuses the band; ←/→ walk the agents, 1–9 or Enter open one in the side pane, Esc goes back to the
 prompt. A red circle blinks for an agent that asks or is blocked; asks, blocks, reports and failed gates also toast.
 

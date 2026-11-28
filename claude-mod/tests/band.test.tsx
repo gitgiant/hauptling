@@ -5,7 +5,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import type { Board } from '../types'
-import { NOW, agent, board, delegator, iso } from './fixtures'
+import { NOW, agent, board, delegator, iso, merged } from './fixtures'
 
 const TOKEN = 'tok_SECRET_123'
 
@@ -72,6 +72,39 @@ test('wide: name, model, ctx % and circle per agent; signed in with the cookie',
   expect(shown).not.toContain(TOKEN)
   expect(w.toasts.join(' ')).not.toContain(TOKEN)
   await ui.unmount()
+})
+
+test('finished agents: only a count; a merged one leaves on the next board and the numbers close up', async ($, on) => {
+  const [a, b] = two()
+  const w = world(on, board([...merged(5), a!, b!]))
+  const clock = await start($, on)
+  const ui = await $.ui.mount(band(200))
+  const keys = async () => (await ui.findAll({ type: 'Button' })).map(x => x.key)
+  expect(await keys()).toEqual([a!.id, b!.id, 'completed'])
+  expect(await texts(ui)).toContain('✓ 5')
+  w.board = board([...merged(5), { ...a!, state: 'merged', ended: true, updated_at: iso(0) }, b!])
+  await clock.advance(2000)
+  expect(await keys()).toEqual([b!.id, 'completed'])
+  expect((await ui.find({ type: 'Button', key: b!.id }))?.props.hotkey).toBe('1')
+  expect(await texts(ui)).toContain('✓ 6')
+  await ui.unmount()
+})
+
+test('the count opens the pane at Completed, its newest row selected', async ($, on) => {
+  const w = world(on, board([...two(), ...merged(5)]))
+  on('ui.focus', { plugin: '*' }, () => ({}))
+  await start($, on)
+  const ui = await $.ui.mount(band(200))
+  await ui.press({ key: 'completed' })
+  expect(w.opened).toEqual(['hauptling'])
+  await ui.unmount()
+  const pane = await $.ui.mount({
+    plugin: 'hauptling', surface: 'terminal', component: 'Pane', requestId: 'hauptling',
+    props: { title: 'Hauptling', isFocused: true, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
+  })
+  const row = (await pane.findAll({ type: 'Text' })).find(t => t.props.inverse)
+  expect(row?.text).toBe('claude·done5')
+  await pane.unmount()
 })
 
 test('narrow: collapses to circle plus initials', async ($, on) => {

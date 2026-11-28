@@ -68,14 +68,21 @@ function statusView(els: Els, s: PaneStatus | null) {
 }
 
 function rowView(els: Els, acts: PaneActs, r: Row) {
-  const { Button, Text } = els
-  return (
+  const { Box, Button, Text, Link } = els
+  const row = (
     <Button key={`row:${r.id}`} plain label={r.name} {...(r.n <= 9 ? { hotkey: String(r.n) } : {})} onPress={() => acts.select(r.id)}>
       {r.n > 9 ? '   ' : null}
       <Text color={r.circle.color} dimColor={r.circle.dim}>{r.circle.glyph.padEnd(2)}</Text>
       <Text inverse={r.isSelected}>{r.name}</Text>
       <Text dimColor> {r.rest}</Text>
     </Button>
+  )
+  if (!r.link) return row
+  return (
+    <Box flexDirection="row" columnGap={1}>
+      {row}
+      <Link href={r.link.href} label={r.link.label} />
+    </Box>
   )
 }
 
@@ -86,7 +93,7 @@ function selectedView(els: Els, m: PaneModel, a: Agent) {
       <Text bold wrap="truncate-end">{m.selName} <Text dimColor>{a.id}</Text></Text>
       <Text wrap="truncate-end">{a.title}</Text>
       {a.status ? <Text dimColor wrap="truncate-end">{a.status}</Text> : null}
-      {a.ask ? <Text color="error">asks: {a.ask.question}</Text> : null}
+      {a.ask && !a.ended ? <Text color="error">asks: {a.ask.question}</Text> : null}
       {a.pr_url ? (
         <Box flexDirection="row">
           <Text dimColor>PR </Text>
@@ -97,17 +104,25 @@ function selectedView(els: Els, m: PaneModel, a: Agent) {
   )
 }
 
-/** The table: header, a row per agent, the selected agent, its keys, a y/n question, the status line. */
+/** The table: header, the active and Completed rows, the selected agent, its keys, a y/n question, the status line. */
 export function tableView(els: Els, acts: PaneActs, m: PaneModel) {
   const { Box, Text } = els
   const a = m.sel
   const p = m.pending
+  const active = m.rows.filter(r => !r.ended)
+  const completed = m.rows.filter(r => r.ended)
   return (
     <Box flexDirection="column" rowGap={1}>
       {headerView(els, acts, m)}
       <Box flexDirection="column">
-        {m.rows.length === 0 ? <Text dimColor>No agents.</Text> : m.rows.map(r => rowView(els, acts, r))}
+        {active.length === 0 ? <Text dimColor>{completed.length ? 'No active agents.' : 'No agents.'}</Text> : active.map(r => rowView(els, acts, r))}
       </Box>
+      {completed.length ? (
+        <Box flexDirection="column">
+          <Text bold>Completed</Text>
+          {completed.map(r => rowView(els, acts, r))}
+        </Box>
+      ) : null}
       {a ? selectedView(els, m, a) : null}
       {a ? (
         <Box flexDirection="row" flexWrap="wrap" columnGap={2}>

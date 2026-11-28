@@ -2,7 +2,7 @@
 // directly (test/board.test.ts). The band, pane, commands and toasts all derive what they show from these.
 import type { Agent, Alert, Board, Delegator } from '../types'
 
-/** Ended agents stay listed this long after their last update (PRD "Which agents"). */
+/** Finished agents stay in Completed (and the band's count) this long after their last update. */
 export const FINISHED_MS = 30 * 60e3
 
 /** The broker's ended states (`ENDED` in src/dashboard.mjs). */
@@ -46,18 +46,32 @@ export function delegatorsHere(board: Board | null, here: Here): Delegator[] {
 
 // ---------------------------------------------------------------- which agents
 
-/** Whether the band lists the agent: anything live, plus what ended in the last 30 minutes. */
+/** Merged, killed, closed or handed off: off the band. `failed` and `exited` are not (they need attention). */
+export const isEnded = (a: Agent): boolean => a.ended || ENDED.includes(a.state)
+
+/** What an action on a finished agent answers. */
+export const endedText = (name: string, a: Agent): string => `${name} has ended (${a.state})`
+
+/** Whether the agent is on the list: anything unfinished, plus what finished in the last 30 minutes. */
 export function isListed(a: Agent, now: number): boolean {
-  if (!(a.ended || ENDED.includes(a.state))) return true
+  if (!isEnded(a)) return true
   const at = Date.parse(a.updated_at ?? '')
   return Number.isFinite(at) && now - at <= FINISHED_MS
 }
 
-/** A delegator's listed agents, in start order so their numbers (1–9) stay put. */
-export function listed(board: Board | null, delegator: string, now: number): Agent[] {
-  return (board?.agents ?? [])
-    .filter(a => a.delegator === delegator && isListed(a, now))
-    .sort((x, y) => (x.created_at < y.created_at ? -1 : x.created_at > y.created_at ? 1 : 0))
+const compare = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0)
+
+/**
+ * A delegator's agents as the band, the pane and `/h` number them: the unfinished ones in start order (the
+ * band's, so its numbers close up when one finishes), then the finished ones, newest first. `all`: every
+ * finished one the board holds, not only the last 30 minutes'.
+ */
+export function listed(board: Board | null, delegator: string, now: number, all = false): Agent[] {
+  const mine = (board?.agents ?? []).filter(a => a.delegator === delegator && (all || isListed(a, now)))
+  return [
+    ...mine.filter(a => !isEnded(a)).sort((x, y) => compare(x.created_at, y.created_at)),
+    ...mine.filter(isEnded).sort((x, y) => compare(y.updated_at ?? '', x.updated_at ?? '')),
+  ]
 }
 
 // ---------------------------------------------------------------- status circles
@@ -82,7 +96,7 @@ export function circleOf(a: Agent): Circle {
     glyph, color, label, dim: false, blink: false, ...more,
   })
   if (a.host_state) return c('○', 'inactive', `host ${a.host_state}`, { dim: true })
-  if (a.ask) return c('●!', 'error', 'asking', { blink: true })
+  if (a.ask && !isEnded(a)) return c('●!', 'error', 'asking', { blink: true })
   switch (a.state) {
     case 'blocked': return c('●!', 'error', 'blocked', { blink: true })
     case 'paused': return c('‖', 'inactive', 'paused')
@@ -179,7 +193,15 @@ export type BandModel = {
   cells: Cell[]
   /** Agents left out for lack of room (`+N`). */
   more: number
+  /** Agents merged in the last 30 minutes (`✓ N`, the band's last Button; none when 0). */
+  merged: number
 }
+
+/** The `key` of the band's merged-count Button (an agent's Button has its id). */
+export const COUNT_KEY = 'completed'
+
+/** The count as drawn. */
+export const countText = (merged: number): string => `✓ ${merged}`
 
 /** Terminal cells a string takes (each code point one cell: the glyphs used here are all narrow). */
 export const cellWidth = (s: string): number => [...s].length
@@ -224,13 +246,16 @@ export function bandModel(board: Board | null, here: Here, opts: { now: number; 
   if (!ds.length) return null
   const d = ds.find(x => x.id === opts.tab) ?? ds[0]!
   const tabs = ds.map(x => ({ id: x.id, label: x.id }))
-  const agents = listed(board, d.id, opts.now)
-  const names = shortNames(agents)
-  const cells = agents.map((a, i): Cell => ({
+  const all = listed(board, d.id, opts.now)
+  // Names are unique over the whole list, so they read the same in the pane and `/h`.
+  const names = shortNames(all)
+  const cells = all.filter(a => !isEnded(a)).map((a, i): Cell => ({
     id: a.id, n: i + 1, ...names.get(a.id)!, model: shortModel(a), ctx: ctxText(a), circle: circleOf(a),
   }))
-  const { mode, shown } = fit(cells, opts.columns, tabsWidth(tabs))
-  return { tabs: tabs.length > 1 ? tabs : [], tab: d.id, mode, cells: cells.slice(0, shown), more: cells.length - shown }
+  const merged = all.filter(a => a.state === 'merged').length
+  const count = merged ? (cells.length ? GAP.length : 0) + cellWidth(countText(merged)) : 0
+  const { mode, shown } = fit(cells, opts.columns, tabsWidth(tabs) + count)
+  return { tabs: tabs.length > 1 ? tabs : [], tab: d.id, mode, cells: cells.slice(0, shown), more: cells.length - shown, merged }
 }
 
 // ---------------------------------------------------------------- toasts

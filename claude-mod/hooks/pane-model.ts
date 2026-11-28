@@ -2,7 +2,7 @@
 // no clock, so each rule is tested directly. pane.tsx draws what these return and sends what they decide.
 import type { Agent, Board, Delegator, PaneDetail, PanePending, PaneUsage } from '../types'
 import type { MoveTo } from './client'
-import { circleOf, ctxText, delegatorsHere, inGate, listed, shortModel, shortNames } from './board'
+import { circleOf, ctxText, delegatorsHere, inGate, isEnded, listed, shortModel, shortNames } from './board'
 import type { Circle, Here } from './board'
 
 // ---------------------------------------------------------------- keys
@@ -67,13 +67,13 @@ export function shownDelegator(board: Board | null, here: Here | null, tab: stri
   return ds.find(d => d.id === tab) ?? ds[0] ?? null
 }
 
-/** The pane's rows: what the band lists, or with "show all" every agent of the delegator the board holds. */
+/** The pane's rows: the band's agents, then Completed (the last 30 minutes'; with "show all", every one). */
 export function paneAgents(board: Board | null, delegator: string, now: number, showAll: boolean): Agent[] {
-  if (!showAll) return listed(board, delegator, now)
-  return (board?.agents ?? [])
-    .filter(a => a.delegator === delegator)
-    .sort((x, y) => (x.created_at < y.created_at ? -1 : x.created_at > y.created_at ? 1 : 0))
+  return listed(board, delegator, now, showAll)
 }
+
+/** Keys that do something on a finished agent: its diff and events. The rest say it has ended. */
+export const worksOnEnded = (k: PaneKey): boolean => k === 'diff' || k === 'events'
 
 /** The selected agent: the one opened (Enter on the band, the band's focus, a row), else the first row. */
 export const selectedOf = (agents: readonly Agent[], opened: string | null): Agent | null =>
@@ -107,15 +107,25 @@ export type Row = {
   /** Model, ctx %, state, PR and age, after the name. */
   rest: string
   isSelected: boolean
+  /** In the Completed section. */
+  ended: boolean
+  /** A finished agent's PR, drawn as a link beside the row (and left out of `rest`). */
+  link: { href: string; label: string } | null
 }
 
-/** The table: one row per agent, the band's columns plus state text, PR and age. */
+/**
+ * The table: one row per agent, the band's columns plus state text (a finished one's result), PR and age
+ * (since it finished, for a finished one).
+ */
 export function rowsOf(agents: readonly Agent[], selected: string | null, now: number): Row[] {
   const names = shortNames(agents)
   return agents.map((a, i) => {
     const circle = circleOf(a)
-    const rest = [shortModel(a), ctxText(a), stateText(a, circle), prText(a), ageText(a.created_at, now)].filter(Boolean).join(' · ')
-    return { id: a.id, n: i + 1, circle, name: names.get(a.id)?.name ?? a.id, rest, isSelected: a.id === selected }
+    const ended = isEnded(a)
+    const link = ended && a.pr_url ? { href: a.pr_url, label: prText(a) } : null
+    const rest = [shortModel(a), ctxText(a), stateText(a, circle), link ? '' : prText(a), ageText(ended ? a.updated_at : a.created_at, now)]
+      .filter(Boolean).join(' · ')
+    return { id: a.id, n: i + 1, circle, name: names.get(a.id)?.name ?? a.id, rest, isSelected: a.id === selected, ended, link }
   })
 }
 

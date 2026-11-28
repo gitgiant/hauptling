@@ -4,7 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import type { Board } from '../types'
-import { NOW, agent, board, delegator, iso } from './fixtures'
+import { NOW, agent, board, delegator, iso, merged } from './fixtures'
 
 const TOKEN = 'tok_SECRET_123'
 const ORIGIN = 'http://127.0.0.1:47800'
@@ -98,6 +98,22 @@ test('an unknown or ambiguous agent: the candidates, and nothing is done', async
   expect(await h($, 'kill zebra')).toContain('No agent “zebra”. Agents: 1 claude·vaporwave·aaaaa')
   expect(await h($, 'kill vaporwave')).toContain('matches 2 agents')
   expect(w.posts).toEqual([])
+})
+
+test('list numbers follow the band, then finished ones; names work for those, actions say they ended', async ($, on) => {
+  const w = world(on, board([...merged(2), ...two()]))
+  await start($, on)
+  const rows = (await h($, 'status'))!.split('\n').slice(1)
+  expect(rows.map(r => r.split(/\s+/).slice(0, 3).join(' '))).toEqual([
+    '1 ● claude·vaporwave', '2 ● codex·gate', '3 ✓ claude·done2', '4 ✓ claude·done1',
+  ])
+  expect(await h($, 'kill 3')).toBe('claude·done2 has ended (merged).')
+  expect(await h($, 'reply claude·done1 hello')).toBe('claude·done1 has ended (merged).')
+  expect(await h($, 'answer m0001 yes')).toBe('claude·done1 has ended (merged).')
+  expect(await h($, 'move done2 up')).toBe('claude·done2 has ended (merged).')
+  expect(w.posts).toEqual([])
+  expect(await h($, 'kill 2')).toBe('Killed codex·gate.')
+  expect(w.posts).toEqual([{ path: '/dash/do/kill', body: { agent: B } }])
 })
 
 test('reply sends the text; over 300 characters is refused', async ($, on) => {
