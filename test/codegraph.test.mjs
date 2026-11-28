@@ -22,21 +22,21 @@ test('cacheDir: one directory per repo, safe names', () => {
   assert.match(cacheDir('/home/me/work/My Repo'), /codegraph[\\/]home_me_work_My_Repo$/);
 });
 
-test('seed/save: the index round-trips between cache and clone, kept out of git', () => {
+test('seed/save: the index round-trips between cache and clone, kept out of git', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hl-cg-'));
   const clone = join(root, 'clone');
   const cache = join(root, 'cache');
   mkdirSync(join(clone, '.git', 'info'), { recursive: true });
-  assert.equal(seed(cache, clone), false); // no cache yet: the worker builds the index
+  assert.equal(await seed(cache, clone), false); // no cache yet: the worker builds the index
   assert.equal(readFileSync(join(clone, '.codegraph', '.gitignore'), 'utf8'), '*\n');
   assert.match(readFileSync(join(clone, '.git', 'info', 'exclude'), 'utf8'), /\.codegraph\//);
   writeFileSync(join(clone, '.codegraph', 'codegraph.db'), 'DB1');
   writeFileSync(join(clone, '.codegraph', 'other'), 'x');
-  assert.equal(save(clone, cache), true);
+  assert.equal(await save(clone, cache), true);
   assert.equal(readFileSync(join(cache, 'codegraph.db'), 'utf8'), 'DB1');
   assert.equal(existsSync(join(cache, 'other')), false);
   const clone2 = join(root, 'clone2');
   mkdirSync(clone2);
-  assert.equal(seed(cache, clone2), true);
+  assert.equal(await seed(cache, clone2), true);
   assert.equal(readFileSync(join(clone2, '.codegraph', 'codegraph.db'), 'utf8'), 'DB1');
 });

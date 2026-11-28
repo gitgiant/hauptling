@@ -76,7 +76,7 @@ export function brokerHandler({ core, hub, dash, adminToken, log = () => {}, rec
       if (req.method !== 'POST' || !m) return send(404, { error: 'Not found' });
       let raw = '';
       for await (const chunk of req) { raw += chunk; if (raw.length > 1 << 20) throw new Error('Body too large'); }
-      if (m[1] === 'shutdown' && who.role === 'admin') { send(200, { ok: true }); setTimeout(() => process.exit(0), 50); return; }
+      if (m[1] === 'shutdown' && who.role === 'admin') { send(200, { ok: true }); log(`broker ${process.pid} stopping (shutdown request)`); setTimeout(() => process.exit(0), 50); return; }
       const result = await core.call(m[1], raw ? JSON.parse(raw) : {}, who);
       send(200, { ok: true, result: result ?? null });
     } catch (e) {
@@ -130,22 +130,27 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   // The dashboard's host features (Hosts panel, relayed terminal/diff) are the hub's; a joined satellite has none.
   const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, updater, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
 
-  const recovery = core.recover();
+  // Recovery acts on containers and the queue, so it waits for the port: a second broker must fail before touching anything.
+  let bound;
+  const listening = new Promise(r => { bound = r; });
+  const recovery = listening.then(() => core.recover());
   recovery.then(() => dash.terms.restoreSizes()).catch(e => log(`terminal sizes: ${e.message}`)); // nobody is watching yet
   const handler = brokerHandler({ core, hub, dash, adminToken, log, recovery });
   // 127.0.0.1 for you; the docker0 bridge address for the egress proxy's relay (containers never reach it directly).
   const docker0 = networkInterfaces().docker0?.find(a => a.family === 'IPv4')?.address;
   const servers = [];
   for (const addr of ['127.0.0.1', ...(docker0 ? [docker0] : [])]) {
-    const server = createServer(handler);
+    const server = createServer((req, res) => listening.then(() => handler(req, res)));
     server.requestTimeout = 0;
     server.headersTimeout = 30e3;
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, addr, resolve); });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, addr, resolve); })
+      .catch((e) => { for (const s of servers) s.close(); log(`broker ${process.pid} not started: ${e.message}`); throw e; });
     servers.push(server);
   }
   writeFileSync(brokerFile(), JSON.stringify({ port, pid: process.pid, adminToken, runnerToken, startedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
   chmodSync(brokerFile(), 0o600);
   log(`broker ${process.pid} listening on 127.0.0.1${docker0 ? ` and ${docker0}` : ''}:${port}`);
+  bound();
   await recovery;
   setInterval(() => core.poll().catch(e => log(`poll: ${e.message}`)), 60e3).unref();
   setInterval(() => { try { hub.tick(); } catch (e) { log(`hub tick: ${e.message}`); } }, 30e3).unref();
