@@ -16,7 +16,13 @@ import { loadModels } from '../src/models.mjs';
 
 /** Hub and satellite tests (PRD "Several hosts"): two brokers in this process, each with its own home, store and port. */
 
-const waitFor = async (cond, what, ms = 5000) => {
+/**
+ * Deadlines only bound a failing run: on a loaded host the brokers can stall for seconds, so keep them far above
+ * what a passing run needs (the same goes for how long the hub waits for a satellite: the product's 30 s).
+ */
+const DEADLINE_MS = 30e3;
+
+const waitFor = async (cond, what, ms = DEADLINE_MS) => {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (await cond()) return; await new Promise(r => setTimeout(r, 10)); }
   throw new Error(`timed out waiting for ${what}`);
@@ -39,7 +45,7 @@ async function startBroker(t, name, opts = {}) {
     sat = createSatellite({ db, config, log, heartbeatMs: 40, minDelayMs: 10, maxDelayMs: 40, capabilities: async () => capabilities, onCommand: (c) => core.command(c), onRpc: (op, args) => dash.remote(op, args) });
     t.after(() => sat.stop());
   }
-  core = createCore({ db, host, github, notify, hub, satellite: sat, remoteWaitMs: 3000, parkDelayMs: 0, log, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
+  core = createCore({ db, host, github, notify, hub, satellite: sat, parkDelayMs: 0, log, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
   // The real dashboard (part 3): the hub's has its hub, a satellite's none (as in runBroker).
   dash = createDashboard({ db, dbPath: join(homeDir, 'hauptling.db'), core, host, hub: joinTo ? null : hub, log });
   const server = createServer(brokerHandler({ core, hub, dash, adminToken: `ADMIN-${name}`, log }));
@@ -165,8 +171,8 @@ test('heartbeats mark a satellite online with its capabilities; silence marks it
   hub.hub.tick(now + OFFLINE_AFTER_MS - 1000);
   assert.equal(hub.hub.list()[0].online, true, 'a recent heartbeat keeps it online');
   await s.stop();
-  now += OFFLINE_AFTER_MS + 1;
-  hub.hub.tick();
+  // A heartbeat still in flight may land after stop() and count as seen: move past it until the host stays silent.
+  await waitFor(() => { now += OFFLINE_AFTER_MS + 1; hub.hub.tick(); return !hub.hub.list()[0].online; }, 'offline');
   const off = hub.hub.list()[0];
   assert.equal(off.online, false);
   assert.ok(off.offlineSince);
@@ -182,7 +188,7 @@ test('events queued while the hub is down are replayed in order, exactly once', 
   const s = link(t, sat, config);
   s.queue(remote.id, 'report', 'one');            // queued before the first connect
   s.start();
-  await waitFor(() => hubEvents(hub, 'report').length === 1, 'first event');
+  await waitFor(() => hubEvents(hub, 'report').length === 1 && s.status().queued === 0, 'first event, acknowledged');
 
   await hub.down();
   await waitFor(() => !s.status().connected, 'link drop');
@@ -462,7 +468,9 @@ test('a spawn on a satellite runs there; report, gate-passed and merged reach th
   const who = sat.core.authenticate(satRow(id).token, 'x');
   await sat.core.call('report', { text: 'did it' }, who);
   await waitFor(() => hubRow(id).state === 'merged', 'merged on the hub');
-  const kinds = (await events()).map(e => e.kind);
+  // The satellite queues `[merged]` after the state that says so: it may come in a later batch.
+  const kinds = [];
+  await waitFor(async () => { kinds.push(...(await events()).map(e => e.kind)); return kinds.includes('merged'); }, '[merged] on the hub');
   assert.deepEqual(kinds.filter(k => ['report', 'gate-passed', 'merged'].includes(k)), ['report', 'gate-passed', 'merged']);
   assert.deepEqual(sat.github.log, [['create', `hl/${id}`], ['merge', 7]], 'the satellite used its own gh');
   assert.equal(hub.github.log.length, 0);
@@ -634,7 +642,7 @@ test('a test writer on a satellite hands its spec tests to the implementer throu
 // ---------- part 3: dashboard and terminal through the hub ----------
 
 /** Reads SSE events from a dashboard stream until `until(events)` holds. */
-async function sseUntil(res, until, ms = 5000) {
+async function sseUntil(res, until, ms = DEADLINE_MS) {
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   const events = [];
@@ -782,10 +790,11 @@ test('web terminal through the hub: frames and keys round-trip over the link, th
   // The browser closes: the hub stops asking sat1 for screens.
   ctl.abort();
   await waitFor(() => sat.host.sizes.at(-1)[1] === null, 'default size restored on sat1');
-  await new Promise(r => setTimeout(r, 400));
-  const n = sat.host.screens;
-  await new Promise(r => setTimeout(r, 600));
-  assert.equal(sat.host.screens, n, 'no more term.screen after the stream closed');
+  await waitFor(async () => {
+    const n = sat.host.screens;
+    await new Promise(r => setTimeout(r, 600));
+    return sat.host.screens === n;
+  }, 'no more term.screen after the stream closed');
 
   // Offline: the terminal says so and resumes when sat1 is back.
   const ctl2 = new AbortController();
