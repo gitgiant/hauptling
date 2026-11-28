@@ -1081,7 +1081,7 @@ function fitTerminal(pre, post) {
 
 /** A live terminal for an agent or login session inside `container`. Returns { close }. */
 function openTerminal(container, sid, { autoInput = false, onEnd } = {}) {
-  let inputOn = false; let queue = []; let flushing = null; let ended = false;
+  let inputOn = false; let queue = []; let sending = false; let ended = false;
   const box = h('input', { type: 'checkbox' });
   const note = h('span');
   const wrapBox = h('input', { type: 'checkbox' });
@@ -1100,16 +1100,17 @@ function openTerminal(container, sid, { autoInput = false, onEnd } = {}) {
     catch (e) { toast(e.message, true); box.checked = inputOn; }
   });
   put(container, h('div', { class: 'termbar' }, h('label', { class: 'switch' }, box, 'Enable input'), h('label', { class: 'switch' }, wrapBox, 'Word wrap'), note), pre, kb, keyRow);
+  // The first key of a burst goes at once; keys typed while a request is in flight go together in the next, in order.
   const flush = () => {
-    flushing = null;
-    if (!queue.length) return;
-    const keys = queue; queue = [];
-    api.post(`/dash/term/${encodeURIComponent(sid)}/keys`, { keys }).then(setInput, (e) => toast(e.message, true));
+    if (sending || ended || !queue.length) return;
+    const keys = queue.splice(0, 200); sending = true;
+    api.post(`/dash/term/${encodeURIComponent(sid)}/keys`, { keys }).then(setInput, (e) => toast(e.message, true))
+      .finally(() => { sending = false; flush(); });
   };
   const send = (k) => {
     const prev = queue[queue.length - 1];
-    if (k.t === 'lit' && prev?.t === 'lit') prev.v += k.v; else queue.push(k);
-    flushing ||= setTimeout(flush, 40);
+    if (k.t === 'lit' && prev?.t === 'lit' && prev.v.length + k.v.length <= 4000) prev.v += k.v; else queue.push(k);
+    flush();
   };
   const onKey = (e) => {
     if (!inputOn) return;
@@ -1172,7 +1173,7 @@ function openTerminal(container, sid, { autoInput = false, onEnd } = {}) {
     onEnd?.(d);
   });
   es.onerror = () => { if (!ended) note.textContent = 'Reconnecting…'; };
-  return { sid, get ended() { return ended; }, close() { ended = true; es.close(); fit.close(); clearTimeout(flushing); } };
+  return { sid, get ended() { return ended; }, close() { ended = true; es.close(); fit.close(); } };
 }
 function closeTerm() { state.term?.close(); state.term = null; }
 

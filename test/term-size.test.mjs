@@ -31,7 +31,7 @@ test('a resize message runs tmux resize-window with clamped values; a real attac
   assert.equal(s.runs.length, 1);
   assert.deepEqual([s.runs[0][0], ...s.runs[0].slice(2, 4)], ['exec', 'sh', '-c']);
   assert.match(s.runs[0][1], /a1/);
-  assert.equal(s.runs[0].at(-1), 'if [ -n "$(tmux list-clients -t main)" ]; then tmux set-option -u -w -t main: window-size; else tmux resize-window -t main: -x 40 -y 150; fi');
+  assert.equal(s.runs[0].at(-1), `if [ -n "$(tmux list-clients -t main -f '#{?client_control_mode,0,1}')" ]; then tmux set-option -u -w -t main: window-size; else tmux resize-window -t main: -x 40 -y 150; fi`, 'the web terminal\'s control-mode client is not attached');
   assert.deepEqual(clampSize({ cols: 5000, rows: 1 }), { cols: 400, rows: 10 });
   assert.throws(() => s.terms.resize('a1', 'v1', { cols: '80; rm -rf /', rows: 20 }), /numbers/);
 });

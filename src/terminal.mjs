@@ -4,10 +4,13 @@ import { join as pathJoin } from 'node:path';
 import { HELD, isHeld } from './db.mjs';
 import { shellLine } from './util.mjs';
 import { SESSION_RE as DELEGATOR_RE, SESSION_SIZE as DELEGATOR_SIZE } from './delegators.mjs';
+import { openChannel, tmuxQuote } from './termchannel.mjs';
 
 /*
  * Web terminal sessions (phase 4b), no pty: frames come from `tmux capture-pane -e` (screen with
- * colour codes), input goes through `tmux send-keys`.
+ * colour codes), input goes through `tmux send-keys`. While a session is watched or typed into, both go down one
+ * tmux control-mode channel (src/termchannel.mjs), whose `%output` notifications say when to read a new frame;
+ * without one (it died, or the host has none) every read and key batch is its own process, as before.
  *   agent sessions:  `<agent id>`            the worker's tmux in its container (host.tmuxScreen/tmuxKeys)
  *   login sessions:  `login-<slot>-<vendor>`  a vendor sign-in on the host (browser OAuth callbacks reach
  *                    the host, not containers), in tmux on a private socket, slot credentials via env
@@ -36,6 +39,13 @@ const KEYS = new Set(['Enter', 'BSpace', 'Tab', 'BTab', 'Escape', 'Up', 'Down', 
 const LOGIN = { claude: ['claude', '/login'], codex: ['codex', 'login'], agy: ['agy'] };
 const LOGIN_RE = /^login-(hl-[\w-]+)-(claude|codex|agy)$/;
 const LIVE = ['spawning', 'restarting', 'paused', 'working', 'blocked', 'done'];
+/** Change notifications become at most one frame per this long (30 frames/s). */
+export const FRAME_GAP_MS = 33;
+/** Keys and relayed reads keep a session's channel open this long after their last use. */
+export const CHANNEL_LEASE_MS = 15e3;
+/** A channel that died is reopened after 1 s, doubling up to this while it keeps dying. */
+export const CHANNEL_RETRY_MAX_MS = 10e3;
+const HISTORY_LINES = 500;
 /** A relayed screen is cut to this (a tmux screen is a few KB; this only guards against a runaway pane). */
 export const SCREEN_MAX = 256 * 1024;
 /** Relayed scrollback is cut to its last this-many bytes (500 lines with colour codes stay well under). */
@@ -44,6 +54,9 @@ export const HISTORY_MAX = 1024 * 1024;
 const tmux = (args, { timeout = 10e3 } = {}) => new Promise((resolve, reject) => {
   execFile('tmux', [...SOCKET, ...args], { timeout }, (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message).trim())) : resolve(stdout)));
 });
+
+/** One tmux command per key item, for a control-mode channel. Key names are checked tokens; text is quoted. */
+export const keyLines = (target, batch) => batch.map(k => (k.t === 'lit' ? `send-keys -t ${target} -l -- ${tmuxQuote(k.v)}` : `send-keys -t ${target} ${k.v}`));
 
 /** Validates a keys batch: [{ t: 'lit', v: 'text' } | { t: 'key', v: 'Enter' }]. */
 export function checkKeys(keys) {
@@ -91,7 +104,12 @@ export function clampSize(size) {
 }
 
 /** `rpc(host, op, args)`: on the hub, a request to a satellite over its link (hub.rpc); null elsewhere. */
-export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot, loginTmux = tmux, hostTmux = tmux, listDelegators = async () => [], hold = () => () => {}, rpc = null, log = () => {}, now = () => Date.now(), later = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); } }) {
+/**
+ * `spawn(argv)` starts a channel's process (tests pass a fake tmux); `hostControlArgv(sid)` is the control-mode argv
+ * for a session in the host tmux (sign-in, delegator). By default that is the host's `tmux -L hauptling`, except
+ * for a kind whose tmux a test replaced (`loginTmux`, `hostTmux`).
+ */
+export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot, loginTmux = tmux, hostTmux = tmux, listDelegators = async () => [], hold = () => () => {}, rpc = null, log = () => {}, now = () => Date.now(), later = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); }, spawn, hostControlArgv = null }) {
   const inputUntil = new Map(); // session → epoch ms
   /** session → { views: viewer → size|null, sent: last applied key, held: a web size may be in force, at, busy, cancel, fails } */
   const sizing = new Map();
@@ -112,6 +130,106 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     return { kind: 'agent', sid, slot: a.slot, id: a.id, state: a.state };
   }
 
+  // ---------- channels (PRD "Typing feels instant") ----------
+  /**
+   * session → { ch: open channel | null, users: viewer ids (+ 'lease'), watchers: viewer → onChange, lease: cancel,
+   * fails, retryAt, emitAt, emit: cancel of the pending change call, histSig, history }
+   */
+  const chans = new Map();
+  const target = (s) => (s.kind === 'agent' ? 'main:' : `${s.sid}:`); // a worker's session is `main`; host tmux sessions are named by sid
+  const hostCtl = hostControlArgv || ((sid) => ['tmux', ...SOCKET, '-C', 'attach-session', '-t', sid, '-f', 'ignore-size']);
+  const ownTmux = (s) => hostControlArgv || (s.kind === 'login' ? loginTmux : hostTmux) === tmux;
+  const controlArgv = (s) => (s.kind === 'agent' ? host.tmuxControlArgv?.(s.slot, s.id)
+    : (s.kind === 'login' || s.kind === 'delegator') && ownTmux(s) ? hostCtl(s.sid) : null) || null;
+  const chanEntry = (sid) => {
+    let e = chans.get(sid);
+    if (!e) chans.set(sid, e = { ch: null, users: new Set(), watchers: new Map(), lease: null, fails: 0, retryAt: 0, emitAt: -Infinity, emit: null, histSig: null, history: null });
+    return e;
+  };
+  /** Closes the session's channel on purpose (not a failure); the entry stays while it has users. */
+  function shut(e) {
+    const ch = e.ch;
+    e.ch = null; e.histSig = null; e.history = null;
+    ch?.close();
+  }
+  function release(sid, user) {
+    const e = chans.get(sid);
+    if (!e) return;
+    e.users.delete(user); e.watchers.delete(user);
+    if (e.users.size) return;
+    shut(e); e.lease?.(); e.emit?.();
+    chans.delete(sid);
+  }
+  /** Keys and relayed reads: the channel stays open CHANNEL_LEASE_MS after the last one. */
+  function lease(sid) {
+    const e = chanEntry(sid);
+    e.users.add('lease');
+    e.lease?.();
+    e.lease = later(() => { e.lease = null; release(sid, 'lease'); }, CHANNEL_LEASE_MS);
+  }
+  /** A pane change: viewers are called at most once per FRAME_GAP_MS. */
+  function changed(e) {
+    if (e.emit) return;
+    e.emit = later(() => {
+      e.emit = null; e.emitAt = now();
+      for (const fn of e.watchers.values()) fn();
+    }, Math.max(0, e.emitAt + FRAME_GAP_MS - now()));
+  }
+  /** The session's open channel, opened now if it has users and isn't waiting out a failure; else null. */
+  function channel(s) {
+    const e = chans.get(s.sid);
+    if (!e) return null;
+    if (e.ch && !e.ch.closed) return e.ch;
+    if (now() < e.retryAt) return null;
+    const argv = controlArgv(s);
+    if (!argv) return null;
+    const ch = openChannel({
+      argv, ...(spawn ? { spawn } : {}),
+      onChange: () => { if (e.ch === ch) changed(e); },
+      onClose: (why) => {
+        if (e.ch !== ch) return; // closed on purpose
+        e.ch = null; e.histSig = null; e.history = null;
+        e.retryAt = now() + Math.min(CHANNEL_RETRY_MAX_MS, 1e3 * 2 ** e.fails++);
+        if (e.fails === 1) log(`terminal channel ${s.sid}: ${why}; falling back to one process per read`);
+        changed(e); // viewers read again (through the fallback)
+      },
+    });
+    e.ch = ch;
+    return ch;
+  }
+  /** Runs `lines` on the session's channel; null when there is none. Answers that are errors throw. */
+  async function viaChannel(s, lines) {
+    const ch = channel(s);
+    if (!ch) return null;
+    const out = await ch.run(lines);
+    chans.get(s.sid).fails = 0;
+    return out;
+  }
+  /** Whether frames for this session are pushed (an open channel), so a slow poll is enough. */
+  const pushing = (sid) => Boolean(chans.get(sid)?.ch && !chans.get(sid).ch.closed);
+
+  /** The screen through the channel; null when there is none or it failed (the caller reads the old way). */
+  async function channelScreen(s) {
+    const t = target(s);
+    let info, scr, last;
+    try {
+      const r = await viaChannel(s, [`display-message -p -t ${t} "#{pane_dead} #{history_size} #{history_bytes}"`, `capture-pane -p -e -t ${t}`, `capture-pane -p -t ${t} -S -1 -E -1`]);
+      if (!r) return null;
+      [info, scr, last] = r;
+    } catch { return null; }
+    if (!info.ok || !scr.ok) return null; // the session is gone: the old path says how
+    const e = chans.get(s.sid);
+    const [dead, ...sig] = info.out.trim().split(' ');
+    const histSig = `${sig.join(' ')} ${last.out}`;
+    if (!e) return { text: scr.out, history: null, alive: dead === '0' };
+    if (histSig !== e.histSig) {
+      const h = await viaChannel(s, [`capture-pane -p -e -t ${t} -S -${HISTORY_LINES} -E -1`]).catch(() => null);
+      e.histSig = h?.[0]?.ok ? histSig : null;
+      e.history = h?.[0]?.ok ? h[0].out : null;
+    }
+    return { text: scr.out, history: e.history, alive: dead === '0' };
+  }
+
   /**
    * The screen now, and `history`: the scrollback above it (null when unknown). Remote sessions pass `since` and
    * `sinceHistory` (hashes of the last screen and history they got): an unchanged one comes back as null, and
@@ -119,7 +237,17 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
    */
   async function screen(sid, since = null, sinceHistory = null) {
     const s = resolve(sid);
-    if (s.state === 'paused' || s.state === 'restarting') return { text: null, history: null, alive: true };
+    if (s.state === 'paused' || s.state === 'restarting') {
+      const e = chans.get(sid);
+      if (e) shut(e); // a frozen tmux would answer nothing; reopened once it is live
+      return { text: null, history: null, alive: true };
+    }
+    if (s.kind !== 'remote') {
+      const e = chans.get(sid);
+      if (!e || [...e.users].every(u => u === 'lease')) lease(sid); // a relayed read (no viewer here)
+      const r = await channelScreen(s);
+      if (r) return r;
+    }
     if (s.kind === 'remote') {
       const r = await rpc(s.host, 'term.screen', { agent: s.id, since, sinceHistory });
       const text = r?.same || typeof r?.text !== 'string' ? null : r.text.slice(0, SCREEN_MAX);
@@ -141,6 +269,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     const s = resolve(sid);
     if (on && ['paused', 'restarting'].includes(s.state)) throw new Error(`Session is ${s.state}`);
     if (on) inputUntil.set(sid, now() + INPUT_IDLE_MS); else inputUntil.delete(sid);
+    if (on && s.kind !== 'remote') lease(sid);
     return inputState(sid);
   }
   function inputState(sid) {
@@ -165,12 +294,41 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
       });
       return inputState(sid);
     }
-    for (const k of batch) {
-      const args = k.t === 'lit' ? ['-l', k.v] : [k.v];
-      if (s.kind === 'agent') await host.tmuxKeys(s.slot, s.id, args);
-      else await (s.kind === 'delegator' ? hostTmux : tmux)(['send-keys', '-t', `${sid}:`, ...args]);
-    }
+    await send(s, batch);
     return inputState(sid);
+  }
+
+  /**
+   * A batch, in order: one write down the session's channel; without one, one short-lived control client for the
+   * whole batch; a host without control mode gets one send-keys per item. Keys already written to a channel that
+   * died are not resent (they may have arrived): the error goes to the typist.
+   */
+  async function send(s, batch) {
+    lease(s.sid);
+    const lines = keyLines(target(s), batch);
+    let out = null;
+    try { out = await viaChannel(s, lines); } catch (e) {
+      if (e.written) throw new Error('The terminal connection dropped while sending; check the screen before typing again');
+    }
+    if (!out) {
+      const argv = controlArgv(s);
+      if (argv) out = await oneShot(argv, lines);
+      else {
+        for (const k of batch) {
+          const args = k.t === 'lit' ? ['-l', k.v] : [k.v];
+          if (s.kind === 'agent') await host.tmuxKeys(s.slot, s.id, args);
+          else await (s.kind === 'delegator' ? hostTmux : tmux)(['send-keys', '-t', `${s.sid}:`, ...(k.t === 'lit' ? ['-l', '--', k.v] : args)]);
+        }
+        return;
+      }
+    }
+    const bad = out.find(r => !r.ok);
+    if (bad) throw new Error(`tmux: ${bad.out.trim().slice(0, 200)}`);
+  }
+  /** One control client for one batch of lines (the fallback): answers, then the client ends. */
+  async function oneShot(argv, lines) {
+    const ch = openChannel({ argv, ...(spawn ? { spawn } : {}) });
+    try { return await ch.run(lines); } finally { ch.close(); }
   }
 
   /**
@@ -182,7 +340,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     if (s.kind !== 'agent') throw new Error(`No live session ${id}`);
     if (['paused', 'restarting'].includes(s.state)) throw new Error(`Session is ${s.state}`);
     checkKeys(batch);
-    for (const k of batch) await host.tmuxKeys(s.slot, s.id, k.t === 'lit' ? ['-l', k.v] : [k.v]);
+    await send(s, batch);
     return { ok: true };
   }
 
@@ -196,9 +354,18 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     if (!z) sizing.set(sid, z = { views: new Map(), sent: null, held: false, at: -Infinity, busy: null, cancel: null, fails: 0 });
     return z;
   };
-  /** A viewer (one open terminal stream) arrives; it counts for the size once it sends one. */
-  function join(sid, viewer) {
+  /**
+   * A viewer (one open terminal stream) arrives; it counts for the size once it sends one. A local session's
+   * channel opens with the first viewer; `onChange()` is called (at most 30×/s) when the pane may have changed.
+   */
+  function join(sid, viewer, onChange = null) {
     if (!LOGIN_RE.test(sid)) sizeEntry(sid).views.set(viewer, null);
+    let s;
+    try { s = resolve(sid); } catch { return; }
+    if (s.kind === 'remote') return;
+    const e = chanEntry(sid);
+    e.users.add(viewer);
+    if (onChange) e.watchers.set(viewer, onChange);
   }
   /** A viewer's size, or null to stop counting it. Unknown viewers (a closed stream) are ignored. */
   function resize(sid, viewer, size) {
@@ -209,6 +376,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     return sync(sid);
   }
   function leave(sid, viewer) {
+    release(sid, viewer);
     return sizing.get(sid)?.views.delete(viewer) ? sync(sid) : Promise.resolve();
   }
   function drop(sid) {
@@ -281,7 +449,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
    * attach`) wins; null gives back the default size.
    */
   async function delegatorResize(sid, size) {
-    const attached = (await hostTmux(['list-clients', '-t', sid]).catch(() => '')).trim() !== '';
+    const attached = (await hostTmux(['list-clients', '-t', sid, '-f', '#{?client_control_mode,0,1}']).catch(() => '')).trim() !== ''; // the web terminal's own channel doesn't count
     const auto = ['set-option', '-u', '-w', '-t', `${sid}:`, 'window-size'];
     const to = ({ cols, rows }) => ['resize-window', '-t', `${sid}:`, '-x', String(cols), '-y', String(rows)];
     if (size) await hostTmux(attached ? auto : to(size));
@@ -328,13 +496,24 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
   async function stopLogin(sid) {
     if (!LOGIN_RE.test(sid)) throw new Error(`Not a login session: ${sid}`);
     inputUntil.delete(sid);
+    const e = chans.get(sid);
+    if (e) shut(e); // ending on purpose, not a channel failure
     await tmux(['kill-session', '-t', sid]).catch(() => {});
   }
 
-  /** A closed session: its input switch and size state go. */
-  function forget(sid) { inputUntil.delete(sid); drop(sid); }
+  /** A closed session: its input switch, size state and channel go. */
+  function forget(sid) {
+    inputUntil.delete(sid); drop(sid);
+    const e = chans.get(sid);
+    if (e) { shut(e); e.lease?.(); e.emit?.(); chans.delete(sid); }
+  }
 
-  return { resolve, screen, input, inputState, keys, relayKeys, join, resize, leave, sync, relayResize, restoreSizes, startLogin, stopLogin, runningOn, forget };
+  /** Closes every channel (broker shutdown, tests). */
+  function closeAll() {
+    for (const [sid, e] of chans) { shut(e); e.lease?.(); e.emit?.(); chans.delete(sid); }
+  }
+
+  return { resolve, screen, input, inputState, keys, relayKeys, join, resize, leave, sync, relayResize, restoreSizes, startLogin, stopLogin, runningOn, forget, pushing, closeAll };
 }
 
 /** A sign-in session left open this long after its credentials were written is over (PRD "Sign-in sessions end"). */

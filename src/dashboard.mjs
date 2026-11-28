@@ -40,6 +40,8 @@ const NO_SESSION = [...ENDED, 'failed', 'queued', 'waiting'];
 /** States in which an agent still has (or waits for) a worker on its host, so that host going offline matters. */
 const HOST_LIVE = ['queued', 'waiting', 'spawning', 'restarting', 'paused', 'working', 'blocked', 'done', 'parked'];
 const WORKER_LIVE = ['spawning', 'restarting', 'paused', 'working', 'blocked', 'done'];
+/** A pushed terminal (its session has a channel) is still read this often when nothing says it changed. */
+const TERM_SAFETY_MS = 1000;
 /** A terminal relayed from a satellite ends after this many bytes; reopening starts a new one. */
 export const RELAY_MAX = 32 << 20;
 /** A diff a satellite sends is cut to fit in its reply. */
@@ -152,9 +154,12 @@ export function joinLine(headers, tok) {
   return { hubUrl, line: `hauptling satellite join ${hubUrl || '<hub-url>'} ${tok}` };
 }
 
-/** `hub`: on the hub, its satellites (src/hub.mjs), for the Hosts panel and the relayed terminal, diff and timeline. */
-export function createDashboard({ db, dbPath, core, host, hub = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now }) {
-  const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin });
+/**
+ * `hub`: on the hub, its satellites (src/hub.mjs), for the Hosts panel and the relayed terminal, diff and timeline.
+ * `termSpawn`: starts a terminal channel's process (tests pass a fake tmux).
+ */
+export function createDashboard({ db, dbPath, core, host, hub = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn }) {
+  const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
   const satellites = () => db.prepare('SELECT name, online, lost_at FROM hosts ORDER BY name').all();
   const offline = (e) => /is offline/.test(e.message);
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
@@ -583,8 +588,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
 
   // ---------- web terminal ----------
   /**
-   * SSE: this stream's `viewer` id (for `size`), a frame whenever the screen changes (polled ~5×/s while open), the
-   * input state, and `end`.
+   * SSE: this stream's `viewer` id (for `size`), a frame whenever the screen changes, the input state, and `end`.
+   * A local session's frames are pushed: its channel says when the pane changed (at most 30×/s), with a 1 s poll
+   * as the safety net; without a channel the screen is polled ~5×/s as before.
    *
    * A satellite agent's screen comes over the link (`term.screen` with the last hash, so an unchanged screen costs
    * a few bytes), one request at a time, at most RELAY_MAX bytes per stream; polling stops when the browser closes.
@@ -594,15 +600,16 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
     const remote = first.kind === 'remote';
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
     res.write('retry: 2000\n\n');
-    let lastText = null; let lastHash = null; let lastHistory = null; let lastHistoryHash = null; let lastInput = ''; let closed = false; let busy = false; let errors = 0; let relayed = 0; let away = false;
+    let lastText = null; let lastHash = null; let lastHistory = null; let lastHistoryHash = null; let lastInput = ''; let closed = false; let busy = false; let again = false; let errors = 0; let relayed = 0; let away = false; let readAt = 0;
     const send = (ev, data) => res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
     const viewer = randomUUID();
-    terms.join(sid, viewer);
+    terms.join(sid, viewer, () => step(true));
     send('viewer', { id: viewer });
-    const step = async () => {
+    const step = async (change = false) => {
       if (closed) return;
       terms.sync(sid);
-      if (busy) return;
+      if (busy) { again ||= change; return; } // a change while reading: read once more after this one
+      again = false; readAt = Date.now();
       if (remote && res.writableLength > 1 << 20) return; // the browser is behind: skip, the next frame replaces this one
       busy = true;
       try {
@@ -634,9 +641,16 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         if (closed) return;
         if (remote && offline(e)) { if (!away) { away = true; send('note', { text: `${first.host} is offline; waiting for it to reconnect` }); } return; }
         if (++errors >= 5) { send('end', { reason: e.message }); stop(); }
-      } finally { busy = false; }
+      } finally {
+        busy = false;
+        if (again && !closed) step(true);
+      }
     };
-    const timer = setInterval(step, remote ? 250 : 200);
+    const poll = () => {
+      if (!remote && terms.pushing(sid) && Date.now() - readAt < TERM_SAFETY_MS) { terms.sync(sid); return; }
+      step();
+    };
+    const timer = setInterval(poll, remote ? 250 : 200);
     timer.unref?.();
     const quit = () => { closed = true; clearInterval(timer); terms.leave(sid, viewer); };
     const stop = () => { quit(); res.end(); };

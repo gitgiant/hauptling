@@ -215,6 +215,36 @@ test('web terminal: frames from the agent pane; input off until switched on, gat
   s.done();
 });
 
+test('web terminal stream with a channel: a pane change is a frame at once, no poll; history once; the channel ends with the stream', async () => {
+  const s = await setup();
+  const { fakeTmux } = await import('./fake-tmux.mjs');
+  const f = fakeTmux({ screen: 'first\n' });
+  const host = { ...fakeHost(), tmuxControlArgv: () => ['ctl'], async tmuxScreen() { throw new Error('no process per read'); } };
+  const dash = createDashboard({ db: s.db, dbPath: '', core: s.core, host, termSpawn: f.spawn });
+  let onClose = null;
+  const r = { method: 'GET', url: `/dash/term/${s.id}/stream`, headers: { host: '127.0.0.1:47800', cookie: `hl_dash=${s.tok}` }, socket: { localAddress: '127.0.0.1' }, on(ev, fn) { if (ev === 'close') onClose = fn; }, async *[Symbol.asyncIterator]() {} };
+  const res = { body: '', writableLength: 0, writeHead() {}, write(b) { this.body += b; }, end() {} };
+  await dash.handle(r, res, new URL(r.url, 'http://x'));
+  const frames = () => [...res.body.matchAll(/event: frame\ndata: (.*)\n/g)].map(m => JSON.parse(m[1]).text);
+  const until = async (fn, ms = 150) => { const end = Date.now() + ms; while (!fn() && Date.now() < end) await new Promise(x => setTimeout(x, 5)); return fn(); };
+  assert.ok(await until(() => frames().length === 1));
+  await new Promise(x => setTimeout(x, 250)); // past the old 200 ms poll: nothing changed, nothing read
+  const reads = f.state.screenReads;
+  assert.equal(reads, 1, 'no 5×/s poll while the channel pushes');
+  f.state.screen = 'second\n';
+  const t0 = Date.now();
+  f.output();
+  assert.ok(await until(() => frames().length === 2, 100), 'the change arrives without waiting for a poll');
+  assert.ok(Date.now() - t0 < 100);
+  assert.deepEqual(frames(), ['first\n', 'second\n']);
+  assert.equal([...res.body.matchAll(/event: history/g)].length, 1, 'history sent once, on join');
+  assert.equal(f.state.historyReads, 1, 'and read once');
+  assert.equal(f.state.live.length, 1);
+  onClose();
+  assert.equal(f.state.live.length, 0, 'the last viewer left: the channel closes');
+  s.done();
+});
+
 test('usage panel and spend: slot × vendor limits, sign-in state, totals of final usage', async () => {
   const s = await setup();
   s.db.prepare("INSERT INTO slot_usage VALUES ('hl-w1', 'claude', '5h', 42, '2026-11-24T20:00:00Z', '2026-11-24T15:00:00Z')").run();

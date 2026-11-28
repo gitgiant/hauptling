@@ -814,16 +814,22 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     async tmuxScreen(_slot, id) {
       return (await exec(id, ['tmux', 'capture-pane', '-p', '-e', '-t', 'main:'], { timeout: 5e3 })).stdout;
     },
-    /** Raw send-keys args (web terminal input): ['-l', text] or [keyName]. */
+    /**
+     * argv of a tmux control-mode client in the worker (the web terminal's channel, PRD "Typing feels instant"):
+     * `ignore-size` keeps it out of the window's size.
+     */
+    tmuxControlArgv: (_slot, id) => dockerArgv(['exec', '-i', container(id), 'tmux', '-C', 'attach-session', '-t', 'main', '-f', 'ignore-size']),
+    /** Raw send-keys args (web terminal input): ['-l', text] or [keyName]. `--`: text starting with `-` is not flags. */
     async tmuxKeys(_slot, id, args) {
-      await exec(id, ['tmux', 'send-keys', '-t', 'main:', ...args], { timeout: 5e3 });
+      await exec(id, ['tmux', 'send-keys', '-t', 'main:', ...(args[0] === '-l' ? ['-l', '--', ...args.slice(1)] : args)], { timeout: 5e3 });
     },
     /**
      * Web terminal size: `{ cols, rows }`, or null for the default. `resize-window` pins `window-size` to manual;
-     * unsetting it hands sizing back to tmux, which a real attached client always gets.
+     * unsetting it hands sizing back to tmux, which a real attached client always gets. The web terminal's own
+     * control-mode client doesn't count as attached.
      */
     async tmuxResize(_slot, id, size) {
-      const attached = '[ -n "$(tmux list-clients -t main)" ]';
+      const attached = `[ -n "$(tmux list-clients -t main -f '#{?client_control_mode,0,1}')" ]`;
       const to = ({ cols, rows }) => `tmux resize-window -t main: -x ${Number(cols)} -y ${Number(rows)}`;
       const auto = 'tmux set-option -u -w -t main: window-size';
       const script = size ? `if ${attached}; then ${auto}; else ${to(size)}; fi` : `${attached} || ${to(TUI_SIZE)}; ${auto}`;
