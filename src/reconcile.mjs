@@ -1,0 +1,239 @@
+/*
+ * Standing checks (PRD "Starts never stay stuck" → "Standing checks"): the time limits of every state, and the
+ * minute reconciler that compares the store with Docker, repairs what it can and flags the rest as `[stuck]`.
+ * Plain broker code: no model calls, no worker tokens. The core hands in what it owns (see `createReconciler`).
+ */
+import { kvDel, kvGet, kvSet } from './db.mjs';
+
+/**
+ * How long a start may sit at one step before the watchdog fails it, in minutes (PRD "Starts never stay stuck").
+ * 'launching' covers "launching <vendor> CLI"; '' is a start not yet at a step.
+ */
+export const START_LIMITS = { 'building worker image': 60, cloning: 20, 'starting container': 25, 'preparing CodeGraph': 35, launching: 5, 'sending brief': 5, 'resuming session': 5, '': 10 };
+export const startLimit = (step) => START_LIMITS[step || ''] ?? START_LIMITS[String(step).split(' ')[0]] ?? START_LIMITS[''];
+
+/**
+ * The time budget of every state, in minutes. Past it an agent gets one `[stuck]` event per cause (it is not
+ * failed); 'start' = `START_LIMITS` by step, where the start fails (#61's watchdog); null = exempt.
+ * 'gate running' counts past the job's own `timeout_s`. Part 2 adds rows here and a check in `CHECKS` below.
+ */
+export const STATE_BUDGETS = {
+  spawning: 'start',
+  restarting: 'start',
+  'gate queued': 60,
+  'gate running': 15,
+  'merge pending': 60,
+  'parked awaiting a gate': 120,
+  unparking: 30,
+  'queued with nothing in the way': 10,
+  'reported with nothing pending': 5,
+  'parked with its container': 2,
+  'missing fields': 0,
+  paused: null,
+};
+
+const ENDED = ['merged', 'killed', 'closed', 'handed-off'];
+/** States past the start whose row must name its clone: base, branch and dir. */
+const STARTED = ['working', 'blocked', 'done', 'parked', 'paused'];
+const mins = (ms) => Math.max(0, Math.floor(ms / 60e3));
+
+/**
+ * The budget checks: each looks at one agent (`x` has its gate job and the core's helpers) and returns null, or
+ * what it waits for: `{ what, todo, since? (ms; else since the check first saw it), minutes? (else the table's) }`.
+ */
+const CHECKS = [
+  ['gate queued', (a, x) => a.state === 'done' && x.gate?.state === 'queued' && {
+    what: 'gate queued', since: Date.parse(x.gate.created_at),
+    todo: `gate job ${x.gate.id} has not started: check the test queue (host info "Next test job")`,
+  }],
+  ['gate running', (a, x) => x.reported(a) && x.gate?.state === 'running' && x.gate.claimed_at && {
+    what: `gate running past its ${mins((x.gate.timeout_s || 1800) * 1e3)} min timeout`, since: Date.parse(x.gate.claimed_at),
+    minutes: (x.gate.timeout_s || 1800) / 60 + STATE_BUDGETS['gate running'],
+    todo: `\`hauptling test get ${x.gate.id}\`; the test watchdog reruns a lost runner`,
+  }],
+  ['parked awaiting a gate', (a, x) => a.state === 'parked' && ['queued', 'running'].includes(x.gate?.state) && {
+    what: `parked awaiting its gate (${x.gate.state})`, since: Date.parse(x.gate.created_at),
+    todo: `gate job ${x.gate.id} is ${x.gate.state}: check the test queue (host info "Next test job")`,
+  }],
+  ['merge pending', (a, x) => {
+    if (!x.reported(a) || x.pending(a)) return null;
+    const passed = x.gate?.state === 'done' && x.gate.status === 'pass' ? x.gate : null;
+    if (!(passed || ['ci', 'off'].includes(a.gate) || (a.gate === 'push' && !x.gateOn(a)))) return null;
+    const todo = !x.automerge(a) || (!x.github(a) && a.gate !== 'push') ? `it waits for you: \`hauptling merge ${a.id}\``
+      : a.gate === 'ci' && a.pr_url ? `check the PR's required checks and merge state: ${a.pr_url}`
+        : `see broker.log; \`hauptling merge ${a.id}\``;
+    return { what: passed ? 'merge pending after a passed gate' : 'merge pending', since: passed ? Date.parse(passed.done_at) : undefined, todo };
+  }],
+  ['reported with nothing pending', (a, x) => {
+    if (!x.reported(a) || x.pending(a) || a.gate === 'none') return null;
+    const lost = a.gate == null ? 'its gate never started'
+      : ['tests', 'push'].includes(a.gate) && x.gateOn(a) && !x.gate ? `no gate job for ${String(a.sha).slice(0, 8)}`
+        : x.gate?.state === 'done' && x.gate.status !== 'pass' ? `its gate job ${x.gate.id} ended ${x.gate.status || 'without a result'}`
+          : a.gate === 'ci' && !a.pr_number ? 'no PR' : null;
+    return lost && { what: `reported with nothing pending (${lost})`, todo: `\`hauptling merge ${a.id}\`, or reply to it to rework it` };
+  }],
+  ['unparking', (a, x) => a.state === 'queued' && a.unpark && {
+    what: `unparking (${a.unpark})`, todo: `${x.blocker(a) || 'waiting for a free slot'}; free one (pause or kill another worker) or wait`,
+  }],
+  ['queued with nothing in the way', (a, x) => a.state === 'queued' && !a.unpark && !a.gpu && !x.blocker(a) && !x.starting(a.delegator) && {
+    what: 'queued with nothing in the way', todo: `nothing recorded holds it back: see broker.log for start errors, or \`hauptling kill ${a.id}\` and spawn it again`,
+  }],
+];
+
+/**
+ * The reconciler. `ctx` is what the core owns:
+ *   db, host, log, emit(delegator, agent, kind, text), agentRow(id), update(id, fields), synced(id),
+ *   busy(id): starting, restarting, merging or changing in this process (never touched then),
+ *   relaunch(a): the `restart` path for a worker whose container is gone (a promise; it fails the agent itself),
+ *   fail(a, why, text): `failed` with the reason and `[failed]`,
+ *   startQueued(delegator) → ids started, blocker(a): why a queued agent waits (null: nothing recorded),
+ *   git(a, args) → stdout, heldMerge(id), delegatorRow(id), github(a): a GitHub repo.
+ * `reconcile(at)` runs one pass and returns what it did (for tests; `run` promises of relaunches included).
+ */
+export function createReconciler(ctx) {
+  const { db, host, log, emit, agentRow, synced, busy } = ctx;
+  const line = (id, text) => log(`reconcile ${id}: ${text}`);
+  /** The row as read is still current, and nothing in this process is acting on it. */
+  const fresh = (a) => { const cur = agentRow(a.id); return cur && !busy(a.id) && cur.state === a.state && cur.updated_at === a.updated_at; };
+
+  async function containers(rows, out, flag) {
+    let list;
+    try { list = await host.workerContainers?.(); } catch (e) { log(`reconcile: docker not answering (${e.message}); container checks skipped`); return; }
+    if (!Array.isArray(list)) return;
+    const present = new Map(list.map(c => [c.agent, c]));
+    for (const a of rows) {
+      const c = present.get(a.id);
+      if (a.state === 'parked' && c) flag(a.id, 'parked with its container', { what: 'parked with its container still there', todo: `\`docker rm -f ${c.name}\` (its clone and saved session stay)` });
+      if (c || !a.slot || !['working', 'blocked', 'paused'].includes(a.state) || (a.state === 'paused' && ctx.isHeld(a)) || !fresh(a)) continue;
+      if (a.state === 'paused') {
+        line(a.id, 'paused, but its container is gone: failed');
+        ctx.fail(a, 'container gone while paused', `${a.id} failed: its container is gone while it was paused. \`hauptling restart ${a.id}\` continues it (clone and branch kept).`);
+        out.failed.push(a.id);
+        continue;
+      }
+      line(a.id, `${a.state}, but its container is gone: relaunching from its clone`);
+      out.relaunched.push({ id: a.id, run: ctx.relaunch(a) });
+    }
+    for (const c of list) {
+      const a = agentRow(c.agent);
+      if (busy(c.agent) || (a && ![...ENDED, 'failed'].includes(a.state))) continue;
+      line(c.agent, `removing container ${c.name} (agent ${a ? a.state : 'unknown'})`);
+      await host.stopWorker(c.slot || a?.slot, c.agent).catch(e => log(`reconcile ${c.agent}: removing ${c.name}: ${e.message}`));
+      out.removed.push(c.agent);
+    }
+  }
+
+  async function queues(out) {
+    for (const { delegator } of db.prepare("SELECT DISTINCT delegator FROM agents WHERE state = 'queued' AND host = 'hub'").all()) {
+      const started = await ctx.startQueued(delegator).catch(e => { log(`start ${delegator}: ${e.message}`); return []; });
+      if (started?.length) { log(`reconcile queue ${delegator}: started ${started.join(', ')}`); out.started.push(...started); }
+    }
+  }
+
+  /** An agent past its start with no base, branch or dir: filled from its clone where that tells, else flagged. */
+  async function fields(rows, out, flag) {
+    for (const a of rows) {
+      if (!STARTED.includes(a.state) || (a.base && a.branch && a.dir)) continue;
+      if (!fresh(a)) continue;
+      const fill = {};
+      const dir = a.dir || `${host.workRoot}/${a.id}`;
+      const tree = await ctx.git({ ...a, dir }, ['rev-parse', '--is-inside-work-tree']).then(() => true, () => false);
+      if (tree) {
+        if (!a.dir) fill.dir = dir;
+        if (!a.branch) { const b = await ctx.git({ ...a, dir }, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => ''); if (b && b !== 'HEAD') fill.branch = b; }
+        if (!a.base) { const r = await ctx.git({ ...a, dir }, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => ''); if (r) fill.base = r.replace(/^origin\//, ''); }
+      }
+      if (Object.keys(fill).length && fresh(a)) {
+        ctx.update(a.id, fill);
+        line(a.id, `filled ${Object.entries(fill).map(([k, v]) => `${k}=${v}`).join(', ')} from its clone`);
+        out.filled.push(a.id);
+      }
+      const missing = ['base', 'branch', 'dir'].filter(k => !a[k] && !fill[k]);
+      if (missing.length) flag(a.id, 'missing fields', { what: `no ${missing.join(', ')} recorded`, todo: `${tree ? 'its clone does not tell' : 'it has no clone'}: \`hauptling restart ${a.id}\`, or kill it and spawn again` });
+    }
+  }
+
+  /** Per-pass helpers the budget checks use. */
+  function helpers(rows) {
+    const gateOf = db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? ORDER BY created_at DESC, rowid DESC LIMIT 1");
+    const starting = new Set(rows.filter(a => a.state === 'spawning' || a.state === 'restarting').map(a => a.delegator));
+    const delegator = (id) => ctx.delegatorRow(id) || {};
+    return {
+      gateFor(a) {
+        const t = a.sha ? gateOf.get(a.id, a.sha) : null;
+        if (!t) return null;
+        let status = null;
+        try { status = t.report ? JSON.parse(t.report).status : null; } catch {}
+        return { ...t, status };
+      },
+      reported: (a) => ['done', 'parked'].includes(a.state) && !ctx.heldMerge(a.id),
+      /** Something is still under way for a reported agent: a gate job, a merge, or work held for a pause/restart. */
+      pending: (a) => busy(a.id) || ['queued', 'running'].includes(gateOf.get(a.id, a.sha ?? '')?.state) || Boolean(kvGet(db, `held-gate:${a.id}`) || kvGet(db, `held-land:${a.id}`)),
+      gateOn: (a) => Boolean(delegator(a.delegator).gate),
+      automerge: (a) => Boolean(delegator(a.delegator).automerge),
+      github: (a) => ctx.github(a),
+      blocker: (a) => ctx.blocker(a),
+      starting: (d) => starting.has(d),
+    };
+  }
+
+  /** Records this pass's open causes: new ones past their budget send `[stuck]` once; gone ones clear. */
+  function settle(open, rows, at, out) {
+    const ids = new Set([...open.keys(), ...db.prepare("SELECT substr(key, 7) id FROM kv WHERE key LIKE 'stuck:%'").all().map(r => r.id)]);
+    const byId = new Map(rows.map(a => [a.id, a]));
+    for (const id of ids) {
+      const key = `stuck:${id}`;
+      let prev = {};
+      try { prev = JSON.parse(kvGet(db, key) || '{}'); } catch {}
+      const next = {};
+      for (const [cause, f] of open.get(id) || []) {
+        let e = prev[cause];
+        if (!e || (Number.isFinite(f.since) && e.since !== f.since)) e = { since: Number.isFinite(f.since) ? f.since : at };
+        const minutes = f.minutes ?? STATE_BUDGETS[cause];
+        if (!e.text && at - e.since >= minutes * 60e3) {
+          const a = byId.get(id) || agentRow(id);
+          e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo}`;
+          emit(a.delegator, id, 'stuck', e.text);
+          out.stuck.push({ id, cause });
+        }
+        next[cause] = e;
+      }
+      for (const cause of Object.keys(prev)) if (!next[cause] && prev[cause].text) line(id, `no longer stuck: ${cause}`);
+      const value = Object.keys(next).length ? JSON.stringify(next) : null;
+      if (value) kvSet(db, key, value); else kvDel(db, key);
+      const shown = Object.entries(next).filter(([, e]) => e.text).map(([cause, e]) => ({ cause, text: e.text, since: new Date(e.since).toISOString() }));
+      const col = shown.length ? JSON.stringify(shown) : null;
+      const row = agentRow(id);
+      if (row && (row.stuck ?? null) !== col) {
+        // Not through update(): a budget's "since" must not move because the flag was written.
+        db.prepare('UPDATE agents SET stuck = ? WHERE id = ?').run(col, id);
+        synced(id);
+      }
+    }
+  }
+
+  async function reconcile(at = Date.now()) {
+    const out = { relaunched: [], failed: [], removed: [], started: [], filled: [], stuck: [] };
+    const open = new Map();
+    const flag = (id, cause, f) => { if (!open.has(id)) open.set(id, new Map()); open.get(id).set(cause, f); };
+    // Rows first, then Docker: a launch that finishes between the two is not mistaken for a lost container.
+    const live = () => db.prepare(`SELECT * FROM agents WHERE host = 'hub' AND state NOT IN (${ENDED.map(() => '?').join(',')})`).all(...ENDED);
+    await containers(live(), out, flag);
+    await queues(out);
+    await fields(live(), out, flag);
+    const rows = live();
+    const x = helpers(rows);
+    for (const a of rows) {
+      if (a.state === 'paused' || busy(a.id)) continue; // paused is exempt
+      const gate = x.gateFor(a);
+      for (const [cause, check] of CHECKS) {
+        const f = check(a, { ...x, gate });
+        if (f) flag(a.id, cause, f);
+      }
+    }
+    settle(open, rows, at, out);
+    return out;
+  }
+
+  return { reconcile };
+}

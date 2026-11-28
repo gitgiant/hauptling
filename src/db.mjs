@@ -95,6 +95,8 @@ export function openDb(path) {
   for (const col of ['step TEXT', 'step_at TEXT', 'step_error TEXT']) {
     try { db.exec(`ALTER TABLE agents ADD COLUMN ${col}`); } catch {}
   }
+  // Standing checks (PRD "Starts never stay stuck" → "Standing checks"): the agent's open [stuck] causes, JSON [{cause, text, since}].
+  try { db.exec('ALTER TABLE agents ADD COLUMN stuck TEXT'); } catch {}
   try { db.exec('ALTER TABLE asks ADD COLUMN nonce TEXT'); } catch {}
   // Test watchdog: attempt counts reruns after a lost runner; retry_note says why ("retrying (2/3): …").
   for (const col of ['attempt INTEGER NOT NULL DEFAULT 1', 'retry_note TEXT']) {

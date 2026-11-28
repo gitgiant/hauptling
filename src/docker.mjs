@@ -846,6 +846,15 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       rmSync(mcpPath(id), { force: true });
       rmSync(maskPath(id), { force: true });
     },
+    /**
+     * Every worker container on this host (label `hauptling.agent`, running or not), for the reconciler (PRD
+     * "Standing checks"): `{ agent, slot, name, state }`. Throws when Docker doesn't answer.
+     */
+    async workerContainers() {
+      const { stdout } = await dockerCmd(['ps', '-a', '--filter', 'label=hauptling.agent', '--format', '{{.Label "hauptling.agent"}}\t{{.Label "hauptling.slot"}}\t{{.Names}}\t{{.State}}'], { timeout: 30e3 });
+      return stdout.split('\n').filter(Boolean).map(l => { const [agent, slot, name, state] = l.split('\t'); return { agent, slot, name, state }; })
+        .filter(c => c.agent && c.name === container(c.agent));
+    },
     attachArgv: (_slot, id) => dockerArgv(['exec', '-it', container(id), 'tmux', 'attach', '-t', 'main']),
     // Parked workers (PRD "Parking"): the vendor session transcript, copied between a slot and ~/.hauptling/sessions/<agent>/.
     saveSession: ({ slot, vendor, id, sessionId }) => sessions.saveSession({ slotRoot: vendorRoot(slot, vendor), store: sessionStore(id), vendor, sessionId }),

@@ -1,4 +1,4 @@
-import { brokerAlive, readBrokerFile } from './brokerfile.mjs';
+import { brokerAlive, lockHolder, readBrokerFile } from './brokerfile.mjs';
 import { ensureBroker } from './client.mjs';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -17,8 +17,10 @@ export async function restartBroker({ readInfo = readBrokerFile, isHealthy = hea
     method: 'POST', headers: { authorization: `Bearer ${info.adminToken}` },
     signal: AbortSignal.timeout(30e3), // a busy broker takes the request once it is free
   });
-}, start = ensureBroker, wait = sleep, timeoutMs = 10_000, isAlive = brokerAlive } = {}) {
+}, start = ensureBroker, wait = sleep, timeoutMs = 10_000, isAlive = brokerAlive, holder = lockHolder } = {}) {
   const info = readInfo();
+  // The lock's holder is a broker too: one still starting has no broker file yet.
+  const locked = () => { const pid = holder(); return Boolean(pid) && isAlive({ pid }); };
   if (info && (isAlive(info) || await isHealthy(info))) {
     await stop(info);
     // One missed health check is not an exit: the old process must be gone. Another broker that a client
@@ -35,6 +37,18 @@ export async function restartBroker({ readInfo = readBrokerFile, isHealthy = hea
       done = await stopped();
     }
     if (!done) throw new Error(`Broker did not stop within ${timeoutMs} ms; refusing to start another broker`);
+  } else if (locked()) {
+    // No live broker file, but the lock's holder lives: a broker still starting. Once it answers, it is stopped as
+    // above; if it exits instead, the new one just starts.
+    const pid = holder();
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (!locked()) break;
+      const current = readInfo();
+      if (current?.pid === pid && await isHealthy(current)) return restartBroker({ readInfo, isHealthy, stop, start, wait, timeoutMs, isAlive, holder });
+      if (Date.now() >= deadline) throw new Error(`A broker (pid ${pid}) is starting and has not answered within ${timeoutMs} ms; try again, or kill ${pid}`);
+      await wait(200);
+    }
   }
   const started = await start();
   return `broker ${started.pid} on 127.0.0.1:${started.port}`;
