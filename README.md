@@ -42,11 +42,14 @@ Containers reach only hosts in `~/.hauptling/egress/allow.txt` (blocked attempts
 
 Then start Claude, Codex or agy in that Linux shell and run `/delegator`.
 
+Or run `hauptling delegator run --repo <path|owner/name> [--cli claude|codex|agy]` (or the dashboard's "New delegator"): the CLI runs in Hauptling's tmux, so the dashboard shows its terminal and can type into it.
+
 ## Pieces
 
 - `bin/hauptling.mjs` — CLI (`hauptling help`).
 - `src/server.mjs`, `src/core.mjs` — broker: sole owner of `~/.hauptling/hauptling.db`, HTTP on 127.0.0.1, per-agent tokens, answer page for questions.
 - `src/hub.mjs`, `src/satellite.mjs` — several hosts (PRD "Several hosts"): the hub's `/hub/*` endpoints for satellites, and a satellite broker's outbound link (`hauptling hub token`, `hauptling satellite join|list|revoke`).
+- `src/delegators.mjs` — delegator CLIs in the host tmux (`delegator run`, the dashboard's "New delegator" and its terminal).
 - `src/docker.mjs` — worker containers: image build, per-slot credentials, internal network, tmux inside, test-job containers.
 - `src/egress.mjs` — egress proxy (allowlist) and broker relay, run in the `hauptling-egress` container.
 - `src/platform/` — host seam (notifications).

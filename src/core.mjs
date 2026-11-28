@@ -9,6 +9,7 @@ import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulat
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
+import { SESSION_RE } from './delegators.mjs';
 import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, now, sanitizeModel, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
 
@@ -73,7 +74,7 @@ const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
 
-export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000 }) {
+export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000 }) {
   const changing = new Set();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
   const launching = new Set();
@@ -164,6 +165,8 @@ export function createCore({ db, host, github, notify = () => false, models = lo
     bus.emit(`ev:${delegator}`);
     log(`event ${kind} ${agent || ''}: ${text}`);
   }
+
+  const mustSessions = () => { if (!sessions) throw new Error('This broker runs no delegator sessions'); return sessions; };
 
   function delegatorId(id) {
     if (id) { if (!db.prepare('SELECT 1 FROM delegators WHERE id = ?').get(id)) throw new Error(`No delegator ${id}`); return id; }
@@ -2787,11 +2790,22 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   // ---------- delegator lifecycle ----------
   /** `host`: bind its agents to a host (`hub` or a satellite); unset or `auto` places each agent automatically. */
-  function delegatorStart({ cli, repo, max = 3, gate = true, automerge = true, host: bind }) {
+  function delegatorStart({ cli, repo, max = 3, gate = true, automerge = true, host: bind, tmux }) {
     const h = checkHost(bind, repo);
     const id = `d_${hex(3)}`;
     db.prepare('INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, cli || null, repo || null, Number(max), gate ? 1 : 0, automerge ? 1 : 0, now(), h);
+    pairSession(id, tmux);
     return { id, ...(h ? { host: h } : {}) };
+  }
+
+  /**
+   * The CLI runs in a host tmux session (`delegator run`, PRD "Delegators on the dashboard"): pairs it with this
+   * delegator, and takes it off any other one. Anything but a `dlg-` session name is ignored.
+   */
+  function pairSession(d, tmux) {
+    if (typeof tmux !== 'string' || !SESSION_RE.test(tmux)) return;
+    db.prepare('UPDATE delegators SET tmux = NULL WHERE tmux = ? AND id != ?').run(tmux, d);
+    db.prepare('UPDATE delegators SET tmux = ? WHERE id = ?').run(tmux, d);
   }
 
   /**
@@ -2829,6 +2843,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const live = db.prepare(`SELECT id FROM agents WHERE delegator = ? AND state IN (${[...ACTIVE, 'parked', 'queued', 'waiting'].map(x => `'${x}'`).join(',')})`).all(d).map(r => r.id);
     if (live.length) throw new Error(`${d} still has agents: ${live.join(', ')}. Wait for them, or \`hauptling kill\` them first.`);
     db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(d);
+    // Its tmux session closes once the CLI exits (it runs this command, so not now).
+    const sid = delegatorRow(d).tmux;
+    if (sid && sessions) sessions.endAfterExit(sid).catch(e => log(`delegator session ${sid}: ${e.message}`));
     return { delegator: d };
   }
 
@@ -2839,7 +2856,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /** `repo`: names this session's repo may go by (path, owner/name); then only that repo's active delegator resumes. */
-  function resume({ delegator, cli, repo }) {
+  function resume({ delegator, cli, repo, tmux }) {
     let d;
     if (!delegator && repo) {
       const names = [repo].flat().filter(Boolean);
@@ -2847,6 +2864,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (!d) return { delegator: null, repo: names[0] };
     } else d = delegatorId(delegator);
     if (cli) db.prepare('UPDATE delegators SET cli = ? WHERE id = ?').run(cli, d);
+    pairSession(d, tmux);
     const row = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     const pending = db.prepare('SELECT COUNT(*) n FROM events WHERE delegator = ? AND consumed_at IS NULL').get(d).n;
     return { delegator: row, agents: agents({ delegator: d }), pendingEvents: pending };
@@ -3031,7 +3049,16 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     // `hauptling attach` on the hub for an agent on a satellite (PRD "Part 3"): its screen and keys over the link.
     'term.screen': ({ agent, since = null, sinceHistory = null }) => { const a = onSatellite(agent); return hub.rpc(a.host, 'term.screen', { agent: a.id, since, sinceHistory }); },
     'term.keys': ({ agent, keys }) => { const a = onSatellite(agent); return hub.rpc(a.host, 'term.keys', { agent: a.id, keys: checkKeys(keys) }); },
-    'delegator.start': delegatorStart, 'delegator.end': delegatorEnd, 'delegator.set': delegatorSet, 'delegator.list': () => db.prepare('SELECT * FROM delegators ORDER BY created_at DESC').all(),
+    'delegator.start': delegatorStart, 'delegator.end': delegatorEnd,
+    // `hauptling delegator run|attach` (src/delegators.mjs): the same launch as the dashboard's "New delegator".
+    'delegator.launch': (a) => mustSessions().launch(a), 'delegator.progress': ({ launch }) => mustSessions().progress(launch),
+    'delegator.session': async ({ target }) => {
+      const s = mustSessions();
+      const sid = SESSION_RE.test(String(target)) ? target : db.prepare('SELECT tmux FROM delegators WHERE id = ?').get(String(target))?.tmux;
+      const live = sid && await s.find(sid);
+      if (!live) throw new Error(sid ? `${target}'s session ${sid} is gone (closed, or the host restarted)` : `${target} is not running under Hauptling: start it with \`hauptling delegator run\``);
+      return live;
+    }, 'delegator.set': delegatorSet, 'delegator.list': () => db.prepare('SELECT * FROM delegators ORDER BY created_at DESC').all(),
     handoff, resume,
     'mail.send': ({ from, to, text }, who) => sendMail(who.role === 'agent' ? who.agent : from, to, text),
     'mail.check': ({ identity }, who) => mail.take(db, who.role === 'agent' ? who.agent : identity),

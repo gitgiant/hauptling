@@ -24,6 +24,9 @@ import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, sc
  *   POST /dash/report/preview|send   F2 "Report an issue": the scrubbed body, and filing it with `gh issue create`
  *   POST /dash/update/check|apply   is origin/main ahead; update to it and restart (PRD "Update from the dashboard")
  *   POST /dash/hosts/token  a satellite join token and the `hauptling satellite join` line (part 3, hub only)
+ *   GET  /dash/delegators/options, /dash/delegators/launch/<id>   the "New delegator" form and its progress
+ *   POST /dash/delegators/new {repo, cli}, /dash/delegators/<session>/restart|close   delegator CLIs in the host tmux
+ *        (src/delegators.mjs; their terminal is /dash/term/<session>/…, PRD "Delegators on the dashboard")
  * With satellites (PRD "Part 3") the board carries host chips and offline states, the Usage page a Hosts panel,
  * and a satellite agent's terminal, diff and timeline come from its host over the link (`hub.rpc`); on a
  * satellite, `remote(op, args)` answers those requests.
@@ -150,8 +153,8 @@ export function joinLine(headers, tok) {
 }
 
 /** `hub`: on the hub, its satellites (src/hub.mjs), for the Hosts panel and the relayed terminal, diff and timeline. */
-export function createDashboard({ db, dbPath, core, host, hub = null, updater = null, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now }) {
-  const terms = createTerminals({ db, host, slotDir, signinSlot, log, rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin });
+export function createDashboard({ db, dbPath, core, host, hub = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now }) {
+  const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin });
   const satellites = () => db.prepare('SELECT name, online, lost_at FROM hosts ORDER BY name').all();
   const offline = (e) => /is offline/.test(e.message);
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
@@ -355,16 +358,22 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         ...(down.has(a.host) && HOST_LIVE.includes(a.state) ? { host_state: down.get(a.host) } : {}),
       };
     }).map(a => ({ ...a, headline: headline(a) }));
+    // Delegator CLIs in the host tmux: `session` on the delegator paired with one; unpaired ones (still starting,
+    // or their delegator ended) as `sessions`.
+    const onTmux = sessions ? await sessions.list().catch(() => []) : [];
+    const bySid = new Map(onTmux.map(x => [x.sid, x]));
     const delegators = db.prepare(`
-      SELECT id, repo, cli, gate, automerge, created_at, handoff IS NOT NULL AS handoff_waiting
+      SELECT id, repo, cli, gate, automerge, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
       FROM delegators WHERE active = 1 ORDER BY created_at
-    `).all().map(d => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), handoff_waiting: Boolean(d.handoff_waiting) }));
+    `).all().map(({ tmux, ...d }) => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
+    const paired = new Set(delegators.map(d => d.session?.sid).filter(Boolean));
+    const loose = onTmux.filter(x => !paired.has(x.sid));
     const { line: _l, ...tests } = tq;
     const g = await gpu();
     // GPU status is cached for 10 s; the running job's progress is read fresh.
     const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = db.prepare('SELECT repo, selector FROM tests WHERE id = ?').get(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
     const update = updater?.available();
-    return { agents, delegators, gpu: gpuNow, tests, blocked: agents.filter(a => a.state === 'blocked').length,
+    return { agents, delegators, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => a.state === 'blocked').length,
       ...(update ? { update } : {}),
       ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at) }))] } : {}) };
   }
@@ -570,6 +579,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
     return { days, total: list(total)[0] || null, byDay: list(byDay).sort((a, b) => (a.key < b.key ? 1 : -1)), byVendor: list(byVendor), byRepo: list(byRepo).sort((a, b) => b.cost_usd - a.cost_usd) };
   }
 
+  const mustSessions = () => { if (!sessions) throw new Error('This broker runs no delegator sessions'); return sessions; };
+
   // ---------- web terminal ----------
   /**
    * SSE: this stream's `viewer` id (for `size`), a frame whenever the screen changes (polled ~5×/s while open), the
@@ -616,7 +627,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
             await terms.stopLogin(sid);
             const m = /^login-(.+)-(claude|codex|agy)$/.exec(sid);
             send('end', { reason: 'sign-in finished', signed_in: Boolean(logins([m[1]], [m[2]])[0]?.ok) });
-          } else send('end', { reason: 'session exited' });
+          } else send('end', { reason: first.kind === 'delegator' ? (s.gone ? 'session closed' : 'CLI exited') : 'session exited' });
           stop();
         }
       } catch (e) {
@@ -706,6 +717,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         if (p === '/dash/hostinfo') { json(res, 200, await hostInfo()); return true; }
         const ts = /^\/dash\/term\/([\w.-]+)\/stream$/.exec(p);
         if (ts) { try { termStream(req, res, ts[1]); } catch (e) { json(res, 404, { error: e.message }); } return true; }
+        if (p === '/dash/delegators/options') { json(res, 200, await mustSessions().options()); return true; }
+        const lp = /^\/dash\/delegators\/launch\/([\w-]+)$/.exec(p);
+        if (lp) { json(res, 200, mustSessions().progress(lp[1])); return true; }
         if (p === '/dash/db/tables') { json(res, 200, tables()); return true; }
         if (p === '/dash/db/table') { json(res, 200, table(Object.fromEntries(url.searchParams))); return true; }
         const m = /^\/dash\/agent\/([\w.-]+)\/(diff|events|screen)$/.exec(p);
@@ -739,6 +753,15 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         }
         if (p === '/dash/signins') { json(res, 200, await core.call('signin.count', { vendor: body.vendor, n: body.n })); return true; }
         if (p === '/dash/signout') { json(res, 200, await core.call('signin.out', { slot: body.slot, vendor: body.vendor })); return true; }
+        if (p === '/dash/delegators/new') { const r = mustSessions().launch({ repo: body.repo, cli: body.cli }); json(res, 200, r); return true; }
+        const dp = /^\/dash\/delegators\/([\w-]+)\/(restart|close)$/.exec(p);
+        if (dp) {
+          const r = dp[2] === 'restart' ? await mustSessions().restart(dp[1]) : await mustSessions().close(dp[1]);
+          if (dp[2] === 'close') terms.forget(dp[1]);
+          tick();
+          json(res, 200, r);
+          return true;
+        }
         if (p === '/dash/term/login') { json(res, 200, await terms.startLogin(body.slot, body.vendor)); return true; }
         if (p === '/dash/hosts/token') {
           if (!hub) throw new Error('This broker is a satellite: add hosts on the hub');
