@@ -628,7 +628,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     // start_from names a branch.
     if (branch !== a.branch) db.prepare('UPDATE agents SET start_from = ? WHERE start_from = ? AND id != ?').run(branch, a.branch, id);
-    for (const key of ['screen', 'held-gate', 'held-land', 'held-merge', 'stall']) db.prepare('UPDATE kv SET key = ? WHERE key = ?').run(`${key}:${id}`, `${key}:${old}`);
+    for (const key of ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'stall']) db.prepare('UPDATE kv SET key = ? WHERE key = ?').run(`${key}:${id}`, `${key}:${old}`);
     db.prepare('INSERT INTO aliases (old, new) VALUES (?, ?)').run(old, id);
     return { id, branch };
   }
@@ -1103,7 +1103,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   /** A starting agent whose CLI is up: `working` (`blocked` with an open question), start fields cleared. */
   async function promote(a) {
     const open = db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id);
-    const state = open ? 'blocked' : 'working';
+    const state = open ? 'blocked' : a.unpark && peerWoken(a.id) ? 'done' : 'working';
     update(a.id, { ...STARTED, state, unpark: null, parked: 0, idle: 0, base: await baseOf(a), usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
     mail.touch(db, a.id);
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
@@ -1267,6 +1267,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `held-gate:${a.id}`);
     kvDel(db, `held-land:${a.id}`);
     kvDel(db, `held-merge:${a.id}`);
+    kvDel(db, `peer-woken:${a.id}`);
     kvDel(db, `nudged:${a.id}`);
     screens.delete(a.id);
     kvDel(db, `watch:${a.id}`);
@@ -1339,8 +1340,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const why = agentRow(a.id).unpark || 'needed again';
     await host.startWorker(options);
     if (await stillStarting(a)) {
-      // One paused while it waited for your answer still does.
-      const state = a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id) ? 'blocked' : 'working';
+      // One paused while it waited for your answer still does; one a peer woke is still reported.
+      const state = a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id) ? 'blocked' : peerWoken(a.id) ? 'done' : 'working';
       update(a.id, { ...STARTED, state, unpark: null, parked: 0, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
       setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
     } else if ([...ENDED, 'failed'].includes(agentRow(a.id).state)) return; // else its worker called in first (proof of life): still unparked
@@ -1355,8 +1356,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const cur = agentRow(id);
     kvDel(db, `nudged:${id}`);
     kvDel(db, `watch:${id}`);
+    kvDel(db, `peer-woken:${id}`);
     if (cur.state === 'parked') { if (Object.keys(fields).length) update(id, fields); unpark(cur, why); return; }
-    if (cur.state === 'queued' && cur.unpark) { if (Object.keys(fields).length) update(id, fields); return; } // already coming back
+    if (['queued', 'spawning'].includes(cur.state) && cur.unpark) { if (Object.keys(fields).length) update(id, fields); return; } // already coming back
     if (cur.state === 'paused' || cur.state === 'restarting') {
       const held = cur.paused_state === 'queued' ? 'queued' : ['parked', 'unpark'].includes(cur.paused_state) ? 'unpark' : 'working';
       update(id, { ...fields, paused_state: held });
@@ -1367,35 +1369,59 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   // ---------- brought back after its report (PRD "Merge gate" → "Brought back after its report") ----------
   const heldMerge = (id) => kvGet(db, `held-merge:${id}`);
+  /**
+   * Set while a reported worker is up again for another worker's mail (what woke it): its report still stands in
+   * whatever state that puts it. Cleared when its turn ends, and by anything that voids the report.
+   */
+  const peerWoken = (id) => kvGet(db, `peer-woken:${id}`);
+  /** Its report's gate and merge may go on: reported, or woken by a peer since. */
+  const reportStands = (a) => REPORTED.includes(a.state) || Boolean(peerWoken(a.id));
   /** Reported, its gate and merge still to come: `done`, `parked`, or paused from either. */
-  const awaitingMerge = (a) => (REPORTED.includes(a.state) || (a.state === 'paused' && REPORTED.includes(a.paused_state))) && a.gate !== 'none';
+  const awaitingMerge = (a) => (reportStands(a) || (a.state === 'paused' && REPORTED.includes(a.paused_state))) && a.gate !== 'none';
 
   /**
-   * A reported worker is given more to do (mail, restart): its report's pending gate jobs are cancelled and its
-   * merge held until it reports again; GitHub's auto-merge goes off. A merge already under way wins (see cleanup).
+   * A reported worker is given more to do by someone with authority over it (mail from the delegator or you,
+   * restart; never another worker's mail): its report's pending gate jobs are cancelled and its merge held until it
+   * reports again; GitHub's auto-merge goes off. A merge already under way wins (see cleanup).
    */
-  async function holdMerge(id, why) {
+  async function holdMerge(id, why, refused) {
     const a = agentRow(id);
     if (!a || !awaitingMerge(a) || heldMerge(id)) return;
     kvSet(db, `held-merge:${id}`, JSON.stringify({ sha: a.sha, why: String(why).slice(0, 160) }));
     kvDel(db, `held-gate:${id}`);
     kvDel(db, `held-land:${id}`);
+    kvDel(db, `peer-woken:${id}`);
     cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose = 'gate' AND state IN ('queued', 'running')").all(id), 'worker brought back');
-    if (merging.has(id)) return; // too late to stop: the merge wins
-    emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
+    if (!refused && merging.has(id)) return; // too late to stop: the merge wins (it is pinned to the reported commit)
+    if (refused) emit(a.delegator, a.id, 'merge-failed', `${a.id} not merged: ${why}. The worker was told to report again.`);
+    else emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
     const slug = githubSlug(a.repo);
     if (slug && a.gate === 'ci' && a.pr_number) {
       await Promise.resolve(github.prAutoMergeOff?.(slug, a.pr_number)).catch(e => log(`auto-merge off ${id}: ${e.message}`));
     }
   }
 
+  /**
+   * The branch is no longer at the commit that was reported and gated: nothing merges until the next report. The
+   * delegator and the worker hear it once (a held or newer report says nothing). Returns the reason.
+   */
+  async function headMoved(a, head) {
+    const why = `its head moved past the reported commit (${a.sha.slice(0, 8)} → ${String(head).slice(0, 8)})`;
+    const cur = agentRow(a.id);
+    if (cur.sha !== a.sha || !awaitingMerge(cur) || heldMerge(a.id)) return why;
+    await holdMerge(a.id, why, true);
+    await sendMail('hauptling', a.id, `Your report was not merged: your head moved from ${a.sha.slice(0, 8)} to ${String(head).slice(0, 8)}. Finish, then run \`hauptling report\` so the new head is gated and merged.`);
+    return why;
+  }
+
   /** Merging an agent that something brought back (the race): what it never acted on, for `[merged-unread]`; else null. */
   function unreadNote(a) {
     const held = heldMerge(a.id);
+    const woken = peerWoken(a.id);
     const rows = db.prepare('SELECT sender, text FROM mail WHERE recipient = ? AND seen_at IS NULL ORDER BY id').all(a.id);
-    if (!held && !rows.length) return null;
+    if (!held && !woken && !rows.length) return null;
     let what = rows.map(m => `${m.sender}: "${m.text.slice(0, 120)}"`).join('; ');
-    if (!what) try { what = JSON.parse(held).why; } catch { what = 'more work'; }
+    if (!what) try { what = JSON.parse(held || woken).why; } catch { what = 'more work'; }
     return `${a.id} merged before it acted on ${what}; spawn a new task if it still matters`.slice(0, 600);
   }
   const emitUnread = (a, note) => { if (note) emit(a.delegator, a.id, 'merged-unread', note); };
@@ -1413,10 +1439,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /**
+   * `worker`: the broker authenticated the sender as a worker (never taken from `from`).
    * Mail between hosts: on the hub, a recipient on a satellite gets it through a `mail` command (the hub's copy
    * is marked read); on a satellite, mail from a worker to an identity it doesn't know goes up to the hub.
    */
-  async function sendMail(from, to, text) {
+  async function sendMail(from, to, text, { worker = false } = {}) {
     if (satellite && agentRow(from) && !isFamily(to)) {
       let local = null;
       try { local = mail.resolve(db, to); } catch {}
@@ -1430,9 +1457,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       const a = agentRow(r);
       if (a && a.host !== 'hub' && hub) {
         db.prepare('UPDATE mail SET seen_at = ? WHERE recipient = ? AND seen_at IS NULL').run(now(), r);
-        hub.command(a.host, 'mail', { agent: r, from, text });
+        hub.command(a.host, 'mail', { agent: r, from, text, worker });
       } else {
-        if (a) await holdMerge(r, `mail from ${from}: "${String(text).slice(0, 120)}"`);
+        if (a) {
+          const why = `mail from ${from}: "${String(text).slice(0, 120)}"`;
+          // Another worker has no say over a merge: its mail only wakes (PRD "Brought back after its report").
+          if (!worker) await holdMerge(r, why);
+          else if (awaitingMerge(a) && !heldMerge(r)) kvSet(db, `peer-woken:${r}`, JSON.stringify({ why }));
+        }
         await wake(r).catch(e => log(`wake ${r} failed: ${e.message}`));
       }
     }
@@ -1464,6 +1496,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (event === 'Stop') {
         if (!mail.unread(db, identity)) {
           update(identity, { idle: 1 });
+          if (a.state === 'done') kvDel(db, `peer-woken:${identity}`); // its turn for a peer's mail is over
           // Reported and idle: give up the container (PRD "Parking"), once the TUI has finished this turn.
           if (a.state === 'done') setTimeout(() => later(`park ${identity}`, () => park(identity)), parkDelayMs).unref?.();
           return {};
@@ -1501,6 +1534,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       return { sha, pushed: true, branch: a.branch, committed, note: 'Spec tests handed to the implementer. You are done; this session will close.' };
     }
     kvDel(db, `held-merge:${a.id}`); // reported again: gate and merge start afresh on this head
+    kvDel(db, `peer-woken:${a.id}`);
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
     update(a.id, { state: 'done', report: body, sha, idle: 0, gate: ahead ? null : 'none' });
@@ -1607,7 +1641,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /**
-   * Merges a reported agent's work: push to base (pushToMain), the GitHub PR, or the local branch. Emits `merged`
+   * Merges a reported agent's work, pinned to the reported commit (else `headMoved`): push to base (pushToMain), the GitHub PR, or the local branch. Emits `merged`
    * (PRs: poll does). Returns null, or why the merge failed, after telling the delegator.
    */
   async function mergeNow(a) {
@@ -1620,6 +1654,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   async function mergeAgent(a) {
     const slug = githubSlug(a.repo);
     if (a.gate === 'push') {
+      const head = await git(a, ['rev-parse', 'HEAD']);
+      if (head !== a.sha) return headMoved(a, head);
       try {
         await git(a, ['fetch', '--quiet', 'origin', a.base]);
         await git(a, ['rebase', '--quiet', `origin/${a.base}`]);
@@ -1638,23 +1674,29 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       emitUnread(a, note);
     } else if (slug) {
       try {
-        if (a.gate === 'ci') await github.prAutoMerge(slug, a.pr_number); // GitHub's required checks still apply
-        else await github.prMerge(slug, a.pr_number); // the caller polls, which emits [merged]
+        if (a.gate === 'ci') await github.prAutoMerge(slug, a.pr_number, a.sha); // GitHub's required checks still apply
+        else await github.prMerge(slug, a.pr_number, a.sha); // the caller polls, which emits [merged]
       } catch (e) {
         // gh can fail after the merge went through (e.g. deleting the branch).
         const pr = await github.prView(slug, a.pr_number).catch(() => null);
-        if (pr?.state !== 'MERGED') return mergeFailed(a, e.message);
+        if (pr?.state !== 'MERGED') {
+          if (pr?.headRefOid && pr.headRefOid !== a.sha) return headMoved(a, pr.headRefOid);
+          return mergeFailed(a, e.message);
+        }
       }
     } else {
       const hostGit = (args) => host.hostGit(a.repo, args);
-      let checkedOut;
+      let checkedOut, head;
       try {
         checkedOut = await hostGit(['rev-parse', '--abbrev-ref', 'HEAD']) === a.base;
         if (checkedOut && await hostGit(['status', '--porcelain', '--untracked-files=no'])) throw new Error(`${a.base} is checked out with uncommitted changes in ${a.repo}`);
+        head = await hostGit(['rev-parse', `refs/heads/${a.branch}`]);
       } catch (e) { return mergeFailed(a, e.message, { rework: false }); }
+      if (head !== a.sha) return headMoved(a, head);
       try {
-        if (checkedOut) await hostGit(['merge', '--no-ff', '-m', `Merge ${a.branch}: ${a.title}`, a.branch]);
-        else await hostGit(['fetch', '.', `${a.branch}:${a.base}`]);
+        // The commit, not the branch: it may move while this runs.
+        if (checkedOut) await hostGit(['merge', '--no-ff', '-m', `Merge ${a.branch}: ${a.title}`, a.sha]);
+        else await hostGit(['fetch', '.', `${a.sha}:${a.base}`]);
       } catch (e) {
         if (checkedOut) await hostGit(['merge', '--abort']).catch(() => {});
         return mergeFailed(a, e.message);
@@ -2285,7 +2327,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     const cfg = args.gpu ? await repoConfig(a) : null;
     if (args.gpu) await checkGpu(cfg);
+    // A reported worker's push would move the branch its merge is pinned to (PRD "Merge gate").
+    if (merging.has(a.id)) throw new Error('Your report is being merged right now; request the test after it');
     await commitFor(a, `wip: ${a.title}`);
+    const local = await git(a, ['rev-parse', 'HEAD']);
+    const cur = agentRow(a.id);
+    if (awaitingMerge(cur) && local !== cur.sha) await headMoved(cur, local); // before the push: auto-merge goes off first
     const head = await pushBranch(a);
     if (args.sha && !head.startsWith(args.sha)) throw new Error(`--sha ${args.sha} is not your HEAD (${head})`);
     const { host: onHost, ...rest } = args;
@@ -2433,7 +2480,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       kvSet(db, `held-gate:${a.id}`, t.id);
       return;
     }
-    if (!REPORTED.includes(a.state)) return; // back at work (a sibling job failed the gate first)
+    if (!reportStands(a)) return; // back at work (a sibling job failed the gate first)
     const round = gateRound(a.id, t.sha);
     const failed = round.find(x => x.id === t.id && x.report && x.report.status !== 'pass') || round.find(x => x.report && x.report.status !== 'pass');
     if (failed) {
@@ -2790,7 +2837,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   /** Manual merge, for when auto-merge is off (or local repos): needs a passing gate test unless the gate is off or GitHub's own checks gate it. */
   async function merge({ agent }) {
     const a = mustAgent(agent);
-    if (!REPORTED.includes(a.state)) throw new Error(`${a.id} is ${a.state}; merge works after it reports`);
+    if (!reportStands(a) || a.state === 'paused') throw new Error(`${a.id} is ${a.state}; merge works after it reports`);
     if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
     if (githubSlug(a.repo) && !a.pr_number && a.gate !== 'push') throw new Error(`${a.id} has no PR yet`);
     if (delegatorRow(a.delegator).gate && a.gate !== 'ci') {
@@ -2946,7 +2993,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     await watch();
     await watchTests().catch(e => log(`test watchdog: ${e.message}`));
     syncTests();
-    for (const a of db.prepare("SELECT * FROM agents WHERE state IN ('done','parked','working') AND pr_number IS NOT NULL AND host = 'hub'").all()) {
+    for (const a of db.prepare("SELECT * FROM agents WHERE state IN ('done','parked','working','queued','spawning','blocked') AND pr_number IS NOT NULL AND host = 'hub'").all()) {
+      if (!['done', 'parked', 'working'].includes(a.state) && !peerWoken(a.id)) continue;
       try {
         const slug = githubSlug(a.repo);
         const pr = await github.prView(slug, a.pr_number);
@@ -3140,7 +3188,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     if (kind === 'mail') {
       const m = json();
-      later(`mail from ${a.id}`, () => sendMail(a.id, String(m.to), String(m.text)));
+      later(`mail from ${a.id}`, () => sendMail(a.id, String(m.to), String(m.text), { worker: true }));
       return;
     }
     emit(a.delegator, a.id, kind, text, at);
@@ -3176,7 +3224,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       case 'merge': return merge({ agent });
       case 'reply': return reply({ agent, text: c.text });
       case 'answer': return answer({ ask: c.ask, text: c.text });
-      case 'mail': return { sent: await sendMail(c.from, agent, c.text) };
+      case 'mail': return { sent: await sendMail(c.from, agent, c.text, { worker: c.worker === true }) };
       case 'test-run': return testRunNow({ id: c.test });
       case 'delegator': copyDelegator(c.delegator); return delegatorSet({ delegator: c.delegator.id, gate: c.delegator.gate, automerge: c.delegator.automerge, nudge: c.delegator.nudge });
       default: throw new Error(`Unknown command ${c.type}`);
@@ -3246,7 +3294,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       return live;
     }, 'delegator.set': delegatorSet, 'delegator.list': () => db.prepare('SELECT * FROM delegators ORDER BY created_at DESC').all(),
     handoff, resume,
-    'mail.send': ({ from, to, text }, who) => sendMail(who.role === 'agent' ? who.agent : from, to, text),
+    'mail.send': ({ from, to, text }, who) => sendMail(who.role === 'agent' ? who.agent : from, to, text, { worker: who.role === 'agent' }),
     'mail.check': ({ identity }, who) => mail.take(db, who.role === 'agent' ? who.agent : identity),
     'mail.status': ({ identity, text }, who) => setStatus(who.role === 'agent' ? who.agent : identity, text),
     'mail.peers': ({ all }) => mail.peers(db, all),

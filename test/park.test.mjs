@@ -25,7 +25,7 @@ function fakeHost() {
       if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
       if (g?.[0] === 'rev-parse') return { stdout: `${state.head}\n` };
       if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
-      if (argv[0] === 'cat') throw new Error('no file');
+      if (argv[0] === 'cat') { if (!state.config) throw new Error('no file'); return { stdout: JSON.stringify(state.config) }; }
       if (argv[0] === 'sh') state.brief = opts.input;
       return { stdout: '' };
     },
@@ -512,3 +512,212 @@ test('mail racing a merge already under way: the merge wins and the delegator he
   assert.ok(kinds.indexOf('merged') < kinds.indexOf('merged-unread'), kinds.join());
   assert.match(ev.find(e => e.kind === 'merged-unread').text, new RegExp(`^${a} merged before it acted on user: "wait, also fix Z"; spawn a new task`));
 });
+
+// Another worker's mail does not hold (PRD "Brought back after its report").
+/** A reported, parked worker with its gate job running, and a second worker to mail it from. */
+async function withPeer({ park = true } = {}) {
+  const s = await setup({ slots: ['hl-w1', 'hl-w2'] });
+  const spawn = async () => { const { id } = await s.core.call('spawn', { brief: 'a', vendor: 'claude', mode: 'cheapest' }); await settle(); return id; };
+  let a;
+  if (park) a = await s.parked();
+  else { a = await spawn(); await s.core.call('report', { text: 'did it' }, s.who(a)); await settle(); }
+  const job = await s.claim();
+  const peer = await spawn();
+  await s.kinds();
+  const ask = async (extra = {}) => { await s.core.call('mail.send', { from: peer, to: a, text: 'which format?', ...extra }, s.who(peer)); await settle(); };
+  const events = async () => (await s.core.call('wait', { timeout: 0 })).events;
+  return { ...s, a, peer, job, ask, events };
+}
+
+test('report → peer mail → unparked, no [held], the gate passes and merges; the delegator hears it merged mid-answer', async () => {
+  const { gh, core, row, who, runner, a, peer, job, ask, events, db } = await withPeer();
+  await ask();
+  assert.equal(row(a).state, 'done');
+  assert.match((await core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, who(a))).context, /which format/);
+  assert.equal(db.prepare('SELECT state FROM tests WHERE id = ?').get(job.id).state, 'running');
+  await gatePass(core, runner, job);
+  await settle();
+  assert.equal(gh.merged, true);
+  assert.equal(row(a).state, 'merged');
+  const ev = await events();
+  assert.ok(!ev.some(e => e.kind === 'held'), ev.map(e => e.kind).join());
+  assert.match(ev.find(e => e.kind === 'merged-unread').text, new RegExp(`^${a} merged before it acted on mail from ${peer}: "which format\\?"`));
+});
+
+test('a peer-woken worker that finished answering parks again; the later merge says nothing about the mail', async () => {
+  const { core, row, who, runner, a, job, ask, events } = await withPeer();
+  await ask();
+  await core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, who(a));
+  await core.call('hook', { vendor: 'claude', event: 'Stop' }, who(a));
+  await settle();
+  assert.equal(row(a).state, 'parked');
+  await gatePass(core, runner, job);
+  await settle();
+  assert.equal(row(a).state, 'merged');
+  assert.ok(!(await events()).some(e => ['held', 'merged-unread'].includes(e.kind)));
+});
+
+test('the gate passes while the peer-woken worker still waits for a slot: it merges', async () => {
+  const { core, row, runner, a, job, ask, events, db } = await withPeer();
+  db.prepare('UPDATE delegators SET max_agents = 1').run();
+  await ask();
+  assert.equal(row(a).state, 'queued');
+  await gatePass(core, runner, job);
+  await settle();
+  assert.equal(row(a).state, 'merged');
+  assert.match((await events()).find(e => e.kind === 'merged-unread').text, /which format/);
+});
+
+test('a live reported worker mailed by a peer: no [held], GitHub auto-merge stays on', async () => {
+  const s = await setup({ slots: ['hl-w1', 'hl-w2'] });
+  const off = [];
+  s.gh.requiredChecks = async () => ['ci'];
+  s.gh.prAutoMergeOff = async () => { off.push(1); };
+  const { id: a } = await s.core.call('spawn', { brief: 'a', vendor: 'claude', mode: 'cheapest' });
+  const { id: peer } = await s.core.call('spawn', { brief: 'b', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  await s.core.call('report', { text: 'done' }, s.who(a));
+  await settle();
+  await s.kinds();
+  await s.core.call('mail.send', { from: peer, to: a, text: 'NEED src/x.mjs' }, s.who(peer));
+  await settle();
+  assert.deepEqual(off, []);
+  assert.ok(!(await s.kinds()).includes('held'));
+});
+
+for (const [name, send] of [
+  ['delegator mail', (s) => s.core.call('mail.send', { from: 'claude_x_abcde', to: s.a, text: 'fix X' })],
+  ['the user replying (the dashboard route)', (s) => s.core.call('reply', { agent: s.a, text: 'fix X' })],
+]) {
+  test(`${name} holds the merge, also after a peer woke the worker`, async () => {
+    const s = await withPeer();
+    await s.ask();
+    await send(s);
+    await settle();
+    assert.equal(s.row(s.a).state, 'done');
+    await assert.rejects(gatePass(s.core, s.runner, s.job), /already reported/);
+    assert.equal(s.gh.merged, false);
+    assert.equal((await s.events()).filter(e => e.kind === 'held').length, 1);
+  });
+}
+
+test('a worker naming someone else as the sender is still a worker', async () => {
+  for (const from of ['user', 'claude_x_abcde']) {
+    const { core, row, runner, a, peer, job, ask, events, db } = await withPeer();
+    await ask({ from });
+    assert.equal(db.prepare('SELECT sender FROM mail WHERE recipient = ?').get(a).sender, peer);
+    await gatePass(core, runner, job);
+    await settle();
+    assert.equal(row(a).state, 'merged');
+    assert.ok(!(await events()).some(e => e.kind === 'held'));
+  }
+});
+
+test('a peer-woken worker reports again: a fresh gate on the new head supersedes the running one', async () => {
+  const { host, gh, core, row, who, runner, claim, a, job, ask, db } = await withPeer();
+  await ask();
+  host.state.head = 'fedcba9876';
+  await core.call('report', { text: 'changed it' }, who(a));
+  await settle();
+  assert.equal(JSON.parse(db.prepare('SELECT report FROM tests WHERE id = ?').get(job.id).report).status, 'cancelled');
+  const next = await claim();
+  assert.equal(next.sha, 'fedcba9876');
+  await gatePass(core, runner, next);
+  await settle();
+  assert.equal(gh.merged, true);
+  assert.equal(row(a).state, 'merged');
+});
+
+test('a gate failing while the peer-woken worker waits for a slot reworks it', async () => {
+  const { core, row, runner, a, job, ask, db } = await withPeer();
+  db.prepare('UPDATE delegators SET max_agents = 1').run();
+  await ask();
+  await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 0, failed: 1, skipped: 0, failures: [], duration_s: 1 } }, runner);
+  await settle();
+  db.prepare('UPDATE delegators SET max_agents = 5').run();
+  await core.poll();
+  await settle();
+  assert.equal(row(a).state, 'working');
+});
+
+// Merges are pinned to the reported commit (PRD "Merge gate").
+const movedEvents = (events) => events.filter(e => e.kind === 'merge-failed').map(e => e.text);
+const moved = /not merged: its head moved past the reported commit \(abc1234d → fedcba98\)/;
+
+test('the PR head moved: gh refuses the pinned merge, nothing merges, worker and delegator are told once; the next report merges', async () => {
+  const { host, gh, core, row, who, runner, claim, a, job, events, db } = await withPeer();
+  const pins = [];
+  let head = 'fedcba9876';
+  gh.prView = async () => ({ state: gh.merged ? 'MERGED' : 'OPEN', headRefOid: head, statusCheckRollup: [] });
+  gh.prMerge = async (s, n, sha) => { pins.push(sha); if (sha !== head) throw new Error('Head branch was modified'); gh.merged = true; };
+  await gatePass(core, runner, job);
+  await settle();
+  await core.poll();
+  await settle();
+  assert.deepEqual(pins, ['abc1234def']);
+  assert.equal(gh.merged, false);
+  const ev = await events();
+  assert.equal(movedEvents(ev).length, 1);
+  assert.match(movedEvents(ev)[0], moved);
+  assert.ok(!ev.some(e => ['held', 'gate-passed'].includes(e.kind)), ev.map(e => e.kind).join());
+  const mails = () => db.prepare("SELECT text FROM mail WHERE recipient = ? AND sender = 'hauptling'").all(a);
+  assert.equal(mails().length, 1);
+  assert.match(mails()[0].text, /not merged.*hauptling report/);
+  await assert.rejects(core.call('merge', { agent: a }), /merge works after it reports/);
+  host.state.head = head;
+  await core.call('report', { text: 'again' }, who(a));
+  await settle();
+  await gatePass(core, runner, await claim());
+  await settle();
+  assert.equal(row(a).state, 'merged');
+  assert.equal(pins.at(-1), head);
+});
+
+test('a reported worker whose test request would move the head: auto-merge goes off before the push, told once', async () => {
+  const s = await setup();
+  const log = [];
+  s.gh.requiredChecks = async () => ['ci'];
+  s.gh.prAutoMerge = async (slug, n, sha) => { log.push(`auto ${sha}`); };
+  s.gh.prAutoMergeOff = async () => { log.push('off'); };
+  const a = await s.parked();
+  await s.core.call('mail.send', { from: 'claude_x_abcde', to: a, text: 'x' }, { role: 'agent', agent: 'claude_x_abcde' });
+  await settle();
+  await s.kinds();
+  const run = s.host.run;
+  s.host.run = async function (slot, argv, ...rest) { if (argv.includes('push')) log.push('push'); return run.call(this, slot, argv, ...rest); };
+  await s.core.call('test.request', {}, s.who(a)); // same head: nothing to hold
+  s.host.state.head = 'fedcba9876';
+  await s.core.call('test.request', {}, s.who(a));
+  await s.core.call('test.request', {}, s.who(a));
+  await settle();
+  assert.deepEqual(log, ['auto abc1234def', 'push', 'off', 'push', 'push']);
+  const ev = (await s.core.call('wait', { timeout: 0 })).events;
+  assert.equal(movedEvents(ev).length, 1);
+  assert.ok(!ev.some(e => e.kind === 'held'));
+});
+
+for (const kind of ['local', 'pushToMain']) {
+  test(`${kind}: a head that moved since the report is not merged`, async () => {
+    const s = await setup();
+    const { id: d } = await s.core.call('delegator.start', { repo: kind === 'local' ? '/tmp/demo' : 'gitgiant/demo', automerge: false });
+    if (kind === 'pushToMain') s.host.state.config = { pushToMain: true };
+    const git = [];
+    let tip = 'abc1234def';
+    s.host.hostGit = async (repo, args) => { git.push(args[0]); return args[1]?.startsWith('refs/heads/') ? tip : args[0] === 'status' ? '' : 'main'; };
+    const { id: a } = await s.core.call('spawn', { delegator: d, brief: 'a', vendor: 'claude', mode: 'cheapest' });
+    await settle();
+    await s.core.call('report', { text: 'did it' }, s.who(a));
+    await settle();
+    await gatePass(s.core, s.runner, await s.claim());
+    await settle();
+    tip = s.host.state.head = 'fedcba9876';
+    const run = s.host.run;
+    const pushes = [];
+    s.host.run = async function (slot, argv, ...rest) { if (argv.includes('push')) pushes.push(argv); return run.call(this, slot, argv, ...rest); };
+    await assert.rejects(s.core.call('merge', { agent: a }), /head moved past the reported commit/);
+    assert.deepEqual(pushes, []);
+    assert.ok(!git.includes('merge') && !git.includes('fetch'));
+    assert.notEqual(s.row(a).state, 'merged');
+    assert.equal(movedEvents((await s.core.call('wait', { delegator: d, timeout: 0 })).events).length, 1);
+  });
+}

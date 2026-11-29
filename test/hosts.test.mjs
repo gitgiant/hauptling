@@ -508,6 +508,21 @@ test('a reply from the hub to a reported satellite worker holds its merge there;
   assert.equal((await events()).filter(e => e.kind === 'held').length, 0, 'no second [held] (the first was read above)');
 });
 
+test('another worker\'s mail relayed from the hub does not hold a satellite worker\'s merge', async (t) => {
+  const { hub, sat, spawn, hubRow, satRow, events } = await twoHosts(t);
+  const { id } = await spawn();
+  const pass = sat.host.runTestJob;
+  let release;
+  sat.host.runTestJob = (job) => new Promise(r => { release = () => r(pass(job)); });
+  await sat.core.call('report', { text: 'did it' }, sat.core.authenticate(satRow(id).token, 'x'));
+  await waitFor(() => release, 'gate job running on sat1');
+  await hub.core.call('mail.send', { from: 'user', to: id, text: 'which format?' }, { role: 'agent', agent: 'claude_x_abcde' });
+  await waitFor(() => sat.db.prepare("SELECT 1 FROM mail WHERE recipient = ? AND text = 'which format?'").get(id), 'mail down to sat1');
+  release();
+  await waitFor(() => hubRow(id).state === 'merged', 'merged');
+  assert.ok(!(await events()).some(e => e.kind === 'held'));
+});
+
 test('a reported worker parks on its satellite, the hub mirrors it, and a reply from the hub unparks it there', async (t) => {
   const { hub, sat, d, spawn, hubRow, satRow, events } = await twoHosts(t);
   await hub.api('delegator.set', { delegator: d, automerge: false }); // stays reported after its gate
