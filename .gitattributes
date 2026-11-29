@@ -1,0 +1,4 @@
+# Scripts and sources run inside WSL/Linux: keep LF even when Git for Windows has core.autocrlf=true.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.png binary
