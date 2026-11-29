@@ -125,6 +125,10 @@ export function openDb(path) {
   for (const [t, col] of [['delegators', 'host TEXT'], ['agents', 'want_host TEXT'], ['agents', 'gpu INTEGER NOT NULL DEFAULT 0'], ['asks', 'remote_id INTEGER']]) {
     try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${col}`); } catch {}
   }
+  // No stuck agents, part 2: the hook heartbeat and the idle nudge setting.
+  for (const [t, col] of [['agents', 'last_activity_at TEXT'], ['delegators', 'nudge INTEGER NOT NULL DEFAULT 1']]) {
+    try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${col}`); } catch {}
+  }
   return db;
 }
 

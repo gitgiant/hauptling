@@ -30,6 +30,13 @@ export const STATE_BUDGETS = {
   'parked with its container': 2,
   'missing fields': 0,
   paused: null,
+  // Part 2 (PRD "No stuck agents, part 2"): a running worker's screen and heartbeat, judged by the minute watcher;
+  // its verdict carries the minutes it used (stallMinutes, idleMinutes and QUIET_BUDGETS in src/screens.mjs).
+  'prompt on screen': 2,
+  stalled: 10,
+  quiet: 45,
+  'background work': 60,
+  'idle without report': 15,
 };
 
 const ENDED = ['merged', 'killed', 'closed', 'handed-off'];
@@ -75,6 +82,11 @@ const CHECKS = [
   ['unparking', (a, x) => a.state === 'queued' && a.unpark && {
     what: `unparking (${a.unpark})`, todo: `${x.blocker(a) || 'waiting for a free slot'}; free one (pause or kill another worker) or wait`,
   }],
+  // The watcher blocked a running worker (core `stuckBlock`): one row per cause, reported with what it saw.
+  ...['prompt on screen', 'stalled', 'quiet', 'background work', 'idle without report'].map(cause => [cause, (a, x) => {
+    const v = x.watched(a);
+    return v?.cause === cause && { what: v.what, todo: v.todo, since: v.since, minutes: v.minutes };
+  }]),
   ['queued with nothing in the way', (a, x) => a.state === 'queued' && !a.unpark && !a.gpu && !x.blocker(a) && !x.starting(a.delegator) && {
     what: 'queued with nothing in the way', todo: `nothing recorded holds it back: see broker.log for start errors, or \`hauptling kill ${a.id}\` and spawn it again`,
   }],
@@ -87,7 +99,8 @@ const CHECKS = [
  *   relaunch(a): the `restart` path for a worker whose container is gone (a promise; it fails the agent itself),
  *   fail(a, why, text): `failed` with the reason and `[failed]`,
  *   startQueued(delegator) → ids started, blocker(a): why a queued agent waits (null: nothing recorded),
- *   git(a, args) → stdout, heldMerge(id), delegatorRow(id), github(a): a GitHub repo.
+ *   git(a, args) → stdout, heldMerge(id), delegatorRow(id), github(a): a GitHub repo,
+ *   watched(a): the minute watcher's open verdict on a blocked worker ({ cause, what, todo, since, minutes }) or null.
  * `reconcile(at)` runs one pass and returns what it did (for tests; `run` promises of relaunches included).
  */
 export function createReconciler(ctx) {
@@ -174,6 +187,7 @@ export function createReconciler(ctx) {
       github: (a) => ctx.github(a),
       blocker: (a) => ctx.blocker(a),
       starting: (d) => starting.has(d),
+      watched: (a) => ctx.watched?.(a) ?? null,
     };
   }
 

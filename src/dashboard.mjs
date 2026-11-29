@@ -104,7 +104,7 @@ export function headline(a) {
   }
 }
 
-const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'kill', 'merge', 'delegator.set', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
+const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'delegator.set', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -353,6 +353,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         aliases: db.prepare('SELECT old FROM aliases WHERE new = ?').all(a.id).map(r => r.old),
         ended: ENDED.includes(a.state),
         usage: a.usage ? JSON.parse(a.usage) : null,
+        stuck: a.stuck ? JSON.parse(a.stuck) : null, // open [stuck] causes (PRD "No stuck agents, part 2")
         spend: a.usage_start != null && core.spend ? core.spend(a) : null,
         headroom: core.headroomNote?.(a) ?? null,
         blocker: core.blockerNote?.(a) ?? null,

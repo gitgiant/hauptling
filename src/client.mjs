@@ -7,7 +7,7 @@ const BIN = fileURLToPath(new URL('../bin/hauptling.mjs', import.meta.url));
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-async function healthy(port, timeoutMs = 1500) {
+export async function healthy(port, timeoutMs = 1500) {
   try { const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(timeoutMs) }); return r.ok; } catch { return false; }
 }
 
