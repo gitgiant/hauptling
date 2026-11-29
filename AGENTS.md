@@ -22,7 +22,11 @@ Design and every decision: `PRD.md`. Current state and open items: `HANDOFF.md` 
 
 A snapshot of what the next session needs and can't find elsewhere: current state, unverified work, open items. At the end of a session, rewrite it rather than append to it:
 
-- Under 40 lines, dated at the top.
-- Every line is live: drop what's done, verified or fixed, and anything that lives elsewhere (decisions → `PRD.md`, history → `git log`, lasting conventions and gotchas → this file).
+- Dated at the top.
+- Hard limits: ≤ 30 lines, ≤ 2500 characters, one item per line, each ≤ 200 characters. Over a limit, prune; don't pack more into a line.
+- Prune on every rewrite: drop what's done, verified, fixed, superseded or recorded elsewhere (decisions → `PRD.md`, history → `git log`, lasting conventions and gotchas → this file).
+- Group similar items into one line, not one per feature.
+- No step-by-step checklists: they go in the feature's "Unverified live:" note in `PRD.md`.
+- An unverified item nobody has checked for ~7 days moves to that note or is dropped.
 
-Done when every line is still true today and appears nowhere else.
+Done when the limits hold (`wc -l -m HANDOFF.md`) and every line is still true today and appears nowhere else.
