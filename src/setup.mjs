@@ -289,7 +289,18 @@ export async function doctor({ slots, vendors = VENDORS } = {}) {
     ok(b ? `${v}: API key ${h} first${upTo}, up to $${b.usd} a month (resets on day ${b.resets_on}), then the slots' sign-ins`
       : `${v}: API key ${h}${upTo} (billed per token; ${cap ? '' : 'every slot uses it — '}\`hauptling key rm ${v}\` to go back to sign-ins)`);
   }
-  for (const l of logins(names, vendors)) if (!l.key || l.budget || l.upTo) check(l.ok, `${l.slot} ${l.vendor} signed in`, `${l.slot} ${l.vendor} not signed in: \`hauptling login ${l.slot} ${l.vendor}\` (or \`hauptling key set ${l.vendor}\`)`);
+  // One line per sign-in, not per slot: by default one sign-in per vendor serves every slot (`hauptling signins`).
+  const seen = new Set();
+  for (const v of vendors) for (const slot of names) {
+    const s = signinSlot(slot, v);
+    if (seen.has(`${s} ${v}`)) continue;
+    seen.add(`${s} ${v}`);
+    const [l] = logins([s], [v]);
+    if (l.key && !l.budget && !l.upTo) continue;
+    const served = names.filter(n => signinSlot(n, v) === s);
+    const who = served.length > 1 ? `${v} sign-in (${s}, used by ${served.join(', ')})` : `${s} ${v}`;
+    check(l.ok, `${who} signed in`, `${who} not signed in: \`hauptling login ${s} ${v}\`, the dashboard's Accounts page, or \`hauptling key set ${v}\``);
+  }
   return report(all);
 }
 
