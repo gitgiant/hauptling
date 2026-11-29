@@ -1384,7 +1384,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * restart; never another worker's mail): its report's pending gate jobs are cancelled and its merge held until it
    * reports again; GitHub's auto-merge goes off. A merge already under way wins (see cleanup).
    */
-  async function holdMerge(id, why) {
+  async function holdMerge(id, why, refused) {
     const a = agentRow(id);
     if (!a || !awaitingMerge(a) || heldMerge(id)) return;
     kvSet(db, `held-merge:${id}`, JSON.stringify({ sha: a.sha, why: String(why).slice(0, 160) }));
@@ -1392,12 +1392,26 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `held-land:${id}`);
     kvDel(db, `peer-woken:${id}`);
     cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose = 'gate' AND state IN ('queued', 'running')").all(id), 'worker brought back');
-    if (merging.has(id)) return; // too late to stop: the merge wins
-    emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
+    if (!refused && merging.has(id)) return; // too late to stop: the merge wins (it is pinned to the reported commit)
+    if (refused) emit(a.delegator, a.id, 'merge-failed', `${a.id} not merged: ${why}. The worker was told to report again.`);
+    else emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
     const slug = githubSlug(a.repo);
     if (slug && a.gate === 'ci' && a.pr_number) {
       await Promise.resolve(github.prAutoMergeOff?.(slug, a.pr_number)).catch(e => log(`auto-merge off ${id}: ${e.message}`));
     }
+  }
+
+  /**
+   * The branch is no longer at the commit that was reported and gated: nothing merges until the next report. The
+   * delegator and the worker hear it once (a held or newer report says nothing). Returns the reason.
+   */
+  async function headMoved(a, head) {
+    const why = `its head moved past the reported commit (${a.sha.slice(0, 8)} → ${String(head).slice(0, 8)})`;
+    const cur = agentRow(a.id);
+    if (cur.sha !== a.sha || !awaitingMerge(cur) || heldMerge(a.id)) return why;
+    await holdMerge(a.id, why, true);
+    await sendMail('hauptling', a.id, `Your report was not merged: your head moved from ${a.sha.slice(0, 8)} to ${String(head).slice(0, 8)}. Finish, then run \`hauptling report\` so the new head is gated and merged.`);
+    return why;
   }
 
   /** Merging an agent that something brought back (the race): what it never acted on, for `[merged-unread]`; else null. */
@@ -1627,7 +1641,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /**
-   * Merges a reported agent's work: push to base (pushToMain), the GitHub PR, or the local branch. Emits `merged`
+   * Merges a reported agent's work, pinned to the reported commit (else `headMoved`): push to base (pushToMain), the GitHub PR, or the local branch. Emits `merged`
    * (PRs: poll does). Returns null, or why the merge failed, after telling the delegator.
    */
   async function mergeNow(a) {
@@ -1640,6 +1654,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   async function mergeAgent(a) {
     const slug = githubSlug(a.repo);
     if (a.gate === 'push') {
+      const head = await git(a, ['rev-parse', 'HEAD']);
+      if (head !== a.sha) return headMoved(a, head);
       try {
         await git(a, ['fetch', '--quiet', 'origin', a.base]);
         await git(a, ['rebase', '--quiet', `origin/${a.base}`]);
@@ -1658,23 +1674,29 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       emitUnread(a, note);
     } else if (slug) {
       try {
-        if (a.gate === 'ci') await github.prAutoMerge(slug, a.pr_number); // GitHub's required checks still apply
-        else await github.prMerge(slug, a.pr_number); // the caller polls, which emits [merged]
+        if (a.gate === 'ci') await github.prAutoMerge(slug, a.pr_number, a.sha); // GitHub's required checks still apply
+        else await github.prMerge(slug, a.pr_number, a.sha); // the caller polls, which emits [merged]
       } catch (e) {
         // gh can fail after the merge went through (e.g. deleting the branch).
         const pr = await github.prView(slug, a.pr_number).catch(() => null);
-        if (pr?.state !== 'MERGED') return mergeFailed(a, e.message);
+        if (pr?.state !== 'MERGED') {
+          if (pr?.headRefOid && pr.headRefOid !== a.sha) return headMoved(a, pr.headRefOid);
+          return mergeFailed(a, e.message);
+        }
       }
     } else {
       const hostGit = (args) => host.hostGit(a.repo, args);
-      let checkedOut;
+      let checkedOut, head;
       try {
         checkedOut = await hostGit(['rev-parse', '--abbrev-ref', 'HEAD']) === a.base;
         if (checkedOut && await hostGit(['status', '--porcelain', '--untracked-files=no'])) throw new Error(`${a.base} is checked out with uncommitted changes in ${a.repo}`);
+        head = await hostGit(['rev-parse', `refs/heads/${a.branch}`]);
       } catch (e) { return mergeFailed(a, e.message, { rework: false }); }
+      if (head !== a.sha) return headMoved(a, head);
       try {
-        if (checkedOut) await hostGit(['merge', '--no-ff', '-m', `Merge ${a.branch}: ${a.title}`, a.branch]);
-        else await hostGit(['fetch', '.', `${a.branch}:${a.base}`]);
+        // The commit, not the branch: it may move while this runs.
+        if (checkedOut) await hostGit(['merge', '--no-ff', '-m', `Merge ${a.branch}: ${a.title}`, a.sha]);
+        else await hostGit(['fetch', '.', `${a.sha}:${a.base}`]);
       } catch (e) {
         if (checkedOut) await hostGit(['merge', '--abort']).catch(() => {});
         return mergeFailed(a, e.message);
@@ -2305,7 +2327,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     const cfg = args.gpu ? await repoConfig(a) : null;
     if (args.gpu) await checkGpu(cfg);
+    // A reported worker's push would move the branch its merge is pinned to (PRD "Merge gate").
+    if (merging.has(a.id)) throw new Error('Your report is being merged right now; request the test after it');
     await commitFor(a, `wip: ${a.title}`);
+    const local = await git(a, ['rev-parse', 'HEAD']);
+    const cur = agentRow(a.id);
+    if (awaitingMerge(cur) && local !== cur.sha) await headMoved(cur, local); // before the push: auto-merge goes off first
     const head = await pushBranch(a);
     if (args.sha && !head.startsWith(args.sha)) throw new Error(`--sha ${args.sha} is not your HEAD (${head})`);
     const { host: onHost, ...rest } = args;

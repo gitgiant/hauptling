@@ -51,10 +51,11 @@ export async function requiredChecks(slug, base) {
   }
 }
 
-export const prAutoMerge = (slug, n) => gh(['pr', 'merge', String(n), '-R', slug, '--auto', '--squash', '--delete-branch']);
+/** Both merges are pinned: gh refuses when the PR's head is no longer `sha`. */
+export const prAutoMerge = (slug, n, sha) => gh(['pr', 'merge', String(n), '-R', slug, '--auto', '--squash', '--delete-branch', '--match-head-commit', sha]);
 /** Turns a PR's auto-merge off again (the worker was brought back after its report). */
 export const prAutoMergeOff = (slug, n) => gh(['pr', 'merge', String(n), '-R', slug, '--disable-auto']);
-export const prMerge = (slug, n) => gh(['pr', 'merge', String(n), '-R', slug, '--squash', '--delete-branch']);
+export const prMerge = (slug, n, sha) => gh(['pr', 'merge', String(n), '-R', slug, '--squash', '--delete-branch', '--match-head-commit', sha]);
 export async function prView(slug, n) {
   return JSON.parse(await gh(['pr', 'view', String(n), '-R', slug, '--json', 'state,headRefOid,statusCheckRollup']));
 }

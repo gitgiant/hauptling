@@ -36,7 +36,8 @@ function fakeHost() {
     async tmuxAlive() { return this.alive; },
     async tmuxCapture() { return this.screen; },
     attachArgv: (u, s) => ['wsl.exe', '-u', u, 'tmux', 'attach', '-t', s],
-    async hostGit() { return 'main'; },
+    // The local repo: its branches are at the worker's head, the checked-out branch is `main`.
+    async hostGit(repo, args) { return args?.[1]?.startsWith('refs/heads/') ? state.head : 'main'; },
   };
 }
 
@@ -799,7 +800,7 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
 
   // Local repo, gate off: merges like `hauptling merge`.
   ctx = setup();
-  ctx.host.hostGit = async (repo, args) => (args[0] === 'status' ? '' : 'main');
+  ctx.host.hostGit = async (repo, args) => (args[0] === 'status' ? '' : args[1]?.startsWith('refs/heads/') ? ctx.host.state.head : 'main');
   const { id: d3 } = await ctx.core.call('delegator.start', { repo: '/tmp/demo', gate: false });
   const a3 = await spawnReport(ctx, d3, 'aaaa111');
   assert.equal(state(ctx.db, a3), 'merged');
@@ -1092,7 +1093,7 @@ test('local merge failures reach the delegator: conflict sends the worker back, 
   const git = [];
   host.hostGit = async (repo, args) => {
     git.push(args.join(' '));
-    if (args[0] === 'rev-parse') return 'main';
+    if (args[0] === 'rev-parse') return args[1].startsWith('refs/heads/') ? row().sha : 'main';
     if (args[0] === 'status') return dirty;
     if (args[0] === 'merge' && args[1] !== '--abort') throw new Error('CONFLICT (content): file');
     return '';
