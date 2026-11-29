@@ -521,6 +521,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
       for (const r of rows) if (r.vendor === vendor && !latest.has(r.window)) latest.set(r.window, { window: r.window, used_pct: r.used_pct, resets_at: r.resets_at, at: r.at, slot: r.slot });
       return {
         vendor,
+        enabled: !core.vendorOff(vendor), // off: no new workers (PRD "Disabling a vendor")
         key: keyOf.get(vendor) || null,
         budget: core.budgetState?.(vendor) || null, // API first, then the plan: { usd, spent, stop_at, until, … }
         up_to: core.ceiling?.(vendor) || null, // the key pays for models up to this tier: { tier, name }
@@ -766,6 +767,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
           run?.(); // after the response: it ends with this broker restarting
           return true;
         }
+        if (p === '/dash/vendor') { const r = await core.call('vendor.enable', { vendor: body.vendor, enabled: body.enabled }); tick(); json(res, 200, r); return true; }
         if (p === '/dash/signins') { json(res, 200, await core.call('signin.count', { vendor: body.vendor, n: body.n })); return true; }
         if (p === '/dash/signout') { json(res, 200, await core.call('signin.out', { slot: body.slot, vendor: body.vendor })); return true; }
         if (p === '/dash/delegators/new') { const r = mustSessions().launch({ repo: body.repo, cli: body.cli }); json(res, 200, r); return true; }

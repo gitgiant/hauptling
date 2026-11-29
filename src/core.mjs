@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { kvDel, kvGet, kvSet, tx, QUEUE_ORDER, IN_QUEUE, HELD, isHeld } from './db.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
-import { checkTier, effortFor, enabledVendors, findModel, launchArgv, loadModels, nextVendor, pick, preferOf, setPrefer, shortModel, tierName } from './models.mjs';
+import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, isDisabled, launchArgv, loadModels, nextVendor, pick, preferOf, setPrefer, setVendorEnabled, shortModel, tierName, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
@@ -76,7 +76,7 @@ const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
 
-export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000 }) {
+export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000 }) {
   const changing = new Set();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
   const launching = new Set();
@@ -244,6 +244,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     checkHost(wantHost ?? drow.host, repo);
     const cfg = models();
     if (vendor && !isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
+    refuseDisabled(cfg, vendor, model);
+    if (testWriter) refuseDisabled(cfg, testWriter.vendor, testWriter.model);
     vendor ||= model && impliedVendor(cfg, model);
     // What the rotation needs to move a queued agent to another vendor; null when the caller chose the vendor.
     const auto = vendor || model ? null : JSON.stringify({ mode, difficulty, allowTier: Boolean(allowTier), effort: effort ?? null });
@@ -290,6 +292,28 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { ...result(id, !auto), ...(tw ? { testWriter: result(tw.id, !tw.auto) } : {}) };
   }
 
+  /** Refuses a spawn that names a disabled vendor, or a model that only disabled vendors have. */
+  function refuseDisabled(cfg, vendor, model) {
+    if (vendor) {
+      if (isDisabled(cfg, vendor)) throw new Error(disabledMessage(vendor));
+      return;
+    }
+    if (!model) return;
+    const has = Object.keys(cfg.vendors).filter(v => cfg.vendors[v].models.some(m => m.id === model || m.model === model));
+    if (has.length && has.every(v => isDisabled(cfg, v))) throw new Error(disabledMessage(has[0]));
+  }
+  const vendorOff = (vendor) => isDisabled(models(), vendor);
+  /** A rotation-chosen queued agent whose vendor was disabled since: it starts nowhere until it has moved. */
+  const stranded = (a) => headroomGated(a) && vendorOff(a.vendor);
+  function vendorEnable({ vendor, enabled }) {
+    if (satellite) throw new Error('This broker is a satellite: enable or disable vendors on the hub');
+    if (typeof enabled !== 'boolean') throw new Error('enabled must be true or false');
+    saveVendor(vendor, enabled);
+    log(`vendor ${vendor} ${enabled ? 'enabled' : 'disabled'}`);
+    later('start queued after a vendor change', startAll);
+    return { vendor, enabled };
+  }
+
   /** The vendor a model id belongs to, when only one enabled vendor has it. */
   function impliedVendor(cfg, model) {
     const has = enabledVendors(cfg).filter(v => cfg.vendors[v].models.some(m => m.id === model || m.model === model));
@@ -330,6 +354,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   function placements(a, drow, hubGpu, except = null) {
     const pin = a.unpark ? 'hub' : a.want_host || drow.host; // an unparking agent stays on this host (its clone is here)
     const fits = [];
+    if (stranded(a)) return fits;
     if ((!pin || pin === 'hub') && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers() && (headroomGated(a) ? roomy(a.vendor, a.model) : startable(a.vendor, a.model))) fits.push({ name: 'hub', live: workerCount(except) });
     if (hub && pin !== 'hub' && githubSlug(a.repo)) {
       for (const h of db.prepare('SELECT name, capabilities FROM hosts WHERE online = 1 AND key_hash IS NOT NULL ORDER BY name').all()) {
@@ -499,11 +524,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   /** The other vendors' versions of a rotation-chosen agent, in rotation order. */
   function* alternatives(a) {
     const cfg = models();
-    const order = enabledVendors(cfg);
-    const at = order.indexOf(a.vendor);
     const opts = JSON.parse(a.auto);
-    for (let i = 1; i <= order.length; i++) {
-      const vendor = order[(at + i) % order.length];
+    for (const vendor of vendorsAfter(cfg, a.vendor)) {
       let entry, effort;
       try {
         entry = checkTier(cfg, vendor, pick(cfg, vendor, opts.mode, opts.difficulty), opts.allowTier);
@@ -513,19 +535,24 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
   }
   /** May this queued agent move to another vendor now? */
-  const movableVendor = (a) => !changing.has(a.id) && headroomGated(a) && !roomy(a.vendor, a.model);
-  /** A queued agent whose rotation-chosen vendor is full moves to the next vendor with headroom and a free slot. */
+  const movableVendor = (a) => !changing.has(a.id) && headroomGated(a) && (vendorOff(a.vendor) || !roomy(a.vendor, a.model));
+  /**
+   * A queued agent whose rotation-chosen vendor is full or disabled moves to the next vendor with headroom and a free
+   * slot. Off a disabled vendor it may go straight to a satellite: it can't be placed anywhere as it is.
+   */
   function revendor(a, drow, hubGpu) {
     if (!movableVendor(a)) return null;
     for (const moved of alternatives(a)) {
-      const place = placements(moved, drow, hubGpu).find(p => p.name === 'hub');
+      const off = vendorOff(a.vendor);
+      const place = placements(moved, drow, hubGpu).find(p => off || p.name === 'hub');
       if (!place) continue;
       const { vendor, model, effort } = moved;
       db.prepare('UPDATE agents SET vendor = ?, model = ?, effort = ? WHERE id = ?').run(vendor, model, effort, a.id);
-      log(`headroom: ${a.id} moves from ${a.vendor} to ${vendor} ${model}`);
+      const why = off ? `${a.vendor} is disabled` : `headroom: ${a.vendor} is short`;
+      log(`${why}: ${a.id} moves from ${a.vendor} to ${vendor} ${model}`);
       if (vendor !== a.vendor || model !== a.model) {
         Object.assign(moved, rename(moved));
-        emit(a.delegator, moved.id, 'renamed', `${a.id} → ${moved.id} (headroom: ${a.vendor} is short, now ${vendor} ${model})`);
+        emit(a.delegator, moved.id, 'renamed', `${a.id} → ${moved.id} (${why}, now ${vendor} ${model})`);
       }
       return { a: moved, place };
     }
@@ -602,6 +629,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (active.length >= drow.max_agents) return `waiting: ${a.delegator} is at max_agents ${drow.max_agents} (busy: ${active.join(', ')})`;
     const pin = a.unpark ? 'hub' : a.want_host || drow.host;
     if ((pin && pin !== 'hub') || headroomNote(a)) return null;
+    if (stranded(a)) return `waiting: ${a.vendor} is disabled; it moves when an enabled vendor can take it`;
     const holders = (vendor) => db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND (? IS NULL OR vendor = ?) AND ${inActive} ORDER BY slot, id`).all(vendor, vendor, ...ACTIVE);
     if (workerCount() >= maxWorkers()) return `waiting for a free worker (maxWorkers ${maxWorkers()}, busy: ${holders(null).map(w => w.id).join(', ')})`;
     if (!slotsFor(a).length) {
@@ -674,7 +702,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
   /** Reads which slots are signed in to the plan of each vendor whose key has a ceiling. */
   async function readPlanSlots() {
-    for (const v of enabledVendors(models())) {
+    // Disabled vendors too: agents already queued there keep going.
+    for (const v of Object.keys(models().vendors)) {
       if (host.signedIn && getKey(v) && getUpTo(v)) planSlots.set(v, new Set(await host.signedIn(slots(), v)));
       else planSlots.delete(v);
     }
@@ -3322,6 +3351,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'dashboard.token': ({ rotate = false }) => ({ token: dashToken(db, { rotate }), url: publicUrl }),
     'gpu.pause': gpuPause, 'gpu.resume': gpuResume, 'gpu.status': gpuStatus, 'test.scale': testScale,
     'models.prefer': ({ value }) => (value ? savePrefer(value) : preferOf(models())),
+    'vendor.enable': vendorEnable,
     'slots.get': () => slots(),
     // `src/update.mjs`, just before it restarts the broker (the events are stored, so they outlive it).
     'update.announce': ({ from, to }) => {
@@ -3376,5 +3406,5 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor };
+  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor };
 }

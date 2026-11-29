@@ -1222,8 +1222,14 @@ async function loadUsage() {
       [['cheap', 'cheap (tier 1)'], ['balanced', 'balanced (up to tier 2)'], ['best', 'best (any tier)']].map(([v, t]) => h('option', { value: v, selected: v === u.prefer, text: t })));
     put($('#vendors'), h('label', { class: 'prefer', title: 'Highest model tier new workers may use; the delegator can still pass --allow-tier' }, 'Model preference ', prefer), h('div', { class: 'vendors' }, u.vendors.map(v => {
       const signed = v.slots.filter(s => s.signed_in).length;
+      const on = v.enabled !== false, last = on && u.vendors.filter(x => x.enabled !== false).length === 1;
       return h('section', { class: 'vendor' },
         h('h3', { text: v.vendor }),
+        h('div', { class: 'vstate' },
+          h('span', { class: on ? 'resets' : 'no', text: on ? 'Enabled for new workers' : `Disabled: new workers skip ${v.vendor}` }),
+          h('button', { 'aria-label': `${on ? 'Disable' : 'Enable'} ${v.vendor}`, disabled: last,
+            title: last ? 'The last enabled vendor stays on.' : on ? `No new ${v.vendor} workers; running ones and those queued for it by name keep going.` : `New workers may use ${v.vendor} again.`,
+            onclick: () => setVendor(v.vendor, !on) }, on ? 'Disable' : 'Enable')),
         v.budget ? budgetLine(v) : null,
         v.up_to ? h('div', { class: 'resets', title: `Models above it run on the slots' sign-ins. Change: hauptling key up-to ${v.vendor} <tier|model|off>`, text: `API ${upTo(v)}; above it: your plan` }) : null,
         v.out_of_credit && !v.budget ? h('div', { class: 'no', title: `Add funds, then: hauptling key set ${v.vendor} (or give it a budget: hauptling key budget ${v.vendor} USD)`, text: `✗ API key ${v.key}: credit ran out (${clock(v.out_of_credit.at)}) · new ${v.vendor} spawns ${v.up_to ? `${upTo(v)} ` : ''}are refused` })
@@ -1265,10 +1271,12 @@ function budgetLine(v) {
 /** Header: one chip per vendor with tiny bars (5h on top, week below), an API budget chip where set, plus 30-day spend. */
 function renderUsageBar(u) {
   const level = (p) => (p >= 100 ? 'full' : p >= 90 ? 'warn' : '');
+  // A disabled vendor's chips are dimmed and say so.
+  const off = (v) => (v.enabled === false ? ' off' : ''), disabled = (v) => (v.enabled === false ? ' (disabled)' : '');
   const chips = u.vendors.map(v => {
     const ls = sortWindows(v.limits);
     const tip = ls.length ? ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%${l.resets_at ? ` (resets ${clock(l.resets_at)})` : ''}`).join(' · ') : 'no usage reported yet';
-    return h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}`, title: `${v.vendor}${v.key ? ' (API key)' : ''}: ${tip}` },
+    return h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)}${v.key ? ' (API key)' : ''}: ${tip}` },
       h('span', { class: 'vname', text: v.vendor }),
       ls.length ? h('span', { class: 'minis' }, ls.map(l => h('span', { class: `mini ${level(l.used_pct)}` }, h('span', { style: `width:${Math.min(100, l.used_pct)}%` }))))
         : h('span', { class: 'vnone', text: '–' }));
@@ -1276,7 +1284,7 @@ function renderUsageBar(u) {
   // Satellites' accounts (part 3): one chip per vendor and host, `vendor@host`.
   for (const v of u.vendors) for (const x of v.hosts || []) {
     const ls = sortWindows(x.limits);
-    chips.push(h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}`, title: `${v.vendor} on ${x.host}${x.online ? '' : ' (offline)'}: ${ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%`).join(' · ')}` },
+    chips.push(h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)} on ${x.host}${x.online ? '' : ' (offline)'}: ${ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%`).join(' · ')}` },
       h('span', { class: 'vname', text: `${v.vendor}@${x.host}` }),
       h('span', { class: 'minis' }, ls.map(l => h('span', { class: `mini ${level(l.used_pct)}` }, h('span', { style: `width:${Math.min(100, l.used_pct)}%` }))))));
   }
@@ -1284,15 +1292,15 @@ function renderUsageBar(u) {
     const b = v.budget;
     const cap = v.up_to ? `; the API pays ${upTo(v)}, models above it use your plan` : '';
     if (v.out_of_credit) {
-      chips.push(h('span', { class: 'uchip spend full', title: `${v.vendor} API credit ran out; ${b ? `new workers use your plan until ${new Date(b.until).toLocaleDateString()}` : `new spawns are refused until hauptling key set ${v.vendor}`}${cap}` },
+      chips.push(h('span', { class: `uchip spend full${off(v)}`, title: `${v.vendor}${disabled(v)} API credit ran out; ${b ? `new workers use your plan until ${new Date(b.until).toLocaleDateString()}` : `new spawns are refused until hauptling key set ${v.vendor}`}${cap}` },
         h('span', { class: 'vname', text: 'API' }), `${v.vendor} out${b ? ` $${Math.round(b.spent)}/$${b.usd}` : ''}`));
       continue;
     }
     if (!b) {
-      chips.push(h('span', { class: 'uchip spend', title: `${v.vendor} API key${cap}` }, h('span', { class: 'vname', text: 'API' }), `${v.vendor} ≤${v.up_to.name}`));
+      chips.push(h('span', { class: `uchip spend${off(v)}`, title: `${v.vendor}${disabled(v)} API key${cap}` }, h('span', { class: 'vname', text: 'API' }), `${v.vendor} ≤${v.up_to.name}`));
       continue;
     }
-    chips.push(h('span', { class: `uchip spend ${b.spent >= b.usd ? 'full' : b.spent >= b.stop_at ? 'warn' : ''}`, title: `${v.vendor} API budget this month (resets ${new Date(b.until).toLocaleDateString()}); at $${b.stop_at} new workers move to your plan${cap}` },
+    chips.push(h('span', { class: `uchip spend ${b.spent >= b.usd ? 'full' : b.spent >= b.stop_at ? 'warn' : ''}${off(v)}`, title: `${v.vendor}${disabled(v)} API budget this month (resets ${new Date(b.until).toLocaleDateString()}); at $${b.stop_at} new workers move to your plan${cap}` },
       h('span', { class: 'vname', text: 'API' }), `$${Math.round(b.spent)}/$${b.usd}${v.up_to ? ` ≤${v.up_to.name}` : ''}`));
   }
   const t = u.spend.total;
@@ -1349,6 +1357,11 @@ function renderSpend(sp) {
   put($('#spend'),
     h('div', { class: 'figure' }, money(t.cost_usd, t.estimated > 0), ' ', h('small', { text: `${t.agents} agents · ${kfmt(t.tokens_in)} in / ${kfmt(t.tokens_out)} out tokens${t.unknown ? ` · ${t.unknown} with unknown cost` : ''}` })),
     spendTable('By vendor', sp.byVendor), spendTable('By repo', sp.byRepo), spendTable('By day', sp.byDay));
+}
+async function setVendor(vendor, enabled) {
+  try { await api.post('/dash/vendor', { vendor, enabled }); toast(`${vendor} ${enabled ? 'enabled' : 'disabled'}`); }
+  catch (e) { toast(e.message, true); }
+  loadUsage();
 }
 async function setSignins(vendor, n) {
   try { const r = await api.post('/dash/signins', { vendor, n }); toast(`${vendor}: ${r.signins} sign-in${r.signins === 1 ? '' : 's'} for ${r.slots} slots`); }
