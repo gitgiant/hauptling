@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { acquireLock, brokerFile, readBrokerFile } from './brokerfile.mjs';
+import { acquireLock, brokerFile, readBrokerFile, startedBy } from './brokerfile.mjs';
 import { openDb } from './db.mjs';
 import { createCore } from './core.mjs';
 import { createDashboard } from './dashboard.mjs';
@@ -99,6 +99,8 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   mkdirSync(home(), { recursive: true, mode: 0o700 });
   const logPath = join(home(), 'broker.log');
   const log = (m) => appendFileSync(logPath, `${new Date().toISOString()} ${m}\n`);
+  log(startedBy());
+  delete process.env.HAUPTLING_START_REASON; // not for the processes this broker starts
   // One broker per host: the lock comes before the store and the port (PRD "One broker per host").
   let unlock;
   try { unlock = acquireLock(); } catch (e) { log(`broker ${process.pid} not started: ${e.message}`); throw e; }

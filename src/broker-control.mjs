@@ -1,4 +1,4 @@
-import { brokerAlive, lockHolder, readBrokerFile } from './brokerfile.mjs';
+import { announceRestart, brokerAlive, lockHolder, readBrokerFile } from './brokerfile.mjs';
 import { ensureBroker } from './client.mjs';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -11,13 +11,21 @@ async function healthy(info) {
   } catch { return false; }
 }
 
-/** Stop a running (or busy) broker, wait for its process to exit, then start it. */
-export async function restartBroker({ readInfo = readBrokerFile, isHealthy = healthy, stop = async info => {
+/**
+ * Stop a running (or busy) broker, wait for its process to exit, then start it. The restart is announced for as long,
+ * so no other `hauptling` process starts a broker in the gap.
+ */
+export async function restartBroker({ announce = announceRestart, ...opts } = {}) {
+  const withdraw = announce();
+  try { return await replaceBroker(opts); } finally { withdraw(); }
+}
+
+async function replaceBroker({ readInfo = readBrokerFile, isHealthy = healthy, stop = async info => {
   await fetch(`http://127.0.0.1:${info.port}/api/shutdown`, {
     method: 'POST', headers: { authorization: `Bearer ${info.adminToken}` },
     signal: AbortSignal.timeout(30e3), // a busy broker takes the request once it is free
   });
-}, start = ensureBroker, wait = sleep, timeoutMs = 10_000, isAlive = brokerAlive, holder = lockHolder } = {}) {
+}, start = () => ensureBroker({ reason: 'broker restart' }), wait = sleep, timeoutMs = 10_000, isAlive = brokerAlive, holder = lockHolder } = {}) {
   const info = readInfo();
   // The lock's holder is a broker too: one still starting has no broker file yet.
   const locked = () => { const pid = holder(); return Boolean(pid) && isAlive({ pid }); };
@@ -45,7 +53,7 @@ export async function restartBroker({ readInfo = readBrokerFile, isHealthy = hea
     for (;;) {
       if (!locked()) break;
       const current = readInfo();
-      if (current?.pid === pid && await isHealthy(current)) return restartBroker({ readInfo, isHealthy, stop, start, wait, timeoutMs, isAlive, holder });
+      if (current?.pid === pid && await isHealthy(current)) return replaceBroker({ readInfo, isHealthy, stop, start, wait, timeoutMs, isAlive, holder });
       if (Date.now() >= deadline) throw new Error(`A broker (pid ${pid}) is starting and has not answered within ${timeoutMs} ms; try again, or kill ${pid}`);
       await wait(200);
     }

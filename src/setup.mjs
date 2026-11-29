@@ -259,7 +259,7 @@ export async function doctor({ slots, vendors = VENDORS } = {}) {
   check(proxyUp, `egress proxy ${PROXY} running`, `${PROXY} not running: rerun setup`);
   let names;
   try {
-    const info = await ensureBroker();
+    const info = await ensureBroker({ reason: 'doctor' });
     ok(`broker on 127.0.0.1:${info.port}`);
     const dash = await fetch(`http://127.0.0.1:${info.port}/`).then(r => r.status, () => 0);
     check(dash === 401 || dash === 200, `dashboard at http://127.0.0.1:${info.port}/ (open it: hauptling dashboard)`, `dashboard not served (HTTP ${dash}): restart the broker (\`hauptling broker restart\`)`);

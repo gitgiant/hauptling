@@ -95,7 +95,7 @@ async function main() {
       }
       const { ensureBroker } = await import('../src/client.mjs');
       const { readBrokerFile } = await import('../src/brokerfile.mjs');
-      if (sub === 'start') { const i = await ensureBroker(); return out(`broker ${i.pid} on 127.0.0.1:${i.port}`); }
+      if (sub === 'start') { const i = await ensureBroker({ reason: 'broker start' }); return out(`broker ${i.pid} on 127.0.0.1:${i.port}`); }
       const info = readBrokerFile();
       const up = info && await fetch(`http://127.0.0.1:${info.port}/health`).then(r => r.ok, () => false);
       if (sub === 'status') return out(up ? `running: pid ${info.pid}, port ${info.port}` : 'not running');
@@ -246,7 +246,9 @@ async function main() {
       try {
         const { scrub } = await import('../src/usage.mjs');
         // --host: the delegator's own CLI (installed by setup); the user's previous status line, if any, is what shows.
-        const r = await Promise.race([call(args.host ? 'usage.host' : 'usage.report', { vendor: args._[0], payload: scrub(JSON.parse(raw || '{}')) }), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 3000))]).catch(() => null);
+        // The host's status line only reads along: it starts no broker, and waits no longer than it prints.
+        const opts = args.host ? { autoStart: false, graceMs: 2000 } : {};
+        const r = await Promise.race([call(args.host ? 'usage.host' : 'usage.report', { vendor: args._[0], payload: scrub(JSON.parse(raw || '{}')) }, opts), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 3000))]).catch(() => null);
         if (args.host) { const { chained } = await import('../src/hoststatus.mjs'); const c = chained(args._[0], raw); if (c != null) return out(c); }
         return out(r?.text || 'hauptling');
       } catch { return out('hauptling'); }
@@ -282,7 +284,8 @@ async function main() {
       throw new Error('test request|wait|get|report');
     }
     case 'dashboard': {
-      const { token: t, url } = await call('dashboard.token', { rotate: Boolean(args.newToken) });
+      // Printing the link starts no broker (the mod runs it whenever a poll fails); opening or rotating does.
+      const { token: t, url } = await call('dashboard.token', { rotate: Boolean(args.newToken) }, { autoStart: !args.print || Boolean(args.newToken) });
       const base = args.host ? (/^https?:\/\//.test(args.host) ? args.host : `https://${args.host}`).replace(/\/+$/, '') : url;
       const link = `${base}/?k=${t}`;
       if (args.newToken) console.error('New dashboard token: browsers signed in with the old one must open this link again.');
