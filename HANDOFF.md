@@ -42,7 +42,6 @@
 - nullpunkt: commit `b9a0f6e8` (drops the coagent mailbox for `hauptling mail`) sits in `nullpunkt/.worktrees/claude_opus-5-5_d72c0`, unpushed. Before `node scripts/worktree.mjs sync claude_opus-5-5_d72c0`, discard the main checkout's local edits to `.mcp.json` and `.codex/hooks.json` (the commit replaces both). Sync restarts the user's game.
 - Codex/agy: can either exclude a repo's own MCP servers? (CodeGraph reaches them via the CLI only.) agy's bare config (MCP off) is unknown.
 - Codex prices in `models.json` are `null`, so Codex cost shows "unknown". macOS / Ubuntu install untested; only WSL so far.
-- Merged branches to delete: `phase-1`, `phase-3`, `phase-4`, `phase-4b`, `signin-guard`, `api-keys`, `handoff-rule`, `usage-per-vendor`, `egress-race`, `cli-fixes`.
 ## This machine now
 - Claude is set to 3 sign-ins but only `hl-w1` holds a subscription sign-in (`hauptling signins claude 1` shares it); codex and agy: one sign-in in `hl-w1`. Claude API account: the Console sign-in in `~/.config/anthropic`. `C:\\Users\\giant\\.wslconfig` has `memory=10GB` (was the 8 GB default; Windows has 16 GB). Takes effect after `wsl --shutdown`, which stops every worker and the broker: not done yet.
 - Tailscale serve is on: `https://old.tailff0f31.ts.net/` → the dashboard. Off: `"/mnt/c/Program Files/Tailscale/tailscale.exe" serve --https=443 off`.
