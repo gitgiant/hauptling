@@ -171,12 +171,11 @@ export const DRAG_IGNORE = 'button, a, input, textarea, select, label, [role=tab
 
 /**
  * How the one-row header degrades as the window narrows, one step at a time; each step keeps the ones before it:
- * no host name; no sparklines; short labels (live and theme as icons); GPU and test details only in the ⋯ popover;
- * usage chips as bare bars; Report as an icon; tight spacing without Mem, spend and the test count;
- * last (`min`), theme and Report move into the popover and the usage chips are clipped to the room left.
- * The title, CPU and GPU numbers and the ⋯ button stay at every step.
+ * no host name; no sparklines; short labels (live as a dot); usage chips as bare bars; tight spacing without
+ * Mem and spend; last (`min`), the usage chips are clipped to the room left.
+ * The title, the CPU number and the ⋯ button stay at every step. Tests, GPU, theme and Report are always in the ⋯ popover.
  */
-export const HEADER_STEPS = ['full', 'no-host', 'no-spark', 'short', 'brief', 'minis', 'icons', 'tight', 'min'];
+export const HEADER_STEPS = ['full', 'no-host', 'no-spark', 'short', 'minis', 'tight', 'min'];
 
 /** The header's classes for a step: every degrade up to and including it (`h-no-spark`, `h-short`, …). */
 export function stepClasses(step) {
@@ -196,6 +195,12 @@ export function pickStep(slack, current, margin = 12) {
   const last = HEADER_STEPS.length - 1;
   for (let s = 0; s < last; s++) if (slack(s) >= (s < current ? margin : 0)) return s;
   return last;
+}
+
+/** The popover's theme toggle for the theme in use: what it says and what it does. */
+export function themeToggle(theme) {
+  const next = theme === 'dark' ? 'light' : 'dark';
+  return { next, text: `${theme === 'dark' ? '☾' : '☀'} Theme: ${theme} · switch to ${next}` };
 }
 
 /**

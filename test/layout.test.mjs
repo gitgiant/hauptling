@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { clampRatio, parseRatio, defaultRatio, splitKey, keyRatio, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, STRIP_PX, SNAP_PX, STRIP_CLASS, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter } from '../web/dashboard/layout.js';
+import { clampRatio, parseRatio, defaultRatio, splitKey, keyRatio, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle, STRIP_PX, SNAP_PX, STRIP_CLASS, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter } from '../web/dashboard/layout.js';
 
 test('clampRatio keeps both panes at their minimum', () => {
   assert.equal(clampRatio(0.4, 1000, 200, 300), 0.4);
@@ -68,24 +68,22 @@ test('collapseAfterDrag: the tab expands on a click, a drag down or a flick down
 test('stepClasses: each header step keeps the degrades before it', () => {
   assert.deepEqual(stepClasses(0), []);
   assert.deepEqual(stepClasses(1), ['h-no-host'], 'the host name goes first');
-  assert.deepEqual(stepClasses(4), ['h-no-host', 'h-no-spark', 'h-short', 'h-brief']);
-  assert.deepEqual(stepClasses(HEADER_STEPS.length - 1), ['h-no-host', 'h-no-spark', 'h-short', 'h-brief', 'h-minis', 'h-icons', 'h-tight', 'h-min']);
+  assert.deepEqual(stepClasses(4), ['h-no-host', 'h-no-spark', 'h-short', 'h-minis']);
+  assert.deepEqual(stepClasses(HEADER_STEPS.length - 1), ['h-no-host', 'h-no-spark', 'h-short', 'h-minis', 'h-tight', 'h-min']);
 });
 
 test('pickStep: the least degraded step whose row fits at a given width', () => {
-  const needs = [1800, 1700, 1450, 1250, 900, 760, 680, 480, 400]; // row width at each of HEADER_STEPS
+  const needs = [1100, 1000, 850, 760, 640, 480, 400]; // row width at each of HEADER_STEPS
+  assert.equal(needs.length, HEADER_STEPS.length);
   const at = (width, current = 0) => pickStep((s) => width - needs[s], current);
-  assert.equal(at(3440), 0, 'ultrawide: everything');
   assert.equal(at(1920), 0, '1920: everything on one row');
-  assert.equal(at(1750), 1, 'drop the host name first');
-  assert.equal(at(1600), 2, 'then the sparklines');
-  assert.equal(at(1366), 3, 'then shorten labels');
-  assert.equal(at(1000), 4, 'then hide GPU details');
-  assert.equal(at(768), 5, 'bare usage bars');
-  assert.equal(at(700), 6, 'Report as an icon');
-  assert.equal(at(500), 7, 'tight');
-  assert.equal(at(390), 8, 'phone: the last step');
-  assert.equal(at(280), 8, 'never past the last step');
+  assert.equal(at(1050), 1, 'drop the host name first');
+  assert.equal(at(900), 2, 'then the sparklines');
+  assert.equal(at(800), 3, 'then shorten labels');
+  assert.equal(at(700), 4, 'bare usage bars');
+  assert.equal(at(500), 5, 'tight');
+  assert.equal(at(390), 6, 'phone: the last step');
+  assert.equal(at(280), 6, 'never past the last step');
 });
 
 test('pickStep: going back needs a margin, so a ticking number cannot flip the step', () => {
@@ -95,6 +93,11 @@ test('pickStep: going back needs a margin, so a ticking number cannot flip the s
   assert.equal(at(1012, 1), 0, 'fits by the margin: go back');
   assert.equal(at(995, 0), 1, 'overflowing: degrade at once');
   assert.equal(at(1000, 0), 0, 'exact fit with no step change');
+});
+
+test('themeToggle: names the theme in use and switches to the other', () => {
+  assert.deepEqual(themeToggle('dark'), { next: 'light', text: '☾ Theme: dark · switch to light' });
+  assert.deepEqual(themeToggle('light'), { next: 'dark', text: '☀ Theme: light · switch to dark' });
 });
 
 test('handleKey: Enter/Space toggle, Up collapses, Down expands', () => {
@@ -113,6 +116,7 @@ test('header markup: the title leads to the board, no nav tabs, never a second r
   const header = /<header[^]*?<\/header>/.exec(read('index.html'))[0];
   assert.match(header, /<h1><a id="home" href="#board" title="Board"/);
   assert.doesNotMatch(header, /<nav|role="tab/);
+  assert.doesNotMatch(header, /id="(theme|report)"/, 'theme and report live in the ⋯ popover');
   const css = read('style.css');
   assert.match(css, /\.top \{[^}]*flex-wrap: nowrap/);
   assert.doesNotMatch(css, /\.top[^{]*\{[^}]*flex-wrap: wrap|h-phone|\.tabs/);
