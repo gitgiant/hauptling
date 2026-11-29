@@ -23,6 +23,38 @@ export function brokerAlive(info) {
   } catch (e) { return e.code !== 'ENOENT'; }
 }
 
+// ---------- a restart is announced (PRD "A restart is announced") ----------
+export const restartMarkerFile = () => join(home(), 'broker.restarting');
+export const RESTART_STALE_MS = 60e3;
+
+/** Says this process is restarting the broker. Returns a function that withdraws it (only while it is still ours). */
+export function announceRestart({ pid = process.pid, at = Date.now() } = {}) {
+  const path = restartMarkerFile();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(`${path}.${pid}`, JSON.stringify({ pid, at }), { mode: 0o600 });
+  renameSync(`${path}.${pid}`, path); // never read half-written
+  return () => { if (readMarker()?.pid === pid) rmSync(path, { force: true }); };
+}
+
+function readMarker() {
+  try { return JSON.parse(readFileSync(restartMarkerFile(), 'utf8')); } catch { return null; }
+}
+
+/** Another process's restart in progress, or null: no marker, our own, older than a minute, or its pid is dead. */
+export function restartingElsewhere({ self = process.pid, now = Date.now() } = {}) {
+  const m = readMarker();
+  if (!Number.isInteger(m?.pid) || m.pid <= 0 || m.pid === self || !(now - m.at < RESTART_STALE_MS)) return null;
+  try { process.kill(m.pid, 0); } catch (e) { if (e.code !== 'EPERM') return null; }
+  return m;
+}
+
+/** The "started by" log line of a starting broker: its parent, and why it was started (HAUPTLING_START_REASON). */
+export function startedBy({ pid = process.pid, ppid = process.ppid, reason = process.env.HAUPTLING_START_REASON } = {}) {
+  let cmd = '';
+  try { cmd = readFileSync(`/proc/${ppid}/cmdline`, 'utf8').replaceAll('\0', ' ').trim().slice(0, 200); } catch {} // no /proc, or gone
+  return `broker ${pid} started by pid ${ppid}${cmd ? ` (${cmd})` : ''}${reason ? `; reason: ${reason}` : ''}`;
+}
+
 // ---------- one broker per host (PRD "Standing checks" → "One broker per host") ----------
 export const lockFile = () => join(home(), 'broker.lock');
 
