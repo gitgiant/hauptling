@@ -485,6 +485,8 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
       if (!existsSync(pathJoin(fake, '.gemini'))) symlinkSync(pathJoin(dir, 'gemini'), pathJoin(fake, '.gemini'));
       env.HOME = fake;
     }
+    // A tmux server started earlier keeps the PATH it started with: pass ours, so `env` finds the CLI.
+    if (process.env.PATH) env.PATH = process.env.PATH;
     const cmd = shellLine(['env', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...LOGIN[vendor]]);
     await loginTmux(['new-session', '-d', '-s', sid, '-x', '120', '-y', '36', '-c', dir, cmd]);
     await loginTmux(['set-option', '-t', sid, 'remain-on-exit', 'on']).catch(() => {});

@@ -1,6 +1,16 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+
+/**
+ * PATH with ~/.local/bin in front when that dir exists and isn't on it yet: the vendors' installers put claude, codex and
+ * agy there, but non-login shells (install.cmd's `wsl.exe bash`, `sg docker`, services) don't add it.
+ */
+export function withUserBin(path = '', dir = join(homedir(), '.local', 'bin'), exists = existsSync) {
+  const parts = path.split(delimiter).filter(Boolean);
+  return parts.includes(dir) || !exists(dir) ? path : [dir, ...parts].join(delimiter);
+}
 
 /** Host store directory. Only meaningful on the host; workers talk to the broker over HTTP. */
 export const home = () => process.env.HAUPTLING_HOME || join(homedir(), '.hauptling');

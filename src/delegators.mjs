@@ -156,7 +156,7 @@ export function createDelegatorSessions({ db, tmux = hostTmux, run = runCmd, rep
 
   /** Starts the CLI in a new session (`remain-on-exit` set in the same tmux command, so a CLI that exits at once leaves its screen). */
   async function newSession(sid, { repo, cli, dir }) {
-    await tmux(['new-session', '-d', '-s', sid, '-x', String(SESSION_SIZE.cols), '-y', String(SESSION_SIZE.rows), '-c', dir, '-e', `${ENV_SESSION}=${sid}`, shellLine(launchLine(cli, repo)),
+    await tmux(['new-session', '-d', '-s', sid, '-x', String(SESSION_SIZE.cols), '-y', String(SESSION_SIZE.rows), '-c', dir, '-e', `${ENV_SESSION}=${sid}`, ...(process.env.PATH ? ['-e', `PATH=${process.env.PATH}`] : []), shellLine(launchLine(cli, repo)), // PATH: a running tmux server keeps its old one
       ';', 'set-option', '-w', '-t', `${sid}:`, 'remain-on-exit', 'on',
       ';', 'set-option', '-t', sid, '@hl_repo', repo, ';', 'set-option', '-t', sid, '@hl_cli', cli, ';', 'set-option', '-t', sid, '@hl_dir', dir]);
     log(`delegator session ${sid}: ${cli} in ${dir}`);

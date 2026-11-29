@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { githubSlug, home, parseArgs } from '../src/util.mjs';
+import { githubSlug, home, parseArgs, withUserBin } from '../src/util.mjs';
 import { spawnSync } from 'node:child_process';
+
+process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
 
 const USAGE = `hauptling — delegate coding tasks to Claude, Codex and agy workers
 

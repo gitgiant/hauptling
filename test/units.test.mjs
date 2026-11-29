@@ -214,3 +214,12 @@ test('runner: a job reports what its container used, from the cgroup', async () 
   writeFileSync(join(root, 'cpu.stat'), 'usage_usec 12345678\nuser_usec 1\n');
   assert.deepEqual(cgroupUsage(root), { resources: { mem_peak_mb: 400, cpu_s: 12.35 } });
 });
+
+test('withUserBin puts ~/.local/bin first once, only when it exists', async () => {
+  const { withUserBin } = await import('../src/util.mjs');
+  const yes = () => true, no = () => false;
+  assert.equal(withUserBin('/usr/bin:/bin', '/h/.local/bin', yes), '/h/.local/bin:/usr/bin:/bin');
+  assert.equal(withUserBin('/usr/bin:/h/.local/bin', '/h/.local/bin', yes), '/usr/bin:/h/.local/bin', 'already on PATH: unchanged');
+  assert.equal(withUserBin('/usr/bin', '/h/.local/bin', no), '/usr/bin', 'missing dir: unchanged');
+  assert.equal(withUserBin('', '/h/.local/bin', yes), '/h/.local/bin');
+});
