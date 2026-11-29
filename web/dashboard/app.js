@@ -12,7 +12,7 @@ import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
 import { newStuck, stuckLines } from './stuck.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
-import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey } from './layout.js';
+import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
 
 const $ = (sel) => document.querySelector(sel);
@@ -77,18 +77,16 @@ function vbadge(vendor) {
 const isLocal = (a) => a.repo.startsWith('/');
 
 // ---------- theme: dark by default, light on request, remembered per browser ----------
+/** The ⋯ popover's theme and report buttons: one element each, kept across the popover's re-renders. */
+const themeButton = h('button', { id: 'theme', type: 'button', onclick: () => { closeMore(); setTheme(themeToggle(document.documentElement.dataset.theme).next); } });
+const reportButton = h('button', { id: 'report', type: 'button', title: 'Report issue (F2): file a Hauptling issue on GitHub', onclick: () => { closeMore(); report(); } }, '⚑ Report issue (F2)');
 function setTheme(t) {
   document.documentElement.dataset.theme = t;
   localStorage.setItem('hl-theme', t);
-  const b = $('#theme');
-  put(b, t === 'dark' ? '☀' : '☾', h('span', { class: 'long', text: t === 'dark' ? ' Light' : ' Dark' }));
-  b.setAttribute('aria-label', `Switch to ${t === 'dark' ? 'light' : 'dark'} mode`);
-  b.title = `Switch to ${t === 'dark' ? 'light' : 'dark'} mode`;
+  put(themeButton, themeToggle(t).text);
 }
 setTheme(localStorage.getItem('hl-theme') === 'light' ? 'light' : 'dark');
 $('#usagebar').addEventListener('click', () => show(state.view === 'usage' ? 'board' : 'usage'));
-const toggleTheme = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-$('#theme').addEventListener('click', toggleTheme);
 
 // ---------- header: one row while it fits, degrading step by step (layout.js HEADER_STEPS) ----------
 const top = $('header.top');
@@ -116,7 +114,7 @@ new MutationObserver(queueFit).observe(top, { childList: true, subtree: true, ch
 document.fonts?.ready.then(queueFit);
 fitHeader();
 
-// The ⋯ popover: the views (theme and report too, once the header hides their buttons), then GPU details (jobs, free VRAM, queue controls).
+// The ⋯ popover: the views, tests and GPU status (with the queue controls), theme and report, the update section.
 function closeMore() { $('#gpu').classList.remove('open'); $('#gpu .more-btn')?.setAttribute('aria-expanded', 'false'); }
 document.addEventListener('click', (e) => {
   const g = $('#gpu');
@@ -435,14 +433,20 @@ function metric(name, v, values, title) {
   return h('span', { class: `metric${name ? ` m-${name.toLowerCase()}` : ''}`, title: `${title}; graph: last ${mins} min` }, name ? `${name} ` : null, h('b', { text: v == null ? '?' : `${v}%` }), spark(values, `${name} over the last ${mins} minutes`));
 }
 
+const hostInfoOpener = () => ({ type: 'button', class: 'sysbtn', 'aria-haspopup': 'dialog', 'aria-label': 'Host info: load, disks, GPU and what work costs per repo', onclick: openHostInfo });
+const sysButton = h('button', hostInfoOpener());
 function renderSys() {
   const l = state.host;
   if (!l) return;
-  // The load figures are one button: it opens the host info panel.
-  const open = { type: 'button', class: 'sysbtn', 'aria-haspopup': 'dialog', 'aria-label': 'Host info: load, disks, GPU and what work costs per repo', onclick: openHostInfo };
-  put($('#sys'), h('button', open, l.name ? h('span', { class: 'hostname', title: `Host: ${l.name}`, text: l.name }) : null, metric('CPU', l.cpu, l.hist.cpu, 'Host CPU in use, all cores'), metric('Mem', l.mem, l.hist.mem, 'Host memory in use')));
-  const g = $('#gpu .gpu-util');
-  if (g) put(g, h('button', open, metric('', l.gpu, l.hist.gpu, 'GPU utilization')));
+  // The load figures are one chip: it opens the host info panel. The button stays, so it keeps keyboard focus.
+  if (!sysButton.isConnected) put($('#sys'), sysButton);
+  put(sysButton, l.name ? h('span', { class: 'hostname', title: `Host: ${l.name}`, text: l.name }) : null, metric('CPU', l.cpu, l.hist.cpu, 'Host CPU in use, all cores'), metric('Mem', l.mem, l.hist.mem, 'Host memory in use'));
+  renderGpuUtil();
+}
+/** The popover's GPU utilization: it opens the host info panel too. */
+function renderGpuUtil() {
+  const l = state.host, g = $('#gpu .gpu-util');
+  if (l && g) put(g, h('button', hostInfoOpener(), metric('', l.gpu, l.hist.gpu, 'GPU utilization')));
 }
 
 // ---------- host info panel ----------
@@ -498,11 +502,7 @@ async function openHostInfo() {
   load();
 }
 
-/** CPU test jobs: how many run of the limit; what runs now (agent, repo, elapsed) and how many wait go in `.more`. */
-function cpuTests(q) {
-  if (!q) return null;
-  return h('span', { class: 'cputests', title: testsTip(q) }, 'Tests ', h('b', { text: q.auto ? `${q.running.length}` : `${q.running.length}/${q.limit}` }), h('span', { class: 'more' }, testDetails(q)));
-}
+/** CPU test jobs, for the tooltips: the limit, what runs and what retries. */
 const testsTip = (q) => `CPU test jobs${q.auto ? `: as many as the host's free RAM and cores fit (at most ${q.limit}), sized by each repo's measured runs` : `, up to ${q.limit} at once, one per repo`}${[...q.running, ...(q.retrying || [])].length ? `\n${[
   ...q.running.map(r => `${r.id} ${r.purpose}${r.agent ? ` · ${r.agent}` : ''} · ${r.repo} · ${ago(r.claimed_at)}${r.retry ? ` · ${r.retry}` : ''}`),
   ...(q.retrying || []).map(r => `${r.id} ${r.purpose}${r.agent ? ` · ${r.agent}` : ''} · ${r.repo} · ${r.retry}`)].join('\n')}` : ''}`;
@@ -527,53 +527,47 @@ function runNow(t) {
 }
 
 /**
- * Header GPU area: CPU tests, GPU state and load, then details (free VRAM, jobs, queue controls).
- * A ⋯ button opens a popover with the view links and the details; once the header is brief (layout.js
- * HEADER_STEPS) the inline details hide, so the popover is where they are. Without a GPU it holds the links only.
+ * The ⋯ button and its popover, which holds the CPU test jobs and the GPU: state, utilization, free VRAM,
+ * jobs and queue controls. `g` and `tq` are unset until the first board arrives.
  */
 function renderGpu(g, tq) {
   const el = $('#gpu');
-  const cpu = cpuTests(tq);
   const open = el.classList.contains('open');
-  const testSection = () => (tq ? h('div', {}, h('b', { text: tq.auto ? `Tests ${tq.running.length} running` : `Tests ${tq.running.length}/${tq.limit}` }), testDetails(tq)) : null);
-  if (!g?.available) { put(el, cpu, h('span', { text: g ? 'GPU: none' : 'GPU: ?' }), moreMenu(open, 'Views', 'Views and test job details', testSection())); return; }
+  const tests = tq ? h('div', { class: 'cputests', title: testsTip(tq) }, h('b', { text: tq.auto ? `Tests ${tq.running.length} running` : `Tests ${tq.running.length}/${tq.limit}` }), testDetails(tq)) : null;
+  if (!g?.available) {
+    put(el, moreMenu(open, 'Views, status, theme and report', tests, h('div', {}, h('b', { text: g ? 'GPU: none' : 'GPU: ?' }))));
+    return;
+  }
   const running = g.running[0];
-  const details = () => [
+  const gpuState = g.paused ? 'paused' : running ? 'busy' : 'idle';
+  const gpu = h('div', {}, h('b', { text: `GPU ${gpuState}` }), h('span', { class: 'gpu-util' }),
     h('span', { title: 'Free VRAM / what a job waits for', text: `${g.freeMB ?? '?'} MiB free` }),
     running ? h('span', { class: 'mono' }, `▶ ${running.id}${running.agent ? ` (${running.agent})` : ''} `, progressBar(running)) : null,
     g.queued.length ? h('span', { text: `${g.queued.length} queued${g.queued.some(q => q.waiting_since) ? ' · waiting for VRAM' : ''}` }) : null,
     g.paused
       ? h('button', { onclick: () => act('gpu.resume', {}, 'GPU queue resumed') }, 'Resume')
       : [h('button', { onclick: () => act('gpu.pause', {}, 'GPU queue paused; the running job finishes') }, 'Pause'),
-        running ? h('button', { class: 'danger', onclick: () => confirm(`Kill ${running.id} and requeue it?`) && act('gpu.pause', { now: true }, `Paused; ${running.id} requeued`) }, 'Pause now') : null],
-  ];
+        running ? h('button', { class: 'danger', onclick: () => confirm(`Kill ${running.id} and requeue it?`) && act('gpu.pause', { now: true }, `Paused; ${running.id} requeued`) }, 'Pause now') : null]);
   const tip = [tq ? testsTip(tq) : null, `GPU ${g.paused ? 'paused' : running ? `busy: ${running.id}${running.agent ? ` (${running.agent})` : ''}` : 'idle'} · ${g.freeMB ?? '?'} MiB free${g.queued.length ? ` · ${g.queued.length} queued` : ''}`].filter(Boolean).join('\n');
-  put(el, cpu,
-    h('span', { title: tip }, 'GPU ', g.paused ? h('b', { text: 'paused' }) : h('b', { class: 'long', text: running ? 'busy' : 'idle' })),
-    h('span', { class: 'gpu-util' }),
-    h('span', { class: 'more' }, details()),
-    moreMenu(open, `${tip}\n(click for views, details and queue controls)`, 'Views, GPU and test job details',
-      testSection(),
-      h('div', {}, h('b', { text: `GPU ${g.paused ? 'paused' : running ? 'busy' : 'idle'}` }), details())),
-  );
+  put(el, moreMenu(open, `${tip}\n(click for views, details and queue controls)`, tests, gpu));
+  renderGpuUtil();
 }
 
-/** The ⋯ button and its popover: the view links (plus theme and report at the last header step), then any detail sections. */
-function moreMenu(open, title, label, ...sections) {
+/** The ⋯ button and its popover: the view links, the status sections, theme and report, the update section. */
+function moreMenu(open, title, ...status) {
   const link = (view, text) => {
     const b = h('button', { type: 'button', 'data-view': view, onclick: () => { closeMore(); show(view); } }, text);
     markCurrent(b);
     return b;
   };
+  const label = 'Views, tests and GPU, theme and report';
   const news = state.board?.update;
   const note = news ? `${news.behind} new commit${news.behind === 1 ? '' : 's'} on main` : null;
   return [h('button', { class: `more-btn${news ? ' has-update' : ''}`, type: 'button', title: note ? `${title}\n${note}` : title, 'aria-label': note ? `${label} (${note})` : label, 'aria-expanded': String(open) }, '⋯'),
     h('div', { class: 'pop', role: 'group', 'aria-label': label },
       h('div', { class: 'views' }, link('board', 'Board'), link('history', 'History'), link('db', 'Database')),
-      h('div', { class: 'extra' },
-        h('button', { type: 'button', onclick: () => { closeMore(); toggleTheme(); } }, 'Light / dark'),
-        h('button', { type: 'button', onclick: () => { closeMore(); report(); } }, 'Report issue (F2)')),
-      sections,
+      h('div', { class: 'status' }, status),
+      h('div', { class: 'actions' }, themeButton, reportButton),
       updateBox)];
 }
 /** Marks the title (it leads to the board) or a popover view link when its view is shown. */
@@ -1451,6 +1445,7 @@ $('#db-query textarea').addEventListener('keydown', (e) => { if (e.key === 'Ente
 
 // ---------- start ----------
 renderUpdate();
+if (!state.board) renderGpu(); // ⋯ holds theme and report: there before the first board arrives
 setInterval(() => { if (state.board && state.view === 'board') renderBoard(state.board); }, 30e3); // elapsed times
 setInterval(() => tickWheels(document), 1000); // seconds in a start step
 const hash = location.hash.slice(1);
@@ -1482,4 +1477,3 @@ document.addEventListener('keydown', (e) => {
   e.preventDefault();
   report();
 });
-$('#report').addEventListener('click', report);

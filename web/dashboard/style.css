@@ -50,33 +50,31 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .top.h-no-spark .spark { display: none; }
 .top.h-short .long { display: none; }
 .top.h-short, .top.h-short .strip { gap: .75rem; }
-.top.h-short .gpu { gap: .4rem; }
-.gpu .more { display: contents; }
 .gpu .pop { display: none; }
-.top.h-brief .gpu .more { display: none; }
 .gpu.open .more-btn { border-color: var(--accent); }
-.gpu.open .pop { display: grid; gap: .5rem; position: fixed; top: calc(var(--header-h, 3rem) - .5rem); right: .5rem; z-index: 4; max-width: calc(100vw - 1rem); padding: .6rem .75rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / .3); white-space: normal; }
+.gpu.open .pop { display: grid; gap: .5rem; position: fixed; top: calc(var(--header-h, 3rem) - .5rem); right: .5rem; z-index: 4; min-width: min(18rem, calc(100vw - 1rem)); max-width: min(26rem, calc(100vw - 1rem)); max-height: calc(100dvh - var(--header-h, 3rem)); overflow: auto; padding: .6rem .75rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / .3); white-space: normal; }
 .gpu .pop > div { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
 .pop .views button[aria-current] { border-color: var(--accent); color: var(--text); font-weight: 600; }
-.gpu .pop > .extra, .report-btn .icon { display: none; }
+.gpu .pop > .status, .gpu .pop > .actions { border-top: 1px solid var(--line); padding-top: .5rem; }
+.gpu .pop > .status { display: grid; gap: .5rem; }
+.status > div { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
+.gpu .pop > .actions { flex-direction: column; align-items: stretch; }
+.actions button { text-align: left; }
 .top.h-minis .uchip:not(.spend) .vname { display: none; }
 .top.h-minis .usagebar { gap: .45rem; }
-.top.h-icons .report-btn .icon { display: inline; }
-.top.h-icons .report-btn .text { display: none; }
 .top.h-tight { gap: .4rem; padding-inline: .5rem; }
-.top.h-tight .strip, .top.h-tight .gpu { gap: .35rem; }
+.top.h-tight .strip { gap: .35rem; }
 .top.h-tight .sys + .gpu { margin-left: 0; }
-.top.h-tight .m-mem, .top.h-tight .cputests, .top.h-tight .uchip.spend:not(.full) { display: none; }
+.top.h-tight .m-mem, .top.h-tight .uchip.spend:not(.full) { display: none; }
 .top.h-tight .mini { width: 16px; }
-/* Last step: theme and report move into the ⋯ popover, and the usage chips take only what room is left (clipped). */
-.top.h-min > .theme, .top.h-min > .report-btn { display: none; }
-.top.h-min .gpu .pop > .extra { display: flex; }
+/* Last step: the usage chips take only what room is left (clipped). */
 .top.h-min .strip { flex: 1 1 0; min-width: 0; }
 .top.h-min .strip > * { flex: none; }
 .top.h-min .strip > .usagebar { flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .subtabs button { border: none; background: none; padding: .3rem .6rem; border-radius: 6px; color: var(--muted); }
 .subtabs button[aria-selected=true] { color: var(--text); background: var(--bg); font-weight: 600; }
-.usagebar { display: inline-flex; align-items: center; gap: .7rem; padding: .2rem .55rem; font-size: 12px; color: var(--muted); background: none; }
+/* The header's chips: usage and host load. `.gpu .sysbtn` outranks `.gpu button`. */
+.usagebar, .gpu .sysbtn { display: inline-flex; align-items: center; gap: .7rem; padding: .2rem .55rem; font-size: 12px; color: var(--muted); background: none; }
 .usagebar[aria-pressed=true] { background: var(--bg); border-color: var(--accent); }
 .uchip { display: inline-flex; align-items: center; gap: .3rem; }
 .uchip .vname { font-weight: 600; }
@@ -90,8 +88,6 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .gpu b { color: var(--text); font-weight: 600; }
 .sys + .gpu { margin-left: 1rem; }
 .metric { display: inline-flex; align-items: center; gap: .3rem; }
-.sysbtn { display: inline-flex; align-items: center; gap: .7rem; padding: .1rem .4rem; font: inherit; color: inherit; background: none; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
-.sysbtn:hover, .sysbtn:focus-visible { border-color: var(--line); background: var(--bg); }
 .hi-box { width: min(64rem, 100%); }
 .hi-body { display: flex; flex-direction: column; gap: .8rem; }
 .hi-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: .6rem 1.2rem; }
@@ -112,7 +108,6 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .hostname { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conn { font-size: 12px; color: var(--muted); }
 .conn .long { margin-left: .3rem; }
-.theme { padding: .15rem .5rem; font-size: 12px; }
 .conn.live::before { content: "●"; color: var(--ok); }
 .conn.down::before { content: "●"; color: var(--bad); }
 
@@ -198,7 +193,6 @@ body.resizing { user-select: none; }
 .card .meta { grid-column: 2 / 4; min-width: 0; color: var(--muted); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: .25rem .75rem; }
 .card .meta > * { min-width: 0; overflow-wrap: anywhere; }
 .card .meta button { padding: 0 .4rem; font-size: 12px; }
-.cputests { display: flex; align-items: center; gap: .4rem; margin-right: .5rem; }
 .card .usagechips { flex-wrap: wrap; gap: .1rem .5rem; }
 .card .elapsed { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .card.movable { position: relative; overflow: visible; }
@@ -373,7 +367,6 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 .rp-actions { display: flex; gap: .5rem; align-items: center; justify-content: flex-end; }
 .rp-actions .empty { margin-right: auto; }
 .toast a { color: inherit; }
-.report-btn { padding: .05rem .5rem; font-size: 12px; white-space: nowrap; }
 .rp-shotbar { display: flex; gap: .5rem; align-items: center; }
 .rp-warn { margin: 0; color: var(--bad); font-weight: 600; }
 .rp-shot { display: flex; gap: .5rem; align-items: flex-start; }
