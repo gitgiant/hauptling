@@ -13,7 +13,7 @@ git clone https://github.com/gitgiant/hauptling && cd hauptling
 ./install.sh          # Windows: install.cmd, which runs install.sh inside WSL
 ```
 
-`install.sh` installs Node 22 if needed and runs `hauptling setup`, which does everything and is safe to rerun:
+`install.sh` installs Node 22 if needed, then each CLI in `--vendors` (default all three) that Linux doesn't have yet (official installers, into `~/.local/bin`, no sudo; a Windows CLI seen under `/mnt/` doesn't count), and runs `hauptling setup`, which does everything and is safe to rerun:
 
 1. `/delegator` skill for Claude, Codex and agy; your git identity (copied from Windows git on WSL if missing).
 2. Claude CLI mod ([claude-mod/](claude-mod/README.md): the delegator's agents inside Claude Code), if `claude` is installed and has mods: this checkout is added as a folder marketplace and `hauptling@hauptling` installed from it.
