@@ -29,6 +29,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
   models prefer [cheap|balanced|best]      show or set the highest tier workers may use (spawn --allow-tier overrides)
+  vendor disable VENDOR | vendor enable VENDOR   no new workers on that vendor (running and explicitly queued ones keep going)
   pause AGENT | unpause AGENT | restart AGENT   (a queued agent too: it is skipped until unpaused)
   queue [--delegator ID]                   queued agents in the order they start
   queue move AGENT --before OTHER | --after OTHER | --top | --bottom
@@ -202,6 +203,12 @@ async function main() {
     case 'models': {
       if (args._[0] === 'prefer') return out(`prefer: ${await call('models.prefer', { value: args._[1] })}`);
       const { loadModels, table } = await import('../src/models.mjs'); return out(table(loadModels()));
+    }
+    case 'vendor': {
+      const [what, vendor] = args._;
+      if (!['enable', 'disable'].includes(what) || !vendor) throw new Error('vendor enable|disable <claude|codex|agy>');
+      await call('vendor.enable', { vendor, enabled: what === 'enable' });
+      return out(what === 'enable' ? `${vendor} enabled: new workers may use it` : `${vendor} disabled: new workers skip it. Back on: hauptling vendor enable ${vendor}`);
     }
     case 'attach': {
       const agent = await target(args._[0]);

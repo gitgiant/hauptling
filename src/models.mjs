@@ -66,15 +66,38 @@ export const PREFER = { cheap: 1, balanced: 2, best: 3 };
 export const preferOf = (cfg) => (cfg.prefer in PREFER ? cfg.prefer : 'best');
 export const maxTier = (cfg) => PREFER[preferOf(cfg)];
 
-/** Writes `prefer` into the user's override file, keeping everything else in it. */
-export function setPrefer(value, override = join(home(), 'models.json')) {
-  if (!(value in PREFER)) throw new Error(`prefer must be ${Object.keys(PREFER).join(', ')}; got "${value}"`);
+/** Changes the user's override file, keeping everything else in it. */
+function editOverride(override, change) {
   const cur = existsSync(override) ? JSON.parse(readFileSync(override, 'utf8') || '{}') : {};
-  cur.prefer = value;
+  change(cur);
   mkdirSync(dirname(override), { recursive: true });
   writeFileSync(override, JSON.stringify(cur, null, 2) + '\n');
+}
+
+/** Writes `prefer` into the override file. */
+export function setPrefer(value, override = join(home(), 'models.json')) {
+  if (!(value in PREFER)) throw new Error(`prefer must be ${Object.keys(PREFER).join(', ')}; got "${value}"`);
+  editOverride(override, cur => { cur.prefer = value; });
   return value;
 }
+
+/** Switches a vendor off for new work (`vendors.<v>.enabled: false` in the override file) or back on (removes it). */
+export function setVendorEnabled(vendor, enabled, override = join(home(), 'models.json')) {
+  const cfg = loadModels(override);
+  if (!Object.hasOwn(cfg.vendors, vendor)) throw new Error(`Unknown vendor ${vendor} (have: ${Object.keys(cfg.vendors).join(', ')})`);
+  if (!enabled && enabledVendors(cfg).every(v => v === vendor)) throw new Error(`${vendor} is the last enabled vendor: enable another one before disabling it`);
+  editOverride(override, cur => {
+    if (!enabled) { ((cur.vendors ||= {})[vendor] ||= {}).enabled = false; return; }
+    const v = cur.vendors?.[vendor];
+    if (!v) return;
+    delete v.enabled;
+    if (!Object.keys(v).length) delete cur.vendors[vendor];
+    if (!Object.keys(cur.vendors).length) delete cur.vendors;
+  });
+}
+
+export const isDisabled = (cfg, vendor) => cfg.vendors[vendor]?.enabled === false;
+export const disabledMessage = (vendor) => `${vendor} is disabled; enable it with \`hauptling vendor enable ${vendor}\` or the Usage page`;
 
 /** Throws when a model is above the preference cap and the spawn didn't pass --allow-tier. */
 export function checkTier(cfg, vendor, entry, allowTier = false) {
@@ -99,12 +122,18 @@ export function pick(cfg, vendor, mode = 'suggest', difficulty = 'normal') {
   throw new Error('Suggest mode: choose a model from `hauptling models` and pass --model (or use --mode cheapest|rule)');
 }
 
+/** The enabled vendors in rotation order, starting after `last` (which may be disabled, or `last` itself at the end). */
+export function vendorsAfter(cfg, last) {
+  const all = cfg.order || Object.keys(cfg.vendors);
+  const at = all.indexOf(last) + 1;
+  const on = new Set(enabledVendors(cfg));
+  return [...all.slice(at), ...all.slice(0, at)].filter(v => on.has(v));
+}
+
 /** Round robin over enabled vendors: claude, codex, agy, claude… State lives in the store. */
 export function nextVendor(db, cfg) {
-  const order = enabledVendors(cfg);
-  if (!order.length) throw new Error('No vendor enabled in models.json');
-  const last = kvGet(db, 'rr_vendor');
-  const next = order[(order.indexOf(last) + 1) % order.length];
+  const next = vendorsAfter(cfg, kvGet(db, 'rr_vendor'))[0];
+  if (!next) throw new Error('No vendor enabled in models.json');
   kvSet(db, 'rr_vendor', next);
   return next;
 }
@@ -127,11 +156,12 @@ export function launchArgv(cfg, vendor, entry, prompt, effort = null) {
 
 export function table(cfg) {
   const lines = [`prefer: ${preferOf(cfg)} (workers up to tier ${maxTier(cfg)}; above it only with --allow-tier). Change: hauptling models prefer cheap|balanced|best`];
-  for (const v of enabledVendors(cfg)) {
-    for (const m of cfg.vendors[v].models) {
+  for (const v of cfg.order || Object.keys(cfg.vendors)) {
+    const name = isDisabled(cfg, v) ? `${v} (disabled)` : v;
+    for (const m of cfg.vendors[v]?.models || []) {
       const price = m.usd_in == null ? 'price ?' : `$${m.usd_in}/$${m.usd_out} per Mtok`;
       const eff = effortFor(cfg, v, m);
-      lines.push(`${v.padEnd(7)} ${m.id.padEnd(26)} tier ${m.tier}  ${eff ? `effort ${eff}  ` : ''}${price}${m.notes ? `  ${m.notes}` : ''}${m.tier > maxTier(cfg) ? '  (above prefer)' : ''}`);
+      lines.push(`${name.padEnd(7)} ${m.id.padEnd(26)} tier ${m.tier}  ${eff ? `effort ${eff}  ` : ''}${price}${m.notes ? `  ${m.notes}` : ''}${m.tier > maxTier(cfg) ? '  (above prefer)' : ''}`);
     }
   }
   return lines.join('\n');
