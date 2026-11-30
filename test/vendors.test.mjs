@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { vendorBadge } from '../web/dashboard/vendors.js';
+import { vendorBadge, signinText } from '../web/dashboard/vendors.js';
 
 test('vendorBadge maps the known vendors', () => {
   assert.deepEqual(vendorBadge('claude'), { key: 'claude', label: 'Claude', glyph: 'C' });
@@ -15,6 +15,13 @@ test('vendorBadge falls back to a neutral "?" badge', () => {
     assert.equal(b.glyph, '?');
   }
   assert.match(vendorBadge('gemini').label, /gemini/);
+});
+
+test('sign-in line: a count only when some sign-ins are missing', () => {
+  assert.equal(signinText(1, 1), '✓ signed in');
+  assert.equal(signinText(3, 3), '✓ signed in');
+  assert.equal(signinText(1, 3), '✗ signed in on 1/3 sign-ins');
+  assert.equal(signinText(0, 3), '✗ not signed in');
 });
 
 test('usage windows: agy shows its two pools, own pool first and 5h before week', async () => {

@@ -13,3 +13,9 @@ export function vendorBadge(vendor) {
   const v = typeof vendor === 'string' && Object.hasOwn(VENDORS, vendor) ? vendor : null;
   return v ? { key: v, ...VENDORS[v] } : { key: 'unknown', label: vendor ? `Unknown vendor (${vendor})` : 'Unknown vendor', glyph: '?' };
 }
+
+/** A vendor card's sign-in line: how many of its sign-ins are signed in, naming a count only when some are not. */
+export function signinText(signed, total) {
+  if (signed === total) return '✓ signed in';
+  return signed ? `✗ signed in on ${signed}/${total} sign-ins` : '✗ not signed in';
+}
