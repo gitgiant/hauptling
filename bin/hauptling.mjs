@@ -601,6 +601,9 @@ function fmtTest(t) {
   if (r.notes) lines.push(`notes: ${r.notes}`);
   const time = timingText(testTiming(t, r));
   if (time) lines.push(`time: ${time}`);
+  // PRD "Faster test loop", stages 2 and 3.
+  const how = [r.deps && `dependencies ${r.deps}`, r.shards > 1 && `${r.shards} shards`, r.selected && `selected: ${r.selected}`].filter(Boolean);
+  if (how.length) lines.push(`run: ${how.join(', ')}`);
   lines.push(`log: ${r.log_path}`);
   return lines.join('\n');
 }
