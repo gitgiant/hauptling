@@ -538,6 +538,23 @@ Stage 2 (not built): dependency cache. An installed tree when the key matches, e
 
 Stage 3 (not built; after the timing data): **sharding** with the runner's own `--shard`: `hauptling.json` `"shard"` command with `{index}`/`{total}`; the count from free cores, only for suites with a median over about 3 min; every test still runs. **Selection** for a worker's own request only (the gate always runs everything): the repo's `"related"` command with `{files}` if declared, else CodeGraph if the repo has an index, else the full suite.
 
+## Leaner long sessions (2026-11-30)
+
+Decision (user): cut what long sessions cost, for delegators first, then workers. A vendor CLI owns its conversation history, so nothing outside it can remove single tool results (what DCP, the OpenCode pruning plugin, does). OpenCode as a fourth vendor was considered for that and dropped for now: Anthropic prohibits Claude plan sign-ins in third-party tools, so it would run on per-token API keys, outside the usage-window logic, and need a full vendor integration. Not built.
+
+Part A, less going in (delegators):
+- **Counters**: per delegator and event kind, the bytes delivered and the wake-ups caused; `hauptling delegator stats` prints them. The broker can count what it hands out (events, boards), not what the delegator writes or reads itself.
+- **Quiet events**: an event that needs no action no longer wakes the delegator (every `wait` that returns is a turn that re-reads the whole conversation). Quiet: `parked`, `unparked`, `paused`, `resumed`, `restarted`, `killed`, `renamed`, `held`, `updated`, `mcp-missing`, `gate-cpu-passed`, `gate-passed` when the PR merged automatically, and, since the worker is already told, `gate-failed`, `merge-failed`, `merged-unread`. Every other kind wakes.
+- **Delivery**: held events come with the next waking event, or after 30 minutes at the latest; `wait --until-event` keeps waiting on a quiet-only backlog. The dashboard shows every event as before. Accepted: the delegator learns of a repeating gate or merge failure up to 30 minutes late.
+
+Part C, rotation at 60% of the context window (the user's choice over a token count; on a 1M-token model that is 600,000 tokens a turn, so the setting is configurable; once per session):
+- **Source**: `context_pct` from the status line (Claude, Codex). agy: no trigger until its context size can be read.
+- **Delegators**: `[handoff-due]` with the context reading; the delegator writes its handoff. One started with `hauptling delegator run` is then restarted fresh by Hauptling in the same tmux session once idle, and resumes from the note; a hand-started one asks the user, as for usage windows.
+- **Workers**: one mail asks the worker to write `.hauptling/progress.md`, commit and end its turn. Once it is idle and the note is newer than the mail, Hauptling restarts its CLI fresh (no session resume) with the brief plus the note. Never mid-turn, never while its own flow or test job runs; a worker that reports instead is not rotated.
+- **Assumed, not asked**: the threshold being configurable and once per session, the note's path, the idle-only rule, `--until-event` on a quiet-only backlog.
+
+Order: counters and quiet events, delegator rotation, worker rotation.
+
 ## Open
 
 - **agy session on unpark**: where agy keeps conversations (and whether `agy --conversation <id>` resumes one copied into another slot) is unknown, so a parked agy worker unparks fresh (PRD "Parking").

@@ -3,11 +3,11 @@
 ## State
 - `main` pushed; image `b53ca09487dc` built and broker restarted on this host after it; #70, #72 merged later (restart unconfirmed). Satellites not restarted.
 - Pending: `hauptling setup --no-host --no-login` (egress, skill, mod). Then check egress restarts stay 0.
-- Flows v1, test loop stage 1: unmerged, not live, `claude/fervent-curie-ucvu2c`.
+- `claude/fervent-curie-ucvu2c`, unmerged, not live: Flows v1, test loop stage 1. Designed only: Leaner long sessions.
 - Pending: `hauptling host-tests allow gitgiant/hauptling`; a plain `hauptling setup` installs the host status lines.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
-- Browser, layout: Dashboard layout, Host info, Host info: debug, Header tidy-up, Start progress, favicon.
+- Browser, layout: Dashboard layout, Host info (+ debug), Header tidy-up, Start progress, favicon.
 - Browser, controls: Queue priority, Update from the dashboard, Unstick, gate/automerge, host gate chip, Usage refresh, Sign in/out, Disabling a vendor.
 - Browser, other: Several hosts part 3, Delegators on the dashboard, Typing feels instant, Web terminal size, Scrollback, Parking screen.
 - Real TUIs/Docker: Parking, Paused workers give way, Starts never stay stuck, Standing checks, No stuck agents, lifecycle controls.
@@ -26,5 +26,5 @@
 - Only `hl-w1` holds sign-ins (Claude set to 3; `hauptling signins claude 1` shares it). Console key spend includes another key's.
 - Stale tmux sessions `login-hl-w2-agy`, `login-hl-w3-agy` (`-L hauptling`) open; user told.
 - `.wslconfig` `memory=10GB` waits for `wsl --shutdown` (stops all workers and the broker).
-- Tailscale serve: `https://old.tailff0f31.ts.net/`. GPU jobs wait for 6144 MiB free (~6.2–6.7 GB with desktop).
+- Tailscale serve: `https://old.tailff0f31.ts.net/`. GPU jobs wait for 6144 MiB free.
 - Host has `codegraph` (telemetry on unless `CODEGRAPH_TELEMETRY=0`), `uv`, `graphify`; hooks resync `.codegraph-wsl/`.
