@@ -3,7 +3,7 @@
 ## State
 - `main` pushed; image `b53ca09487dc` built and broker restarted on this host after it; #70, #72 merged later (restart unconfirmed). Satellites not restarted.
 - Pending: `hauptling setup --no-host --no-login` (egress, skill, mod). Then check egress restarts stay 0.
-- `claude/fervent-curie-ucvu2c`, unmerged, not live: Flows v1, test loop stage 1, Leaner long sessions part A. Next: its part C.
+- On `main`, not live (needs image + broker restart): Flows v1, test loop stage 1, Leaner long sessions part A. Next: its part C.
 - Pending: `hauptling host-tests allow gitgiant/hauptling`; plain `hauptling setup` (host status lines).
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
