@@ -1,6 +1,6 @@
 // Hauptling dashboard (phase 4). Vanilla ES module; all data comes from the broker's /dash routes.
 import { ansiFragment } from './ansi.js';
-import { vendorBadge } from './vendors.js';
+import { vendorBadge, signinText } from './vendors.js';
 import { windowLabel, sortWindows } from './windows.js';
 import { gauges, facts, repoRows, containerRows, dockerDisk, logLines } from './hostinfo.js';
 import { openReport, shouldOpenReport, terminalInputFocused } from './report.js';
@@ -1212,6 +1212,11 @@ function meter(l, vendor) {
       h('span', { text: label }), h('span', { class: 'track' }, h('span', { class: 'fill', style: `width:${Math.min(100, l.used_pct)}%` })), h('span', { class: 'val', text: `${Math.round(l.used_pct)}%` })),
     h('span', { class: 'resets', text: l.resets_at ? `resets ${clock(l.resets_at)}` : l.used_pct === 0 ? 'not started' : 'no reset time' }));
 }
+/** One account's meters in display order; from 4 windows on (agy's two pools), two per row. */
+function meters(limits, vendor) {
+  const els = sortWindows(limits).map(l => meter(l, vendor));
+  return els.length >= 4 ? h('div', { class: 'metergrid' }, els) : els;
+}
 async function loadUsage() {
   clearTimeout(usageTimer);
   try {
@@ -1226,7 +1231,7 @@ async function loadUsage() {
       return h('section', { class: 'vendor' },
         h('h3', { text: v.vendor }),
         h('div', { class: 'vstate' },
-          h('span', { class: on ? 'resets' : 'no', text: on ? 'Enabled for new workers' : `Disabled: new workers skip ${v.vendor}` }),
+          on ? null : h('span', { class: 'no', text: `Disabled: new workers skip ${v.vendor}` }),
           h('button', { 'aria-label': `${on ? 'Disable' : 'Enable'} ${v.vendor}`, disabled: last,
             title: last ? 'The last enabled vendor stays on.' : on ? `No new ${v.vendor} workers; running ones and those queued for it by name keep going.` : `New workers may use ${v.vendor} again.`,
             onclick: () => setVendor(v.vendor, !on) }, on ? 'Disable' : 'Enable')),
@@ -1235,11 +1240,11 @@ async function loadUsage() {
         v.out_of_credit && !v.budget ? h('div', { class: 'no', title: `Add funds, then: hauptling key set ${v.vendor} (or give it a budget: hauptling key budget ${v.vendor} USD)`, text: `✗ API key ${v.key}: credit ran out (${clock(v.out_of_credit.at)}) · new ${v.vendor} spawns ${v.up_to ? `${upTo(v)} ` : ''}are refused` })
         : v.key && !v.budget ? h('div', { class: 'ok', title: `${v.up_to ? `Billed per token for models ${upTo(v)}.` : 'Every slot uses this key; billed per token.'} hauptling key rm ${v.vendor} switches back to sign-ins.`, text: `✓ API key ${v.key}` }) : null,
         v.key && !v.budget && !v.up_to ? null
-          : h('div', { class: signed === v.slots.length ? 'ok' : 'no', text: `${signed === v.slots.length ? '✓' : '✗'} ${v.slots.length === 1 ? (signed ? 'signed in' : 'not signed in') : `signed in on ${signed}/${v.slots.length} sign-ins`}${v.signins && v.signins.max > v.slots.length ? ` · shared by ${v.signins.max} slots` : ''}${v.budget ? ' (after the API budget)' : ''}` }),
-        v.limits.length ? sortWindows(v.limits).map(l => meter(l, v.vendor)) : h('p', { class: 'resets', text: 'No usage reported yet; workers report it while they run.' }),
+          : h('div', { class: signed === v.slots.length ? 'ok' : 'no', text: `${signinText(signed, v.slots.length)}${v.budget ? ' (after the API budget)' : ''}` }),
+        v.limits.length ? meters(v.limits, v.vendor) : h('p', { class: 'resets', text: 'No usage reported yet; workers report it while they run.' }),
         freshness(v),
         (v.hosts || []).map(x => h('div', { class: 'hostusage' }, h('span', { class: 'chip host', title: x.online ? 'online' : 'offline: last reading', text: x.host }),
-          sortWindows(x.limits).map(l => meter(l, v.vendor)))),
+          meters(x.limits, v.vendor))),
         v.key && !v.budget && !v.up_to ? null : h('details', { class: 'slots', open: signed < v.slots.length },
           h('summary', { text: 'Sign-ins' }),
           v.signins?.adjustable ? h('div', { class: 'slotrow', title: `How many separate ${v.vendor} sign-ins the ${v.signins.max} worker slots use. 1: sign in once, every worker shares it. More: workers are spread over them, so fewer share one. Applies to workers started from now on.` },

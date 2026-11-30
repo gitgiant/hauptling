@@ -297,15 +297,19 @@ table.grid td:hover { white-space: normal; word-break: break-all; }
 .vendor h3 { margin: 0; font-size: 14px; }
 .vendor > .ok, .vendor > .no { font-size: 13px; }
 .vstate { display: flex; gap: .5rem; align-items: center; justify-content: space-between; flex-wrap: wrap; font-size: 12.5px; }
-.vstate button { padding: .15rem .5rem; font-size: 12px; }
+.vstate button { margin-left: auto; padding: .15rem .5rem; font-size: 12px; }
 .uchip.off { opacity: .45; }
 details.slots > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
 .slotrow { display: flex; gap: .5rem; align-items: center; margin-top: .35rem; font-size: 12.5px; flex-wrap: wrap; }
 .slotrow button { padding: .15rem .5rem; font-size: 12px; }
 .acct { display: grid; gap: .3rem; }
+/* Two meters per row: the label takes its own line, so the bar keeps its width in a narrow card. */
+.metergrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem .75rem; }
 .ok { color: var(--ok); } .no { color: var(--bad); }
 .meter { display: grid; grid-template-columns: 2.6rem 1fr 3.2rem; gap: .4rem; align-items: center; font-size: 12px; color: var(--muted); }
 .meter.wide { grid-template-columns: 7.2rem 1fr 3.2rem; }
+.metergrid .meter { grid-template-columns: 1fr auto; }
+.metergrid .meter > :first-child { grid-column: 1 / -1; }
 .meter .track { height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--muted) 22%, transparent); overflow: hidden; }
 .meter .fill { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
 .meter.warn .fill { background: var(--warn); } .meter.full .fill { background: var(--bad); }
