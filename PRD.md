@@ -505,6 +505,21 @@ Decision (user): the dashboard gets the delegator's own CLI. Until now a delegat
 - **Safety**: anyone with the dashboard token can now start a host CLI as the user and type into it. Input stays behind the switch and the idle-off; the routes need the dashboard cookie and `X-Hauptling: 1` like every POST. Repo strings: `owner/name` must match `^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$` (no leading `-` or `.`, no `..`), a path must be absolute or `~/…` without control characters and resolve to a directory; everything runs as argv arrays (no shell), tmux targets are session names Hauptling made (`^dlg-[a-z0-9-]+$`), and the launch line passes through tmux as one shell-quoted string.
 - **Unverified live:** `delegator run --repo <owner/name>` with each CLI (first prompt runs the skill and pairs, env/PATH under a broker-started tmux server), detach/attach, `delegator end` closing the session, Restart/Close.
 
+## Flows: scripted bulk work in workers (2026-11-30)
+
+Decision (user): a worker does bulk work in the code-mode pattern. Its model writes a short script, a runner executes the many calls, and only a digest returns to the model's context. The agent stays open-ended and hands a bulk sub-job to a script. Aim: token cost, context overflow, latency and skipped items on long lists. Not built.
+
+- **Runner**: `hauptling flow run <script.mjs>` in the worker's own container, which is the sandbox (no further isolation). It returns a flow id at once and keeps running; the digest arrives through the mailbox when the flow ends. `hauptling flow status [id]` checks by hand.
+- **Script API**: a small JS helper module, JS only: `map(items, fn, {concurrency, retries})`, `sh()`, `http()`, `decide`, `fail()`. Workers learn it from one skill page.
+- **Tools**: shell commands and HTTP (through the egress allowlist) in v1. Later phase: a bridge that exposes MCP tools to the script as a JS API.
+- **Judgment**: `decide.choice(input, options)`, `decide.score(input, range)`, `decide.yesno(input, question)`, each returning an answer and a probability. v1 has code predicates only (exit code, regex, JSON checks; probability 1). Later backends, with no script changes: decision models Clef (Cloudflare) and Jev (TypeSafe AI). An answer below a threshold counts as "needs a look" and is listed with the failures. Before trusting a model backend, check it on real items: such models are reported to follow an option's name over its definition.
+- **Ledger**: one JSONL line per item (id, status, attempts, output path); full outputs go to files. A rerun skips items already done.
+- **Digest**: about 2 KB, truncated by the runner, never by the script: totals (ok / failed / not attempted), failures grouped by error with counts and up to 10 examples, paths to the ledger and outputs.
+- **Limits**: concurrency 8; 60 s per item; no retries unless the step is marked idempotent (then 2, with backoff); abort when the first 20 items all fail. A script may override within maxima set in config.
+- **Visibility**: the runner heartbeats the broker so the watcher doesn't see a stalled worker, and reports done/total, which the dashboard shows on the task. No new tab.
+- **Users**: every worker gets the skill page. The delegator skill's advice for uniform bulk work changes from one task per ~10 items to one task with a flow.
+- **To check before building**: whether a process in the container can, with the worker token, mail its own worker and refresh `last_activity_at`.
+
 ## Open
 
 - **agy session on unpark**: where agy keeps conversations (and whether `agy --conversation <id>` resumes one copied into another slot) is unknown, so a parked agy worker unparks fresh (PRD "Parking").
