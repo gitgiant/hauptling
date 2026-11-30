@@ -1400,3 +1400,32 @@ test('gpu in parallel: a repo measured alone is counted by its VRAM peak; a seco
   await g.core.poll(); await settle();
   assert.equal(g.state(e.id).state, 'queued', 'gpuConcurrency caps it');
 });
+
+test('faster test loop stage 3: a slow full suite is sharded by free cores; a worker\'s own request carries its base for selection', async () => {
+  const g = await gpuSetup({});
+  const res = { memFreeMB: 30000, memTotalMB: 32000, cores: 8, load1: 0 };
+  g.host.resources = () => res;
+  g.host.testLimits = () => ({ memMB: 2560, cpus: 3 });
+  const run = (id) => g.host.gpu.runs.find(r => r.job.id === id);
+  const first = await g.core.call('test.request', {}, g.who);
+  await settle();
+  assert.equal(run(first.id).job.shards, undefined, 'no timing yet: one process');
+  assert.deepEqual(run(first.id).job.select, { base: 'main' }, 'its own request without a selector');
+  run(first.id).done({ ...g.pass(run(first.id).job), duration_s: 400, test_s: 390 });
+  await settle();
+  const second = await g.core.call('test.request', {}, g.who);
+  await settle();
+  assert.equal(run(second.id).job.shards, 4, 'median 390 s: as many as free cores allow, at most testShards (4)');
+  run(second.id).done({ ...g.pass(run(second.id).job), duration_s: 110, test_s: 100, shards: 4 });
+  await settle();
+  g.host.testShards = () => 2;
+  const third = await g.core.call('test.request', {}, g.who);
+  await settle();
+  assert.equal(run(third.id).job.shards, 2, 'a sharded run counts as its time × shards (400 s), so it stays sharded');
+  run(third.id).done(g.pass(run(third.id).job));
+  await settle();
+  const picked = await g.core.call('test.request', { selector: 'test/a.test.mjs' }, g.who);
+  await settle();
+  assert.equal(run(picked.id).job.shards, undefined, 'a selector is not the full suite');
+  assert.equal(run(picked.id).job.select, undefined, 'and needs no selection');
+});

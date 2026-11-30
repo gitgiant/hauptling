@@ -80,7 +80,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'once', 'top', 'bottom', 'check', 'console', 'fresh'] });
+  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready'] });
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -395,7 +395,8 @@ async function main() {
     case 'test-exec': {
       // Inside a test container: /work is the checkout, /artifacts receives log, artifacts and report.json.
       const { execTests } = await import('../src/runner.mjs');
-      const report = await execTests('/work', { selector: args.selector || '', timeout_s: Number(args.timeout || 1800), artifacts: JSON.parse(args.artifacts || '[]'), gpu: Boolean(args.gpu) }, '/artifacts');
+      const report = await execTests('/work', { selector: args.selector || '', timeout_s: Number(args.timeout || 1800), artifacts: JSON.parse(args.artifacts || '[]'), gpu: Boolean(args.gpu),
+        depsReady: Boolean(args.depsReady), treeOut: args.treeOut || null, shards: Number(args.shards || 1), changedFile: args.changed || null }, '/artifacts');
       writeFileSync('/artifacts/report.json', JSON.stringify(report));
       return;
     }

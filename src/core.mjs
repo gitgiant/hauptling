@@ -2621,7 +2621,31 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   });
   function jobFor(t) {
     const a = t.agent ? agentRow(t.agent) : null;
-    return { id: t.id, url: cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
+    // A worker's own CPU request without a selector runs the tests for what it changed (stage 3).
+    const select = a && t.requester === t.agent && t.purpose !== 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base } : null;
+    const shards = shardsFor(t);
+    return { id: t.id, repo: t.repo, url: cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), ...(select ? { select } : {}), ...(shards > 1 ? { shards } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
+  }
+
+  /** A full suite slower than this (median, a sharded run counted as its time × shards) is split into shards. */
+  const SHARD_OVER_S = 180;
+  /**
+   * How many shards a starting job runs (PRD "Faster test loop", stage 3): 1 unless it is a full-suite run whose
+   * repo and kind has a median test time over SHARD_OVER_S; then the cores free beside the other running jobs, at
+   * most `testShards` (default 4). The runner ignores it when the repo declares no "shard" command.
+   */
+  function shardsFor(t) {
+    if (t.selector || t.on_host || !scaling()) return 1;
+    const max = Math.floor(Number(host.testShards?.() ?? 4));
+    if (!(max > 1)) return 1;
+    const times = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = 0 AND state = 'done' AND report IS NOT NULL AND (selector IS NULL OR selector = '') ORDER BY done_at DESC LIMIT 20").all(t.repo, t.gpu ? 1 : 0)
+      .map(x => { try { const r = JSON.parse(x.report); return ['pass', 'fail'].includes(r.status) && !r.reused && Number(r.test_s) > 0 ? Number(r.test_s) * (Number(r.shards) || 1) : null; } catch { return null; } });
+    const mid = median(times);
+    if (mid == null || mid <= SHARD_OVER_S) return 1;
+    const res = host.resources();
+    const busy = Math.max(Number(res.load1) || 0, localTests().filter(r => r.id !== t.id).reduce((n, r) => n + estimate(r).cores, 0));
+    const n = Math.min(max, Math.floor((Number(res.cores) || 0) - busy));
+    return n >= 2 ? n : 1;
   }
 
   async function claim({ wait = 25, gpu = false } = {}) {

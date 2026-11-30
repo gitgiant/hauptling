@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, cpSync, existsSync, globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { detect, fill } from './detect.mjs';
+import { markComplete, pythonEnv, treeDirs } from './depcache.mjs';
 import { parseJunit } from './junit.mjs';
 
 /*
@@ -54,14 +55,14 @@ const running = new Set();
 /** Kills every command `execTests` is running in this process, process groups included. */
 export function killRunning() { for (const kill of running) kill(); }
 
-function run(argv, { cwd, timeout, log, onData = () => {} }) {
+function run(argv, { cwd, timeout, log, onData = () => {}, env: extra = {} }) {
   return new Promise((resolve) => {
     const started = Date.now();
     // Windows (host runner): npm & co. are .cmd shims, so go through the shell; no process groups there.
     const win = process.platform === 'win32';
     const child = win
-      ? spawn(argv.map(a => (/[\s"&|<>^]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a)).join(' '), [], { cwd, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], shell: true, windowsHide: true })
-      : spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      ? spawn(argv.map(a => (/[\s"&|<>^]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a)).join(' '), [], { cwd, env: { ...process.env, CI: '1', ...extra }, stdio: ['ignore', 'pipe', 'pipe'], shell: true, windowsHide: true })
+      : spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, CI: '1', ...extra }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     const kill = () => { try { if (win) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); else process.kill(-child.pid, 'SIGKILL'); } catch {} };
     running.add(kill);
     let out = '';
@@ -133,28 +134,91 @@ export function cgroupUsage(root = '/sys/fs/cgroup') {
   } catch { return {}; }
 }
 
-async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false, host = false }, out, progress) {
+/** JUnit of several shards → one result: summed counts, failures in shard order. */
+function mergeShards(results) {
+  const sum = { passed: 0, failed: 0, skipped: 0, failures: [] };
+  for (const r of results) { sum.passed += r.passed || 0; sum.failed += r.failed || 0; sum.skipped += r.skipped || 0; sum.failures.push(...(r.failures || [])); }
+  return sum;
+}
+
+/**
+ * Selection for a worker's own request (stage 3): the repo's "related" command, else CodeGraph's `affected`,
+ * with the changed files; { selector, selected } or null (run the full suite).
+ */
+async function select(dir, cfg, changedFile, step) {
+  let files;
+  try { files = readFileSync(changedFile, 'utf8').split('\n').map(f => f.trim()).filter(Boolean); } catch { return null; }
+  if (!files.length) return null;
+  const lines = (r) => (r.code === 0 && !r.timedOut ? r.out.split('\n').map(l => l.trim()).filter(Boolean) : []);
+  if (cfg.related) {
+    const picked = lines(await step(fill(cfg.related, { files }), 120));
+    return picked.length ? { selector: picked.join(' '), selected: `related: ${picked.length}` } : null;
+  }
+  if (existsSync(join(dir, '.codegraph', 'codegraph.db'))) {
+    await step(['codegraph', 'sync', '.'], 300);
+    const picked = lines(await step(['codegraph', 'affected', '--quiet', ...files], 120)).filter(l => !l.includes(' '));
+    return picked.length ? { selector: picked.join(' '), selected: `codegraph: ${picked.length}` } : null;
+  }
+  return null;
+}
+
+async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false, host = false, depsReady = false, treeOut = null, shards = 1, changedFile = null }, out, progress) {
   const log = join(out, 'test.log');
   const t0 = Date.now();
   const base = { passed: 0, failed: 0, skipped: 0, failures: [], artifacts: [], log_path: log };
-  const step = async (argv, timeout) => run(argv, { cwd: dir, timeout, log, onData: progress.take });
-  const finish = (report) => ({ ...report, artifacts: artifacts.length ? collectArtifacts(dir, artifacts, out) : [] });
   const cfg = detect(dir);
+  // Python installs into a user base in the checkout (cacheable; Ubuntu's pip refuses system installs). Containers only.
+  const env = cfg.deps === 'python' && !host ? pythonEnv(dir) : {};
+  const step = async (argv, timeout) => run(argv, { cwd: dir, timeout, log, env, onData: progress.take });
+  const finish = (report) => ({ ...report, artifacts: artifacts.length ? collectArtifacts(dir, artifacts, out) : [] });
   const testArgv = host ? cfg.host : gpu ? cfg.gpu : cfg.test;
   if (!testArgv) {
     const notes = host ? 'No "host": [argv] command in hauptling.json' : gpu ? 'No "gpu": [argv] command in hauptling.json' : 'No test command detected; add hauptling.json with "test": [argv]';
     return { ...base, status: 'error', duration_s: 0, notes };
   }
   let r, install_s = 0;
-  if (cfg.install) {
+  if (depsReady) base.deps = 'cached';
+  else if (cfg.install) {
     progress.step('install');
     r = await step(cfg.install, 900);
     install_s = (Date.now() - t0) / 1000;
     if (r.code !== 0) return { ...base, status: 'error', duration_s: install_s, install_s, test_s: 0, notes: `install failed (${cfg.install.join(' ')}): ${r.out.trim().split('\n').pop()}`.slice(0, 300) };
+    // Saved before any test runs, so nothing a test writes ends up in the cache (PRD "Faster test loop", stage 2).
+    if (treeOut) {
+      const dirs = treeDirs(dir, cfg);
+      const c = dirs.length ? await run(['cp', '-a', '--parents', ...dirs, join(treeOut, 'tree')], { cwd: dir, timeout: 600, log: join(out, 'cache.log') }) : null;
+      if (c?.code === 0) { markComplete(treeOut, dirs); base.deps = 'saved'; }
+    }
+  }
+  if (!selector && changedFile && !gpu && !host) {
+    const picked = await select(dir, cfg, changedFile, step).catch(() => null);
+    if (picked) { selector = picked.selector; base.selected = picked.selected; }
+    else base.selected = 'full suite';
   }
   const junit = join(dir, '.hauptling-junit.xml');
-  const argv = fill(testArgv, { selector: selector || cfg.defaultSelector || '', junit });
+  const n = !selector && cfg.shard && shards > 1 ? Math.floor(shards) : 1;
   progress.step('tests');
+  if (n > 1) {
+    // Shards (stage 3): the repo's own --shard, N at once in this container; one merged report.
+    const parts = await Promise.all(Array.from({ length: n }, (_, i) => {
+      const jx = join(dir, `.hauptling-junit-${i + 1}.xml`);
+      const argv = fill(cfg.shard, { junit: jx, index: i + 1, total: n });
+      return step(argv, timeout_s).then(res => ({ res, argv, jx }));
+    }));
+    const duration_s = (Date.now() - t0) / 1000;
+    Object.assign(base, { install_s, test_s: Math.max(0, duration_s - install_s), shards: n });
+    if (parts.some(p => p.res.timedOut)) return finish({ ...base, status: 'timeout', duration_s, notes: `a shard timed out after ${timeout_s}s` });
+    const results = parts.map(({ res, argv, jx }) => {
+      const path = cfg.junit ? cfg.junit.replaceAll('{junit}', jx) : null;
+      const resolved = path && !isAbsolute(path) ? join(dir, path) : path;
+      if (resolved && existsSync(resolved)) return { ...parseJunit(readFileSync(resolved, 'utf8')), code: res.code, junit: true };
+      return { passed: 0, failed: res.code === 0 ? 0 : 1, skipped: 0, code: res.code, junit: false, failures: res.code === 0 ? [] : [{ test_id: argv.join(' '), loc: '', message: `exit code ${res.code}`, excerpt: res.out.trim().split('\n').slice(-20).join('\n') }] };
+    });
+    const m = mergeShards(results);
+    const status = results.every(x => x.code === 0) && m.failed === 0 ? 'pass' : m.failed ? 'fail' : 'error';
+    return finish({ ...base, ...m, status, duration_s, notes: `${n} shards: ${cfg.shard.join(' ')}`.slice(0, 300) });
+  }
+  const argv = fill(testArgv, { selector: selector || cfg.defaultSelector || '', junit });
   r = await step(argv, timeout_s);
   const duration_s = (Date.now() - t0) / 1000;
   // Where the job's time went (PRD "Faster test loop"): the broker adds the wait in the queue and the clone.
