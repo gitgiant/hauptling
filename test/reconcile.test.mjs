@@ -348,7 +348,7 @@ test('[stuck] reaches the delegator through wait', async () => {
   const a = await env.spawn('one');
   env.host.trees.delete(env.row(a).dir);
   env.set(a, { base: '' });
-  await env.core.call('wait', { delegator: env.d, timeout: 0 }); // drain the spawn's events
+  await env.core.call('wait', { delegator: env.d, timeout: 0, all: true }); // drain the spawn's events
   const waiting = env.core.call('wait', { delegator: env.d, timeout: 5 });
   await env.reconcile();
   const { events } = await waiting;

@@ -107,7 +107,7 @@ test('usage.report: stored on the agent and its slot; 90% warns once per window;
   await core.call('usage.report', { vendor: 'claude', payload: CLAUDE }, who);
   assert.equal(toasts.length, 1, 'one warning per window and reset');
   assert.match(toasts[0].title, /claude usage 92%/);
-  const ev = (await core.call('wait', { timeout: 0 })).events.find(e => e.kind === 'usage-high');
+  const ev = (await core.call('wait', { timeout: 0, all: true })).events.find(e => e.kind === 'usage-high');
   assert.match(ev.text, /claude 5h window at 92%/);
   await assert.rejects(core.call('usage.report', { vendor: 'codex', payload: {} }, who), /from a claude worker/);
   await assert.rejects(core.call('usage.report', { vendor: 'claude', payload: CLAUDE }), /status line/);
@@ -167,7 +167,7 @@ test('API budget: API first until 90% of it is spent, then the plan; one warning
   await report(b.id, 0.03);
   assert.equal(toasts.length, 1, 'one warning per period');
   assert.match(toasts[0].title, /claude API budget 90%/);
-  assert.match((await core.call('wait', { timeout: 0 })).events.find(e => e.kind === 'api-budget').text, /new claude workers use your plan/);
+  assert.match((await core.call('wait', { timeout: 0, all: true })).events.find(e => e.kind === 'api-budget').text, /new claude workers use your plan/);
   const c = await core.call('spawn', { brief: 'c', vendor: 'claude', mode: 'cheapest' });
   await settle();
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(c.id).state, 'queued', 'budget used up and the plan at 100%: waits');
@@ -196,10 +196,10 @@ test('handoff-due: once per window at 85%, only to delegators running on that ve
   const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
   await core.call('usage.report', { vendor: 'claude', payload: CLAUDE }, who);
   await core.call('usage.report', { vendor: 'claude', payload: CLAUDE }, who);
-  const due = (await core.call('wait', { delegator: dc, timeout: 0 })).events.filter(e => e.kind === 'handoff-due');
+  const due = (await core.call('wait', { delegator: dc, timeout: 0, all: true })).events.filter(e => e.kind === 'handoff-due');
   assert.equal(due.length, 1);
   assert.match(due[0].text, /5h window at 92%.*hauptling handoff/);
-  assert.equal((await core.call('wait', { delegator: dx, timeout: 0 })).events.filter(e => e.kind === 'handoff-due').length, 0);
+  assert.equal((await core.call('wait', { delegator: dx, timeout: 0, all: true })).events.filter(e => e.kind === 'handoff-due').length, 0);
 });
 
 test('host usage: the delegator\'s own CLI drives handoff-due; once it reports, slot readings no longer do', async () => {
@@ -212,7 +212,7 @@ test('host usage: the delegator\'s own CLI drives handoff-due; once it reports, 
   await settle();
   const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
   await core.call('usage.report', { vendor: 'claude', payload: CLAUDE }, who);
-  const kinds = async () => (await core.call('wait', { delegator: d, timeout: 0 })).events.filter(e => e.kind === 'handoff-due');
+  const kinds = async () => (await core.call('wait', { delegator: d, timeout: 0, all: true })).events.filter(e => e.kind === 'handoff-due');
   assert.equal((await kinds()).length, 0, 'the slot account at 92% is not the delegator\'s');
   await core.call('usage.host', { vendor: 'claude', payload: CLAUDE });
   assert.equal((await kinds()).length, 1);
@@ -318,7 +318,7 @@ test('out of credit with a budget: blocked, one event and notification, then the
   db.prepare("UPDATE agents SET state = 'working' WHERE id = ?").run(a.id); // activity, then the same error again
   await core.watch();
   assert.equal(row(db, a.id).state, 'blocked');
-  const events = (await core.call('wait', { timeout: 0 })).events.filter(e => e.kind === 'api-exhausted');
+  const events = (await core.call('wait', { timeout: 0, all: true })).events.filter(e => e.kind === 'api-exhausted');
   assert.equal(events.length, 1);
   assert.match(events[0].text, /kill it.*respawn.*working tree/s);
   assert.equal(toasts.length, 1);

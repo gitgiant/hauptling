@@ -106,7 +106,7 @@ test('pause holds its slot, hooks, mail, and CPU and GPU jobs until unpause rest
   assert.deepEqual(host.calls.at(-1), ['unpause', 'hl-w1', id]);
   assert.equal((await core.call('test.claim', { wait: 0 })).job.id, cpu.id);
   assert.equal((await core.call('test.claim', { gpu: true, wait: 0 })).job.id, gpu.id);
-  assert.deepEqual((await core.call('wait', { timeout: 0 })).events.map(e => e.kind), ['paused', 'resumed']);
+  assert.deepEqual((await core.call('wait', { timeout: 0, all: true })).events.map(e => e.kind), ['paused', 'resumed']);
 });
 
 test('a running merge gate can finish during pause and applies its result on resume', async () => {
@@ -127,7 +127,7 @@ test('a running merge gate can finish during pause and applies its result on res
   assert.equal(agent().paused_state, 'done');
   await core.call('unpause', { agent: id });
   assert.equal(agent().state, 'working');
-  assert.ok((await core.call('wait', { timeout: 0 })).events.some(e => e.kind === 'gate-failed'));
+  assert.ok((await core.call('wait', { timeout: 0, all: true })).events.some(e => e.kind === 'gate-failed'));
 });
 
 test('restart resumes recorded Claude and Codex sessions and keeps a fresh launch ready', async () => {
@@ -168,7 +168,7 @@ test('restart resumes recorded Claude and Codex sessions and keeps a fresh launc
     const updated = db.prepare('SELECT state, branch FROM agents WHERE id = ?').get(id);
     assert.equal(updated.state, 'working');
     assert.equal(updated.branch, agent.branch);
-    assert.ok((await core.call('wait', { timeout: 0 })).events.some(e => e.kind === 'restarted'));
+    assert.ok((await core.call('wait', { timeout: 0, all: true })).events.some(e => e.kind === 'restarted'));
     db.close();
   }
 });
@@ -757,7 +757,7 @@ test('several delegators: no --delegator is refused when ambiguous; each session
   await core.call('spawn', { brief: 'one task', vendor: 'claude', mode: 'cheapest' });
   const { id: b } = await core.call('delegator.start', { repo: 'gitgiant/two', cli: 'claude' });
   await assert.rejects(core.call('spawn', { brief: 'x', vendor: 'claude', mode: 'cheapest' }), new RegExp(`Several delegators are active: ${a} \\(gitgiant/one\\), ${b} \\(gitgiant/two\\)`));
-  await assert.rejects(core.call('wait', { timeout: 0 }), /Pass --delegator ID/);
+  await assert.rejects(core.call('wait', { timeout: 0, all: true }), /Pass --delegator ID/);
   await assert.rejects(core.call('agents', {}), /Several delegators/);
   await assert.rejects(core.call('resume', {}), /Several delegators/);
   const sa = await core.call('spawn', { delegator: a, brief: 'two', vendor: 'claude', mode: 'cheapest' });

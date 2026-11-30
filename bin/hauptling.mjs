@@ -17,6 +17,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            --nudge off: no reminder mail before an idle worker is marked blocked
   delegator run [--repo R] [--cli claude|codex|agy]   run the CLI with /delegator in Hauptling's tmux (R: path or
                                            owner/name, cloned if needed; default: here, claude) and attach; the dashboard shows it
+  delegator stats                          what \`wait\` delivered per event kind: events, bytes, wake-ups
   delegator attach ID|SESSION              attach to a delegator started with \`delegator run\` (detach: Ctrl-b d)
   delegator end [--delegator ID]           mark it ended (refused while it has agents)
   delegator list                           all delegators
@@ -151,6 +152,14 @@ async function main() {
         const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), host: args.host });
         return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, nudge ${r.nudge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
       }
+      if (args._[0] === 'stats') {
+        const r = await call('delegator.stats', { delegator: args.delegator });
+        const sum = (k) => r.kinds.reduce((n, x) => n + x[k], 0);
+        const line = (kind, events, bytes, wakes) => `${String(kind).padEnd(16)} ${String(events).padStart(6)} ${String(bytes).padStart(8)} ${String(wakes).padStart(8)}`;
+        return out([`Delegator ${r.delegator}: what \`wait\` delivered`, line('kind', 'events', 'bytes', 'wake-ups'),
+          ...r.kinds.map(k => line(k.kind, k.events, k.bytes, k.wakes)), line('(empty timeout)', '', '', r.timeouts),
+          line('total', sum('events'), sum('bytes'), sum('wakes') + r.timeouts), `${r.held} not delivered yet.`].join('\n'));
+      }
       if (args._[0] === 'run') return delegatorRun(call, args);
       if (args._[0] === 'attach') {
         if (!args._[1]) throw new Error('delegator attach ID|SESSION');
@@ -192,7 +201,7 @@ async function main() {
     case 'wait': {
       // --until-event: for delegators whose CLI runs it in the background and wakes on exit (Claude Code); no empty turns.
       let r;
-      do r = await call('wait', { delegator: args.delegator, timeout: Math.min(Number(args.timeout || 270), 280) });
+      do r = await call('wait', { delegator: args.delegator, timeout: Math.min(Number(args.timeout || 270), 280), untilEvent: Boolean(args.untilEvent) });
       while (args.untilEvent && !r.events.length);
       return out(r.events.length ? r.events.map(e => `[${e.kind}] ${e.text}`).join('\n') : 'No events yet (timed out). Run `hauptling wait` again.');
     }

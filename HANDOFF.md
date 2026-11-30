@@ -3,7 +3,8 @@
 ## State
 - `main` pushed; image `b53ca09487dc` built and broker restarted on this host after it; #70, #72 merged later (restart unconfirmed). Satellites not restarted.
 - Pending: `hauptling setup --no-host --no-login` (egress, skill, mod). Then check egress restarts stay 0.
-- `claude/fervent-curie-ucvu2c`, unmerged, not live: Flows v1, test loop stage 1. Designed only: Leaner long sessions.
+- `claude/fervent-curie-ucvu2c`, unmerged, not live: Flows v1, test loop stage 1, Leaner long sessions part A (quiet events, `delegator stats`).
+- Next in Leaner long sessions: delegator rotation at 60% context, then worker rotation (part C, designed only).
 - Pending: `hauptling host-tests allow gitgiant/hauptling`; a plain `hauptling setup` installs the host status lines.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
@@ -14,7 +15,7 @@
 - Real TUIs: vendor autonomy and agy Claude models (no such agy worker run), Slots per vendor, `--effort`, Codex `mcp_servers={}`, API keys.
 - Real jobs: Tests scale with the host, test restart adoption, Watchdog, GPU `pause --now`/VRAM wait, Host tests in the gate.
 - Real setup: Several hosts, Claude CLI mod, Brought back after its report, CodeGraph use (nullpunkt).
-- Real events: Token economy stage 3 (`[headroom]`), `spent:` line, `wait --until-event`, Busy is not down.
+- Real events: Token economy stage 3 (`[headroom]`), `spent:` line, `wait --until-event`, Busy is not down, quiet events.
 
 ## Open
 - Placement ignores satellite usage.

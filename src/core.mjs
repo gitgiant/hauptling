@@ -68,6 +68,12 @@ const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selec
 const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'branch', 'brief', 'title', 'test_writer', 'role', 'depends_on', 'start_from', 'effort', 'gpu'];
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick' };
 
+/** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
+const QUIET_KINDS = new Set(['parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread']);
+/** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
+export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
+/** Quiet events are delivered after this long at the latest. */
+export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
 /** A vendor with a usage window at this % or more is skipped by the rotation (`headroomPct` in config.json). */
 const HEADROOM_PCT = 80;
@@ -163,8 +169,9 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       log(`event ${kind} ${agent} (to hub): ${text}`);
       return;
     }
-    db.prepare('INSERT INTO events (delegator, agent, kind, text, at) VALUES (?, ?, ?, ?, ?)').run(delegator, agent, kind, String(text).slice(0, 600), at);
-    bus.emit(`ev:${delegator}`);
+    const quiet = isQuietEvent(kind, text);
+    db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet) VALUES (?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, String(text).slice(0, 600), at, quiet ? 1 : 0);
+    if (!quiet) bus.emit(`ev:${delegator}`);
     log(`event ${kind} ${agent || ''}: ${text}`);
   }
 
@@ -2640,19 +2647,48 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   // ---------- delegator ----------
-  async function wait({ delegator, timeout = 540 }) {
+  /**
+   * The delegator's next events. Quiet events alone don't end it: they come with the next waking event, or once the
+   * oldest has waited QUIET_HOLD_MS; `all` takes them now. `untilEvent`: the CLI calls again on an empty result, so that is no wake-up.
+   */
+  async function wait({ delegator, timeout = 540, untilEvent = false, all = false }) {
     const d = delegatorId(delegator);
+    const unread = 'delegator = ? AND consumed_at IS NULL';
+    /** ms until the oldest quiet event is due, or null with none. */
+    const quietDue = () => {
+      const at = db.prepare(`SELECT MIN(at) at FROM events WHERE ${unread} AND quiet = 1`).get(d).at;
+      return at ? Math.max(0, Date.parse(at) + QUIET_HOLD_MS - Date.now()) : null;
+    };
     const take = () => tx(db, () => {
-      const rows = db.prepare('SELECT * FROM events WHERE delegator = ? AND consumed_at IS NULL ORDER BY id LIMIT 20').all(d);
-      for (const r of rows) db.prepare('UPDATE events SET consumed_at = ? WHERE id = ?').run(now(), r.id);
+      const waking = db.prepare(`SELECT id FROM events WHERE ${unread} AND quiet = 0 ORDER BY id LIMIT 1`).get(d);
+      if (!waking && !all && quietDue() !== 0) return [];
+      const rows = db.prepare(`SELECT * FROM events WHERE ${unread} ORDER BY id LIMIT 20`).all(d);
+      const woke = (rows.find(r => r.id === waking?.id) || rows[0])?.id;
+      for (const r of rows) db.prepare('UPDATE events SET consumed_at = ?, woke = ? WHERE id = ?').run(now(), r.id === woke ? 1 : 0, r.id);
       return rows;
     });
+    const end = Date.now() + timeout * 1000;
     let rows = take();
-    if (!rows.length) {
-      await new Promise(r => { const timer = setTimeout(r, timeout * 1000); bus.once(`ev:${d}`, () => { clearTimeout(timer); r(); }); });
+    while (!rows.length && Date.now() < end) {
+      const ms = Math.min(end - Date.now(), quietDue() ?? Infinity);
+      await new Promise(r => {
+        const done = () => { clearTimeout(timer); bus.off(`ev:${d}`, done); r(); };
+        const timer = setTimeout(done, Math.max(ms, 1));
+        bus.once(`ev:${d}`, done);
+      });
       rows = take();
     }
+    if (!rows.length && !untilEvent) kvSet(db, `wait_timeouts:${d}`, Number(kvGet(db, `wait_timeouts:${d}`) || 0) + 1);
     return { events: rows.map(r => ({ kind: r.kind, agent: r.agent, text: r.text, at: r.at })) };
+  }
+
+  /** What `wait` handed this delegator, per event kind: events, bytes as printed, and the wake-ups each kind caused. */
+  function delegatorStats({ delegator }) {
+    const d = delegatorId(delegator);
+    const kinds = db.prepare(`SELECT kind, COUNT(*) events, SUM(LENGTH(CAST(kind AS BLOB)) + LENGTH(CAST(text AS BLOB)) + 4) bytes, SUM(woke) wakes
+      FROM events WHERE delegator = ? AND consumed_at IS NOT NULL GROUP BY kind ORDER BY bytes DESC`).all(d);
+    const held = db.prepare('SELECT COUNT(*) n FROM events WHERE delegator = ? AND consumed_at IS NULL').get(d).n;
+    return { delegator: d, kinds, timeouts: Number(kvGet(db, `wait_timeouts:${d}`) || 0), held };
   }
 
   function agents({ delegator, all = false }) {
@@ -3390,7 +3426,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     // `hauptling attach` on the hub for an agent on a satellite (PRD "Part 3"): its screen and keys over the link.
     'term.screen': ({ agent, since = null, sinceHistory = null }) => { const a = onSatellite(agent); return hub.rpc(a.host, 'term.screen', { agent: a.id, since, sinceHistory }); },
     'term.keys': ({ agent, keys }) => { const a = onSatellite(agent); return hub.rpc(a.host, 'term.keys', { agent: a.id, keys: checkKeys(keys) }); },
-    'delegator.start': delegatorStart, 'delegator.end': delegatorEnd,
+    'delegator.start': delegatorStart, 'delegator.stats': delegatorStats, 'delegator.end': delegatorEnd,
     // `hauptling delegator run|attach` (src/delegators.mjs): the same launch as the dashboard's "New delegator".
     'delegator.launch': (a) => mustSessions().launch(a), 'delegator.progress': ({ launch }) => mustSessions().progress(launch),
     'delegator.session': async ({ target }) => {

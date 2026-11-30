@@ -131,6 +131,10 @@ export function openDb(path) {
   }
   // Flows: the running flow's progress as JSON { id, done, total, failed, at } (PRD "Flows").
   try { db.exec('ALTER TABLE agents ADD COLUMN flow TEXT'); } catch {}
+  // Leaner long sessions: quiet = waits for the next waking event; woke = this event ended a delegator's `wait`.
+  for (const col of ['quiet INTEGER NOT NULL DEFAULT 0', 'woke INTEGER NOT NULL DEFAULT 0']) {
+    try { db.exec(`ALTER TABLE events ADD COLUMN ${col}`); } catch {}
+  }
   return db;
 }
 

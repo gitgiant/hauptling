@@ -74,7 +74,7 @@ async function setup({ slots = ['hl-w1'] } = {}) {
   const who = (id) => core.authenticate(row(id).token, 'ADMIN');
   const runner = core.authenticate('RUNNER', 'ADMIN');
   const claim = async () => { const j = (await core.call('test.claim', { wait: 0 }, runner)).job; return j && { ...j, agent: db.prepare('SELECT agent FROM tests WHERE id = ?').get(j.id).agent }; };
-  const kinds = async () => (await core.call('wait', { timeout: 0 })).events.map(e => e.kind);
+  const kinds = async () => (await core.call('wait', { timeout: 0, all: true })).events.map(e => e.kind);
   /** Spawned, started (its session recorded), reported and idle: parked. */
   async function parked(brief = 'task') {
     const { id } = await core.call('spawn', { brief, vendor: 'claude', mode: 'cheapest' });
@@ -211,7 +211,7 @@ test('reply to a parked worker unparks it; the reply is delivered once it runs',
   assert.equal(row(a).state, 'working');
   assert.equal(row(a).slot, 'hl-w1');
   assert.equal(host.starts.at(-1).unread, 1);
-  const ev = (await core.call('wait', { timeout: 0 })).events;
+  const ev = (await core.call('wait', { timeout: 0, all: true })).events;
   assert.deepEqual(ev.map(e => e.kind), ['held', 'unparked']); // its earlier report no longer merges
   assert.match(ev[1].text, /session resumed\): mail arrived/);
   const ctx = await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: `sess-${a}` }, who(a));
@@ -247,7 +247,7 @@ test('no saved session: the unparked worker starts fresh with the parked preambl
   const { host, core, row, parked } = await setup();
   host.state.saved = [];
   const a = await parked();
-  assert.match((await core.call('wait', { timeout: 0 })).events.find(e => e.kind === 'parked').text, /no session saved/);
+  assert.match((await core.call('wait', { timeout: 0, all: true })).events.find(e => e.kind === 'parked').text, /no session saved/);
   await core.call('mail.send', { from: 'user', to: a, text: 'one more thing' });
   await settle();
   assert.equal(row(a).state, 'working');
@@ -255,7 +255,7 @@ test('no saved session: the unparked worker starts fresh with the parked preambl
   assert.equal(start.resumeArgv, undefined);
   assert.match(start.argv.at(-1), /You were parked after your report/);
   assert.match(host.state.brief, /^You were parked after your report/);
-  assert.match((await core.call('wait', { timeout: 0 })).events.at(-1).text, /fresh launch: no saved session/);
+  assert.match((await core.call('wait', { timeout: 0, all: true })).events.at(-1).text, /fresh launch: no saved session/);
 });
 
 test('merge of a parked agent cleans up its clone and saved session without a container', async () => {
@@ -438,7 +438,7 @@ test('report → reply → the running gate passes → no merge, [held] once; th
   await core.poll();
   assert.equal(gh.merged, false);
   assert.equal(row(a).state, 'working');
-  const ev = (await core.call('wait', { timeout: 0 })).events;
+  const ev = (await core.call('wait', { timeout: 0, all: true })).events;
   assert.deepEqual(ev.filter(e => e.kind === 'held').map(e => e.text), [`${a}: merge held, the worker was given more work; it merges after its next report`]);
   assert.ok(!ev.some(e => ['gate-passed', 'merged'].includes(e.kind)), ev.map(e => e.kind).join());
 
@@ -506,7 +506,7 @@ test('mail racing a merge already under way: the merge wins and the delegator he
   await passing;
   await settle();
   assert.equal(row(a).state, 'merged');
-  const ev = (await core.call('wait', { timeout: 0 })).events;
+  const ev = (await core.call('wait', { timeout: 0, all: true })).events;
   assert.ok(!ev.some(e => e.kind === 'held'));
   const kinds = ev.map(e => e.kind);
   assert.ok(kinds.indexOf('merged') < kinds.indexOf('merged-unread'), kinds.join());
@@ -525,7 +525,7 @@ async function withPeer({ park = true } = {}) {
   const peer = await spawn();
   await s.kinds();
   const ask = async (extra = {}) => { await s.core.call('mail.send', { from: peer, to: a, text: 'which format?', ...extra }, s.who(peer)); await settle(); };
-  const events = async () => (await s.core.call('wait', { timeout: 0 })).events;
+  const events = async () => (await s.core.call('wait', { timeout: 0, all: true })).events;
   return { ...s, a, peer, job, ask, events };
 }
 
@@ -691,7 +691,7 @@ test('a reported worker whose test request would move the head: auto-merge goes 
   await s.core.call('test.request', {}, s.who(a));
   await settle();
   assert.deepEqual(log, ['auto abc1234def', 'push', 'off', 'push', 'push']);
-  const ev = (await s.core.call('wait', { timeout: 0 })).events;
+  const ev = (await s.core.call('wait', { timeout: 0, all: true })).events;
   assert.equal(movedEvents(ev).length, 1);
   assert.ok(!ev.some(e => e.kind === 'held'));
 });
@@ -718,6 +718,6 @@ for (const kind of ['local', 'pushToMain']) {
     assert.deepEqual(pushes, []);
     assert.ok(!git.includes('merge') && !git.includes('fetch'));
     assert.notEqual(s.row(a).state, 'merged');
-    assert.equal(movedEvents((await s.core.call('wait', { delegator: d, timeout: 0 })).events).length, 1);
+    assert.equal(movedEvents((await s.core.call('wait', { delegator: d, timeout: 0, all: true })).events).length, 1);
   });
 }

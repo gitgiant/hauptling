@@ -449,7 +449,7 @@ async function twoHosts(t) {
   };
   const hubRow = (id) => hub.db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const satRow = (id) => sat.db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
-  const events = async () => (await hub.api('wait', { delegator: d, timeout: 0 })).result.events;
+  const events = async () => (await hub.api('wait', { delegator: d, timeout: 0, all: true })).result.events;
   return { hub, sat, d, spawn, hubRow, satRow, events, toasts, satToasts };
 }
 

@@ -101,7 +101,11 @@ function hostRepo(host, extra = {}) {
   g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'one');
   return { dir, sha: g('rev-parse', 'HEAD') };
 }
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A killed process nobody reaped yet (a container whose PID 1 doesn't) still answers signal 0: a zombie is not alive.
+const alive = (pid) => {
+  try { process.kill(pid, 0); } catch { return false; }
+  try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop()[0] !== 'Z'; } catch { return true; }
+};
 
 test('host env: an allowlist, nothing named like a token, key or Hauptling setting', () => {
   const env = hostJobEnv({ PATH: '/bin', HOME: '/h', LANG: 'C', HAUPTLING_TOKEN: 't', HAUPTLING_BROKER: 'b', ANTHROPIC_API_KEY: 'k', OPENAI_API_KEY: 'k', GH_TOKEN: 'g', GIT_CONFIG_VALUE_0: 'Authorization: x', AWS_SECRET_ACCESS_KEY: 's', NODE_OPTIONS: '--require x', SSH_AUTH_SOCK: '/s' });
