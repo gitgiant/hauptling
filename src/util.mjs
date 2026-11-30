@@ -82,3 +82,23 @@ export function githubSlug(repo) {
   const m = /^(?:https:\/\/github\.com\/|git@github\.com:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(repo || '');
   return m && !/^[a-zA-Z]:/.test(repo) && !repo.startsWith('/') && !repo.startsWith('.') ? `${m[1]}/${m[2]}` : null;
 }
+
+/**
+ * Where a finished test job's time went (PRD "Faster test loop"), in seconds: waiting in the queue, setup (clone and
+ * container start: what the run took beyond install and tests), install, tests. A part nobody measured is null.
+ */
+export function testTiming(t, report) {
+  if (!t?.done_at || !report || report.reused) return null;
+  const span = (a, b) => (a && b ? Math.max(0, (Date.parse(b) - Date.parse(a)) / 1000) : null);
+  const part = (v) => (Number.isFinite(Number(v)) && v != null ? Number(v) : null);
+  const run = span(t.claimed_at, t.done_at), install_s = part(report.install_s), test_s = part(report.test_s);
+  const measured = install_s != null && test_s != null;
+  return { queue_s: span(t.created_at, t.claimed_at), setup_s: run != null && measured ? Math.max(0, run - install_s - test_s) : null, install_s, test_s, run_s: run };
+}
+const secs = (s) => (s < 90 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`);
+/** "queued 40 s, setup 12 s, install 1 min 35 s, tests 30 s"; a job from before the split: "queued 40 s, ran 2 min 17 s". */
+export function timingText(x) {
+  if (!x) return '';
+  const parts = [['queued', x.queue_s], ...(x.setup_s == null ? [['ran', x.run_s]] : [['setup', x.setup_s], ['install', x.install_s], ['tests', x.test_s]])];
+  return parts.filter(([, v]) => v != null).map(([k, v]) => `${k} ${secs(v)}`).join(', ');
+}

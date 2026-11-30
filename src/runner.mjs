@@ -145,17 +145,20 @@ async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], 
     const notes = host ? 'No "host": [argv] command in hauptling.json' : gpu ? 'No "gpu": [argv] command in hauptling.json' : 'No test command detected; add hauptling.json with "test": [argv]';
     return { ...base, status: 'error', duration_s: 0, notes };
   }
-  let r;
+  let r, install_s = 0;
   if (cfg.install) {
     progress.step('install');
     r = await step(cfg.install, 900);
-    if (r.code !== 0) return { ...base, status: 'error', duration_s: (Date.now() - t0) / 1000, notes: `install failed (${cfg.install.join(' ')}): ${r.out.trim().split('\n').pop()}`.slice(0, 300) };
+    install_s = (Date.now() - t0) / 1000;
+    if (r.code !== 0) return { ...base, status: 'error', duration_s: install_s, install_s, test_s: 0, notes: `install failed (${cfg.install.join(' ')}): ${r.out.trim().split('\n').pop()}`.slice(0, 300) };
   }
   const junit = join(dir, '.hauptling-junit.xml');
   const argv = fill(testArgv, { selector: selector || cfg.defaultSelector || '', junit });
   progress.step('tests');
   r = await step(argv, timeout_s);
   const duration_s = (Date.now() - t0) / 1000;
+  // Where the job's time went (PRD "Faster test loop"): the broker adds the wait in the queue and the clone.
+  Object.assign(base, { install_s, test_s: Math.max(0, duration_s - install_s) });
   if (r.timedOut) return finish({ ...base, status: 'timeout', duration_s, notes: `timed out after ${timeout_s}s` });
   const junitPath = cfg.junit ? cfg.junit.replaceAll('{junit}', junit) : null;
   const resolved = junitPath && !isAbsolute(junitPath) ? join(dir, junitPath) : junitPath;

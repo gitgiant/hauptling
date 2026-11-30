@@ -11,7 +11,7 @@ import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
 import { SESSION_RE } from './delegators.mjs';
-import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, now, sanitizeModel, token, wslPath } from './util.mjs';
+import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, now, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
 
@@ -231,7 +231,7 @@ ${a.brief.trim()}
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch} if you can; anything left uncommitted is committed for you by \`hauptling report\` and \`hauptling test request\`. Do not push (hauptling pushes for you).
-- Write and fix your own tests. Run them with your usual commands; \`hauptling test request --selector "<tests>"\` then \`hauptling test wait <id>\` runs them on a clean checkout of your HEAD. GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself. Suites hauptling.json lists under "host" (they can't run in a container): \`--host\` runs them on the host, as the merge gate does, if the user allows that repo.${a.start_from ? `
+- Write and fix your own tests. ${delegatorRow(a.delegator)?.gate ? 'While you iterate, run only the tests for what you changed, with your usual commands. Don\'t run the whole suite before you report: your report runs it (the merge gate), and a failure comes back to you as a message.' : 'Run them with your usual commands.'} \`hauptling test request --selector "<tests>"\` runs them on a clean checkout of your HEAD: it returns at once and the result arrives as a message, so keep working or end your turn (don't wait or poll). GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself. Suites hauptling.json lists under "host" (they can't run in a container): \`--host\` runs them on the host, as the merge gate does, if the user allows that repo.${a.start_from ? `
 - Spec tests from a test writer are already committed on your branch (files/suites named "spec"). Make them pass; do not weaken or delete them. If one contradicts the spec, \`hauptling ask\` the user.` : ''}
 ${common} Keep the session open afterwards: CI failures and review notes arrive as messages.`;
   }
@@ -1639,10 +1639,28 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    */
   async function requestGate(a) {
     const suite = await hostSuite(a).catch(e => { log(`host tests ${a.id}: ${e.message}`); return null; });
+    // Per-repo opt-in ("gateGpu": true): the GPU command must pass too. It starts with the container job, not after it.
+    const cfg = await repoConfig(a).catch(() => ({}));
+    const gpu = Boolean(cfg.gateGpu && Array.isArray(cfg.gpu) && await host.gpuAvailable?.());
     if (heldMerge(a.id) || agentRow(a.id).sha !== a.sha) return;
-    requestTest({ agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate' });
-    if (suite === 'run') requestTest({ agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', onHost: true });
+    const job = ({ gpu: g = false, onHost = false }) => {
+      const req = { agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', gpu: g, onHost, reuse: passedOn(a.repo, a.sha, g, onHost) };
+      return g && !req.reuse ? gpuRequest(req, cfg) : requestTest(req);
+    };
+    const jobs = [job({})];
+    if (gpu) jobs.push(job({ gpu: true }));
+    if (suite === 'run') jobs.push(job({ onHost: true }));
     else if (suite) hostTestsNote(a, suite);
+    const reused = jobs.filter(j => j.reused);
+    if (!reused.length) return;
+    log(`gate ${a.id}: ${reused.map(j => `${j.id} reuses ${j.reused}`).join(', ')}`);
+    await gateResult(agentRow(a.id), { id: reused[0].id, sha: a.sha }, reused[0].report);
+  }
+  /** The latest full-suite job (no selector) of this kind that passed on exactly this commit, or null. */
+  function passedOn(repo, sha, gpu, onHost) {
+    const rows = db.prepare("SELECT id, report FROM tests WHERE repo = ? AND sha = ? AND gpu = ? AND on_host = ? AND COALESCE(selector, '') = '' AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC, rowid DESC").all(repo, sha, gpu ? 1 : 0, onHost ? 1 : 0);
+    for (const r of rows) { try { const report = JSON.parse(r.report); if (report.status === 'pass') return { id: r.id, report }; } catch {} }
+    return null;
   }
 
   // ---------- host tests (PRD "Host tests in the gate") ----------
@@ -1821,13 +1839,24 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   // ---------- tests ----------
   const testRoundAsk = () => Math.max(1, Math.floor(Number(host.testRoundAsk?.() ?? TEST_ROUND_ASK)) || TEST_ROUND_ASK);
-  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false }) {
+  /**
+   * `reuse`: a full-suite job that already passed on this commit (`passedOn`). The new job is then done at once
+   * with that result and never runs (PRD "Faster test loop").
+   */
+  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false, reuse = null }) {
     const a = agent ? agentRow(agent) : null;
     const round = a && purpose === 'agent' ? db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'agent'").get(a.id).n + 1 : 1;
     if (a && purpose === 'gate') supersedeGates(a.id, sha);
     const id = `t_${hex(4)}`;
     db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at, on_host)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(id, a?.id ?? null, requester, repo || a.repo, sha, branch || a?.branch || null, selector, gpu ? 1 : 0, JSON.stringify(artifacts), Number(timeout_s), round, purpose, now(), onHost ? 1 : 0);
+    if (reuse) {
+      const report = { ...reuse.report, id, reused: reuse.id, duration_s: 0, resources: undefined, notes: `not run again: ${reuse.id} already passed on this commit` };
+      db.prepare("UPDATE tests SET state = 'done', report = ?, claimed_at = ?, done_at = ? WHERE id = ?").run(JSON.stringify(report), now(), now(), id);
+      testSynced(id);
+      bus.emit('tests');
+      return { id, round, reused: reuse.id, report };
+    }
     testSynced(id);
     if (a && round % testRoundAsk() === 0 && PAUSABLE.includes(a.state)) {
       const q = `${a.id} is on test round ${round}. Keep iterating?`;
@@ -1942,7 +1971,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const of = (repo) => { if (!repos.has(repo)) repos.set(repo, { repo, cpu: null, gpu: null, impl: null, start: null }); return repos.get(repo); };
     for (const t of db.prepare("SELECT DISTINCT repo, gpu FROM tests WHERE state = 'done'").all()) {
       const runs = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 5").all(t.repo, t.gpu)
-        .map(r => { try { const j = JSON.parse(r.report); return ['pass', 'fail'].includes(j.status) ? Number(j.duration_s) : null; } catch { return null; } });
+        .map(r => { try { const j = JSON.parse(r.report); return ['pass', 'fail'].includes(j.status) && !j.reused ? Number(j.duration_s) : null; } catch { return null; } });
       of(t.repo)[t.gpu ? 'gpu' : 'cpu'] = { secs: median(runs), runs: costRuns(t).length, ...estimate(t), ...(t.gpu ? { vramMB: Number(measuredNeed(t.repo)) || null } : {}) };
     }
     const tasks = db.prepare(`SELECT a.repo, a.created_at, a.usage, (SELECT MIN(e.at) FROM events e WHERE e.agent = a.id AND e.kind = 'report') reported
@@ -2500,7 +2529,20 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `gpu:wait:${id}`);
     kvDel(db, `test:progress:${id}`);
     bus.emit(`test:${id}`);
-    if (t.purpose === 'gate' && t.agent) await gateResult(agentRow(t.agent), t, report);
+    if (t.purpose === 'gate' && t.agent) {
+      // The job is done and can't be reported again: a gate that breaks here would leave the worker waiting with no one told.
+      await gateResult(agentRow(t.agent), t, report).catch(e => {
+        const a = agentRow(t.agent);
+        log(`gate ${t.agent} after ${id}: ${e.stack || e.message}`);
+        emit(a.delegator, a.id, 'gate-error', `${a.id}: its gate job ${id} ended (${report.status}), but handling the result failed: ${String(e.message).slice(0, 200)}. \`hauptling unstick ${a.id}\` or \`hauptling restart ${a.id}\`.`);
+      });
+    }
+    // A worker's own job: the result reaches it as mail, so it neither waits nor polls (PRD "Faster test loop").
+    if (t.purpose === 'agent' && t.agent && t.requester === t.agent && !ENDED.includes(agentRow(t.agent)?.state)) {
+      const kind = t.on_host ? 'Host test' : t.gpu ? 'GPU test' : 'Test';
+      const text = `${kind} job ${id} on ${t.sha.slice(0, 8)} ${gateSummary(report)}${report.status === 'pass' ? '.' : `. \`hauptling test get ${id}\` for details.`}`;
+      await sendMail('hauptling', t.agent, text.slice(0, MAIL_MAX), { worker: true }).catch(e => log(`test mail ${id}: ${e.message}`));
+    }
     return { ok: true };
   }
 
@@ -2566,6 +2608,22 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`);
       await poll();
     } else emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`);
+  }
+
+  /**
+   * Where test time goes, per repo and kind (PRD "Faster test loop"): medians over the last 20 jobs that ran to a
+   * pass or fail. [{ repo, kind: 'cpu'|'gpu'|'host', runs, queue_s, setup_s, install_s, test_s }], slowest first.
+   */
+  function testTimes() {
+    const out = [];
+    for (const g of db.prepare("SELECT DISTINCT repo, gpu, on_host FROM tests WHERE state = 'done'").all()) {
+      const runs = db.prepare("SELECT created_at, claimed_at, done_at, report FROM tests WHERE repo = ? AND gpu = ? AND on_host = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 60").all(g.repo, g.gpu, g.on_host)
+        .map(t => { try { const r = JSON.parse(t.report); return ['pass', 'fail'].includes(r.status) ? testTiming(t, r) : null; } catch { return null; } }).filter(Boolean).slice(0, 20);
+      if (!runs.length) continue;
+      const mid = (k) => median(runs.map(x => x[k]));
+      out.push({ repo: g.repo, kind: g.on_host ? 'host' : g.gpu ? 'gpu' : 'cpu', runs: runs.length, queue_s: mid('queue_s'), setup_s: mid('setup_s'), install_s: mid('install_s'), test_s: mid('test_s'), run_s: mid('run_s') });
+    }
+    return out.sort((a, b) => (b.queue_s + b.run_s) - (a.queue_s + a.run_s));
   }
 
   function testGet({ id }) {
@@ -3002,6 +3060,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
             }
             continue;
           }
+          // Waiting for its own test job, whose result arrives as mail (PRD "Faster test loop").
+          if (db.prepare("SELECT 1 FROM tests WHERE agent = ? AND purpose = 'agent' AND state IN ('queued', 'running')").get(a.id)) continue;
           const nudged = kvGet(db, `nudged:${a.id}`);
           if (at - Math.max(lastActive(a), nudged ? Date.parse(nudged) : 0) < idleMinutes * 60e3) continue;
           if (kvGet(db, `stall:${a.id}`) === a.seen_at) continue; // already notified this idle period
@@ -3353,7 +3413,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       await checkGpu(null);
       return gpuRequest({ requester: 'user', ...a }, null);
     },
-    'test.wait': testWait, 'test.get': testGet, 'test.run': testRunNow,
+    'test.wait': testWait, 'test.get': testGet, 'test.run': testRunNow, 'test.times': testTimes,
     'test.claim': claim, 'test.report': testReport, 'test.heartbeat': testHeartbeat,
     'usage.report': (a, who) => usageReport(who, a),
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),

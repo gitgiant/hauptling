@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { kvGet, kvSet, QUEUE_ORDER, IN_QUEUE, HELD, isHeld } from './db.mjs';
 import { readOnlyQuery } from './dbquery.mjs';
 import { createTerminals, HISTORY_MAX, SCREEN_MAX } from './terminal.mjs';
-import { token as newToken } from './util.mjs';
+import { token as newToken, testTiming, timingText } from './util.mjs';
 import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, scrubText } from './report.mjs';
 
 /*
@@ -335,6 +335,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
       if (!t) return null;
       const r = t.report ? JSON.parse(t.report) : null;
       return { id: t.id, state: t.state, gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), purpose: t.purpose, status: r?.status || null, passed: r?.passed ?? null, failed: r?.failed ?? null, at: t.done_at || t.created_at,
+        timing: r?.reused ? `not run again: ${r.reused} passed on this commit` : timingText(testTiming(t, r)) || null,
         position: t.state === 'queued' ? ((t.on_host ? hostLine : t.gpu ? gpuLine : tq.line).indexOf(t.id) + 1 || null) : null, retry: retryLabel(t),
         ...(t.state === 'running' ? live(t) : {}) };
     };

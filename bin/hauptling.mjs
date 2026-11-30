@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { githubSlug, home, parseArgs, withUserBin } from '../src/util.mjs';
+import { githubSlug, home, parseArgs, testTiming, timingText, withUserBin } from '../src/util.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -38,6 +38,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   test request --sha S [--selector X] [--gpu|--host] [--timeout S] | test wait ID | test get ID | test report ID FILE
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
   test scale                               what the host has free and what each repo's test jobs are counted as
+  test times                               where test time goes per repo: queue, setup, install, tests (medians)
   dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link; --host: link via H, e.g. your Tailscale name)
   usage refresh                            read every vendor's current 5h/week usage now (no model tokens; once per 30 s)
   gpu status | gpu pause [--now] | gpu resume   hold the GPU test queue (--now kills and requeues the running job)
@@ -46,7 +47,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
 Worker (inside a slot; HAUPTLING_AGENT is set):
   report <≤300 chars>                      finish: hauptling pushes, opens the PR, gates the merge
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
-  test request [--selector X] [--gpu|--host] [--timeout S]   then: test wait ID (--gpu runs hauptling.json "gpu", --host its "host" on the host)
+  test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
@@ -295,12 +296,16 @@ async function main() {
       if (sub === 'request') {
         if (!/^[0-9a-f]{4,40}$/i.test(args.sha || '')) throw new Error(`test request needs --sha <commit> (got ${JSON.stringify(args.sha ?? '')})`);
         const r = await call('test.request', { sha: args.sha, selector: args.selector || '', gpu: Boolean(args.gpu), ...(args.host ? { host: true } : {}), artifacts: args.artifacts || [], timeout_s: Number(args.timeout || 1800), repo: args.repo && normalizeRepo(args.repo) });
-        return out(`${r.id} (round ${r.round})`);
+        return out(`${r.id} (round ${r.round})${process.env.HAUPTLING_AGENT ? '. Its result arrives as a message when it is done: keep working or end your turn; don\'t wait or poll.' : ''}`);
+      }
+      if (sub === 'times') {
+        const rows = await call('test.times');
+        return out(rows.length ? rows.map(r => `${r.kind} ${r.repo}: ${timingText(r)} (median of ${r.runs} run${r.runs === 1 ? '' : 's'})`).join('\n') : 'No finished test jobs yet.');
       }
       if (sub === 'wait') return out(fmtTest(await call('test.wait', { id, timeout: Math.min(Number(args.timeout || 270), 280) })));
       if (sub === 'get') return out(fmtTest(await call('test.get', { id })));
       if (sub === 'report') return out(await call('test.report', { id, report: JSON.parse(readFileSync(file, 'utf8')) }));
-      throw new Error('test request|wait|get|report');
+      throw new Error('test request|wait|get|report|scale|times');
     }
     case 'dashboard': {
       // Printing the link starts no broker (the mod runs it whenever a poll fails); opening or rotating does.
@@ -584,6 +589,8 @@ function fmtTest(t) {
   const lines = [`${t.id}${where} ${r.status} on ${r.sha.slice(0, 8)}: ${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped in ${Math.round(r.duration_s)}s (round ${t.round})`];
   for (const f of r.failures || []) lines.push(`- ${f.test_id}${f.loc ? ` (${f.loc})` : ''}: ${f.message}${f.excerpt ? `\n${f.excerpt.split('\n').map(l => `    ${l}`).join('\n')}` : ''}`);
   if (r.notes) lines.push(`notes: ${r.notes}`);
+  const time = timingText(testTiming(t, r));
+  if (time) lines.push(`time: ${time}`);
   lines.push(`log: ${r.log_path}`);
   return lines.join('\n');
 }

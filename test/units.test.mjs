@@ -223,3 +223,15 @@ test('withUserBin puts ~/.local/bin first once, only when it exists', async () =
   assert.equal(withUserBin('/usr/bin', '/h/.local/bin', no), '/usr/bin', 'missing dir: unchanged');
   assert.equal(withUserBin('', '/h/.local/bin', yes), '/h/.local/bin');
 });
+
+test('testTiming: where a job\'s time went; older reports without the split show queue and run', async () => {
+  const { testTiming, timingText } = await import('../src/util.mjs');
+  const t = { created_at: '2026-11-30T10:00:00Z', claimed_at: '2026-11-30T10:00:40Z', done_at: '2026-11-30T10:03:00Z' };
+  const x = testTiming(t, { status: 'pass', install_s: 95, test_s: 30 });
+  assert.deepEqual(x, { queue_s: 40, setup_s: 15, install_s: 95, test_s: 30, run_s: 140 });
+  assert.equal(timingText(x), 'queued 40 s, setup 15 s, install 1 min 35 s, tests 30 s');
+  assert.equal(timingText(testTiming(t, { status: 'pass' })), 'queued 40 s, ran 2 min 20 s');
+  assert.equal(testTiming(t, { status: 'pass', reused: 't_1' }), null);
+  assert.equal(testTiming({ ...t, done_at: null }, {}), null);
+  assert.equal(timingText(null), '');
+});

@@ -626,6 +626,112 @@ test('gateGpu: CPU gate passes → GPU gate queued ("gate: waiting for GPU") →
   assert.equal(g.db.prepare('SELECT state FROM agents WHERE id = ?').get(g.id).state, 'merged');
 });
 
+// ---------- faster test loop (PRD "Faster test loop") ----------
+
+test('gate: the GPU gate starts with the CPU gate, and a failing one cancels the other', async () => {
+  const g = await gpuSetup({ pushToMain: true, gpu: ['run-gpu'], gateGpu: true });
+  await g.core.call('report', { text: 'done' }, g.who);
+  await settle();
+  const cpu = g.host.gpu.runs.find(r => !r.job.gpu), gpu = g.host.gpu.runs.find(r => r.job.gpu);
+  assert.ok(cpu && gpu, 'both gate jobs run before either has a result');
+  gpu.done({ ...g.pass(gpu.job), status: 'fail', passed: 0, failed: 1 });
+  await settle();
+  assert.deepEqual(g.host.gpu.killed, [cpu.job.id]);
+  assert.equal(g.db.prepare('SELECT state FROM agents WHERE id = ?').get(g.id).state, 'working');
+  assert.match(g.db.prepare('SELECT text FROM mail WHERE recipient = ? ORDER BY id DESC').get(g.id).text, /GPU gate test job .* fail: 0 passed, 1 failed/);
+});
+
+test('gate: a full-suite pass on the same commit is reused; a selected run or another commit is not', async () => {
+  const g = await gpuSetup({ pushToMain: true });
+  const tests = () => g.db.prepare('SELECT * FROM tests ORDER BY rowid').all();
+  // A worker's selected run passes: no reuse, the gate runs.
+  await g.core.call('test.request', { selector: 'unit' }, g.who);
+  await settle();
+  g.host.gpu.runs[0].done(g.pass(g.host.gpu.runs[0].job));
+  await settle();
+  // Its full-suite run on the same commit passes: the gate takes that result and merges without running.
+  await g.core.call('test.request', {}, g.who);
+  await settle();
+  g.host.gpu.runs[1].done(g.pass(g.host.gpu.runs[1].job));
+  await settle();
+  await g.core.call('report', { text: 'done' }, g.who);
+  await settle();
+  assert.equal(g.host.gpu.runs.length, 2, 'no third job ran');
+  const gate = tests().at(-1);
+  assert.equal(gate.purpose, 'gate');
+  assert.equal(gate.state, 'done');
+  assert.equal(JSON.parse(gate.report).reused, tests()[1].id);
+  assert.match(JSON.parse(gate.report).notes, /already passed on this commit/);
+  assert.equal(g.db.prepare('SELECT state FROM agents WHERE id = ?').get(g.id).state, 'merged');
+  const [times] = await g.core.call('test.times');
+  assert.deepEqual([times.repo, times.kind, times.runs], ['gitgiant/demo', 'cpu', 2], 'a reused result is not a measured run');
+});
+
+test('gate: a failed full-suite run on the commit is not reused', async () => {
+  const g = await gpuSetup({ pushToMain: true });
+  await g.core.call('test.request', {}, g.who);
+  await settle();
+  g.host.gpu.runs[0].done({ ...g.pass(g.host.gpu.runs[0].job), status: 'fail', passed: 0, failed: 1 });
+  await settle();
+  await g.core.call('report', { text: 'done' }, g.who);
+  await settle();
+  assert.equal(g.host.gpu.runs.length, 2, 'the gate ran');
+});
+
+test('a worker\'s test job: the result arrives as mail, and it is not nudged while the job runs', async () => {
+  const g = await gpuSetup({});
+  const r = await g.core.call('test.request', { selector: 'unit' }, g.who);
+  await settle();
+  // It ended its turn and waits: idle for longer than the idle budget, with the job still running.
+  const ago = new Date(Date.now() - 20 * 60e3).toISOString();
+  g.db.prepare('UPDATE agents SET idle = 1, last_activity_at = ? WHERE id = ?').run(ago, g.id);
+  g.db.prepare('UPDATE identities SET seen_at = ? WHERE identity = ?').run(ago, g.id);
+  await g.core.watch();
+  assert.equal(g.host.typed.length, 0, 'no nudge');
+  const run = g.host.gpu.runs[0];
+  run.done({ ...g.pass(run.job), status: 'fail', passed: 3, failed: 1, failures: [{ test_id: 'adds numbers', message: 'x' }] });
+  await settle();
+  assert.equal(g.host.typed.length, 1);
+  assert.match(g.host.typed[0][1], new RegExp(`Test job ${r.id} on abc1234d fail: 3 passed, 1 failed — adds numbers\\. \`hauptling test get ${r.id}\` for details\\.`));
+  assert.equal(g.db.prepare('SELECT state FROM agents WHERE id = ?').get(g.id).state, 'working');
+  // The user's own job (no agent) mails no one.
+  await g.core.call('test.request', { repo: 'gitgiant/other', sha: 'def' });
+  await settle();
+  g.host.gpu.runs[1].done(g.pass(g.host.gpu.runs[1].job));
+  await settle();
+  assert.equal(g.host.typed.length, 1);
+});
+
+test('gate: a result that can\'t be handled is reported to the delegator, not only logged', async () => {
+  const g = await gpuSetup({ pushToMain: true });
+  await g.core.call('report', { text: 'done' }, g.who);
+  await settle();
+  g.db.prepare('DELETE FROM delegators').run(); // makes handling the result throw
+  const run = g.host.gpu.runs[0];
+  run.done(g.pass(run.job));
+  await settle();
+  const e = g.db.prepare("SELECT text FROM events WHERE agent = ? AND kind = 'gate-error'").get(g.id);
+  assert.match(e.text, new RegExp(`its gate job ${run.job.id} ended \\(pass\\), but handling the result failed: .*hauptling unstick ${g.id}`));
+  assert.equal(g.db.prepare('SELECT state FROM tests WHERE id = ?').get(run.job.id).state, 'done');
+});
+
+test('brief: with the gate on, workers run targeted tests and leave the full suite to the gate', async () => {
+  const { host, core } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  await core.call('spawn', { brief: '# A\nDo it.', model: 'haiku-5-5', vendor: 'claude' });
+  await settle();
+  assert.match(host.state.input, /run only the tests for what you changed/);
+  assert.match(host.state.input, /Don't run the whole suite before you report/);
+  assert.match(host.state.input, /the result arrives as a message/);
+  assert.doesNotMatch(host.state.input, /test wait/);
+  const off = setup();
+  await off.core.call('delegator.start', { repo: 'gitgiant/demo', gate: false });
+  await off.core.call('spawn', { brief: '# A\nDo it.', model: 'haiku-5-5', vendor: 'claude' });
+  await settle();
+  assert.match(off.host.state.input, /Run them with your usual commands\./);
+  assert.doesNotMatch(off.host.state.input, /whole suite/);
+});
+
 test('CodeGraph: on by default (MCP server, cache, brief line); hauptling.json turns it off and allowlists repo servers', async () => {
   const { db, host, core } = setup();
   await core.call('delegator.start', { repo: 'gitgiant/demo', cli: 'claude' });

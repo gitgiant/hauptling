@@ -3,7 +3,7 @@
 ## State
 - `main` pushed; image `b53ca09487dc` built and broker restarted on this host after it; #70, #72 merged later (restart unconfirmed). Satellites not restarted.
 - Pending: `hauptling setup --no-host --no-login` (egress, skill, mod). Then check egress restarts stay 0.
-- Flows v1 unmerged, not run live: `claude/fervent-curie-ucvu2c`.
+- Flows v1, test loop stage 1: unmerged, not live, `claude/fervent-curie-ucvu2c`.
 - Pending: `hauptling host-tests allow gitgiant/hauptling`; a plain `hauptling setup` installs the host status lines.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
@@ -20,7 +20,7 @@
 - Placement ignores satellite usage.
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`. Discard main's `.mcp.json`, `.codex/hooks.json` edits, then sync (restarts the game).
 - Unknown: can Codex/agy drop a repo's MCP servers; agy's bare config, `context_pct`, API key vs OAuth.
-- Codex prices in `models.json` are `null` (cost "unknown"). Only WSL tested.
+- Codex prices in `models.json` are `null` (cost "unknown").
 
 ## This machine
 - Only `hl-w1` holds sign-ins (Claude set to 3; `hauptling signins claude 1` shares it). Console key spend includes another key's.
