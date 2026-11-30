@@ -47,6 +47,7 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
   report <≤300 chars>                      finish: hauptling pushes, opens the PR, gates the merge
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
   test request [--selector X] [--gpu|--host] [--timeout S]   then: test wait ID (--gpu runs hauptling.json "gpu", --host its "host" on the host)
+  flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
   mail peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]
@@ -77,7 +78,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'once', 'top', 'bottom', 'check', 'console'] });
+  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'once', 'top', 'bottom', 'check', 'console', 'fresh'] });
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -266,6 +267,15 @@ async function main() {
       const r = await call('report', { text: text() });
       if (r.note) return out(r.note);
       return out(r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. Stay available for follow-up messages.` : 'Reported (no commits ahead of base, nothing pushed).');
+    }
+    case 'flow': {
+      const flow = await import('../src/flow.mjs');
+      const [sub, a, b] = args._;
+      if (sub === 'run') return out(flow.startFlow({ script: a, id: args.id, fresh: Boolean(args.fresh), bin: process.argv[1] }));
+      if (sub === 'status') return out(flow.flowStatus({ id: a }));
+      // Internal: the detached runner `flow run` starts. Only a worker has a broker to tell.
+      if (sub === 'exec') { await flow.execFlow({ id: a, script: b, call: process.env.HAUPTLING_AGENT ? call : null, log: (m) => console.error(m) }); return; }
+      return out(flow.HELP);
     }
     case 'ask': {
       if (!args.choice?.length) throw new Error('Give at least one --choice (the user can still answer freely via Other…)');

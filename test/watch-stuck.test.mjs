@@ -329,3 +329,30 @@ test('stuck.list: agents with open stuck causes, for doctor', async () => {
   assert.equal(rows[0].stuck[0].cause, 'prompt on screen');
   assert.match(rows[0].stuck[0].text, /stuck: trust-this-folder dialog on screen for 5 min; `hauptling attach .*` to answer it/);
 });
+
+// ---------- flows (PRD "Flows") ----------
+
+test('flow: the runner\'s heartbeat keeps an idle worker from being nudged, and its end arrives as mail', async () => {
+  const { db, host, core, row, who, quiet } = await setup();
+  db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(row().id);
+  host.screen = 'Started the flow.\n> ';
+  quiet(16);
+  await core.call('flow.beat', { id: 'scan', done: 40.9, total: 1000, failed: -3 }, who);
+  assert.deepEqual({ ...JSON.parse(row().flow), at: null }, { id: 'scan', done: 40, total: 1000, failed: 0, at: null });
+  await core.watch();
+  assert.equal(row().state, 'working');
+  assert.equal(host.typed.length, 0, 'no nudge while the flow runs');
+
+  const r = await core.call('flow.done', { id: 'scan', text: 'Flow scan finished in 2 min: 1000 items: 990 ok, 10 failed. Read .hauptling/flows/scan/digest.txt' }, who);
+  assert.deepEqual(r.sent, [row().id]);
+  assert.equal(row().flow, null);
+  assert.equal(host.typed.length, 1, 'the idle worker is woken');
+  assert.match(host.typed[0][1], /Flow scan finished in 2 min: 1000 items: 990 ok, 10 failed/);
+
+  await assert.rejects(core.call('flow.done', { id: 'scan', text: 'x'.repeat(301) }, who), /1–300 characters/);
+  await assert.rejects(core.call('flow.beat', { id: 'scan' }), /flow runner/); // not for the admin token
+  host.pauseWorker = async () => {};
+  await core.call('pause', { agent: row().id });
+  await core.call('flow.beat', { id: 'scan', done: 1, total: 2 }, who);
+  assert.equal(row().flow, null, 'a paused worker records nothing');
+});

@@ -129,6 +129,8 @@ export function openDb(path) {
   for (const [t, col] of [['agents', 'last_activity_at TEXT'], ['delegators', 'nudge INTEGER NOT NULL DEFAULT 1']]) {
     try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${col}`); } catch {}
   }
+  // Flows: the running flow's progress as JSON { id, done, total, failed, at } (PRD "Flows").
+  try { db.exec('ALTER TABLE agents ADD COLUMN flow TEXT'); } catch {}
   return db;
 }
 

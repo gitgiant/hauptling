@@ -1,8 +1,9 @@
-# Handoff — 2026-11-29
+# Handoff — 2026-11-30
 
 ## State
 - `main` pushed; image `b53ca09487dc` built and broker restarted on this host after it; #70, #72 merged later (restart unconfirmed). Satellites not restarted.
 - Pending: `hauptling setup --no-host --no-login` (egress, skill, mod). Then check egress restarts stay 0.
+- Flows v1 (`hauptling flow`, PRD "Flows") is on branch `claude/fervent-curie-ucvu2c`, not merged. After merging: `hauptling image`, `hauptling broker restart`.
 - Pending: `hauptling host-tests allow gitgiant/hauptling`; plain `hauptling setup` re-run installs the host status lines.
 
 ## Unverified (details: "Unverified live:" notes in `PRD.md`)
@@ -13,12 +14,14 @@
 - Real TUIs: vendor autonomy and agy Claude models (no such agy worker run), Slots per vendor, `--effort`, Codex `mcp_servers={}`, API keys.
 - Real jobs: Tests scale with the host, test restart adoption, Watchdog, GPU `pause --now`/VRAM wait, Host tests in the gate.
 - Real setup: Several hosts, Claude CLI mod, Brought back after its report, CodeGraph use (nullpunkt).
+- Real workers: Flows (never run in a container).
 - Real events: Token economy stage 3 (`[headroom]`), `spent:` line, `wait --until-event`, Busy is not down.
 
 ## Open
 - Placement ignores satellite usage.
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`. Discard main's `.mcp.json`, `.codex/hooks.json` edits, then sync (restarts the game).
 - Unknown: can Codex/agy drop a repo's MCP servers; agy's bare config, `context_pct`, API key vs OAuth.
+- `test/host-runner.test.mjs`: 2 kill/cancel tests fail in the cloud container (also without the flow change); not checked on WSL.
 - Codex prices in `models.json` are `null` (cost "unknown"). Only WSL tested.
 
 ## This machine

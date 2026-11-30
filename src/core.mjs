@@ -46,7 +46,7 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
 const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
@@ -61,7 +61,7 @@ const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
-const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck'];
+const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow'];
 /** Test job columns mirrored to the hub (`test` events). */
 const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
 /** What a satellite's spawn command carries of the hub's agent row. */
@@ -201,7 +201,8 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   // ---------- spawning ----------
   function briefText(a) {
     const common = `- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn; the answer arrives as your next message.
-- When finished: run \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own (not chained with git or anything else); it commits and pushes for you.${a.codegraph ? `
+- When finished: run \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own (not chained with git or anything else); it commits and pushes for you.
+- The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
 - This clone has a CodeGraph index: find code with the codegraph_explore and codegraph_node tools (in a shell: \`codegraph explore "<what you look for>"\`, \`codegraph node <symbol or file>\`) before grep or reading whole files, and tell any subagent you start to use them too.` : ''}`;
     if (a.role === 'tests') {
       return `# Spec tests: ${a.title.replace(/^Spec tests: /, '')}
@@ -1543,6 +1544,23 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const lines = event === 'SessionStart' ? [`Hauptling mailbox identity: ${identity}. Mail: \`hauptling mail send ${identity} <to> "<≤300 chars>"\`.`] : [];
     if (canInject(vendor, event)) lines.push(...mail.take(db, identity));
     return lines.length ? { context: lines.join('\n') } : {};
+  }
+
+  // Flows (PRD "Flows"): a script runs in the worker's container while its CLI sits idle. Its runner's heartbeat
+  // counts as activity, so the watcher sees neither a stall nor an idle worker, and carries done/total for the board.
+  const flowWorker = (who) => { if (who.role !== 'agent') throw new Error('flow calls come from a worker\'s flow runner'); return agentRow(who.agent); };
+  const count = (n) => Math.max(0, Math.floor(Number(n) || 0));
+  function flowBeat(who, { id, done, total, failed }) {
+    const a = flowWorker(who);
+    if (a.state === 'paused' || a.state === 'restarting') return {};
+    update(a.id, { last_activity_at: now(), flow: JSON.stringify({ id: String(id).slice(0, 40), done: count(done), total: count(total), failed: count(failed), at: now() }) });
+    return {};
+  }
+  /** The flow ended: its one-line result wakes the worker as mail (the digest is a file in its clone). */
+  async function flowDone(who, { text }) {
+    const a = flowWorker(who);
+    update(a.id, { last_activity_at: now(), flow: null });
+    return { sent: await sendMail('hauptling', a.id, bounded(text, MAIL_MAX, 'Flow result')) };
   }
 
   async function report(who, { text }) {
@@ -3338,6 +3356,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'test.wait': testWait, 'test.get': testGet, 'test.run': testRunNow,
     'test.claim': claim, 'test.report': testReport, 'test.heartbeat': testHeartbeat,
     'usage.report': (a, who) => usageReport(who, a),
+    'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
     'usage.host': ({ vendor, payload }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
       return { text: statusText(recordHostUsage(vendor, normalizeUsage(vendor, scrub(payload)))) };

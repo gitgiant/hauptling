@@ -54,7 +54,14 @@ const cap = (s) => s[0].toUpperCase() + s.slice(1);
 const ordinal = (n) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th'}`;
 /** "retrying (2/3)" for an unfinished test job rerun by the watchdog (from its retry_note), else null. */
 export const retryLabel = (t) => (t && t.state !== 'done' && t.attempt > 1 ? (String(t.retry_note || '').match(/^retrying \(\d+\/\d+\)/)?.[0] || `retrying (${t.attempt})`) : null);
-export function headline(a) {
+/** "Running a flow: 420/1000 done, 3 not ok" while a flow's runner heartbeats (PRD "Flows"); null once it is quiet for a minute. */
+export function flowLabel(a, at = Date.now()) {
+  let f = a.flow;
+  if (typeof f === 'string') { try { f = JSON.parse(f); } catch { f = null; } }
+  if (!f || !(at - Date.parse(f.at) < 60e3)) return null;
+  return `Running a flow: ${f.done}/${f.total} done${f.failed ? `, ${f.failed} not ok` : ''}`;
+}
+export function headline(a, at = Date.now()) {
   const t = a.test;
   const pr = a.pr_number ? `PR #${a.pr_number}` : null;
   const total = (t?.passed ?? 0) + (t?.failed ?? 0);
@@ -79,6 +86,7 @@ export function headline(a) {
     case 'working':
       if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
       if (pending) return pending;
+      if (flowLabel(a, at)) return flowLabel(a, at);
       if (a.ci_note) return `Fixing a CI failure on ${pr || 'its PR'}`;
       if (t?.status && t.status !== 'pass') return `Working; last ${kind} ${t.status}${score}`;
       return a.role === 'tests' ? 'Writing the spec tests' : t?.status === 'pass' ? `Working; last ${kind} passed${score}` : 'Working on it';
