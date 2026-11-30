@@ -37,6 +37,9 @@ const TEST_ELIGIBLE = "NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = q.agent A
 const START_PROMPT = 'Read your brief at .hauptling/brief.md and carry it out.';
 const RESTART_PREAMBLE = 'You were restarted; continue from the current state of the branch and working tree.';
 const RESUME_PROMPT = 'Continue the task from the current state of the branch and working tree.';
+/** Kept out of git with the rest of .hauptling/ (CLONE_EXCLUDES); written by a worker before a context rotation. */
+export const PROGRESS_NOTE = '.hauptling/progress.md';
+const ROTATE_PREAMBLE = `You were restarted fresh to keep your context small. First read ${PROGRESS_NOTE}, your own note from before the restart, then continue from it and the current state of the branch and working tree.`;
 const ENDED = ['merged', 'killed', 'closed', 'handed-off'];
 /** Reported and waiting on its gate or PR: `done` still has its container, `parked` gave it up (PRD "Parking"). */
 const REPORTED = ['done', 'parked'];
@@ -837,6 +840,46 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return done;
   }
 
+  // Workers: one mail asks for a progress note; once idle with a note newer than the mail, a fresh restart.
+  const rotateKey = (id) => `rotate-worker:${id}`;
+  async function workerContext(a, pct) {
+    if (pct == null || a.vendor === 'agy' || a.host !== 'hub') return;
+    const key = rotateKey(a.id);
+    if (kvGet(db, key)) {
+      if (pct < contextPct() / 2) kvDel(db, key); // a fresh session already
+      return;
+    }
+    if (pct < contextPct() || a.state !== 'working') return;
+    kvSet(db, key, JSON.stringify({ at: Date.now(), pct: Math.round(pct) }));
+    log(`context: ${a.id} at ${Math.round(pct)}%, progress note asked`);
+    await sendMail('hauptling', a.id, `Your context window is at ${Math.round(pct)}%. Write ${PROGRESS_NOTE}: the task, what is done, what is left, decisions made and where things are. Commit your work, then end your turn. Hauptling restarts you fresh with your brief and that note. (If you are about to finish, just run \`hauptling report\` instead.)`);
+  }
+
+  /**
+   * Restarts a worker that was asked for its note, once it is idle, wrote the note after the mail, and has no
+   * unread mail, flow or test job of its own. A worker that reported instead is not rotated.
+   */
+  async function rotateWorker(id) {
+    const key = rotateKey(id);
+    const v = kvGet(db, key);
+    const a = agentRow(id);
+    if (!v || !a) return false;
+    if (a.state !== 'working') {
+      if (!['blocked', 'paused', 'restarting'].includes(a.state)) kvDel(db, key); // reported, ended, failed
+      return false;
+    }
+    if (!a.idle || a.flow || changing.has(id) || mail.unread(db, id)) return false;
+    if (db.prepare("SELECT 1 FROM tests WHERE agent = ? AND state IN ('queued', 'running')").get(id)) return false;
+    const at = JSON.parse(v).at;
+    const mtime = Number((await host.run(a.slot, ['stat', '-c', '%Y', `${a.dir}/${PROGRESS_NOTE}`]).catch(() => ({ stdout: '' }))).stdout.trim());
+    if (!mtime || mtime * 1000 < Math.floor(at / 1000) * 1000) return false;
+    if (!agentRow(id).idle) return false; // busy again meanwhile
+    kvDel(db, key);
+    await restart({ agent: id, fresh: true });
+    log(`context: ${id} restarted fresh with its progress note`);
+    return true;
+  }
+
   /** Stores an agent's usage and its slot's limit windows; warns once per window at 90%. */
   function recordUsage(a, payload, sessionId = null) {
     const reading = normalizeUsage(a.vendor, payload, priceOf(a), { api: a.billing === 'api' });
@@ -845,6 +888,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     update(a.id, { usage: JSON.stringify({ ...u, at: now() }) });
     if (a.billing === 'api') budgetWarn(a);
     if (a.slot) recordSlotUsage(a.slot, a.vendor, u.limits, a);
+    workerContext(a, reading.context_pct).catch(e => log(`context ${a.id}: ${e.message}`));
     return u;
   }
 
@@ -1127,8 +1171,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { ...a, base };
   }
 
-  async function workerOptions(a, { restart = false, newClone = !restart, unpark = null } = {}) {
-    const preamble = unpark ? (unpark.paused ? UNPAUSE_PREAMBLE : UNPARK_PREAMBLE) : RESTART_PREAMBLE;
+  async function workerOptions(a, { restart = false, newClone = !restart, unpark = null, fresh = false } = {}) {
+    const preamble = fresh ? ROTATE_PREAMBLE : unpark ? (unpark.paused ? UNPAUSE_PREAMBLE : UNPARK_PREAMBLE) : RESTART_PREAMBLE;
     const cfg = models();
     const entry = findModel(cfg, a.vendor, a.model);
     // Inside the clone (auto modes don't read outside the workspace), excluded from git.
@@ -1151,7 +1195,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const argv = launchArgv(cfg, a.vendor, entry, prompt, a.effort);
     const args = argv.filter(arg => arg !== prompt);
     let resumeArgv;
-    if (restart && a.session_id) {
+    if (restart && a.session_id && !fresh) {
       const again = unpark?.paused ? UNPAUSE_PREAMBLE : unpark?.mail ? UNPARK_PROMPT : RESUME_PROMPT;
       if (a.vendor === 'claude') resumeArgv = [...args, '--resume', a.session_id, again];
       if (a.vendor === 'codex') resumeArgv = [args[0], 'resume', ...args.slice(1), a.session_id, again];
@@ -1610,6 +1654,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
           if (a.state === 'done') kvDel(db, `peer-woken:${identity}`); // its turn for a peer's mail is over
           // Reported and idle: give up the container (PRD "Parking"), once the TUI has finished this turn.
           if (a.state === 'done') setTimeout(() => later(`park ${identity}`, () => park(identity)), parkDelayMs).unref?.();
+          // Asked for its progress note (context rotation): restart it once this turn has finished.
+          if (a.state === 'working' && kvGet(db, rotateKey(identity))) setTimeout(() => later(`rotate ${identity}`, () => rotateWorker(identity)), parkDelayMs).unref?.();
           return {};
         }
         update(identity, { idle: 0 });
@@ -2977,7 +3023,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   const stuckList = () => db.prepare(`SELECT id, state, vendor, stuck FROM agents WHERE stuck IS NOT NULL AND state NOT IN (${ENDED.map(x => `'${x}'`).join(', ')}) ORDER BY id`).all()
     .map(r => ({ id: r.id, state: r.state, vendor: r.vendor, stuck: JSON.parse(r.stuck) })).filter(r => r.stuck.length);
 
-  const restart = ({ agent }) => lifecycle(agent, async a => {
+  /** `fresh`: a context rotation, so the vendor session is not resumed and the brief asks for the progress note. */
+  const restart = ({ agent, fresh = false }) => lifecycle(agent, async a => {
     await holdMerge(a.id, 'restart');
     if (a.state === 'parked' || (isHeld(a) && (a.paused_state !== 'queued' || a.unpark))) {
       // No container: unpark it (front of the queue, any free slot); its saved session resumes.
@@ -3013,7 +3060,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         a = await cloneWorker(a, { restart: true });
         newClone = true;
       }
-      const options = await workerOptions({ ...a, slot }, { restart: true, newClone });
+      const options = await workerOptions({ ...a, slot }, { restart: true, newClone, fresh: Boolean(fresh) });
       if (a.slot !== slot) options.resumeArgv = undefined; // vendor sessions are stored in the original slot
       update(a.id, { session_id: null });
       attempted = true;
@@ -3207,6 +3254,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     endHeadroomStretch();
     // A rotation pending across a broker restart: its watcher starts again.
     if (db.prepare("SELECT 1 FROM kv WHERE key LIKE 'rotate:%'").get()) rotateSoon();
+    for (const { key } of db.prepare("SELECT key FROM kv WHERE key LIKE 'rotate-worker:%'").all()) await rotateWorker(key.slice('rotate-worker:'.length)).catch(e => log(`context rotation: ${e.message}`));
     // The reconciler also starts every queue (PRD "Standing checks").
     await reconcile().catch(e => log(`reconcile: ${e.message}`));
     await watch();
@@ -3600,5 +3648,5 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue };
+  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
 }
