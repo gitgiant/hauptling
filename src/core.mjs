@@ -77,6 +77,11 @@ export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
 /** A vendor with a usage window at this % or more is skipped by the rotation (`headroomPct` in config.json). */
 const HEADROOM_PCT = 80;
+/** A `delegator run` delegator is rotated once its context window reaches this % (`contextPct` in config.json). */
+const CONTEXT_PCT = 60;
+/** The pane must stay unchanged this long after the handoff before the CLI is restarted. */
+export const ROTATE_QUIET_MS = 20e3;
+const ROTATE_CHECK_MS = 5e3;
 /** Usage refresh: one per this long, and how long each vendor's CLI gets. */
 const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
@@ -771,6 +776,67 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return u;
   }
 
+  // ---------- context rotation (PRD "Leaner long sessions", part C; delegators started with `delegator run`) ----------
+  const contextPct = () => Math.min(100, Number(host.contextPct?.() ?? CONTEXT_PCT) || CONTEXT_PCT);
+  /** delegator id → { hash, since } of its pane, while a rotation waits for it to go quiet. */
+  const panes = new Map();
+  let rotateTimer = null;
+
+  /** A context reading for the delegator paired with tmux session `sid`: `[handoff-due]` once at the threshold. */
+  function contextReading(sid, pct) {
+    if (pct == null || !SESSION_RE.test(String(sid))) return;
+    const d = db.prepare('SELECT id FROM delegators WHERE active = 1 AND tmux = ?').get(sid)?.id;
+    if (!d) return;
+    const key = `rotate:${d}`;
+    if (kvGet(db, key)) {
+      if (pct < contextPct() / 2) { kvDel(db, key); panes.delete(d); } // a fresh CLI, started some other way
+      return;
+    }
+    if (pct < contextPct()) return;
+    kvSet(db, key, JSON.stringify({ at: now(), pct: Math.round(pct) }));
+    emit(d, null, 'handoff-due', `context window at ${Math.round(pct)}%: write the handoff now (hauptling handoff --delegator ${d} --file <note>) and end your turn; Hauptling then restarts your CLI fresh and you resume from the note`);
+    log(`context: ${d} at ${Math.round(pct)}%, handoff due`);
+    rotateSoon();
+  }
+
+  function rotateSoon() {
+    if (rotateTimer || !sessions) return;
+    rotateTimer = setInterval(() => rotateDue().catch(e => log(`context rotation: ${e.message}`)), ROTATE_CHECK_MS);
+    rotateTimer.unref?.();
+  }
+
+  /**
+   * Restarts each delegator whose handoff came after its `[handoff-due]` and whose pane has stayed unchanged for
+   * ROTATE_QUIET_MS. The relaunched skill resumes the repo's delegator from the note.
+   */
+  async function rotateDue(at = Date.now()) {
+    const due = db.prepare("SELECT key, value FROM kv WHERE key LIKE 'rotate:%'").all();
+    if (!due.length) { clearInterval(rotateTimer); rotateTimer = null; panes.clear(); return []; }
+    const done = [];
+    for (const { key, value } of due) {
+      const d = key.slice('rotate:'.length);
+      const row = delegatorRow(d);
+      if (!row?.active || !row.tmux || !sessions) { kvDel(db, key); panes.delete(d); continue; }
+      const since = JSON.parse(value).at;
+      if (!row.handoff_at || row.handoff_at < since) continue;
+      const hash = screenHash(await sessions.screen(row.tmux));
+      const p = panes.get(d);
+      if (!p || p.hash !== hash) { panes.set(d, { hash, since: at }); continue; }
+      if (at - p.since < ROTATE_QUIET_MS) continue;
+      kvDel(db, key);
+      panes.delete(d);
+      try {
+        await sessions.restart(row.tmux);
+        log(`context: ${d} restarted fresh in ${row.tmux}`);
+        done.push(d);
+      } catch (e) {
+        log(`context: ${d} restart in ${row.tmux} failed: ${e.message}`);
+        toast(null, { title: 'Delegator restart failed', body: `${d} (${row.tmux}): ${e.message}`, choices: [], links: null, dashboard: `${publicUrl}/` });
+      }
+    }
+    return done;
+  }
+
   /** Stores an agent's usage and its slot's limit windows; warns once per window at 90%. */
   function recordUsage(a, payload, sessionId = null) {
     const reading = normalizeUsage(a.vendor, payload, priceOf(a), { api: a.billing === 'api' });
@@ -908,7 +974,15 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     codexAt = Date.now();
     const cd = db.prepare("SELECT MIN(created_at) since FROM delegators WHERE active = 1 AND cli = 'codex'").get();
     if (cd?.since && host.hostCodexUsage) {
-      try { const p = await host.hostCodexUsage(cd.since); if (p) recordHostUsage('codex', normalizeUsage('codex', p)); }
+      try {
+        const p = await host.hostCodexUsage(cd.since);
+        if (p) {
+          const u = recordHostUsage('codex', normalizeUsage('codex', p));
+          // The host log has no session marker: it is a delegator's only while one Codex delegator is active.
+          const live = db.prepare("SELECT tmux FROM delegators WHERE active = 1 AND cli = 'codex'").all();
+          if (live.length === 1 && live[0].tmux) contextReading(live[0].tmux, u.context_pct);
+        }
+      }
       catch (e) { log(`host codex usage: ${e.message}`); }
     }
     for (const a of db.prepare("SELECT * FROM agents WHERE vendor = 'codex' AND slot IS NOT NULL AND host = 'hub' AND state IN ('working','blocked','done')").all()) {
@@ -3131,6 +3205,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     await refreshUsage({ force: true }).catch(e => log(`usage: ${e.message}`));
     // A usage window may have reset: queued spawns that were waiting for it can start.
     endHeadroomStretch();
+    // A rotation pending across a broker restart: its watcher starts again.
+    if (db.prepare("SELECT 1 FROM kv WHERE key LIKE 'rotate:%'").get()) rotateSoon();
     // The reconciler also starts every queue (PRD "Standing checks").
     await reconcile().catch(e => log(`reconcile: ${e.message}`));
     await watch();
@@ -3453,9 +3529,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'test.claim': claim, 'test.report': testReport, 'test.heartbeat': testHeartbeat,
     'usage.report': (a, who) => usageReport(who, a),
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
-    'usage.host': ({ vendor, payload }) => {
+    'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
-      return { text: statusText(recordHostUsage(vendor, normalizeUsage(vendor, scrub(payload)))) };
+      const u = recordHostUsage(vendor, normalizeUsage(vendor, scrub(payload)));
+      // agy has no trigger until its context size can be read (PRD "Leaner long sessions", part C).
+      if (session && vendor !== 'agy') contextReading(session, u.context_pct);
+      return { text: statusText(u) };
     },
     'usage.refresh': () => refreshAllUsage(),
     // `hauptling login` runs in the user's terminal: it says so, so no refresh touches that sign-in meanwhile.
@@ -3521,5 +3600,5 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor };
+  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue };
 }

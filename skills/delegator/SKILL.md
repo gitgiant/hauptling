@@ -43,7 +43,7 @@ Other delegator sessions may run at the same time. Once you have your delegator 
 - `[gate-failed]` / CI failures: the worker is already told and fixes it. Intervene only if it repeats.
 - `[merge-failed]`: the merge was refused (e.g. conflicts with base). The worker is already told to rebase and report again; intervene only if it repeats. "Not merged: its head moved" means it changed its branch after reporting; it merges after its next report. If the message is about your local repo (uncommitted changes on the base branch), tell the user, then run `hauptling merge <agent>`.
 - `[gate-passed]` for local repos: run the `hauptling merge <agent>` it names.
-- `[handoff-due]`: your own usage window is at 85%. Write the handoff now (see Rules) instead of waiting for the user.
+- `[handoff-due]`: your own usage window is at 85%, or ("context window at N%") your conversation is long. Write the handoff now (see Rules) instead of waiting for the user.
 - `[ready]` (only when auto-merge is off for you): the work is ready to merge; run `hauptling merge <agent>` (the user can also press Merge on the dashboard).
 - Merge settings: `hauptling delegator start --no-gate` (or `delegator set --gate off`) makes reports merge with no hauptling test job; turning it off cancels a queued gate and merges. `--no-automerge` / `--automerge off` makes the broker stop at `[ready]` instead of merging. Both default on; change them only when the user asks.
 - `[parked]`: a reported worker gave up its container (its slot is free for the next spawn); the gate and PR go on. Mail to it, a failed gate or CI, or `hauptling restart <agent>` bring it back with its session (`[unparked]` when it runs again). Just `reply` to it as usual: it unparks first.
@@ -65,5 +65,5 @@ Other delegator sessions may run at the same time. Once you have your delegator 
 
 - After changing Hauptling, run `hauptling image` when worker code changed, then `hauptling broker restart` to load broker changes.
 - Never edit target repos yourself; workers do. Never put credentials in briefs or mail.
-- On `[handoff-due]`, or when the user says the usage window is nearly spent, write a handoff: `hauptling handoff --delegator <id> --file <note>` with the goal, what is done, what is running, what is next and any decisions made. Tell the user to start the next CLI and run `/delegator` (which resumes), and give them your id.
+- On `[handoff-due]`, or when the user says the usage window is nearly spent, write a handoff: `hauptling handoff --delegator <id> --file <note>` with the goal, what is done, what is running, what is next and any decisions made. Tell the user to start the next CLI and run `/delegator` (which resumes), and give them your id. For "context window at N%", the handoff is your last step: end your turn right after it, and Hauptling restarts your CLI fresh, which resumes from the note.
 - When the whole goal is done and no agents are left, `hauptling delegator end --delegator <id>`.

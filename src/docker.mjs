@@ -936,6 +936,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       try { return JSON.parse(readFileSync(join(live.art, 'progress.json'), 'utf8')); } catch { return null; }
     },
     headroomPct: () => config().headroomPct,
+    contextPct: () => config().contextPct,
     signinSlot: (slot, vendor) => signinSlot(slot, vendor),
     /** When the credential file a worker slot uses was last written (ms), or null when it is missing or empty. */
     signinStamp: (slot, vendor) => signinStamp(slot, vendor),

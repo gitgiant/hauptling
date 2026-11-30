@@ -203,6 +203,11 @@ export function createDelegatorSessions({ db, tmux = hostTmux, run = runCmd, rep
     return { sid };
   }
 
+  /** The pane's visible text ('' when the session is gone): the broker compares two reads to see a quiet pane. */
+  async function screen(sid) {
+    return tmux(['capture-pane', '-p', '-t', `${mustSession(sid)}:`]).catch(() => '');
+  }
+
   async function close(sid) {
     await tmux(['kill-session', '-t', mustSession(sid)]).catch(() => {});
     log(`delegator session ${sid}: closed`);
@@ -247,5 +252,5 @@ export function createDelegatorSessions({ db, tmux = hostTmux, run = runCmd, rep
     return { recent, github: ghCache.repos, clis: VENDORS.map(v => ({ cli: v, ...signedIn(v) })) };
   }
 
-  return { list, find, start, restart, close, endAfterExit, launch, progress, options, launches };
+  return { list, find, start, restart, screen, close, endAfterExit, launch, progress, options, launches };
 }

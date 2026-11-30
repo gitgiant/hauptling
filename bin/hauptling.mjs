@@ -268,7 +268,7 @@ async function main() {
         // --host: the delegator's own CLI (installed by setup); the user's previous status line, if any, is what shows.
         // The host's status line only reads along: it starts no broker, and waits no longer than it prints.
         const opts = args.host ? { autoStart: false, graceMs: 2000 } : {};
-        const r = await Promise.race([call(args.host ? 'usage.host' : 'usage.report', { vendor: args._[0], payload: scrub(JSON.parse(raw || '{}')) }, opts), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 3000))]).catch(() => null);
+        const r = await Promise.race([call(args.host ? 'usage.host' : 'usage.report', { vendor: args._[0], payload: scrub(JSON.parse(raw || '{}')), ...(args.host && process.env.HAUPTLING_DELEGATOR_SESSION ? { session: process.env.HAUPTLING_DELEGATOR_SESSION } : {}) }, opts), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 3000))]).catch(() => null);
         if (args.host) { const { chained } = await import('../src/hoststatus.mjs'); const c = chained(args._[0], raw); if (c != null) return out(c); }
         return out(r?.text || 'hauptling');
       } catch { return out('hauptling'); }
