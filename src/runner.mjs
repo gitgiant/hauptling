@@ -65,10 +65,10 @@ function run(argv, { cwd, timeout, log, onData = () => {}, env: extra = {} }) {
       : spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, CI: '1', ...extra }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     const kill = () => { try { if (win) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); else process.kill(-child.pid, 'SIGKILL'); } catch {} };
     running.add(kill);
-    let out = '';
+    let out = '', stdout = '';
     // The log grows as output arrives, so the watchdog and the dashboard see a live job.
     const take = (d) => { out += d; if (out.length > 4 << 20) out = out.slice(-2 << 20); try { appendFileSync(log, d); } catch {} onData(String(d)); };
-    child.stdout.on('data', take);
+    child.stdout.on('data', (d) => { stdout += d; if (stdout.length > 4 << 20) stdout = stdout.slice(-2 << 20); take(d); });
     child.stderr.on('data', take);
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeout * 1000);
@@ -76,7 +76,7 @@ function run(argv, { cwd, timeout, log, onData = () => {}, env: extra = {} }) {
     child.on('close', (code) => {
       running.delete(kill);
       clearTimeout(timer);
-      resolve({ code, timedOut, out, secs: (Date.now() - started) / 1000 });
+      resolve({ code, timedOut, out, stdout, secs: (Date.now() - started) / 1000 });
     });
   });
 }
@@ -149,7 +149,8 @@ async function select(dir, cfg, changedFile, step) {
   let files;
   try { files = readFileSync(changedFile, 'utf8').split('\n').map(f => f.trim()).filter(Boolean); } catch { return null; }
   if (!files.length) return null;
-  const lines = (r) => (r.code === 0 && !r.timedOut ? r.out.split('\n').map(l => l.trim()).filter(Boolean) : []);
+  // stdout only: a warning on stderr (Node behind a proxy prints one) is not a picked test.
+  const lines = (r) => (r.code === 0 && !r.timedOut ? r.stdout.split('\n').map(l => l.trim()).filter(Boolean) : []);
   if (cfg.related) {
     const picked = lines(await step(fill(cfg.related, { files }), 120));
     return picked.length ? { selector: picked.join(' '), selected: `related: ${picked.length}` } : null;

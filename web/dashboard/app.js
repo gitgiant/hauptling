@@ -1273,9 +1273,11 @@ function budgetLine(v) {
     `${over ? '✗' : '✓'} API first: $${b.spent.toFixed(2)} of $${b.usd} (${out ? `credit ran out ${clock(out.at)}: new spawns use the sign-ins` : `new API spawns stop at $${b.stop_at}`}) · resets ${new Date(b.until).toLocaleDateString()}`);
 }
 
-/** Header: one chip per vendor with tiny bars (5h on top, week below), an API budget chip where set, plus 30-day spend. */
+/** Header: one chip per vendor with tiny bars (5h on top, week below; agy: Gemini left, Claude/GPT right), an API budget chip where set, plus 30-day spend. */
 function renderUsageBar(u) {
   const level = (p) => (p >= 100 ? 'full' : p >= 90 ? 'warn' : '');
+  // 4 or more windows go in two columns, filled downwards, so sortWindows' order puts one pool in each.
+  const minis = (ls) => h('span', { class: `minis${ls.length >= 4 ? ' grid' : ''}` }, ls.map(l => h('span', { class: `mini ${level(l.used_pct)}` }, h('span', { style: `width:${Math.min(100, l.used_pct)}%` }))));
   // A disabled vendor's chips are dimmed and say so.
   const off = (v) => (v.enabled === false ? ' off' : ''), disabled = (v) => (v.enabled === false ? ' (disabled)' : '');
   const chips = u.vendors.map(v => {
@@ -1283,7 +1285,7 @@ function renderUsageBar(u) {
     const tip = ls.length ? ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%${l.resets_at ? ` (resets ${clock(l.resets_at)})` : ''}`).join(' · ') : 'no usage reported yet';
     return h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)}${v.key ? ' (API key)' : ''}: ${tip}` },
       h('span', { class: 'vname', text: v.vendor }),
-      ls.length ? h('span', { class: 'minis' }, ls.map(l => h('span', { class: `mini ${level(l.used_pct)}` }, h('span', { style: `width:${Math.min(100, l.used_pct)}%` }))))
+      ls.length ? minis(ls)
         : h('span', { class: 'vnone', text: '–' }));
   });
   // Satellites' accounts (part 3): one chip per vendor and host, `vendor@host`.
@@ -1291,7 +1293,7 @@ function renderUsageBar(u) {
     const ls = sortWindows(x.limits);
     chips.push(h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)} on ${x.host}${x.online ? '' : ' (offline)'}: ${ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%`).join(' · ')}` },
       h('span', { class: 'vname', text: `${v.vendor}@${x.host}` }),
-      h('span', { class: 'minis' }, ls.map(l => h('span', { class: `mini ${level(l.used_pct)}` }, h('span', { style: `width:${Math.min(100, l.used_pct)}%` }))))));
+      minis(ls)));
   }
   for (const v of u.vendors.filter(x => x.budget || x.out_of_credit || x.up_to)) {
     const b = v.budget;
