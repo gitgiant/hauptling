@@ -81,6 +81,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .uchip.warn .vname { color: var(--warn); } .uchip.full .vname { color: var(--bad); }
 .uchip.spend { color: var(--text); font-variant-numeric: tabular-nums; }
 .minis { display: inline-flex; flex-direction: column; gap: 2px; }
+.minis.grid { display: inline-grid; grid-template-rows: repeat(2, auto); grid-auto-flow: column; column-gap: 3px; }
 .mini { display: block; width: 28px; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--muted) 22%, transparent); overflow: hidden; }
 .mini > span { display: block; height: 100%; background: var(--accent); }
 .mini.warn > span { background: var(--warn); } .mini.full > span { background: var(--bad); }
