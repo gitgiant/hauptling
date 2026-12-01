@@ -101,7 +101,7 @@ test('shards: N processes at once, one merged report', async () => {
 
 test('selection: the repo\'s "related" command picks the tests for the changed files; nothing picked runs the full suite', async () => {
   const repo = tmp('hl-sel-');
-  put(repo, { 'hauptling.json': { test: ['node', '-e', "require('fs').writeFileSync('ran.txt', process.argv.slice(1).join(','))", '{selector}'], related: ['node', '-e', "for (const f of process.argv.slice(1)) if (f.startsWith('src/')) console.log('test/' + f.slice(4))", '{files}'] } });
+  put(repo, { 'hauptling.json': { test: ['node', '-e', "require('fs').writeFileSync('ran.txt', process.argv.slice(1).join(','))", '{selector}'], related: ['node', '-e', "for (const f of process.argv.slice(1)) if (f.startsWith('src/')) console.log('test/' + f.slice(4)); console.error('a warning, not a test')", '{files}'] } });
   const art = tmp('hl-sel-art-');
   writeFileSync(join(art, 'changed.txt'), 'src/a.js\nREADME.md\n');
   const r = await execTests(repo, { changedFile: join(art, 'changed.txt') }, art);
