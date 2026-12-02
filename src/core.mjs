@@ -41,6 +41,8 @@ const RESUME_PROMPT = 'Continue the task from the current state of the branch an
 export const PROGRESS_NOTE = '.hauptling/progress.md';
 const ROTATE_PREAMBLE = `You were restarted fresh to keep your context small. First read ${PROGRESS_NOTE}, your own note from before the restart, then continue from it and the current state of the branch and working tree.`;
 const ENDED = ['merged', 'killed', 'closed', 'handed-off'];
+/** A plan task in one of these is lost to the tasks that build on it, until `plan retry` (PRD "Software Factory" part 2). */
+const TASK_LOST = ['killed', 'failed', 'closed'];
 /** Reported and waiting on its gate or PR: `done` still has its container, `parked` gave it up (PRD "Parking"). */
 const REPORTED = ['done', 'parked'];
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
@@ -79,7 +81,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes']);
+const QUIET_KINDS = new Set(['parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -115,6 +117,11 @@ export function createCore({ db, host, github, notify = () => false, models = lo
     const keys = Object.keys(fields);
     db.prepare(`UPDATE agents SET ${keys.map(k => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...keys.map(k => fields[k]), now(), id);
     synced(id);
+    // A plan task merged or was lost: what builds on it moves on or is held (PRD "Software Factory" part 2).
+    if (fields.state === 'merged' || TASK_LOST.includes(fields.state)) {
+      const r = agentRow(id);
+      if (r?.plan && r.role === 'impl') Promise.resolve().then(() => planChanged(r.plan, id, fields.state)).catch(e => log(`plan ${r.plan}: ${id} ${fields.state}: ${e.message}`));
+    }
   };
   /** The step a starting agent is at (PRD "Start progress"); ignored once it is no longer starting. */
   const step = (id, text) => {
@@ -231,7 +238,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       return `# Review: ${a.title.replace(/^Review: /, '')}
 
 You are the adversarial reviewer of another worker's change: ${a.depends_on} on branch ${impl?.branch || a.start_from}, base ${a.base}. Your clone is checked out at its head. Review it against the task brief below. Look for real problems: bugs and wrong behaviour, requirements of the brief it misses, edge cases it breaks, missing or weak tests, security problems, and anything against the repo's own conventions (its AGENTS.md or CLAUDE.md, if present). Don't fix anything: don't edit files, commit or push.
-- The change: \`git diff origin/${a.base}...HEAD\` and \`git log origin/${a.base}..HEAD\`. Run its tests if that helps you judge it.
+- The change: ${impl?.stack_base ? `\`git diff ${impl.stack_base.slice(0, 12)}..HEAD\` and \`git log ${impl.stack_base.slice(0, 12)}..HEAD\` (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)` : `\`git diff origin/${a.base}...HEAD\` and \`git log origin/${a.base}..HEAD\``}. Run its tests if that helps you judge it.
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
 - Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "high", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
 - Then end your turn and keep the session open. When the worker reports again you get a message and your clone is moved to its new head: review again, and check that your earlier findings were addressed (\`hauptling review show\` lists them).
@@ -252,7 +259,7 @@ Tests for behaviour that doesn't exist yet are expected to fail now: make sure t
 
 ## Task spec
 
-${a.brief.trim()}
+${a.brief.trim()}${buildsOn(a)}
 
 ---
 ${WORKER_RULES}
@@ -266,7 +273,7 @@ ${common}`;
 
 ---
 
-${a.brief.trim()}
+${a.brief.trim()}${buildsOn(a)}
 
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
@@ -276,7 +283,29 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 ${common} Keep the session open afterwards: CI failures and review notes arrive as messages.`;
   }
 
-  async function spawn({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null }) {
+  async function spawn(opts) {
+    await readPlanSlots();
+    const { d, id, tw, auto } = spawnRows(opts);
+    const started = await startQueued(d);
+    // The rows as they are now: a queued agent may have moved to another vendor.
+    const result = (spawned, chosen) => {
+      const x = mail.resolve(db, spawned);
+      const a = agentRow(x);
+      const warning = chosen ? headroomWarning(a.vendor, a.model) : null;
+      // A satellite bills by its own keys, so only a hub agent can be told what the ceiling does here.
+      const above = a.host === 'hub' && a.billing !== 'api' && aboveCeiling(a.vendor, a.model);
+      const waiting = headroomNote(a);
+      return { id: x, vendor: a.vendor, model: a.model, effort: a.effort, state: started.includes(x) ? 'spawning' : a.state, host: a.host, billing: above ? 'plan' : a.billing, ...(above ? { aboveCeiling: true } : {}), ...(warning ? { warning } : {}), ...(waiting ? { waiting } : {}) };
+    };
+    return { ...result(id, !auto), ...(tw ? { testWriter: result(tw.id, !tw.auto) } : {}) };
+  }
+
+  /**
+   * A spawn's checks and rows, synchronous (so a plan's tasks go in one transaction); the caller reads the plan slots
+   * first and starts the queue after. `plan`/`task`: a plan task (PRD "Software Factory" part 2); `hold`: it waits for
+   * its dependencies (`waiting`; with a test writer, the test writer waits and the implementer waits for it).
+   */
+  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, hold = false }) {
     const d = delegatorId(delegator);
     const drow = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     repo ||= drow.repo;
@@ -298,7 +327,6 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     vendor ||= model && impliedVendor(cfg, model);
     // What the rotation needs to move a queued agent to another vendor; null when the caller chose the vendor.
     const auto = vendor || model ? null : JSON.stringify({ mode, difficulty, allowTier: Boolean(allowTier), effort: effort ?? null });
-    await readPlanSlots();
     const picked = (v, m) => { try { return (m ? findModel(cfg, v, m) : pick(cfg, v, mode, difficulty)).id; } catch { return null; } };
     vendor ||= rotate(cfg, v => picked(v, model));
     const entry = checkTier(cfg, vendor, model ? findModel(cfg, vendor, model) : pick(cfg, vendor, mode, difficulty), allowTier);
@@ -311,8 +339,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
     title ||= (brief.match(/^#+\s*(.+)$/m)?.[1] || brief.trim().split('\n')[0]).slice(0, 72);
     const insert = (row) => {
-      db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, depends_on, effort, want_host, gpu, auto, priority)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.id, d, row.vendor, row.model, repo, base || '', `hl/${id}`, brief, row.title, testWriter ? 1 : 0, row.state, token(), now(), now(), row.role, row.depends_on ?? null, row.effort ?? null, wantHost, row.gpu ? 1 : 0, row.auto, nextPriority(d));
+      db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, depends_on, effort, want_host, gpu, auto, priority, plan, task)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.id, d, row.vendor, row.model, repo, base || '', `hl/${id}`, brief, row.title, testWriter ? 1 : 0, row.state, token(), now(), now(), row.role, row.depends_on ?? null, row.effort ?? null, wantHost, row.gpu ? 1 : 0, row.auto, nextPriority(d), plan, task);
       mail.addIdentity(db, row.id, row.vendor, sanitizeModel(row.model), repo);
     };
     let tw = null;
@@ -325,21 +353,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       checkCredit(twVendor, twEntry.id);
       tw = { id: `${twVendor}_${sanitizeModel(twEntry.id)}_${hex(3).slice(0, 5)}`, vendor: twVendor, model: twEntry.id, effort: effortFor(cfg, twVendor, twEntry), auto: twAuto };
     }
-    insert({ id, vendor, model: entry.id, effort: eff, title, state: tw ? 'waiting' : 'queued', role: 'impl', depends_on: tw?.id, gpu, auto });
+    insert({ id, vendor, model: entry.id, effort: eff, title, state: tw || hold ? 'waiting' : 'queued', role: 'impl', depends_on: tw?.id, gpu, auto });
     if (review || reviewWith) update(id, { review: review || reviewWith ? 1 : null, review_with: reviewWith });
-    if (tw) insert({ ...tw, title: `Spec tests: ${title}`.slice(0, 72), state: 'queued', role: 'tests' });
-    const started = await startQueued(d);
-    // The rows as they are now: a queued agent may have moved to another vendor.
-    const result = (spawned, chosen) => {
-      const x = mail.resolve(db, spawned);
-      const a = agentRow(x);
-      const warning = chosen ? headroomWarning(a.vendor, a.model) : null;
-      // A satellite bills by its own keys, so only a hub agent can be told what the ceiling does here.
-      const above = a.host === 'hub' && a.billing !== 'api' && aboveCeiling(a.vendor, a.model);
-      const waiting = headroomNote(a);
-      return { id: x, vendor: a.vendor, model: a.model, effort: a.effort, state: started.includes(x) ? 'spawning' : a.state, host: a.host, billing: above ? 'plan' : a.billing, ...(above ? { aboveCeiling: true } : {}), ...(warning ? { warning } : {}), ...(waiting ? { waiting } : {}) };
-    };
-    return { ...result(id, !auto), ...(tw ? { testWriter: result(tw.id, !tw.auto) } : {}) };
+    if (tw) insert({ ...tw, title: `Spec tests: ${title}`.slice(0, 72), state: hold ? 'waiting' : 'queued', role: 'tests' });
+    return { d, id, tw, auto };
   }
 
   /** Refuses a spawn that names a disabled vendor, or a model that only disabled vendors have. */
@@ -1202,6 +1219,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (branch) from = `origin/${a.branch}`;
     }
     await git(a, ['checkout', '--quiet', '-B', a.branch, from]);
+    // A plan task released onto unmerged dependencies: their heads (PRD "Software Factory" part 2).
+    if (!restart && a.stack && !a.stack_base) return checkoutStack({ ...a, base });
     return { ...a, base };
   }
 
@@ -1434,7 +1453,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   /** A fresh start. What is known is saved as it becomes known (base by the clone, usage at launch); `state` last. */
   async function launch(a) {
-    a = await cloneWorker(a);
+    try { a = await cloneWorker(a); }
+    catch (e) { if (!e.stackWait) throw e; return stackWait(a, e); }
     if (await ended(a.id)) return;
     const options = await workerOptions(a);
     const usageStart = JSON.stringify(windowSnapshot(db, a.vendor, a.model));
@@ -1733,6 +1753,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (!['working', 'blocked', 'done'].includes(a.state)) throw new Error(`Agent is ${a.state}`);
     if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
     const committed = await commitFor(a, a.title);
+    // A plan task whose dependencies have all merged moves onto base first (PRD "Software Factory" part 2).
+    if (a.role === 'impl' && a.stack_base && !openDeps(a).length) {
+      const from = a.stack_base;
+      if (await restack(a) === 'conflict') throw new Error(`The tasks your branch builds on have merged into ${a.base}, and moving your commits onto it conflicts: ${restackHow(a, from)}`);
+    }
     const ahead = Number(await git(a, ['rev-list', '--count', `origin/${a.base}..HEAD`]));
     const sha = ahead ? await pushBranch(a) : await git(a, ['rev-parse', 'HEAD']);
     if (a.role === 'tests') {
@@ -1740,7 +1765,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (!ahead) throw new Error('No commits: write the spec tests first, then report');
       update(a.id, { report: body, sha });
       const impl = db.prepare("SELECT id FROM agents WHERE depends_on = ? AND state = 'waiting'").get(a.id);
-      if (impl) update(impl.id, { state: 'queued', start_from: a.branch, base: a.base });
+      if (impl) update(impl.id, { state: 'queued', start_from: a.branch, base: a.base, stack: a.stack, stack_base: a.stack_base });
       emit(a.delegator, a.id, 'tests-ready', `${a.id} spec tests on ${a.branch} (${sha.slice(0, 8)}): ${body}${impl ? ` — starting ${impl.id}` : ''}`);
       await cleanup(a, 'handed-off');
       return { sha, pushed: true, branch: a.branch, committed, note: 'Spec tests handed to the implementer. You are done; this session will close.' };
@@ -1749,9 +1774,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `peer-woken:${a.id}`);
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
+    const outside = ahead ? await outsidePaths(agentRow(a.id)).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
     update(a.id, { state: 'done', report: body, sha, idle: 0, gate: ahead ? null : 'none' });
     setStatus(a.id, `done: ${a.title}`.slice(0, STATUS_MAX));
-    emit(a.delegator, a.id, 'report', `${a.id}: ${body}\n  spent: ${spend(a)}`);
+    emit(a.delegator, a.id, 'report', `${a.id}: ${body}\n  spent: ${spend(a)}${outside.length ? `\n  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}` : ''}`);
     if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
     return { sha, pushed: Boolean(ahead), branch: a.branch, committed };
@@ -1781,7 +1807,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     if (slug) {
       let pr = a.pr_number ? { url: a.pr_url, number: a.pr_number } : await github.prFind(slug, a.branch);
-      if (!pr) pr = await github.prCreate(slug, a.branch, a.base, a.title, `${a.report}\n\nWorker: ${a.id} (hauptling)`);
+      if (!pr) pr = await github.prCreate(slug, a.branch, a.base, a.title, `${a.report}${stackedNote(a)}\n\nWorker: ${a.id} (hauptling)`);
       update(id, { pr_url: pr.url, pr_number: pr.number });
       if (await reviewFirst(agentRow(id))) return;
       const checks = await github.requiredChecks(slug, a.base);
@@ -1790,6 +1816,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         update(id, { gate: 'ci' });
         // GitHub runs the checks; a review runs beside them and arms the auto-merge once it approves.
         if (await awaitReview(agentRow(id))) return;
+        if (awaitDeps(agentRow(id))) return; // stacked: the auto-merge is armed after its dependencies merge and it moves onto base
         if (d.automerge) await mergeNow(agentRow(id));
         else emitReady(agentRow(id));
         return;
@@ -1870,6 +1897,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       return;
     }
     if (await awaitReview(a)) return;
+    markCleared(a);
+    if (awaitDeps(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a);
     if (await mergeNow(a)) return;
     if (githubSlug(a.repo)) await poll();
@@ -1953,6 +1982,408 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       await sendMail('hauptling', a.id, `Merge failed: ${message.slice(0, 120)}. Rebase onto origin/${a.base}, resolve conflicts, test, then report again.`.slice(0, MAIL_MAX));
     }
     return message;
+  }
+
+  // ---------- plans and stacking (PRD "Software Factory", part 2) ----------
+  const PLAN_TASKS_MAX = 30;
+  const TASK_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
+  /** The spawn options a plan task may carry, besides name, brief, dependsOn and paths. */
+  const TASK_SPAWN_KEYS = ['title', 'vendor', 'model', 'effort', 'mode', 'difficulty', 'allowTier', 'testWriter', 'gpu', 'review', 'reviewVendor', 'reviewModel'];
+  const planRow = (id) => db.prepare('SELECT * FROM plans WHERE id = ?').get(id);
+  const mustPlan = (id) => { const p = planRow(String(id || '')); if (!p) throw new Error(`No plan ${id}`); return p; };
+  const planTasks = (p) => JSON.parse(p.tasks);
+  /** The implementer doing a plan task now (a retry replaces the one before). */
+  const taskAgent = (plan, task) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(plan, task);
+  /** A plan task's dependencies (task names); [] for an agent outside a plan. */
+  function depsOf(a) {
+    if (!a?.plan || !a.task) return [];
+    const p = planRow(a.plan);
+    return p ? planTasks(p).find(t => t.name === a.task)?.dependsOn || [] : [];
+  }
+  /**
+   * A dependency as its dependents see it: 'merged'; 'cleared' (its reported head passed gate and review, so
+   * dependents may start from it); 'lost' (killed, failed, its PR closed); else 'pending'.
+   */
+  function depState(plan, task) {
+    const a = taskAgent(plan, task);
+    if (!a || TASK_LOST.includes(a.state)) return 'lost';
+    if (a.state === 'merged') return 'merged';
+    if (REPORTED.includes(a.state) && a.sha && kvGet(db, `cleared:${a.id}`) === a.sha) return 'cleared';
+    return 'pending';
+  }
+  const openDeps = (a) => depsOf(a).filter(n => depState(a.plan, n) !== 'merged');
+  /** The current agents of the tasks that depend on `task` directly. */
+  const dependentsOf = (p, task) => planTasks(p).filter(t => t.dependsOn.includes(task)).map(t => taskAgent(p.id, t.name)).filter(Boolean);
+
+  /** task name → the set of every task it depends on, directly or not. Throws on a cycle. */
+  function ancestorMap(tasks) {
+    const deps = new Map(tasks.map(t => [t.name, t.dependsOn]));
+    const out = new Map();
+    const visiting = [];
+    const walk = (n) => {
+      if (out.has(n)) return out.get(n);
+      if (visiting.includes(n)) throw new Error(`The plan has a cycle: ${[...visiting.slice(visiting.indexOf(n)), n].join(' → ')}`);
+      visiting.push(n);
+      const all = new Set();
+      for (const d of deps.get(n) || []) { all.add(d); for (const x of walk(d)) all.add(x); }
+      visiting.pop();
+      out.set(n, all);
+      return all;
+    };
+    for (const n of deps.keys()) walk(n);
+    return out;
+  }
+  /** A glob's literal part, up to its first wildcard. Two globs may overlap when one's literal part starts the other's. */
+  const globPrefix = (g) => { const i = g.search(/[*?[{]/); return i < 0 ? g : g.slice(0, i); };
+  const mayOverlap = (x, y) => { const a = globPrefix(x), b = globPrefix(y); return a.startsWith(b) || b.startsWith(a); };
+  /** A path glob as a regex: `**` any depth, `*` and `?` within one directory; a plain path also covers what is under it. */
+  function globRegex(g) {
+    let r = '';
+    for (let i = 0; i < g.length; i++) {
+      const c = g[i];
+      if (c === '*' && g[i + 1] === '*') { i++; if (g[i + 1] === '/') { i++; r += '(?:.*/)?'; } else r += '.*'; }
+      else if (c === '*') r += '[^/]*';
+      else if (c === '?') r += '[^/]';
+      else r += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+    return new RegExp(`^${r.replace(/\/$/, '')}(?:/.*)?$`);
+  }
+
+  /**
+   * Checks a plan: names, briefs, paths, known fields, dependencies, no cycles, and no two tasks that may run in parallel
+   * (neither depends on the other, directly or not) with overlapping paths. Returns the tasks (dependsOn normalised) in
+   * a start order that keeps the plan's own order where it can. Every problem found is in the one error.
+   */
+  function checkPlan(input) {
+    const tasks = input?.tasks;
+    if (!Array.isArray(tasks) || !tasks.length) throw new Error('A plan needs "tasks": a non-empty list');
+    if (tasks.length > PLAN_TASKS_MAX) throw new Error(`A plan has at most ${PLAN_TASKS_MAX} tasks (got ${tasks.length}); split it`);
+    const errors = [];
+    const names = new Set();
+    for (const [i, t] of tasks.entries()) {
+      if (!t || typeof t !== 'object' || Array.isArray(t)) { errors.push(`task ${i + 1}: not an object`); continue; }
+      const at = typeof t.name === 'string' && t.name ? `task ${t.name}` : `task ${i + 1}`;
+      if (typeof t.name !== 'string' || !TASK_NAME.test(t.name)) errors.push(`${at}: "name" must be 1–40 letters, digits, - or _`);
+      else if (names.has(t.name)) errors.push(`${at}: the name is used twice`);
+      else names.add(t.name);
+      if (typeof t.brief !== 'string' || !t.brief.trim()) errors.push(`${at}: "brief" is empty`);
+      if (t.dependsOn != null && (!Array.isArray(t.dependsOn) || t.dependsOn.some(x => typeof x !== 'string'))) errors.push(`${at}: "dependsOn" must be a list of task names`);
+      if (!Array.isArray(t.paths) || !t.paths.length || t.paths.some(x => typeof x !== 'string' || !x.trim() || x.startsWith('/') || x.split('/').includes('..'))) errors.push(`${at}: "paths" must list the repo paths or globs it changes, relative to the repo root (e.g. "src/ui/**")`);
+      if ('host' in t) errors.push(`${at}: plan tasks run on the hub; "host" isn't allowed`);
+      const unknown = Object.keys(t).filter(k => k !== 'host' && !['name', 'brief', 'dependsOn', 'paths', ...TASK_SPAWN_KEYS].includes(k));
+      if (unknown.length) errors.push(`${at}: unknown field${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')} (allowed: name, brief, dependsOn, paths, ${TASK_SPAWN_KEYS.join(', ')})`);
+    }
+    if (!errors.length) {
+      for (const t of tasks) for (const dep of t.dependsOn || []) {
+        if (dep === t.name) errors.push(`task ${t.name}: depends on itself`);
+        else if (!names.has(dep)) errors.push(`task ${t.name}: depends on unknown task ${dep}`);
+      }
+    }
+    if (errors.length) throw new Error(`Plan refused:\n- ${errors.slice(0, 20).join('\n- ')}`);
+    const clean = tasks.map(t => ({ ...t, dependsOn: [...new Set(t.dependsOn || [])], paths: t.paths.map(x => x.trim()) }));
+    const anc = ancestorMap(clean);
+    for (let i = 0; i < clean.length; i++) {
+      for (let j = i + 1; j < clean.length; j++) {
+        const a = clean[i], b = clean[j];
+        if (anc.get(a.name).has(b.name) || anc.get(b.name).has(a.name)) continue;
+        const hit = a.paths.flatMap(x => b.paths.filter(y => mayOverlap(x, y)).map(y => x === y ? x : `${x} / ${y}`));
+        if (hit.length) errors.push(`tasks ${a.name} and ${b.name} may run at the same time but both change ${hit.slice(0, 3).join(', ')}: make one depend on the other, or narrow their paths`);
+      }
+    }
+    if (errors.length) throw new Error(`Plan refused:\n- ${errors.slice(0, 20).join('\n- ')}`);
+    const order = [];
+    const placed = new Set();
+    while (order.length < clean.length) {
+      const next = clean.find(t => !placed.has(t.name) && t.dependsOn.every(d => placed.has(d)));
+      order.push(next);
+      placed.add(next.name);
+    }
+    return order;
+  }
+  /** A plan task as `spawnRows` options. */
+  function taskSpawn(d, plan, t, hold) {
+    const opts = { delegator: d, brief: t.brief, host: 'hub', plan, task: t.name, hold };
+    for (const k of TASK_SPAWN_KEYS) if (t[k] != null && k !== 'testWriter') opts[k] = t[k];
+    if (t.testWriter) opts.testWriter = typeof t.testWriter === 'object' ? { vendor: t.testWriter.vendor || null, model: t.testWriter.model || null } : {};
+    return opts;
+  }
+  /** Inserts rows in one transaction: all of them, or (on any error) none. */
+  function allOrNothing(fn) {
+    db.exec('BEGIN');
+    try { const out = fn(); db.exec('COMMIT'); return out; }
+    catch (e) { db.exec('ROLLBACK'); throw e; }
+  }
+
+  /** `hauptling plan submit`: every task becomes an agent now; those with dependencies wait for them. */
+  async function planSubmit({ delegator, plan: input }) {
+    if (satellite) throw new Error('This broker is a satellite: submit plans on the hub');
+    const d = delegatorId(delegator);
+    const order = checkPlan(typeof input === 'string' ? JSON.parse(input) : input);
+    if (order.some(t => t.gpu) && !(await host.gpuAvailable?.())) throw new Error('A task asks for a GPU, but this host has none (plan tasks run on the hub)');
+    await readPlanSlots();
+    const id = `p_${hex(3)}`;
+    const title = String(input?.title || '').trim().slice(0, 120);
+    const made = allOrNothing(() => {
+      db.prepare('INSERT INTO plans (id, delegator, title, tasks, created_at) VALUES (?, ?, ?, ?, ?)').run(id, d, title, JSON.stringify(order), now());
+      return order.map(t => {
+        try { return { task: t.name, deps: t.dependsOn, ...spawnRows(taskSpawn(d, id, t, t.dependsOn.length > 0)) }; }
+        catch (e) { throw new Error(`Plan refused: task ${t.name}: ${e.message}`); }
+      });
+    });
+    for (const m of made) if (m.deps.length) setStatus(m.tw?.id || m.id, `waiting: for ${m.deps.join(', ')}`.slice(0, STATUS_MAX));
+    emit(d, null, 'plan-started', `plan ${id}${title ? ` (${title})` : ''}: ${made.length} tasks; ${made.filter(m => !m.deps.length).length} start now, the rest wait for their dependencies`);
+    await startQueued(d);
+    return { plan: id, tasks: made.map(m => ({ task: m.task, id: m.id, ...(m.tw ? { testWriter: m.tw.id } : {}), state: agentRow(mail.resolve(db, m.id)).state, ...(m.deps.length ? { dependsOn: m.deps } : {}) })) };
+  }
+
+  /**
+   * Starts the plan's waiting tasks whose dependencies have all passed gate and review or merged. One that builds on
+   * unmerged ones starts from their heads (several: merged by its clone); a dependency already in another one's head
+   * (a chain) isn't merged twice.
+   */
+  function releasePlan(planId) {
+    const p = planRow(planId);
+    if (!p || p.state !== 'active') return;
+    const tasks = planTasks(p);
+    const anc = ancestorMap(tasks);
+    let released = false;
+    for (const w of db.prepare("SELECT * FROM agents WHERE plan = ? AND state = 'waiting' AND depends_on IS NULL").all(planId)) {
+      const deps = tasks.find(t => t.name === w.task)?.dependsOn || [];
+      const states = deps.map(n => [n, depState(planId, n)]);
+      if (states.some(([, s]) => s !== 'merged' && s !== 'cleared')) continue;
+      if (kvGet(db, `stack-wait:${w.id}`) && states.some(([, s]) => s !== 'merged')) continue; // their heads conflicted: after they land
+      let open = states.filter(([, s]) => s === 'cleared').map(([n]) => n);
+      open = open.filter(n => !open.some(m => m !== n && anc.get(m).has(n)));
+      const heads = open.map(n => taskAgent(planId, n));
+      update(w.id, { state: 'queued', start_from: heads[0]?.branch ?? null, stack: heads.length ? JSON.stringify(Object.fromEntries(heads.map(h => [h.task, h.branch]))) : null, stack_base: null });
+      setStatus(w.id, `queued: ${heads.length ? `builds on ${open.join(', ')}` : 'its dependencies merged'}`.slice(0, STATUS_MAX));
+      released = true;
+    }
+    if (released) later(`plan ${planId}: start released tasks`, () => startQueued(p.delegator));
+  }
+  /**
+   * In a fresh clone of a released plan task: the dependency heads it builds on (the first is checked out; the others
+   * are merged in), recorded as `stack` and `stack_base`. Merge conflict: it waits for them to land instead.
+   */
+  async function checkoutStack(a) {
+    const heads = Object.entries(JSON.parse(a.stack));
+    const shas = {};
+    for (const [t, branch] of heads) shas[t] = await git(a, ['rev-parse', `origin/${branch}`]);
+    for (const [t, branch] of heads.slice(1)) {
+      try { await git(a, ['-c', 'user.name=hauptling', '-c', 'user.email=hauptling@localhost', 'merge', '--quiet', '--no-edit', `origin/${branch}`]); }
+      catch (e) {
+        await git(a, ['merge', '--abort']).catch(() => {});
+        throw Object.assign(new Error(`${heads.map(([n]) => n).join(' and ')} don't merge cleanly (${t}: ${shortError(e.message)}); it starts once they land on ${a.base}`), { stackWait: true });
+      }
+    }
+    const base = await git(a, ['rev-parse', 'HEAD']);
+    update(a.id, { stack: JSON.stringify(shas), stack_base: base });
+    return { ...a, stack: JSON.stringify(shas), stack_base: base };
+  }
+  /** Its dependency heads conflicted: back to waiting, to start from base once they have all merged. */
+  function stackWait(a, e) {
+    kvSet(db, `stack-wait:${a.id}`, now());
+    update(a.id, { state: 'waiting', step: null, stack: null, stack_base: null, start_from: null });
+    setStatus(a.id, `waiting: ${e.message}`.slice(0, STATUS_MAX));
+    log(`${a.id}: ${e.message}`);
+    later(`start after ${a.id} went back to waiting`, () => startQueued(a.delegator));
+  }
+
+  /** The "Builds on" part of a plan task's brief: what each dependency did, and whether its work is in this branch. */
+  function buildsOn(a) {
+    const deps = depsOf(a);
+    let stack = {};
+    try { stack = JSON.parse(a.stack || '{}') || {}; } catch {}
+    const p = a.plan && planRow(a.plan);
+    const paths = p ? planTasks(p).find(t => t.name === a.task)?.paths : null;
+    const scope = paths?.length ? `\n\nPlan ${a.plan}, task ${a.task}. Other tasks of the plan run at the same time: change only ${paths.join(', ')} (and tests for them). If the task needs more, say so in your report.` : '';
+    if (!deps.length) return scope;
+    const lines = deps.map(n => {
+      const d = taskAgent(a.plan, n);
+      const where = d?.state === 'merged' ? `merged into ${a.base}` : stack[n] ? `its head ${/^[0-9a-f]{40}$/.test(stack[n]) ? stack[n].slice(0, 8) : stack[n]} is in your branch` : 'in your branch through another task';
+      return `- ${n} (${d?.id || 'no agent'}, ${where}): ${d?.report || '(no report yet)'}`;
+    });
+    return `${scope}\n\n## Builds on\n\n${lines.join('\n')}\n${Object.keys(stack).length ? `Their work is already in your branch and merges before yours: don't redo or revert it; your change is what you add on top. If one of them changes or merges meanwhile, you are told, and your branch is moved onto ${a.base} when you report.` : ''}`;
+  }
+
+  /** A plan task's changed files that no glob of its `paths` covers (its own change: from its stack base, else base). */
+  async function outsidePaths(a) {
+    const p = a.plan && planRow(a.plan);
+    const paths = p ? planTasks(p).find(t => t.name === a.task)?.paths : null;
+    if (!paths?.length) return [];
+    const res = paths.map(globRegex);
+    const files = (await git(a, ['diff', '--name-only', a.stack_base ? `${a.stack_base}..HEAD` : `origin/${a.base}...HEAD`])).split('\n').filter(Boolean);
+    return files.filter(f => !res.some(r => r.test(f)));
+  }
+
+  /** For a stacked task's PR: what it is stacked on and where its own change starts. */
+  function stackedNote(a) {
+    if (!a.stack_base) return '';
+    const open = openDeps(a).map(n => { const d = taskAgent(a.plan, n); return d?.pr_number ? `#${d.pr_number} (${n})` : n; });
+    return open.length ? `\n\nStacked on ${open.join(', ')}: merges after ${open.length > 1 ? 'them' : 'it'}. Its own change: \`git diff ${a.stack_base.slice(0, 12)}..${a.branch}\`.` : '';
+  }
+
+  /** For the dashboard: what a plan task still waits on (waiting: to pass gate and review; afterwards: to merge). */
+  function planWaits(a) {
+    if (!a?.plan || ENDED.includes(a.state)) return null;
+    return depsOf(a).filter(n => { const st = depState(a.plan, n); return a.state === 'waiting' ? st !== 'merged' && st !== 'cleared' : st !== 'merged'; });
+  }
+
+  /** A plan task passed gate and review on its reported head: tasks waiting on it may start from it. */
+  function markCleared(a) {
+    if (!a.plan || a.role !== 'impl' || !a.sha || kvGet(db, `cleared:${a.id}`) === a.sha) return;
+    kvSet(db, `cleared:${a.id}`, a.sha);
+    releasePlan(a.plan);
+  }
+  /** Before a plan task merges: true (and it waits) while a task it builds on hasn't merged. */
+  function awaitDeps(a) {
+    const open = openDeps(a);
+    if (!open.length) return false;
+    setStatus(a.id, `stacked: merges after ${open.join(', ')}`.slice(0, STATUS_MAX));
+    return true;
+  }
+
+  /**
+   * Moves a plan task whose dependencies have all merged onto base: `rebase --onto origin/<base> <stack_base>` keeps
+   * only its own commits (the dependencies landed as squash merges, so their commits must go). Local repos merge
+   * without squashing: nothing to move. Returns 'clean', 'conflict' (aborted; the stack is dropped, so the worker's own
+   * rebase is final) or null (nothing to do, or its head moved since it reported).
+   */
+  async function restack(a) {
+    if (!a.stack_base) return null;
+    if (!githubSlug(a.repo)) { update(a.id, { stack: null, stack_base: null }); return null; }
+    await git(a, ['fetch', '--quiet', 'origin', a.base]);
+    if (REPORTED.includes(a.state) && await git(a, ['rev-parse', 'HEAD']) !== a.sha) return null;
+    try { await git(a, ['rebase', '--quiet', '--onto', `origin/${a.base}`, a.stack_base]); }
+    catch {
+      await git(a, ['rebase', '--abort']).catch(() => {});
+      update(a.id, { stack: null, stack_base: null });
+      return 'conflict';
+    }
+    update(a.id, { stack: null, stack_base: null });
+    return 'clean';
+  }
+  const restackHow = (a, from) => `run \`git rebase --onto origin/${a.base} ${from.slice(0, 12)}\` (it keeps only your own commits), resolve the conflicts, test, then report again`;
+  /** A reported plan task after its last dependency merged: restacked, pushed and gated again (a clean move keeps its review approval). */
+  async function restackReported(x, why) {
+    const from = x.stack_base;
+    const r = await restack(x);
+    // Nothing to move (a local repo, which merges without squashing, or no stack): the held merge goes on, from the gate.
+    if (!r) return gate(x.id).catch(e => emit(x.delegator, x.id, 'gate-error', `${x.id}: ${e.message}`));
+    if (r === 'conflict') {
+      reworkAgent(x.id, 'restack conflict');
+      emit(x.delegator, x.id, 'restack-conflict', `${x.id}: ${why}; moving its commits onto ${x.base} conflicts, so it rebases itself and reports again`);
+      await sendMail('hauptling', x.id, `${why}; moving your commits onto ${x.base} conflicts: ${restackHow(x, from)}`.slice(0, MAIL_MAX));
+      return;
+    }
+    const a = agentRow(x.id);
+    const sha = await pushBranch(a);
+    const keep = approved(a);
+    update(a.id, { sha, gate: null, ...(keep ? { review_sha: sha } : {}) });
+    emit(a.delegator, a.id, 'restacked', `${a.id}: ${why}; moved onto ${a.base} (${sha.slice(0, 8)}), gate runs again${keep ? ', review approval kept' : ''}`);
+    gate(a.id).catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
+  }
+
+  /** A plan task merged or was lost (from `update`): its dependents restack, start or are held; the plan may be done. */
+  async function planChanged(planId, id, state) {
+    const p = planRow(planId);
+    const a = agentRow(id);
+    if (!p || !a || taskAgent(planId, a.task)?.id !== id) return; // a replaced agent
+    if (state === 'merged') {
+      for (const x of dependentsOf(p, a.task)) {
+        if (ENDED.includes(x.state) || TASK_LOST.includes(x.state) || x.state === 'waiting' || openDeps(x).length) continue;
+        const why = `${a.task} (${a.id}), which it builds on, merged into ${a.base}`;
+        if (REPORTED.includes(x.state)) await restackReported(x, why).catch(e => log(`restack ${x.id}: ${e.message}`));
+        else if (x.stack_base) await sendMail('hauptling', x.id, `${a.task} (${a.id}), which your branch builds on, merged into ${x.base}. Keep working: when you report, your branch is moved onto ${x.base} for you.`.slice(0, MAIL_MAX));
+      }
+      releasePlan(planId);
+      if (planTasks(p).every(t => taskAgent(planId, t.name)?.state === 'merged')) {
+        db.prepare("UPDATE plans SET state = 'done' WHERE id = ? AND state = 'active'").run(planId);
+        emit(p.delegator, null, 'plan-done', `plan ${planId}${p.title ? ` (${p.title})` : ''}: every task merged`);
+      }
+      return;
+    }
+    if (p.state !== 'active' || kvGet(db, `dep-lost:${id}`)) return;
+    const held = dependentsOf(p, a.task).filter(x => !ENDED.includes(x.state) && !TASK_LOST.includes(x.state));
+    if (!held.length) return;
+    kvSet(db, `dep-lost:${id}`, now());
+    emit(p.delegator, id, 'dep-lost', `${id} (plan ${planId}, task ${a.task}) ${state}; held until it is redone: ${held.map(x => `${x.task} (${x.id})`).join(', ')}. \`hauptling plan retry ${planId} ${a.task}\` redoes it; \`hauptling plan detach ${planId} <task>\` lets one go on without it; or kill them.`);
+  }
+
+  /** `hauptling plan show [P]`: the delegator's plans, or one plan's tasks. */
+  function planShow({ delegator, plan }) {
+    if (!plan) {
+      const d = delegatorId(delegator);
+      return { plans: db.prepare('SELECT id, title, state, created_at FROM plans WHERE delegator = ? ORDER BY created_at DESC LIMIT 20').all(d).map(p => ({ ...p, tasks: planTasks(planRow(p.id)).length })) };
+    }
+    const p = mustPlan(plan);
+    return {
+      plan: p.id, title: p.title, state: p.state, delegator: p.delegator,
+      tasks: planTasks(p).map(t => {
+        const a = taskAgent(p.id, t.name);
+        const tw = a?.depends_on && a.state === 'waiting' ? agentRow(a.depends_on) : null;
+        const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(tw?.id || a.id)?.text ?? null : null;
+        return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, ...(tw ? { testWriter: tw.id, testWriterState: tw.state } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
+      }),
+    };
+  }
+
+  /** `hauptling plan retry P TASK`: a killed, failed or closed task is spawned again; its dependents follow the task name. */
+  async function planRetry({ plan, task, vendor, model, brief }) {
+    const p = mustPlan(plan);
+    if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
+    const tasks = planTasks(p);
+    const t = tasks.find(x => x.name === task);
+    if (!t) throw new Error(`Plan ${p.id} has no task ${task} (has: ${tasks.map(x => x.name).join(', ')})`);
+    const cur = taskAgent(p.id, task);
+    if (cur && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed or closed task`);
+    const spec = { ...t };
+    if (model) { spec.model = model; if (!vendor) delete spec.vendor; }
+    if (vendor) spec.vendor = vendor;
+    if (brief != null) { if (!String(brief).trim()) throw new Error('Brief is empty'); spec.brief = String(brief); }
+    await readPlanSlots();
+    const made = allOrNothing(() => {
+      const r = spawnRows(taskSpawn(p.delegator, p.id, spec, t.dependsOn.length > 0));
+      db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(tasks.map(x => (x.name === task ? spec : x))), p.id);
+      return r;
+    });
+    if (cur) kvDel(db, `dep-lost:${cur.id}`);
+    if (t.dependsOn.length) { setStatus(made.tw?.id || made.id, `waiting: for ${t.dependsOn.join(', ')}`.slice(0, STATUS_MAX)); releasePlan(p.id); }
+    await startQueued(p.delegator);
+    const now_ = agentRow(mail.resolve(db, made.id));
+    return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: now_.state };
+  }
+
+  /** `hauptling plan detach P TASK`: the task drops its dependencies and goes on from base (moved there when it reports). */
+  async function planDetach({ plan, task }) {
+    const p = mustPlan(plan);
+    const tasks = planTasks(p);
+    const t = tasks.find(x => x.name === task);
+    if (!t) throw new Error(`Plan ${p.id} has no task ${task}`);
+    if (!t.dependsOn.length) throw new Error(`${task} depends on nothing`);
+    const dropped = t.dependsOn;
+    db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(tasks.map(x => (x.name === task ? { ...x, dependsOn: [] } : x))), p.id);
+    const a = taskAgent(p.id, task);
+    if (a) kvDel(db, `stack-wait:${a.id}`);
+    releasePlan(p.id);
+    if (a && REPORTED.includes(a.state)) await restackReported(a, `detached from ${dropped.join(', ')}`);
+    return { plan: p.id, task, dropped, agent: a?.id ?? null };
+  }
+
+  /** `hauptling plan cancel P [--all]`: kills its unstarted tasks (with --all, every unmerged one); merged work stays. */
+  async function planCancel({ plan, all = false }) {
+    const p = mustPlan(plan);
+    if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
+    db.prepare("UPDATE plans SET state = 'cancelled' WHERE id = ?").run(p.id);
+    const rows = db.prepare('SELECT * FROM agents WHERE plan = ?').all(p.id);
+    const victims = rows.filter(a => (all ? ![...ENDED, 'failed'].includes(a.state) : ['queued', 'waiting'].includes(a.state)));
+    const killed = [];
+    for (const a of victims) {
+      try { await kill({ agent: a.id }); killed.push(a.id); } catch (e) { log(`plan cancel ${a.id}: ${e.message}`); }
+    }
+    const left = rows.filter(a => !victims.includes(a) && ![...ENDED, 'failed'].includes(a.state)).map(a => a.id);
+    emit(p.delegator, null, 'plan-cancelled', `plan ${p.id} cancelled: ${killed.length} killed${left.length ? `; still running to merge: ${left.join(', ')}` : ''}`);
+    return { plan: p.id, killed, running: left };
   }
 
   // ---------- adversarial review (PRD "Software Factory", part 1) ----------
@@ -2997,6 +3428,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   /** Every gate job of the report passed (and its review approved, when on): merge, or stop at [ready]. */
   async function gatePassed(a) {
+    markCleared(a);
+    if (awaitDeps(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a, ' (gate tests passed)');
     if (a.gate === 'push') return mergeNow(a);
     if (githubSlug(a.repo)) {
@@ -3370,6 +3803,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const a = mustAgent(agent);
     if (!reportStands(a) || a.state === 'paused') throw new Error(`${a.id} is ${a.state}; merge works after it reports`);
     if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
+    const open = openDeps(a);
+    if (open.length) throw new Error(`${a.id} is stacked on ${open.join(', ')}: it merges after them (\`hauptling plan detach ${a.plan} ${a.task}\` drops them)`);
     if (githubSlug(a.repo) && !a.pr_number && a.gate !== 'push') throw new Error(`${a.id} has no PR yet`);
     if (delegatorRow(a.delegator).gate && a.gate !== 'ci') {
       const round = gateRound(a.id, a.sha);
@@ -3867,6 +4302,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
     'review.show': (a, who) => reviewShow(a, who),
+    'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel,
     'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
       const u = recordHostUsage(vendor, normalizeUsage(vendor, scrub(payload)));
@@ -3938,5 +4374,5 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
+  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
 }

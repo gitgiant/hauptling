@@ -585,6 +585,8 @@ function card(a) {
     hostChip(a),
     a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', onclick: (e) => e.stopPropagation(), text: `PR #${a.pr_number}` }) : null,
     a.gate ? h('span', { text: `gate: ${a.gate}` }) : null,
+    // A plan task (PRD "Software Factory" part 2): its plan and task name, and what it still waits on or merges after.
+    a.plan ? h('span', { class: 'chip', title: `Plan ${a.plan}, task ${a.task}${a.waits_on?.length ? `; waits on ${a.waits_on.join(', ')}` : ''}`, text: `plan ${a.plan} · ${a.task}${a.waits_on?.length ? ` · waits on ${a.waits_on.join(', ')}` : ''}` }) : null,
     a.ci_note ? h('span', { class: 'chip fail', text: `CI failed ${a.ci_note.slice(0, 7)}` }) : null,
     testChip(a.test),
     testChip(a.host_test),

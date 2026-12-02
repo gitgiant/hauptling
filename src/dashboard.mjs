@@ -88,7 +88,9 @@ export function headline(a, at = Date.now()) {
       if (a.unpark) return `Unparking (${a.unpark}): ${a.blocker || `waiting for a free ${a.vendor} slot`}`;
       return `Queued: ${a.blocker || 'waiting for a free worker slot'}`;
     }
-    case 'waiting': return `Waiting for its spec tests${a.depends_on ? ` from ${a.depends_on}` : ''}`;
+    case 'waiting':
+      if (a.plan && !a.depends_on) return `Waiting for ${a.waits_on?.length ? a.waits_on.join(', ') : 'its dependencies'} to pass gate and review`;
+      return `Waiting for its spec tests${a.depends_on ? ` from ${a.depends_on}` : ''}`;
     case 'spawning': return 'Starting its container';
     case 'working':
       if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
@@ -100,6 +102,7 @@ export function headline(a, at = Date.now()) {
       return a.role === 'tests' ? 'Writing the spec tests' : t?.status === 'pass' ? `Working; last ${kind} passed${score}` : 'Working on it';
     case 'done':
       if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
+      if (a.status?.startsWith('stacked:')) return `Passed; stacked: ${why}`;
       if (inReview && a.review_state === 'stuck') return 'Review still requests changes after its fix rounds; the delegator decides';
       if (inReview && a.review_state === 'reviewing' && !pending) return `Being reviewed${a.reviewer ? ` by ${a.reviewer}` : ''}${a.status?.startsWith('gate passed') ? ' (gate passed)' : ''}`;
       if (a.gate === 'ci') return `${pr} open, waiting for CI to merge`;
@@ -376,6 +379,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         spend: a.usage_start != null && core.spend ? core.spend(a) : null,
         headroom: core.headroomNote?.(a) ?? null,
         blocker: core.blockerNote?.(a) ?? null,
+        waits_on: core.planWaits?.(a) ?? null, // a plan task's open dependencies (PRD "Software Factory" part 2)
         status: db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text || null,
         test: testOf(t) || testOf(hostTest),
         host_test: t && hostTest ? testOf(hostTest) : null,

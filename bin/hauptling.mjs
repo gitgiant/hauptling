@@ -30,6 +30,10 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
         --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
   review show AGENT                        a task's review verdicts and findings
+  plan submit PLAN.json [--delegator ID]   a task graph: {"title", "tasks": [{"name", "brief" | "briefFile", "dependsOn": [..],
+                                           "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
+                                           dependents start from their dependencies' heads once those pass gate and review
+  plan show [PLAN] | plan retry PLAN TASK [--model M] [--brief F] | plan detach PLAN TASK | plan cancel PLAN [--all]
   wait [--timeout 270] [--until-event]     block until the next event (max 280 s; run again on timeout); --until-event never times out
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
@@ -297,6 +301,42 @@ async function main() {
         return out((await call('review.submit', { verdict: 'changes', summary: args.summary || '', findings })).note);
       }
       throw new Error('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show [AGENT]');
+    }
+    case 'plan': {
+      // Plans and stacking (PRD "Software Factory", part 2).
+      const [sub, plan, task] = args._;
+      if (sub === 'submit') {
+        if (!plan) throw new Error('plan submit PLAN.json [--delegator ID]');
+        let spec;
+        try { spec = JSON.parse(readFileSync(plan, 'utf8')); } catch (e) { throw new Error(`${plan}: not readable JSON (${e.message})`); }
+        // "briefFile": a brief in its own file, relative to the plan's.
+        for (const t of Array.isArray(spec?.tasks) ? spec.tasks : []) {
+          if (t && typeof t.briefFile === 'string' && t.brief == null) { t.brief = readFileSync(resolve(plan, '..', t.briefFile), 'utf8'); delete t.briefFile; }
+        }
+        const r = await call('plan.submit', { delegator: args.delegator, plan: spec });
+        return out([`Plan ${r.plan}: ${r.tasks.length} tasks`, ...r.tasks.map(t => `  ${t.task}: ${t.id}${t.testWriter ? ` (test writer ${t.testWriter})` : ''} ${t.state}${t.dependsOn ? `, waits for ${t.dependsOn.join(', ')}` : ''}`)].join('\n'));
+      }
+      if (sub === 'show') {
+        const r = await call('plan.show', { delegator: args.delegator, plan });
+        if (!plan) return out(r.plans.length ? r.plans.map(p => `${p.id}  ${p.state.padEnd(9)} ${p.tasks} tasks  ${p.title}`).join('\n') : 'No plans.');
+        return out([`Plan ${r.plan}${r.title ? ` (${r.title})` : ''}: ${r.state}`, ...r.tasks.map(t => `  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`)].join('\n'));
+      }
+      if (sub === 'retry') {
+        if (!plan || !task) throw new Error('plan retry PLAN TASK [--vendor V] [--model M] [--brief FILE]');
+        const r = await call('plan.retry', { plan, task, vendor: args.vendor, model: args.model, brief: args.brief ? readFileSync(args.brief, 'utf8') : undefined });
+        return out(`${task}: ${r.id} (${r.state})${r.replaces ? `, replaces ${r.replaces}` : ''}`);
+      }
+      if (sub === 'detach') {
+        if (!plan || !task) throw new Error('plan detach PLAN TASK');
+        const r = await call('plan.detach', { plan, task });
+        return out(`${task} no longer waits for ${r.dropped.join(', ')}; it goes on from base.`);
+      }
+      if (sub === 'cancel') {
+        if (!plan) throw new Error('plan cancel PLAN [--all]');
+        const r = await call('plan.cancel', { plan, all: Boolean(args.all) });
+        return out(`Plan ${r.plan} cancelled: ${r.killed.length ? `killed ${r.killed.join(', ')}` : 'nothing to kill'}${r.running.length ? `; still running to merge: ${r.running.join(', ')} (kill them one by one, or --all)` : ''}.`);
+      }
+      throw new Error('plan submit PLAN.json | show [PLAN] | retry PLAN TASK [--model M] | detach PLAN TASK | cancel PLAN [--all]');
     }
     case 'flow': {
       const flow = await import('../src/flow.mjs');

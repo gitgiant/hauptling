@@ -76,6 +76,10 @@ CREATE TABLE IF NOT EXISTS commands (
 CREATE INDEX IF NOT EXISTS commands_pending ON commands (host, acked_at);
 -- Adversarial review (PRD "Software Factory"): one row per verdict. agent: the implementer; findings: JSON
 -- [{file, line, severity, text}].
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY, delegator TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', tasks TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY, agent TEXT NOT NULL, reviewer TEXT NOT NULL, round INTEGER NOT NULL, sha TEXT NOT NULL,
   verdict TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', findings TEXT NOT NULL DEFAULT '[]', at TEXT NOT NULL
@@ -131,6 +135,10 @@ const ADDED_COLUMNS = [
   // {vendor, model} for its reviewer; reviewer = its reviewer's id; review_state 'reviewing' | 'approved' | 'changes' |
   // 'stuck' for review_sha; review_round numbers the rounds; review_fixes counts changes requested since the last block.
   ['agents', ['review INTEGER', 'review_with TEXT', 'reviewer TEXT', 'review_state TEXT', 'review_sha TEXT', 'review_round INTEGER NOT NULL DEFAULT 0', 'review_fixes INTEGER NOT NULL DEFAULT 0']],
+  // Software Factory part 2, plans and stacking: plan = its plans.id, task = its task name there. stack = JSON
+  // {task: sha}, the dependency heads it started from (still unmerged then); stack_base = the commit its own work starts
+  // on (that head, or the broker's merge of several), null once restacked onto base.
+  ['agents', ['plan TEXT', 'task TEXT', 'stack TEXT', 'stack_base TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
@@ -171,7 +179,7 @@ export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
 
 /** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends. */
-export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost'];
+export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait'];
 export function kvCleanAgent(db, id) {
   const del = db.prepare('DELETE FROM kv WHERE key = ?');
   // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.
