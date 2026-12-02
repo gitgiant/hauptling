@@ -428,7 +428,7 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .goal-verdict .gap { color: var(--bad); }
 .goal-verdict .minor { color: var(--warn); }
 .goal-followup { margin: .3rem 0; font-size: .85rem; }
-.goal-spec pre { white-space: pre-wrap; max-height: 16rem; overflow: auto; font-size: .8rem; }
+.goal-spec pre, .goal-notes pre { white-space: pre-wrap; max-height: 16rem; overflow: auto; font-size: .8rem; }
 .goal-tasks table { border-collapse: collapse; font-size: .85rem; }
 .goal-tasks td { padding: .15rem .5rem .15rem 0; }
 .goal-tasks .minibtn { margin-right: .25rem; }
