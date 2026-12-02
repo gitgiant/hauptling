@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtempSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import * as A from '../src/agents.mjs';
 
 /** Fake worker host: records commands, answers git queries from a tiny model. */
 function fakeHost() {
@@ -84,7 +85,7 @@ test('pause holds its slot, hooks, mail, and CPU and GPU jobs until unpause rest
   const gpu = await core.call('test.request', { agent: id, sha: 'abc', gpu: true });
   const other = await core.call('test.request', { repo: 'gitgiant/other', sha: 'def' });
   await core.call('pause', { agent: id });
-  assert.equal(row().state, 'paused');
+  assert.equal(A.shown(row()), 'paused');
   assert.equal(row().slot, 'hl-w1');
   assert.deepEqual(host.calls.at(-1), ['pause', 'hl-w1', id]);
 
@@ -92,7 +93,7 @@ test('pause holds its slot, hooks, mail, and CPU and GPU jobs until unpause rest
   host.tmuxAlive = async () => { probes++; return false; };
   await core.watch(Date.now() + 3600e3);
   assert.equal(probes, 0);
-  assert.equal(row().state, 'paused');
+  assert.equal(A.shown(row()), 'paused');
   await core.call('mail.send', { from: 'user', to: id, text: 'stay queued' });
   assert.deepEqual(await core.call('hook', { event: 'Stop' }, who), {});
   assert.equal(host.typed.length, 0);
@@ -124,8 +125,8 @@ test('a running merge gate can finish during pause and applies its result on res
   const { job } = await core.call('test.claim', { wait: 0 });
   await core.call('pause', { agent: id });
   await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 0, failed: 1 } });
-  assert.equal(agent().state, 'paused');
-  assert.equal(agent().paused_state, 'done');
+  assert.equal(A.shown(agent()), 'paused');
+  assert.equal(agent().state, 'done'); // its lifecycle, kept while paused
   await core.call('unpause', { agent: id });
   assert.equal(agent().state, 'working');
   assert.ok((await core.call('wait', { timeout: 0, all: true })).events.some(e => e.kind === 'gate-failed'));
@@ -379,7 +380,7 @@ test('watch: idle without reporting (nudge off) → blocked + notified once; und
   host.screen = 'line zero\nline one\n\nI am stuck, which file?\n\n  \nplease advise\n';
   await core.watch();
   await core.watch();
-  const st = id => db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state;
+  const st = id => A.shown(db.prepare('SELECT * FROM agents WHERE id = ?').get(id));
   assert.equal(st(a), 'blocked');
   assert.equal(st(b), 'working');
   assert.equal(st(c), 'parked'); // reported and quiet: never blocked; it gives up its container (PRD "Parking")
@@ -1367,6 +1368,21 @@ test('host info: why the next queued test job of each queue waits', async () => 
   await g.core.call('gpu.pause', {});
   assert.equal((await gpu()).reason, 'the GPU queue is paused (`hauptling gpu resume`)');
   assert.equal(g.state(y.id).state, 'queued', 'asking changes nothing');
+});
+
+test('host info: a queue whose every job belongs to a paused or restarting agent says which', async () => {
+  const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
+  g.host.resources = () => ({ memFreeMB: 30000, memTotalMB: 32000, cores: 16, load1: 0 });
+  g.host.testLimits = () => ({ memMB: 2000, cpus: 2 });
+  g.host.testConcurrency = () => 1;
+  await g.core.call('test.request', {}, g.who);
+  const t = await g.core.call('test.request', {}, g.who);
+  await settle();
+  assert.equal(g.state(t.id).state, 'queued');
+  g.db.prepare('UPDATE agents SET paused_at = ? WHERE id = ?').run(new Date().toISOString(), g.who.agent);
+  assert.equal((await g.core.testWaits())[0].reason, 'its agent is paused');
+  g.db.prepare("UPDATE agents SET paused_at = NULL, state = 'restarting' WHERE id = ?").run(g.who.agent);
+  assert.equal((await g.core.testWaits())[0].reason, 'its agent is restarting');
 });
 
 test('gpu in parallel: a repo measured alone is counted by its VRAM peak; a second job starts only when it fits beside the first', async () => {

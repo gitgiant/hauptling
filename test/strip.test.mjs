@@ -2,9 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { STRIP_DOTS, repoInitials, byDelegator, delegatorTitle, stripGroup } from '../web/dashboard/strip.js';
+import * as A from '../src/agents.mjs';
 
 const h = (tag, attrs = {}, ...kids) => ({ tag, ...attrs, kids: kids.flat().filter(k => k != null && k !== false) });
-const agent = (id, state, extra = {}) => ({ id, state, title: `task ${id}`, ...extra });
+/** An agent as the dashboard snapshot carries it: its computed flags and shown state (src/dashboard.mjs). */
+const agent = (id, state, extra = {}) => { const a = { id, state, title: `task ${id}`, ...extra }; return { ...a, is: A.flags(a), shown: A.shown(a) }; };
 
 test('repoInitials', () => {
   for (const [repo, want] of [['example/nullpunkt', 'NP'], ['gitgiant/hauptling', 'HL'], ['/home/me/hauptling/', 'HL'],
@@ -25,7 +27,7 @@ test('delegatorTitle: repo, id, CLI and counts per state', () => {
 
 test('stripGroup: an icon and a dot per agent; clicks show the group or select the agent', () => {
   const calls = [];
-  const d = { id: 'd1', key: 'd1|o/nullpunkt', repos: ['o/nullpunkt'], agents: [agent('a', 'blocked'), agent('b', 'spawning'), agent('c', 'parked', { host_state: 'offline' })] };
+  const d = { id: 'd1', key: 'd1|o/nullpunkt', repos: ['o/nullpunkt'], agents: [agent('a', 'blocked'), agent('b', 'spawning'), agent('c', 'done', { container: 'none', host_state: 'offline' })] };
   const [icon, grid] = stripGroup(h, d, { cli: 'claude', selected: 'b', onGroup: (k) => calls.push(k), onAgent: (id) => calls.push(id) }).kids;
   assert.deepEqual([icon.tag, icon.class, icon.kids], ['button', 'mini-icon ring-claude', ['NP']]);
   assert.deepEqual(grid.kids.map(b => [b.tag, b.class, b.kids[0].class]), [['button', 'mini-dot', 'dot blocked'], ['button', 'mini-dot selected', 'dot starting'], ['button', 'mini-dot', 'dot host-offline']]);

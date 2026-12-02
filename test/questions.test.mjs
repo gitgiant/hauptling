@@ -1,4 +1,5 @@
 // Questions never sit unseen (PRD): an ask reaches the delegator; an unanswered question escalates once.
+import * as A from '../src/agents.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -23,7 +24,7 @@ async function setup() {
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
-    async startWorker() {}, async stopWorker() {},
+    async startWorker() {}, async stopWorker() {}, async pauseWorker() {}, async unpauseWorker() {},
     async tmuxType(user, session, text) { typed.push(text); },
     async tmuxAlive() { return true; },
     async cliState() { return 'up'; },
@@ -79,9 +80,9 @@ test('unanswered ask: one [stuck] after 20 min, once per question, none once ans
   assert.equal(s.escalations().length, 1);
   assert.match(s.escalations()[0].text, new RegExp(`^${s.id} stuck: waiting on a question for 2\\d min; answer with \`hauptling reply ${s.id} `));
   // Paused and back: the same question is not told again.
-  s.db.prepare("UPDATE agents SET state = 'paused' WHERE id = ?").run(s.id);
+  s.db.prepare('UPDATE agents SET paused_at = ? WHERE id = ?').run(new Date().toISOString(), s.id);
   await s.after(41);
-  s.db.prepare("UPDATE agents SET state = 'blocked' WHERE id = ?").run(s.id);
+  s.db.prepare('UPDATE agents SET paused_at = NULL WHERE id = ?').run(s.id);
   await s.after(42);
   assert.equal(s.escalations().length, 1);
   await s.core.call('answer', { ask: s.asks()[0].id, choice: 0 });
@@ -130,4 +131,15 @@ test('report --status question: hooks keep it blocked and it gets no idle nudge,
   assert.equal(s.row().state, 'working');
   await s.core.call('hook', { vendor: 'claude', event: 'PostToolUse' }, s.who);
   assert.equal(s.row().state, 'working');
+});
+
+test('report --status question answered while paused: still paused, and resumes working', async () => {
+  const s = await setup();
+  await s.core.call('report', { text: 'need a call', status: 'question', questions: ['A or B?'] }, s.who);
+  await s.core.call('pause', { agent: s.id });
+  assert.equal(A.pausedBlocked(s.row()), true);
+  await s.core.call('reply', { agent: s.id, text: 'A' });
+  assert.deepEqual([s.row().state, A.shown(s.row()), A.frozen(s.row())], ['working', 'paused', true]);
+  await s.core.call('unpause', { agent: s.id });
+  assert.deepEqual([A.shown(s.row()), A.paused(s.row())], ['working', false]);
 });

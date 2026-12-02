@@ -6,6 +6,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import * as A from '../src/agents.mjs';
 
 /**
  * Script maps (PRD "Software Factory" part 5): the map task's own row runs its script as a Flow in a container of its
@@ -153,7 +154,7 @@ test('a clean sample goes straight on to the full run; its changes are reported,
   const a = row(m);
   assert.equal(a.report_status, 'done');
   assert.match(a.report, /^Script map m: Flow map finished in 3 s: 7 items: 7 ok, 0 failed\./);
-  assert.equal(a.state, 'parked', 'reported with its container gone: it holds no slot');
+  assert.equal(A.shown(a), 'parked', 'reported with its container gone: it holds no slot');
   assert.ok(host.calls.some(c => c[1] === 'git' && c.includes('push')), 'pushed the normal way');
   assert.match(events('report')[0], /Script map m/);
   assert.match(status(db, m), /done: script map \(7 ok, 0 failed\)/);

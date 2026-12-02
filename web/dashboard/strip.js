@@ -7,9 +7,9 @@ import { starting } from './wheel.js';
 export const STRIP_DOTS = 12;
 
 /** The dot's class: grey for an agent whose host is offline or lost, never the working spinner. */
-export const dotState = (a) => (a.host_state ? `host-${a.host_state}` : a.state);
+export const dotState = (a) => (a.host_state ? `host-${a.host_state}` : a.shown ?? a.state);
 
-const status = (a) => (a.host_state ? `host ${a.host_state}` : starting(a) ? 'starting' : a.state);
+const status = (a) => (a.host_state ? `host ${a.host_state}` : starting(a) ? 'starting' : a.shown ?? a.state);
 
 /**
  * Two letters for a repo: the first letters of its name's first two words, else (one word) its first letter and

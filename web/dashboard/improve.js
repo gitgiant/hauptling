@@ -7,7 +7,7 @@ export const DELEGATOR = 'improve';
 
 /** Does a Score/Improve worker wait on a person? No CLI delegator hears its questions or failures. */
 export function needsYou(a) {
-  return Boolean(a.ask || (a.stuck && Object.keys(a.stuck).length) || ['blocked', 'failed', 'exited'].includes(a.state)
+  return Boolean(a.ask || (a.stuck && Object.keys(a.stuck).length) || a.is?.blocked || a.is?.failed || a.is?.exited
     || (!a.ended && ['question', 'blocked', 'partial'].includes(a.report_status)));
 }
 

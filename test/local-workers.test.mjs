@@ -10,6 +10,7 @@ import { createCore, isQuietEvent } from '../src/core.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels, setVendorEnabled } from '../src/models.mjs';
+import * as A from '../src/agents.mjs';
 
 const settle = () => new Promise(r => setTimeout(r, 20));
 
@@ -299,8 +300,8 @@ test('endpoint away: a running local worker waits, is parked past the proxy wait
   assert.equal(s.row(id).state, 'working', 'waits: its requests queue');
   const since = Date.parse(s.db.prepare("SELECT value FROM kv WHERE key = 'local:unavail:desk'").get().value);
   await s.core.localWatch(since + 11 * 60e3);
-  assert.equal(s.row(id).state, 'paused');
-  assert.equal(s.row(id).parked, 1);
+  assert.equal(A.shown(s.row(id)), 'paused');
+  assert.equal(A.held(s.row(id)), true);
   assert.match(s.events('parked').at(-1).text, /local endpoint desk paused; it resumes when the endpoint is back/);
   s.local.setPaused('desk', false);
   await s.core.localWatch(since + 12 * 60e3);
@@ -312,7 +313,7 @@ test('endpoint away: a running local worker waits, is parked past the proxy wait
   await s.local.refresh();
   await s.core.localWatch(Date.now());
   await s.core.localWatch(Date.now() + 11 * 60e3);
-  assert.equal(s.row(id).state, 'paused');
+  assert.equal(A.shown(s.row(id)), 'paused');
   await s.core.localWatch(Date.now() + 31 * 60e3);
   await settle();
   assert.match(JSON.parse(s.row(id).escalated).why, /desk down for 31 min/);

@@ -1,3 +1,4 @@
+import { migrate as migrateAgents } from './agents.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -284,6 +285,8 @@ const ADDED_COLUMNS = [
   ['agent_metrics', ['turns INTEGER', 'ctx_avg INTEGER', 'ctx_max INTEGER', 'parallel_share REAL', 'big_outputs INTEGER']],
   // Local models phase 2: a local (pi) worker escalated to a paid vendor, JSON {why, to, at}; its metrics' state is 'escalated'.
   ['agents', ['escalated TEXT']],
+  // Pause model (PRD "Deepen core"): running | frozen | none; agents.mjs `migrate` fills it from paused_state and parked.
+  ['agents', ['container TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
@@ -311,6 +314,7 @@ export function openDb(path) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
   ensureColumns(db);
+  migrateAgents(db);
   // Recover end times even on stores that already had the nullable column, and repair rows where
   // the earlier backfill (66db53a) stored a mismatched event's timestamp (e.g. a later plan-done
   // on a cancelled plan). Completion events usually carry a plan ID in data; legacy and
@@ -341,13 +345,6 @@ export function openDb(path) {
   return db;
 }
 
-/** A delegator's queue order (PRD "Queue priority"): unparking agents first. */
-export const QUEUE_ORDER = 'unpark IS NULL, priority, created_at, rowid';
-/** In the queue: queued, or paused while queued. */
-export const IN_QUEUE = "(state = 'queued' OR (state = 'paused' AND paused_state IS 'queued'))";
-/** Paused with no container (queued, parked, or parked to give way): it counts toward no limit and holds no slot. */
-export const HELD = "(state = 'paused' AND (parked = 1 OR COALESCE(paused_state, '') IN ('queued', 'parked', 'unpark')))";
-export const isHeld = (a) => a?.state === 'paused' && (Boolean(a.parked) || ['queued', 'parked', 'unpark'].includes(a.paused_state));
 export const kvGet = (db, key) => db.prepare('SELECT value FROM kv WHERE key = ?').get(key)?.value ?? null;
 export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run(key);
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));

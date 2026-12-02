@@ -9,6 +9,7 @@ import { openDb } from '../src/db.mjs';
 import { formatGoalNotes } from '../bin/hauptling.mjs';
 import { plannerNotesBox } from '../web/dashboard/goals.js';
 import { settle, setup, plan, planned } from './goal-fakes.mjs';
+import * as A from '../src/agents.mjs';
 
 const notesPath = (t, id) => `${t.row(id).dir}/.hauptling/notes.md`;
 
@@ -20,7 +21,7 @@ test('parking stores .hauptling/notes.md with timestamp; unchanged keeps timesta
 
   // Planner finishes its turn (Stop hook) -> parks after parkDelayMs (5 ms in fakes).
   await t.stop(r.planner);
-  assert.equal(t.row(r.planner).state, 'parked');
+  assert.equal(A.shown(t.row(r.planner)), 'parked');
   const g1 = t.goal(r.goal);
   assert.equal(g1.notes, '# Plan notes\nDecided on SQLite.');
   assert.ok(g1.notes_at, 'notes_at recorded');
@@ -43,20 +44,20 @@ test('parking stores .hauptling/notes.md with timestamp; unchanged keeps timesta
   // Wake warm, park again with unchanged notes -> notes_at stays identical.
   await new Promise(res => setTimeout(res, 15));
   await wakeAndPark('quick check');
-  assert.equal(t.row(r.planner).state, 'parked');
+  assert.equal(A.shown(t.row(r.planner)), 'parked');
   assert.equal(t.goal(r.goal).notes_at, firstAt, 'unchanged notes keep old timestamp');
 
   // Wake warm, remove notes file (missing -> cat throws) -> still parks and keeps stored copy.
   delete t.host.state.files[path];
   await wakeAndPark('another check');
-  assert.equal(t.row(r.planner).state, 'parked', 'missing notes never block parking');
+  assert.equal(A.shown(t.row(r.planner)), 'parked', 'missing notes never block parking');
   assert.equal(t.goal(r.goal).notes, '# Plan notes\nDecided on SQLite.');
   assert.equal(t.goal(r.goal).notes_at, firstAt);
 
   // Wake warm, write whitespace-only notes -> empty never erases stored copy.
   t.host.state.files[path] = '   \n\t\n';
   await wakeAndPark('third check');
-  assert.equal(t.row(r.planner).state, 'parked');
+  assert.equal(A.shown(t.row(r.planner)), 'parked');
   assert.equal(t.goal(r.goal).notes, '# Plan notes\nDecided on SQLite.');
   assert.equal(t.goal(r.goal).notes_at, firstAt);
 });
@@ -98,7 +99,7 @@ test('cold planner replacement stores live notes first, and falls back to stored
   assert.match(formatGoalNotes(stAfterReplace), new RegExp(`by ${p1}\\):`));
 
   // Now make p2 parked and cold, with NO live file on disk -> p3 digest uses stored copy, author stays p1.
-  t.db.prepare("UPDATE agents SET state = 'parked', last_activity_at = ? WHERE id = ?").run(oldIso, p2);
+  t.db.prepare("UPDATE agents SET state = 'done', container = 'none', last_activity_at = ? WHERE id = ?").run(oldIso, p2);
   t.db.prepare('UPDATE identities SET seen_at = ? WHERE identity = ?').run(oldIso, p2);
   delete t.host.state.files[notesPath(t, p2)];
 

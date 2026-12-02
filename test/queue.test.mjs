@@ -10,6 +10,7 @@ import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { movable, canDrop, dropSide, keyMove } from '../web/dashboard/queue.js';
+import * as A from '../src/agents.mjs';
 
 // Pausing queued agents and queue priority (PRD "Queue priority"): Docker and gh stubbed.
 
@@ -48,10 +49,10 @@ test('a paused queued agent is skipped, keeps its place, and starts by priority 
   const s = await setup();
   const [run, a, b, c] = s.ids;
   await s.core.call('pause', { agent: a });
-  assert.deepEqual([s.row(a).state, s.row(a).paused_state], ['paused', 'queued']);
+  assert.deepEqual([A.shown(s.row(a)), s.row(a).state], ['paused', 'queued']);
   assert.deepEqual(await s.order(), [a, b, c]);
   await s.finish(run);
-  assert.equal(s.row(a).state, 'paused');
+  assert.equal(A.shown(s.row(a)), 'paused');
   assert.equal(s.row(b).state, 'working', 'it counts toward no limit: the next one starts');
   await s.core.call('unpause', { agent: a });
   assert.equal(s.row(a).state, 'queued');

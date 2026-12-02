@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline/promises';
 import { BROKER_PORT, VENDORS, home } from './util.mjs';
 import { restartBroker as restartRunningBroker } from './broker-control.mjs';
 import { call, ensureBroker } from './client.mjs';
-import { isHeld } from './db.mjs';
+import * as A from './agents.mjs';
 import { platform } from './platform/index.mjs';
 import { getBudget, getUpTo, keyHints } from './keys.mjs';
 import { loadModels, tierName } from './models.mjs';
@@ -318,7 +318,7 @@ export async function login(slot, vendor, { force = false } = {}) {
   slot = own;
   // Refresh tokens rotate: signing in while a worker of this vendor runs on the slot can sign that worker out.
   const busy = force ? null : (await call('agents', { all: true }).catch(() => []))
-    .find(a => a.slot && group(a.slot) && a.vendor === vendor && ['spawning', 'restarting', 'paused', 'working', 'blocked', 'done'].includes(a.state) && !isHeld(a));
+    .find(a => a.slot && group(a.slot) && a.vendor === vendor && A.active(a));
   if (busy) throw new Error(`${busy.id} is running on ${busy.slot} with this ${vendor} sign-in; signing in again now could sign it out mid-task. Wait until it ends (or kill it), or pass --force.`);
   const held = await call('signin.begin', { slot, vendor }).then(() => true, (e) => {
     if (/Unknown call|Broker/.test(e.message)) return false; // an older or stopped broker: nothing refreshes then

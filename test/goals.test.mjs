@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { loadModels } from '../src/models.mjs';
 import * as goals from '../src/goals.mjs';
 import { mergeOid, settle, setup, plan, planned } from './goal-fakes.mjs';
+import * as A from '../src/agents.mjs';
 
 test('pure helpers: budgets, estimates, bisect, verdicts', () => {
   assert.deepEqual(goals.parseBudget('$20'), { usd: 20 });
@@ -84,7 +85,7 @@ test('a goal end to end: planner plans, tasks merge, final gate, final review, d
   assert.equal(JSON.parse(g.requirements).length, 2);
   // Its turn ends: it waits (done) and gives up its container.
   await t.stop(r.planner);
-  assert.equal(row(r.planner).state, 'parked');
+  assert.equal(A.shown(row(r.planner)), 'parked');
   const tasks = Object.fromEntries(db(t).prepare('SELECT task, id FROM agents WHERE plan = ? AND role = \'impl\'').all(g.plan).map(x => [x.task, x.id]));
   assert.equal(row(tasks.api).state, 'working');
   assert.equal(row(tasks.ui).state, 'waiting');
@@ -896,6 +897,13 @@ test('points: every worker is charged, a non-goal one included; two on one sign-
   assert.deepEqual(points(a), [6, 1.5]);
   assert.deepEqual(points(b), [2, 0.5]);
   assert.equal(t.db.prepare('SELECT COUNT(*) n FROM goal_points').get().n, 0);
+  // A parked worker leaves the mark once its share is taken; a paused queued one keeps its place in it.
+  const marked = () => Object.keys(JSON.parse(t.db.prepare("SELECT value FROM kv WHERE key LIKE 'points:mark:%:claude:5h'").get().value).tokens).sort();
+  assert.deepEqual(marked(), [a, b].sort());
+  t.db.prepare("UPDATE agents SET state = 'done', container = 'none' WHERE id = ?").run(b);
+  t.db.prepare("UPDATE agents SET state = 'queued', container = 'none', paused_at = ? WHERE id = ?").run(new Date().toISOString(), a);
+  reading(a, 5000, 50, 13);
+  assert.deepEqual(marked(), [a]);
 });
 
 test('points budget at submit: a total cap refuses, a rate cap only informs; smallFixPoints decides small fixes', async () => {

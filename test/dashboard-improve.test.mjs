@@ -1,3 +1,4 @@
+import * as A from '../src/agents.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
@@ -101,8 +102,11 @@ test('inbox sorted by evidence count; the loop\'s workers, those needing someone
   assert.deepEqual(inbox(list).map(x => x.id), ['b', 'd', 'a']);
   assert.deepEqual(inbox(list, 'rejected').map(x => x.id), ['c']);
   assert.equal(stateCounts(list)[0].n, 3);
-  const a = (id, over) => ({ id, delegator: 'improve', state: 'working', ended: false, created_at: id, ...over });
-  const board = { agents: [a('1'), a('2', { state: 'blocked' }), a('3', { state: 'failed' }), a('4', { ask: { id: 1 } }), a('5', { state: 'merged', ended: true }), a('6', { delegator: 'd_1', state: 'blocked' })] };
+  const a = (id, over) => {
+    const row = { id, delegator: 'improve', state: 'working', container: 'running', created_at: id, ...over };
+    return { ...row, ended: A.ended(row), is: A.flags(row) };
+  };
+  const board = { agents: [a('1'), a('2', { state: 'blocked' }), a('3', { state: 'failed' }), a('4', { ask: { id: 1 } }), a('5', { state: 'merged' }), a('6', { delegator: 'd_1', state: 'blocked' })] };
   assert.deepEqual(improveWorkers(board).map(x => x.id), ['2', '3', '4', '1']);
   assert.equal(waitingCount(board), 3);
 });
