@@ -145,6 +145,9 @@ const ADDED_COLUMNS = [
   ['events', ['data TEXT']],
   ['outbox', ['data TEXT']],
   ['delegators', ['rules INTEGER NOT NULL DEFAULT 1']],
+  // Structured reports: report_status 'done' | 'partial' | 'question' (NULL before part 3: done); followups and
+  // questions = JSON string arrays from the worker's report.
+  ['agents', ['report_status TEXT', 'followups TEXT', 'questions TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

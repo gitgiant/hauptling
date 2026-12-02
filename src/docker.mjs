@@ -778,6 +778,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     kind: 'docker',
     workRoot,
     run,
+    /** Runs argv inside a worker's container, in its clone (/work): the repo's own tools (auto-fix, PRD part 3). */
+    workerExec: (id, argv, { timeout = 300e3 } = {}) => docker(['exec', '-w', '/work', container(id), ...argv], { timeout }),
     async startWorker({ slot, id, dir, vendor, argv, resumeArgv, env, apiKey = false, mcp = { mcpServers: {} }, codegraphCache = null, onStep = () => {} }) {
       const onBuild = () => onStep('building worker image');
       await ensureBaseImage({ log, onBuild }); // before the network, which would build it unannounced

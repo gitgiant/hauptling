@@ -66,6 +66,9 @@ const NUDGE_TEXT = 'You went idle without reporting. Run `hauptling report "<wha
 const REVIEW_NUDGE_TEXT = 'You went idle without a verdict. Run `hauptling review approve --summary "<why>"` or `hauptling review changes --file <findings.json> --summary "<why>"`.';
 /** When an adversarial review runs, per delegator (PRD "Software Factory", part 1). */
 export const REVIEW_ORDERS = ['after-gate', 'parallel', 'before-gate'];
+/** A worker's report status (PRD "Software Factory" part 3): done gates and merges; partial opens a PR only; question pushes nothing. */
+export const REPORT_STATUSES = ['done', 'partial', 'question'];
+const REPORT_LIST_MAX = 10;
 const SEVERITIES = ['high', 'medium', 'low'];
 /** Findings per verdict, and characters per finding text. */
 const FINDINGS_MAX = 50;
@@ -74,7 +77,7 @@ const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
-const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow'];
+const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions'];
 /** Test job columns mirrored to the hub (`test` events). */
 const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
 /** What a satellite's spawn command carries of the hub's agent row. */
@@ -1652,7 +1655,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   /** Its report's gate and merge may go on: reported, or woken by a peer since. */
   const reportStands = (a) => REPORTED.includes(a.state) || Boolean(peerWoken(a.id));
   /** Reported, its gate and merge still to come: `done`, `parked`, or paused from either. */
-  const awaitingMerge = (a) => (reportStands(a) || (a.state === 'paused' && REPORTED.includes(a.paused_state))) && a.gate !== 'none';
+  const awaitingMerge = (a) => (reportStands(a) || (a.state === 'paused' && REPORTED.includes(a.paused_state))) && a.gate !== 'none' && a.gate !== 'partial';
 
   /**
    * A reported worker is given more to do by someone with authority over it (mail from the delegator or you,
@@ -1810,12 +1813,42 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { sent: await sendMail('hauptling', a.id, bounded(text, MAIL_MAX, 'Flow result')) };
   }
 
-  async function report(who, { text }) {
+  /** A report's structured part (PRD "Software Factory" part 3): status, followups, questions, checked. */
+  function reportFields({ status = 'done', followups = [], questions = [] }) {
+    if (!REPORT_STATUSES.includes(status)) throw new Error(`--status is ${REPORT_STATUSES.join(', ')}; got "${status}"`);
+    const list = (v, what) => {
+      if (!Array.isArray(v)) throw new Error(`${what}s must be a list of strings`);
+      if (v.length > REPORT_LIST_MAX) throw new Error(`At most ${REPORT_LIST_MAX} ${what.toLowerCase()}s`);
+      return v.map(x => bounded(x, MAIL_MAX, what));
+    };
+    const f = { status, followups: list(followups, 'Followup'), questions: list(questions, 'Question') };
+    if (status === 'question' && !f.questions.length) throw new Error('--status question needs at least one --question "<what you need answered>"');
+    return f;
+  }
+  /**
+   * The repo's `"fix": [argv]` (hauptling.json), run in the worker's container on its clone before the push; what it
+   * changed becomes one commit. Returns a note for the report, or null. Never fatal.
+   */
+  async function autoFix(a) {
+    const cfg = await repoConfig(a);
+    if (!Array.isArray(cfg.fix) || !cfg.fix.length || !cfg.fix.every(x => typeof x === 'string') || !host.workerExec) return null;
+    try {
+      await host.workerExec(a.id, cfg.fix, { timeout: 300e3 });
+    } catch (e) {
+      return `auto-fix failed: ${shortError(e.message)}`;
+    }
+    return (await commitFor(a, 'hauptling: auto-fix')) ? 'auto-fix committed changes' : null;
+  }
+
+  async function report(who, { text, status = 'done', followups = [], questions = [] }) {
     const a = agentRow(who.agent);
     const body = bounded(text, MAIL_MAX, 'Report');
+    const fields = reportFields({ status, followups, questions });
     if (!['working', 'blocked', 'done'].includes(a.state)) throw new Error(`Agent is ${a.state}`);
     if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
+    if (fields.status === 'question') return reportQuestion(a, body, fields);
     const committed = await commitFor(a, a.title);
+    const fixNote = a.role === 'impl' ? await autoFix(a) : null;
     // A plan task whose dependencies have all merged moves onto base first (PRD "Software Factory" part 2).
     if (a.role === 'impl' && a.stack_base && !openDeps(a).length) {
       const from = a.stack_base;
@@ -1838,12 +1871,41 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
     const outside = ahead ? await outsidePaths(agentRow(a.id)).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
-    update(a.id, { state: 'done', report: body, sha, idle: 0, gate: ahead ? null : 'none' });
-    setStatus(a.id, `done: ${a.title}`.slice(0, STATUS_MAX));
-    emit(a.delegator, a.id, 'report', `${a.id}: ${body}\n  spent: ${spend(a)}${outside.length ? `\n  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}` : ''}`, now(), { sha, commits: ahead, ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
-    if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
+    const partial = fields.status === 'partial';
+    update(a.id, { state: 'done', report: body, sha, idle: 0, gate: !ahead ? 'none' : partial ? 'partial' : null, report_status: fields.status, followups: fields.followups.length ? JSON.stringify(fields.followups) : null, questions: null });
+    setStatus(a.id, `${partial ? 'partial' : 'done'}: ${a.title}`.slice(0, STATUS_MAX));
+    const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}: ${body}`, `  spent: ${spend(a)}`];
+    if (fixNote) lines.push(`  ${fixNote}`);
+    if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
+    if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);
+    emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
+    if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
+    else if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
-    return { sha, pushed: Boolean(ahead), branch: a.branch, committed };
+    return { sha, pushed: Boolean(ahead), branch: a.branch, committed, status: fields.status, ...(fixNote ? { fix: fixNote } : {}) };
+  }
+
+  /**
+   * `report --status question`: nothing is pushed; the worker waits (blocked) for its delegator's reply, which
+   * arrives as mail and puts it back to work.
+   */
+  function reportQuestion(a, body, fields) {
+    kvDel(db, `nudged:${a.id}`);
+    kvDel(db, `watch:${a.id}`);
+    update(a.id, { state: 'blocked', idle: 0, report_status: 'question', questions: JSON.stringify(fields.questions) });
+    setStatus(a.id, `question: ${fields.questions[0]}`.slice(0, STATUS_MAX));
+    emit(a.delegator, a.id, 'question', `${a.id} asks its delegator: ${fields.questions.join(' | ')}${body !== fields.questions[0] ? `\n  context: ${body}` : ''}\n  Answer with \`hauptling reply ${a.id} "<answer>"\`.`, now(), { questions: fields.questions, context: body });
+    return { status: 'question', note: 'Question sent to your delegator. End your turn now; the answer arrives as your next message.' };
+  }
+
+  /** A partial report's PR (GitHub repos): opened for review and discussion, never gated or merged from this report. */
+  async function openPr(a) {
+    const slug = githubSlug(a.repo);
+    if (!slug || a.gate === 'push') return null;
+    const pr = (a.pr_number ? { url: a.pr_url, number: a.pr_number } : await github.prFind(slug, a.branch))
+      || await github.prCreate(slug, a.branch, a.base, a.title, `${a.report}${stackedNote(a)}\n\nPartial: the worker says this is not finished; it is not merged from this report.\n\nWorker: ${a.id} (hauptling)`);
+    update(a.id, { pr_url: pr.url, pr_number: pr.number });
+    return pr;
   }
 
   /** After a report: PR + auto-merge on GitHub (test job gate when no required checks); local repos get a test job. */
@@ -3870,6 +3932,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const a = mustAgent(agent);
     if (!reportStands(a) || a.state === 'paused') throw new Error(`${a.id} is ${a.state}; merge works after it reports`);
     if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
+    if (a.gate === 'partial') throw new Error(`${a.id} reported partial work; reply with what to finish (it reports again), or kill it`);
     const open = openDeps(a);
     if (open.length) throw new Error(`${a.id} is stacked on ${open.join(', ')}: it merges after them (\`hauptling plan detach ${a.plan} ${a.task}\` drops them)`);
     if (githubSlug(a.repo) && !a.pr_number && a.gate !== 'push') throw new Error(`${a.id} has no PR yet`);

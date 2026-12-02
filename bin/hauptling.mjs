@@ -56,7 +56,9 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   runner [--gpu] [--once] [--dir D] | runner token   run test jobs on this machine, no container (GPU: set "gpuRunner": "host"
                                            in config.json; on another OS, e.g. Windows, set HAUPTLING_BROKER and HAUPTLING_TOKEN=<runner token>)
 Worker (inside a slot; HAUPTLING_AGENT is set):
-  report <≤300 chars>                      finish: hauptling pushes, opens the PR, gates the merge
+  report <≤300 chars> [--status done|partial|question] [--followup F…] [--question Q…] | report --file R.json
+                                           finish: hauptling pushes, opens the PR, gates the merge; partial: PR only, no
+                                           merge; question: nothing pushed, your delegator answers by mail
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
   test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
@@ -91,7 +93,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'] });
+  const args = parseArgs(rest, { repeat: ['choice', 'artifacts', 'followup', 'question'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'] });
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -290,8 +292,21 @@ async function main() {
       } catch { return out('hauptling'); }
     }
     case 'report': {
-      const r = await call('report', { text: text() });
+      // Structured part (PRD "Software Factory" part 3): --status done|partial|question, --followup/--question lines,
+      // or --file r.json ({status, summary, followups, questions}).
+      let body = { status: args.status || 'done', followups: [].concat(args.followup || []), questions: [].concat(args.question || []) };
+      let summary = args._.length ? text() : '';
+      if (args.file) {
+        let f;
+        try { f = JSON.parse(readFileSync(args.file, 'utf8')); } catch (e) { throw new Error(`${args.file}: not readable JSON (${e.message})`); }
+        if (!f || typeof f !== 'object' || Array.isArray(f)) throw new Error(`${args.file}: expected {"status", "summary", "followups", "questions"}`);
+        body = { status: f.status ?? body.status, followups: f.followups ?? body.followups, questions: f.questions ?? body.questions };
+        summary = f.summary ?? summary;
+      }
+      if (!summary && body.status === 'question') summary = body.questions[0] || '';
+      const r = await call('report', { text: summary, ...body });
       if (r.note) return out(r.note);
+      if (r.status === 'partial') return out(`Reported as partial. Pushed ${r.branch} at ${r.sha.slice(0, 8)}; a PR is opened but nothing merges. Your delegator replies with what to do next.`);
       return out(r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. Stay available for follow-up messages.` : 'Reported (no commits ahead of base, nothing pushed).');
     }
     case 'review': {
