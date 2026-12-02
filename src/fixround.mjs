@@ -122,7 +122,9 @@ export function fixBrief({ preamble, baseBrief, why = '', decisions = '', review
   const findingParts = [];
   const revText = formatFindings(review);
   if (revText) findingParts.push(revText);
-  if (mailLines?.length) findingParts.push(mailLines.map(m => `- ${m}`).join('\n'));
+  const redundantReview = review ? `[hauptling] Review round ${review.round} requested changes` : null;
+  const filteredMail = redundantReview ? (mailLines || []).filter(m => !String(m).startsWith(redundantReview)) : (mailLines || []);
+  if (filteredMail.length) findingParts.push(filteredMail.map(m => `- ${m}`).join('\n'));
   if (findingParts.length) ctx.push(`### Findings and incoming messages\n\n${findingParts.join('\n\n')}`);
   const stat = String(diffStat || '').trim();
   ctx.push(`### Current diff (\`git diff origin/${base || 'main'}..HEAD --stat\`)\n\n${stat ? `\`\`\`\n${stat}\n\`\`\`` : '(no diff stat available)'}`);

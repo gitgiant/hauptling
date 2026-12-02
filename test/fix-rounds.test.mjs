@@ -73,7 +73,7 @@ function fakeGithub() {
   };
 }
 
-async function setup({ fixContextK = 100, slots = ['hl-w1'] } = {}) {
+async function setup({ fixContextK = 100, slots = ['hl-w1'], compactTimeoutMs = 120, compactPollMs = 5 } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
@@ -84,7 +84,7 @@ async function setup({ fixContextK = 100, slots = ['hl-w1'] } = {}) {
     keys: { ...keyStore, getKey: () => null, getBudget: () => null },
     models: () => loadModels(join(tmpdir(), 'none.json')),
     workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER',
-    parkDelayMs: 0, compactTimeoutMs: 120, compactPollMs: 5, compactReadyMs: 0,
+    parkDelayMs: 0, compactTimeoutMs, compactPollMs, compactReadyMs: 0,
   });
   host.unreadAtStart = (id) => db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id).n;
   await core.call('slots.set', { slots });
@@ -151,9 +151,16 @@ test('pure helpers: chooseWakeMode threshold, vendor compaction support, and wak
   assert.match(wakeText({ id: 'a1', slot: 'hl-w1', unpark: true, mode: 'fresh', reason: 'compact-failed', error: 'timed out', why: 'gate failed' }), /fresh launch: compaction failed: timed out/);
   assert.deepEqual(wakeData({ mode: 'compacted', before: 186400, after: 31800 }), { mode: 'compacted', context_before: 186400, context_after: 31800 });
 
-  const b = fixBrief({ preamble: 'Preamble', baseBrief: 'Do the thing', why: 'review requested changes', decisions: '- kept API small', review: { round: 1, summary: 'fix null', findings: [{ file: 'src/x.mjs', line: 7, severity: 'high', text: 'null deref' }] }, mailLines: ['[hauptling] Review round 1'], diffStat: ' src/x.mjs | 5 +++--', base: 'main' });
+  const b = fixBrief({
+    preamble: 'Preamble', baseBrief: 'Do the thing', why: 'review requested changes', decisions: '- kept API small',
+    review: { round: 1, summary: 'fix null', findings: [{ file: 'src/x.mjs', line: 7, severity: 'high', text: 'null deref' }] },
+    mailLines: ['[hauptling] Review round 1 requested changes (1 finding(s)): fix null', '[user] also check empty array'],
+    diffStat: ' src/x.mjs | 5 +++--', base: 'main',
+  });
   assert.match(b, /### Decisions and why\n\n- kept API small/);
   assert.match(b, /\[high\] `src\/x\.mjs:7`: null deref/);
+  assert.doesNotMatch(b, /\[hauptling\] Review round 1 requested changes/);
+  assert.match(b, /\[user\] also check empty array/);
   assert.match(b, /git diff origin\/main\.\.HEAD --stat/);
   assert.match(b, /src\/x\.mjs \| 5 \+\+\+--/);
   assert.match(compactFocus({ why: 'merge failed', base: 'main' }), /rebase onto main/);
@@ -244,9 +251,11 @@ test('over fixContextK: parked worker compacts via /compact <focus>, waits for c
 test('over fixContextK: compaction failure falls back to fresh session with Decisions note, review findings, and diff stat', async () => {
   const s = await setup({ fixContextK: 100 });
   const id = await s.spawnReported({ brief: 'build parser', ctxPct: 90, decisions: '- Chose recursive descent\n- Avoided regex backtracking' }); // 180k
-  // Add a review verdict requesting changes.
+  // Add an active round-1 review verdict requesting changes on the current sha.
+  const sha = s.row(id).sha;
+  s.db.prepare("UPDATE agents SET review_state = 'changes', review_round = 1, review_sha = ? WHERE id = ?").run(sha, id);
   s.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_1', 1, ?, 'changes', 'Edge case on empty input', ?, ?)")
-    .run(id, s.row(id).sha, JSON.stringify([{ file: 'src/parser.mjs', line: 42, severity: 'high', text: 'throws on empty string' }]), new Date().toISOString());
+    .run(id, sha, JSON.stringify([{ file: 'src/parser.mjs', line: 42, severity: 'high', text: 'throws on empty string' }]), new Date().toISOString());
   // Compaction fails: CLI reports error on screen.
   s.host.state.onType = async (_agentId, text) => {
     if (text.startsWith('/compact')) s.host.state.capture = 'Error: failed to compact conversation';
@@ -262,8 +271,10 @@ test('over fixContextK: compaction failure falls back to fresh session with Deci
   assert.match(fresh.brief, /build parser/);
   assert.match(fresh.brief, /### Decisions and why\n\n- Chose recursive descent\n- Avoided regex backtracking/);
   assert.match(fresh.brief, /throws on empty string/);
+  assert.doesNotMatch(fresh.brief, /\[hauptling\] Review round 1 requested changes/, 'review mail line not duplicated alongside formatted review');
   assert.match(fresh.brief, /git diff origin\/main\.\.HEAD --stat/);
   assert.match(fresh.brief, /work\/.*txt/); // real diff stat from tempClones
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id).n, 0, 'mail marked seen once written into fresh brief');
   const ev = s.events(id).filter(e => e.kind === 'unparked').at(-1);
   assert.match(ev.text, /fresh launch: compaction failed/);
   assert.equal(ev.data.mode, 'fresh');
@@ -272,7 +283,7 @@ test('over fixContextK: compaction failure falls back to fresh session with Deci
   assert.equal(ev.data.context_after, 0);
 });
 
-test('parked agy (no saved session) wakes fresh with handoff note and diff stat', async () => {
+test('parked agy (no saved session) wakes fresh with handoff note and diff stat, marking brief mail seen', async () => {
   const s = await setup({ fixContextK: 100 });
   const id = await s.spawnReported({ brief: 'agy feature', vendor: 'agy', ctxPct: 75, decisions: '- Used streaming reader' });
   await s.core.call('reply', { agent: id, text: 'handle EOF cleanly' });
@@ -280,10 +291,16 @@ test('parked agy (no saved session) wakes fresh with handoff note and diff stat'
 
   const start = s.host.starts.at(-1);
   assert.equal(start.resumeArgv, undefined);
+  assert.equal(start.unread, 0, 'mail already marked seen before fresh session starts');
   assert.match(start.brief, /agy feature/);
   assert.match(start.brief, /### Decisions and why\n\n- Used streaming reader/);
   assert.match(start.brief, /handle EOF cleanly/);
   assert.match(start.brief, /git diff origin\/main\.\.HEAD --stat/);
+  // SessionStart and Stop hooks must not redeliver the mail that was already put in the fresh brief.
+  const startHook = await s.core.call('hook', { vendor: 'agy', event: 'SessionStart', sessionId: `sess-fresh-${id}` }, s.who(id));
+  assert.doesNotMatch(startHook.context || '', /handle EOF cleanly/);
+  const stopHook = await s.core.call('hook', { vendor: 'agy', event: 'Stop' }, s.who(id));
+  assert.deepEqual(stopHook, {});
   const ev = s.events(id).filter(e => e.kind === 'unparked').at(-1);
   assert.match(ev.text, /fresh launch: no saved session/);
   assert.equal(ev.data.mode, 'fresh');
@@ -361,4 +378,92 @@ test('codex over fixContextK: polls codexUsage for context_tokens drop during co
   const ev = s.events(id).filter(e => e.kind === 'unparked').at(-1);
   assert.match(ev.text, /compacted from 160k → 28k/);
   assert.deepEqual(ev.data, { mode: 'compacted', context_before: 160000, context_after: 28000 });
+});
+
+test('sendMail/reply returns before over-threshold compaction finishes (detached fix wake), and unpause does not block', async () => {
+  const s = await setup({ fixContextK: 50, compactTimeoutMs: 5000, compactPollMs: 10 });
+  const id = await s.spawnReported({ brief: 'async compact task', ctxPct: 75, decisions: '- Kept wake async', park: false }); // 150k > 50k
+  s.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id);
+
+  let compactStarted = false;
+  let compactDelivered = false;
+  s.host.state.onType = async (_agentId, text) => {
+    if (text.startsWith('/compact')) compactStarted = true;
+    else if (text.includes('fix the race')) compactDelivered = true;
+  };
+
+  const t0 = Date.now();
+  await s.core.call('reply', { agent: id, text: 'fix the race' });
+  const elapsed = Date.now() - t0;
+
+  assert.ok(elapsed < 1000, `reply must return before compaction finishes (took ${elapsed} ms)`);
+  assert.equal(compactDelivered, false, 'mail not delivered yet while compaction is still running');
+
+  // Let detached compaction send /compact, then drop context so it finishes.
+  await settle(2);
+  assert.equal(compactStarted, true, 'detached wake sent /compact');
+  assert.equal(compactDelivered, false, 'still waiting for context drop');
+  await s.reportCtx(id, 14, 200000, 'claude'); // 28k
+  await settle(3);
+
+  assert.equal(compactDelivered, true, 'mail delivered once detached compaction finished');
+  const ev = s.events(id).filter(e => e.kind === 'woken').at(-1);
+  assert.match(ev.text, /compacted from 150k → 28k/);
+
+  // Frozen (paused running) reported implementer woken on unpause also runs compaction detached without blocking unpause.
+  const s2 = await setup({ fixContextK: 50, compactTimeoutMs: 5000, compactPollMs: 10 });
+  const id2 = await s2.spawnReported({ brief: 'paused fix task', ctxPct: 75, park: false });
+  s2.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id2);
+  const job2 = await s2.claim();
+  await s2.core.call('pause', { agent: id2 });
+  await s2.core.call('test.report', { id: job2.id, report: { sha: job2.sha, status: 'fail', passed: 0, failed: 1, skipped: 0, failures: [], duration_s: 1 } }, s2.runner);
+  await settle();
+
+  const t1 = Date.now();
+  await s2.core.call('unpause', { agent: id2 });
+  assert.ok(Date.now() - t1 < 1000, 'unpause returns before compaction finishes');
+  await settle(2);
+  assert.equal(s2.host.typed.length, 1);
+  assert.match(s2.host.typed[0][1], /^\/compact .*gate failure/);
+  await s2.reportCtx(id2, 12, 200000, 'claude'); // 24k
+  await settle(3);
+  assert.equal(s2.host.typed.length, 2);
+  assert.match(s2.host.typed[1][1], /Gate test job .* fail/);
+});
+
+test('fresh fix brief excludes stale review findings after approval or after a newer reported commit', async () => {
+  // Case 1: round 1 changes, then round 2 approved → fresh wake for reply must NOT show round 1 findings.
+  const s1 = await setup({ fixContextK: 100 });
+  const id1 = await s1.spawnReported({ brief: 'approved feature', vendor: 'agy', ctxPct: 80, decisions: '- Kept schema flat' });
+  const sha1 = s1.row(id1).sha;
+  s1.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_1', 1, ?, 'changes', 'Old issue', ?, ?)")
+    .run(id1, sha1, JSON.stringify([{ file: 'src/old.mjs', line: 9, severity: 'high', text: 'stale finding from round 1' }]), new Date().toISOString());
+  s1.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_2', 2, ?, 'approve', 'Looks good', '[]', ?)")
+    .run(id1, sha1, new Date().toISOString());
+  s1.db.prepare("UPDATE agents SET review_state = 'approved', review_round = 2, review_sha = ? WHERE id = ?").run(sha1, id1);
+
+  await s1.core.call('reply', { agent: id1, text: 'rebase onto latest main' });
+  await settle();
+  const brief1 = s1.host.starts.at(-1).brief;
+  assert.doesNotMatch(brief1, /stale finding from round 1/);
+  assert.doesNotMatch(brief1, /Old issue/);
+  assert.match(brief1, /rebase onto latest main/);
+
+  // Case 2: round 1 changes on shaA, worker fixes and re-reports shaB, then gate fails on shaB before round 2 review.
+  const s2 = await setup({ fixContextK: 100 });
+  const id2 = await s2.spawnReported({ brief: 're-reported feature', vendor: 'agy', ctxPct: 80, decisions: '- Fixed round 1' });
+  const shaA = s2.row(id2).sha;
+  s2.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_1', 1, ?, 'changes', 'Round 1 bug', ?, ?)")
+    .run(id2, shaA, JSON.stringify([{ file: 'src/a.mjs', line: 3, severity: 'high', text: 'already fixed in shaB' }]), new Date().toISOString());
+  s2.db.prepare("UPDATE agents SET review_state = 'changes', review_round = 1, review_sha = ? WHERE id = ?").run(shaA, id2);
+  // Simulate worker re-reporting a newer commit shaB (review_sha still points to shaA).
+  s2.clones.commit(id2);
+  const shaB = s2.clones.head(id2);
+  s2.db.prepare('UPDATE agents SET sha = ? WHERE id = ?').run(shaB, id2);
+  await s2.core.call('reply', { agent: id2, text: 'gate failed on shaB' });
+  await settle();
+  const brief2 = s2.host.starts.at(-1).brief;
+  assert.doesNotMatch(brief2, /already fixed in shaB/);
+  assert.doesNotMatch(brief2, /Round 1 bug/);
+  assert.match(brief2, /gate failed on shaB/);
 });

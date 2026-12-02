@@ -161,6 +161,8 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const changing = new Set();
   /** Workers currently compacting before fix-round delivery: id → { sentAt, stoppedAt, sessionStartedAt }. */
   const compacting = new Map();
+  /** Workers with a detached over-threshold fix wake in flight (compacting or restarting fresh). */
+  const fixWaking = new Set();
   /** Validated config.json values (src/settings.mjs): read as they are, never checked here. */
   const cfg = () => settings.get();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
@@ -1813,7 +1815,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (!A.blocked(a) && !A.pausedOrRestarting(a)) kvDel(db, key); // reported, ended, failed
       return false;
     }
-    if (!a.idle || a.flow || changing.has(id) || mail.unread(db, id)) return false;
+    if (!a.idle || a.flow || changing.has(id) || fixWaking.has(id) || mail.unread(db, id)) return false;
     if (tests.open({ agent: id }).length) return false;
     const at = JSON.parse(v).at;
     const mtime = Number((await host.run(a.slot, ['stat', '-c', '%Y', `${a.dir}/${PROGRESS_NOTE}`]).catch(() => ({ stdout: '' }))).stdout.trim());
@@ -2496,7 +2498,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced,
-    busy: (id) => launching.has(id) || changing.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
+    busy: (id) => launching.has(id) || changing.has(id) || fixWaking.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
     relaunch, fail: failAgent, startQueued, clone, gateOf: (id, sha) => tests.gateOf(id, sha),
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), deferred: (id) => landing.store.deferred(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
@@ -2592,7 +2594,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function park(id) {
     const a = agentRow(id);
     // Idle: its turn ended and no hook ran since (mail typed into it meanwhile means it is busy again).
-    if (!a || !A.reportedRunning(a) || !a.idle || !a.slot || a.host !== 'hub' || changing.has(id) || landing.merging(id)) return false;
+    if (!a || !A.reportedRunning(a) || !a.idle || !a.slot || a.host !== 'hub' || changing.has(id) || fixWaking.has(id) || landing.merging(id)) return false;
     changing.add(id);
     try {
       update(id, { idle: 0 }); // wake() types only into idle TUIs: mail arriving now waits for the unpark
@@ -2643,8 +2645,26 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return normalizeDecisions(raw);
   }
   const prBodyFor = (a, { partial = false } = {}) => prBody(a, { stackedNote: stackedNote(a), decisions: kvGet(db, `decisions:${a.id}`) || '', partial });
-  const peekMail = (id) => db.prepare('SELECT sender, text FROM mail WHERE recipient = ? AND seen_at IS NULL ORDER BY id').all(id).map(m => `[${m.sender}] ${m.text}`);
-  const latestChangesReview = (id) => db.prepare("SELECT * FROM reviews WHERE agent = ? AND verdict = 'changes' ORDER BY id DESC LIMIT 1").get(id) || null;
+  const unreadMail = (id) => db.prepare('SELECT id, sender, text FROM mail WHERE recipient = ? AND seen_at IS NULL ORDER BY id').all(id);
+  const formatPeek = (rows) => rows.map(m => `[${m.sender}] ${m.text}`);
+  const peekMail = (id) => formatPeek(unreadMail(id));
+  function markMailSeen(rows) {
+    if (!rows.length) return;
+    const at = now();
+    const mark = db.prepare('UPDATE mail SET seen_at = ? WHERE id = ? AND seen_at IS NULL');
+    for (const r of rows) mark.run(at, r.id);
+  }
+  /** Active unaddressed 'changes' review for the agent's current round/sha (excludes earlier rounds or approved reviews). */
+  function activeChangesReview(a) {
+    const cur = agentRow(a.id) || a;
+    if (!['changes', 'stuck'].includes(cur.review_state)) return null;
+    if (cur.review_sha && cur.sha && cur.review_sha !== cur.sha) return null;
+    const rev = db.prepare('SELECT * FROM reviews WHERE agent = ? ORDER BY id DESC LIMIT 1').get(cur.id);
+    if (!rev || rev.verdict !== 'changes') return null;
+    if (cur.review_round && rev.round !== cur.review_round) return null;
+    if (cur.sha && rev.sha && rev.sha !== cur.sha) return null;
+    return rev;
+  }
   async function diffStatOf(a) {
     const live = await clone.stat(a).catch(() => '');
     if (live) return live;
@@ -2653,7 +2673,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function buildFixBrief(a, { preamble, why, mailLines }) {
     const cg = codegraph.enabled(await repoConfig(a));
     const [decisions, diffStat] = await Promise.all([readDecisions(a), diffStatOf(a)]);
-    return fixBrief({ preamble, baseBrief: briefText({ ...a, codegraph: cg }), why, decisions, review: latestChangesReview(a.id), mailLines, diffStat, base: a.base });
+    return fixBrief({ preamble, baseBrief: briefText({ ...a, codegraph: cg }), why, decisions, review: activeChangesReview(a), mailLines, diffStat, base: a.base });
   }
   function resetLiveContext(id) {
     const cur = agentRow(id);
@@ -2670,7 +2690,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return compactInTmux({
       slot: a.slot, id: a.id, command, before, limit: fixContextK() * 1000, host, state,
       readContext: () => liveContext(agentRow(a.id)),
-      isActive: () => { const cur = agentRow(a.id); return Boolean(cur && !A.finished(cur)); },
+      isActive: () => { const cur = agentRow(a.id); return Boolean(cur && !A.finished(cur) && !A.paused(cur)); },
       refreshCodex: () => (a.vendor === 'codex' && host.codexUsage ? host.codexUsage(a.slot, a.created_at, a.session_id).then(p => { if (p) recordUsage(agentRow(a.id), p); }) : Promise.resolve()),
       timeoutMs: compactTimeoutMs, pollMs: compactPollMs, readyMs,
     });
@@ -2678,11 +2698,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function launchFreshFix(a, { preamble, why, newClone = false, unpark = null, inPlace = false }) {
     keepTranscript(a);
     await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));
-    const mailLines = peekMail(a.id);
-    const text = await buildFixBrief(a, { preamble, why, mailLines });
+    const mailRows = unreadMail(a.id);
+    const text = await buildFixBrief(a, { preamble, why, mailLines: formatPeek(mailRows) });
     resetLiveContext(a.id);
     const options = await workerOptions(agentRow(a.id), { restart: true, newClone, unpark, fixBrief: text });
     options.resumeArgv = undefined;
+    markMailSeen(mailRows);
     if (inPlace) {
       update(a.id, { idle: 0 });
       const reused = await Promise.resolve(host.restartWorker?.(options)).catch(() => false);
@@ -2780,7 +2801,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvDel(db, `nudged:${id}`);
     kvDel(db, `watch:${id}`);
     kvDel(db, `peer-woken:${id}`);
-    if (cur?.role === 'impl' && (A.reportedRunning(cur) || A.pausedReported(cur))) kvSet(db, `fix-wake:${id}`, JSON.stringify({ why }));
+    if (cur?.role === 'impl' && (A.reportedRunning(cur) || A.pausedReported(cur)) && !fixWaking.has(id) && !compacting.has(id)) kvSet(db, `fix-wake:${id}`, JSON.stringify({ why }));
     if (A.parked(cur)) { if (Object.keys(fields).length) update(id, fields); unpark(cur, why); return; }
     if (A.unparking(cur)) { if (Object.keys(fields).length) update(id, fields); return; } // already coming back
     if (A.restarting(cur) || A.pausedQueued(cur)) { if (Object.keys(fields).length) update(id, fields); return; }
@@ -2847,11 +2868,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const emitUnread = (a, note) => { if (note) emit(a.delegator, a.id, 'merged-unread', note); };
 
   // ---------- mail wake ----------
-  /** Idle worker with unread mail: type the mail into its TUI (compacting or starting fresh first for over-threshold fix rounds). */
+  /** Idle worker with unread mail: type the mail into its TUI (compacting or starting fresh detached for over-threshold fix rounds). */
   async function wake(id) {
     const a = agentRow(id);
     if (A.parked(a) && mail.unread(db, id)) { unpark(a, 'mail arrived'); return false; }
-    if (!a || !a.idle || !A.atWork(a) || !mail.unread(db, id) || compacting.has(id) || changing.has(id)) return false;
+    if (!a || !a.idle || !A.atWork(a) || !mail.unread(db, id) || compacting.has(id) || fixWaking.has(id)) return false;
     const rawFix = a.role === 'impl' ? kvGet(db, `fix-wake:${id}`) : null;
     if (rawFix) {
       kvDel(db, `fix-wake:${id}`);
@@ -2861,33 +2882,43 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const mailLines = peekMail(id);
       const focus = compactFocus({ why, base: a.base, mailLines });
       const decision = chooseWakeMode({ vendor: a.vendor, hasSession: true, contextTokens: before, limitK: fixContextK(), parked: false, focus });
-      if (decision.mode === 'compact') {
-        const st = { sentAt: null, stoppedAt: null, sessionStartedAt: null };
-        changing.add(id);
-        compacting.set(id, st);
-        let comp;
-        try {
-          update(id, { idle: 0 });
-          comp = await runCompaction(a, { command: decision.command, before, readyMs: 0, state: st });
-        } finally { compacting.delete(id); changing.delete(id); }
-        const cur = agentRow(id);
-        if (!cur || A.finished(cur)) return false;
-        if (comp.ok) {
-          await deliverAfterCompact(cur);
-          emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'compacted', before: comp.before, after: comp.after, why }), now(), wakeData({ mode: 'compacted', before: comp.before, after: comp.after }));
-          return true;
-        }
-        changing.add(id);
-        try { await launchFreshFix(cur, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true }); }
-        finally { changing.delete(id); }
-        emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0 }));
-        return true;
-      }
-      if (decision.mode === 'fresh') {
-        changing.add(id);
-        try { await launchFreshFix(a, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true }); }
-        finally { changing.delete(id); }
-        emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: decision.reason, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: decision.reason, before, after: 0 }));
+      if (decision.mode === 'compact' || decision.mode === 'fresh') {
+        fixWaking.add(id);
+        const st = decision.mode === 'compact' ? { sentAt: null, stoppedAt: null, sessionStartedAt: null } : null;
+        if (st) compacting.set(id, st);
+        update(id, { idle: 0 });
+        later(`fix-wake ${id}`, async () => {
+          try {
+            if (decision.mode === 'compact') {
+              let comp;
+              try { comp = await runCompaction(a, { command: decision.command, before, readyMs: 0, state: st }); }
+              finally { compacting.delete(id); }
+              const cur = agentRow(id);
+              if (!cur || A.finished(cur)) return;
+              if (A.paused(cur)) { kvSet(db, `fix-wake:${id}`, rawFix); return; }
+              if (comp.ok) {
+                await deliverAfterCompact(cur);
+                emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'compacted', before: comp.before, after: comp.after, why }), now(), wakeData({ mode: 'compacted', before: comp.before, after: comp.after }));
+                return;
+              }
+              await launchFreshFix(cur, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true });
+              const afterLaunch = agentRow(id);
+              if (!afterLaunch || A.finished(afterLaunch)) return;
+              emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0 }));
+              return;
+            }
+            const cur = agentRow(id);
+            if (!cur || A.finished(cur)) return;
+            if (A.paused(cur)) { kvSet(db, `fix-wake:${id}`, rawFix); return; }
+            await launchFreshFix(cur, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true });
+            const afterLaunch = agentRow(id);
+            if (!afterLaunch || A.finished(afterLaunch)) return;
+            emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: decision.reason, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: decision.reason, before, after: 0 }));
+          } finally {
+            compacting.delete(id);
+            fixWaking.delete(id);
+          }
+        });
         return true;
       }
       const lines = mail.take(db, id);
@@ -2936,7 +2967,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       } else {
         if (a) {
           if (from === 'user' || from === a.delegator) questionAnswered(r);
-          if (a.role === 'impl' && A.reportedRunning(a) && !kvGet(db, `fix-wake:${r}`)) kvSet(db, `fix-wake:${r}`, JSON.stringify({ why: 'mail arrived' }));
+          if (a.role === 'impl' && A.reportedRunning(a) && !fixWaking.has(r) && !compacting.has(r) && !kvGet(db, `fix-wake:${r}`)) kvSet(db, `fix-wake:${r}`, JSON.stringify({ why: 'mail arrived' }));
           const why = `mail from ${from}: "${String(text).slice(0, 120)}"`;
           // Another worker has no say over a merge: its mail only wakes (PRD "Brought back after its report").
           if (!worker && hold) await holdMerge(r, why);
@@ -2960,7 +2991,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       // Heartbeat (PRD "No stuck agents, part 2"): a tool call from a busy agent within 10 s of the last write writes nothing.
       if (TOOL_EVENTS.has(event) && A.working(a) && !a.idle && (!sessionId || a.session_id === sessionId)
         && Date.now() - Date.parse(a.last_activity_at || 0) < HEARTBEAT_MS) {
-        return !comp && canInject(vendor, event) && mail.unread(db, identity) ? { context: mail.take(db, identity).join('\n') } : {};
+        return !comp && !fixWaking.has(identity) && canInject(vendor, event) && mail.unread(db, identity) ? { context: mail.take(db, identity).join('\n') } : {};
       }
       if (sessionId && a.session_id !== sessionId) update(identity, { session_id: sessionId });
       if (['review', 'verify'].includes(a.role) && event === 'SessionStart') later(`review facts ${a.depends_on || a.id}`, () => reviewFacts(agentRow(identity)));
@@ -2979,6 +3010,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           update(identity, { idle: 1 });
           return {};
         }
+        if (fixWaking.has(identity)) return {};
         if (mail.unread(db, identity) && a.role === 'impl' && kvGet(db, `fix-wake:${identity}`) && (liveContext(a) ?? 0) > fixContextK() * 1000) {
           // Over fixContextK: let this turn end so wake() can compact or start fresh before delivering the mail.
           update(identity, { idle: 1 });
@@ -3026,7 +3058,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (event === 'Stop') return mail.unread(db, identity) ? { block: `Mail arrived: ${mail.take(db, identity).join(' | ')}` } : {};
     }
     const lines = event === 'SessionStart' ? [`Hauptling mailbox identity: ${identity}. Mail: \`hauptling mail send ${identity} <to> "<≤300 chars>"\`.`] : [];
-    if (!(who.agent && compacting.has(identity)) && canInject(vendor, event)) lines.push(...mail.take(db, identity));
+    if (!(who.agent && (compacting.has(identity) || fixWaking.has(identity))) && canInject(vendor, event)) lines.push(...mail.take(db, identity));
     return lines.length ? { context: lines.join('\n') } : {};
   }
 
@@ -5904,7 +5936,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const unchanged = () => {
         const current = agentRow(a.id);
         const seen = db.prepare('SELECT seen_at FROM identities WHERE identity = ?').get(a.id)?.seen_at;
-        return !changing.has(a.id) && current.state === a.state && current.updated_at === a.updated_at && seen === a.seen_at;
+        return !changing.has(a.id) && !fixWaking.has(a.id) && current.state === a.state && current.updated_at === a.updated_at && seen === a.seen_at;
       };
       try {
         if (!unchanged() || mapRunning(a)) continue; // a script map's container has no CLI to watch
