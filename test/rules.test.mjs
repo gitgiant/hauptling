@@ -156,3 +156,18 @@ test('rules setting: delegator set --rules off|on', async () => {
   assert.equal(s.db.prepare('SELECT rules FROM delegators WHERE id = ?').get(s.d).rules, 0);
   assert.equal((await s.core.call('delegator.set', { delegator: s.d, rules: true })).rules, true);
 });
+
+test('map leftovers: a partial report of a script map or batch gets one follow-up; a lost follow-up one more', () => {
+  const none = () => 0;
+  assert.equal(ruleFor({ kind: 'report', data: { status: 'partial', leftovers: true }, count: none }).action, 'followup');
+  assert.equal(ruleFor({ kind: 'report', data: { status: 'partial', leftovers: true }, count: (k) => (k === 'leftovers' ? 1 : 0) }), null, 'once per agent');
+  assert.equal(ruleFor({ kind: 'report', data: { status: 'partial' }, count: none }), null, 'a plain partial report wakes');
+  assert.equal(ruleFor({ kind: 'report', data: { status: 'done', leftovers: true }, count: none }), null);
+  for (const kind of ['killed', 'closed', 'failed']) {
+    assert.equal(ruleFor({ kind, data: { leftovers: true, followupGen: 1 }, count: none })?.rule, 'leftovers-lost', kind);
+    assert.equal(ruleFor({ kind, data: { leftovers: true, followupGen: 2 }, count: none }), null, `${kind}: lost twice wakes`);
+    assert.equal(ruleFor({ kind, data: {}, count: none }), null);
+  }
+  assert.equal(ruleFor({ kind: 'failed', data: { leftovers: true, followupGen: 1, error: 'ECONNRESET' }, count: none }).rule, 'network', 'a failure class rule comes first');
+  assert.equal(RULES.leftovers.action, 'followup');
+});

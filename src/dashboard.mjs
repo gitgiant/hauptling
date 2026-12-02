@@ -386,6 +386,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         headroom: core.headroomNote?.(a) ?? null,
         blocker: core.blockerNote?.(a) ?? null,
         waits_on: core.planWaits?.(a) ?? null, // a plan task's open dependencies (PRD "Software Factory" part 2)
+        map: a.plan ? core.mapPanel?.(a) ?? null : null, // a map task's progress, digest and ledger (part 5)
         status: db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text || null,
         test: testOf(t) || testOf(hostTest),
         host_test: t && hostTest ? testOf(hostTest) : null,

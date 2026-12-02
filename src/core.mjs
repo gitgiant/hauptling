@@ -47,6 +47,8 @@ const ROTATE_PREAMBLE = `You were restarted fresh to keep your context small. Fi
 const ENDED = ['merged', 'killed', 'closed', 'handed-off'];
 /** A plan task in one of these is lost to the tasks that build on it, until `plan retry` (PRD "Software Factory" part 2). */
 const TASK_LOST = ['killed', 'failed', 'closed'];
+/** Event kinds of an agent lost (its state one of TASK_LOST). */
+const LOST_KINDS = ['killed', 'failed', 'closed'];
 /** Reported and waiting on its gate or PR: `done` still has its container, `parked` gave it up (PRD "Parking"). */
 const REPORTED = ['done', 'parked'];
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
@@ -90,7 +92,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -206,7 +208,15 @@ export function createCore({ db, host, github, notify = () => false, models = lo
     }
     let quiet = isQuietEvent(kind, text);
     let line = String(text);
+    // A leftovers follow-up lost (map tasks, part 5): the rules spawn it again once; lost twice, this event wakes.
+    let lostFollowup = agent && LOST_KINDS.includes(kind) && !data?.noRule ? followupOf(agent) : null;
+    if (lostFollowup && planRow(lostFollowup.plan)?.state !== 'active') lostFollowup = null; // a cancelled plan: just lost
+    if (lostFollowup) data = { ...data, leftovers: true, followupGen: lostFollowup.gen };
     const r = agent ? takeRule(delegator, agent, kind, data) : null;
+    if (lostFollowup && !r) {
+      line = `${line.slice(0, 380)} (the follow-up for the leftovers of ${lostFollowup.task}, lost ${lostFollowup.gen > 1 ? 'twice' : 'with the rules off'}: \`hauptling plan retry ${lostFollowup.plan} ${lostFollowup.task}\` spawns it again)`;
+      quiet = false;
+    }
     if (r?.action === 'wake') toast(agent, { title: `${agent}: ${kind}`, body: line.slice(0, 300), choices: [], links: null, dashboard: `${publicUrl}/` });
     else if (r) {
       line = `${line.slice(0, 540)} → ${DONE_WORDS[r.action]} (rules)`;
@@ -251,6 +261,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       }
       if (r.action === 'merge') return merge({ agent });
       if (r.action === 'respawn') return respawn(a);
+      if (r.action === 'followup') return spawnFollowup(a, r.rule);
       // keep-going: nothing to do; the caller acted on the returned rule.
     };
     const go = () => act().catch(e => {
@@ -1331,6 +1342,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const exclude = `printf '%s\\n' ${CLONE_EXCLUDES.join(' ')} >> "$1/.git/info/exclude"`;
     await host.run(a.slot, ['sh', '-c', `mkdir -p "$(dirname "$0")" && cat > "$0"${newClone ? ` && ${exclude}` : ''}`, briefPath, a.dir],
       { input: restart ? `${preamble}\n\n${brief}` : brief });
+    await writeMapFiles(a).catch(e => log(`map files ${a.id}: ${e.message}`));
     const prompt = restart ? `${preamble}\n${START_PROMPT}` : START_PROMPT;
     const argv = launchArgv(cfg, a.vendor, entry, prompt, a.effort);
     const args = argv.filter(arg => arg !== prompt);
@@ -1931,7 +1943,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);
     if (guarded) lines.push(`  needs your OK to merge: ${protectWhy(guarded)}`);
-    emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
+    emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
@@ -2378,7 +2390,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     db.prepare('UPDATE plans SET maps = ? WHERE id = ?').run(JSON.stringify(all), planId);
   }
   /** The record of a map task as its current agent started it (null before it started, or after a retry). */
-  const mapRec = (p, name) => { const r = planMaps(p)[name]; return r && r.agent === taskAgent(p.id, name)?.id ? r : null; };
+  const mapRec = (p, name) => {
+    const r = planMaps(p)[name];
+    const cur = taskAgent(p.id, name)?.id;
+    return r && cur && (r.agent === cur || r.followup === cur) ? r : null; // a script map's leftovers follow-up keeps its record
+  };
   /** The map task a batch's task name ("m.2") belongs to, else null. Task names have no dots, batch names do. */
   function mapOfBatch(p, name) {
     const i = String(name || '').lastIndexOf('.');
@@ -2397,6 +2413,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const b = rec?.batches?.find(x => x.name === name);
     return b ? batchSpec(tasks.find(x => x.name === m), b, rec.batches.length) : null;
   }
+  /** How many batches an item map fans out into, for estimates; null when its items come from `itemsFrom`. */
+  const mapBatches = (t) => (t.map?.items ? Math.ceil(t.map.items.length / batchSize(t)) : null);
   /** A map task's row has fanned out into batches (so it has started, though its own row still waits). */
   function mapStarted(a) {
     const p = a?.plan && planRow(a.plan);
@@ -2599,8 +2617,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     const keep = `${dirname(host.workRoot)}/maps/${id}`;
     await host.run(a.slot, ['sh', '-c', 'mkdir -p "$1" && cp "$0"/ledger.jsonl "$0"/digest.txt "$1"/', `${a.dir}/.hauptling/flows/${MAP_FLOW}`, keep]).catch(e => log(`script map ${id}: keeping its ledger: ${e.message}`));
-    setMap(m.p.id, m.t.name, { ...rec, state: 'reported', ledger: `${keep}/ledger.jsonl` });
     const clean = r.state === 'finished' && !r.unfinished.length && !r.counts.pending;
+    // What a leftovers follow-up gets listed in its brief (the kept ledger has them all).
+    setMap(m.p.id, m.t.name, { ...rec, state: 'reported', ledger: `${keep}/ledger.jsonl`, ...(clean ? {} : { leftovers: r.unfinished.slice(0, FOLLOWUP_ITEMS_MAX) }) });
     const text = `Script map ${m.t.name}: ${r.digest.split('\n')[0]}`.slice(0, MAIL_MAX);
     let res;
     try { res = await report({ agent: id }, { text, status: clean ? 'done' : 'partial', followups: clean ? [] : leftovers(r, keep) }); }
@@ -2638,6 +2657,133 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     else out.push(...items.slice(0, room - 1), `… and ${items.length - room + 1} more unfinished items: ${keep}/ledger.jsonl`);
     return out.map(x => x.slice(0, MAIL_MAX));
   }
+
+  // ---------- map files: a map task's digest (and a script map's ledger) in the clones that need them ----------
+  /** In a clone, kept out of git with the rest of .hauptling/: `<MAP_FILES>/<task>/digest.txt`, … */
+  const MAP_FILES = '.hauptling/maps';
+  /** The map tasks whose files go into this agent's clone: its map dependencies, and its own script map as its follow-up. */
+  function mapFilesFor(a) {
+    const p = a?.plan && planRow(a.plan);
+    if (!p) return [];
+    const tasks = planTasks(p);
+    const names = depsOf(a).filter(n => tasks.find(t => t.name === n)?.map);
+    const f = followupOf(a.id);
+    if (f && f.map === f.task) names.push(f.map);
+    return [...new Set(names)];
+  }
+  /** An item map's digest: its batches, their agents and what each reported. */
+  function itemMapDigest(p, name) {
+    const rec = planMaps(p)[name];
+    if (!rec) return `Map task ${name} (plan ${p.id}): not started.`;
+    const lines = (rec.batches || []).map(b => { const x = taskAgent(p.id, b.name); return `- ${b.name} (${b.items.length} items; ${x ? `${x.id}, ${x.state}` : 'no agent'}): ${x?.report || '(no report)'}`; });
+    return [`Map task ${name} (plan ${p.id}): ${rec.items} items in ${lines.length} batch${lines.length === 1 ? '' : 'es'} of up to ${rec.batch}.`, ...lines].join('\n');
+  }
+  /** Writes the map files (mapFilesFor) into the agent's clone; the brief names them. */
+  async function writeMapFiles(a) {
+    const p = a.plan && planRow(a.plan);
+    for (const n of mapFilesFor(a)) {
+      const t = planTasks(p).find(x => x.name === n);
+      const rec = planMaps(p)[n];
+      const dir = `${a.dir}/${MAP_FILES}/${n}`;
+      const put = (file, text) => host.run(a.slot, ['sh', '-c', 'mkdir -p "$(dirname "$0")" && cat > "$0"', `${dir}/${file}`], { input: text });
+      if (!t.map.script) { await put('digest.txt', `${itemMapDigest(p, n)}\n`); continue; }
+      await put('digest.txt', `${rec?.digest || `Script map ${n}: no digest yet.`}\n`);
+      if (rec?.ledger) await host.run(a.slot, ['cp', rec.ledger, `${dir}/ledger.jsonl`]).catch(e => log(`map files ${a.id}: ${n}'s ledger: ${e.message}`));
+      if (followupOf(a.id)?.map === n) {
+        await put('script.mjs', t.map.script);
+        if (rec?.items) await put('items.json', JSON.stringify(rec.items));
+      }
+    }
+  }
+
+  // ---------- leftovers (PRD "Software Factory" part 5): one follow-up worker finishes what a map task left ----------
+  /** Items a follow-up's brief lists; the rest are in the ledger in its clone. */
+  const FOLLOWUP_ITEMS_MAX = 200;
+  /** A leftovers follow-up's record (kv `leftovers:<id>`: { plan, task, map, gen, from, source }), else null. */
+  function followupOf(id) {
+    try { return JSON.parse(kvGet(db, `leftovers:${id}`) || 'null'); } catch { return null; }
+  }
+  /** The map task whose leftovers a partial report of this agent leaves (a script map's own row, or a batch), else null. */
+  function leftoversMap(a) {
+    if (a?.role !== 'impl' || !a.plan || !a.task || followupOf(a.id)) return null;
+    if (scriptMapOf(a)) return a.task;
+    return mapOfBatch(planRow(a.plan), a.task);
+  }
+  /** The brief of the follow-up for a partial script map or batch `a`: what is left, from its digest or report. */
+  function followupBrief(p, a, mapName) {
+    const files = `.hauptling/maps/${mapName}`;
+    const t = planTasks(p).find(x => x.name === mapName);
+    const keep = `Your branch goes on from ${a.id}'s branch${a.gate === 'none' ? ' (it committed nothing)' : ', so its work is already in it: don\'t redo or revert that'}. Finish the leftovers (by hand, or with a Flow of your own for many items), then report as usual.`;
+    if (a.task === mapName) { // a script map
+      const rec = planMaps(p)[mapName] || {};
+      const list = (rec.leftovers || []).map(e => `- ${e.status === 'look' ? 'needs a look' : 'failed'}: ${e.item}${e.error ? ` (${e.error})` : ''}`);
+      const more = (rec.counts ? rec.counts.failed + rec.counts.look : list.length) - list.length;
+      const own = goals.renderBrief({ ...t, brief: t.brief || '' }, planReqs(p)).trim();
+      return [`# Leftovers of script map ${mapName} (plan ${p.id})`,
+        `The script map ${mapName} ran its script as a Flow with no model and left items unfinished (${rec.counts ? countsLine(rec.counts) : 'counts unknown'}). ${keep}`,
+        `Its script, items, ledger and digest are in ${files}/ (script.mjs, ${rec.items ? 'items.json, ' : ''}ledger.jsonl, digest.txt; kept out of git). An item with no ledger line was not attempted.`,
+        own ? `## The task\n\n${own}` : '',
+        rec.digest ? `## Digest\n\n${rec.digest}` : '',
+        `## Items left\n\n${[...list, ...(rec.counts?.pending ? [`- ${rec.counts.pending} items not attempted`] : []), ...(more > 0 ? [`- … and ${more} more: ${files}/ledger.jsonl`] : [])].join('\n') || '- (none listed: see the ledger)'}`,
+      ].filter(Boolean).join('\n\n');
+    }
+    const spec = taskSpecOf(p, a.task);
+    let followups = [];
+    try { followups = JSON.parse(a.followups || '[]') || []; } catch {}
+    return [`# Leftovers of ${a.task} (map task ${mapName}, plan ${p.id})`,
+      `The worker on this batch (${a.id}) reported partial work: ${a.report || '(no report)'}`,
+      followups.length ? `What it left:\n${followups.map(x => `- ${x}`).join('\n')}` : '',
+      keep,
+      `## The batch's brief\n\n${spec?.brief || ''}`,
+    ].filter(Boolean).join('\n\n');
+  }
+  /**
+   * The rules' `followup` action: the leftovers of a partial script map or batch go to one new worker on the same plan
+   * task (so dependents wait for it), on the source's branch; the source is handed off and its partial PR closed.
+   * `leftovers-lost` (or a `plan retry` of a lost follow-up, `retry`) spawns a lost follow-up again with its brief.
+   */
+  async function spawnFollowup(src, rule, { retry = false, vendor, model, brief: newBrief } = {}) {
+    src = src && agentRow(src.id);
+    const p = src?.plan && planRow(src.plan);
+    if (!p || p.state !== 'active' || taskAgent(p.id, src.task)?.id !== src.id) return null; // cancelled, or replaced already
+    const prev = followupOf(src.id);
+    let brief, from, gen, mapName;
+    if (prev) {
+      if (!TASK_LOST.includes(src.state)) return null; // brought back meanwhile
+      ({ from, map: mapName } = prev);
+      brief = newBrief != null ? bounded(newBrief, 100000, 'Brief') : src.brief;
+      gen = prev.gen + 1;
+    } else {
+      mapName = rule === 'leftovers' && leftoversMap(src);
+      if (!mapName || !REPORTED.includes(src.state) || src.report_status !== 'partial') return null;
+      brief = followupBrief(p, src, mapName);
+      from = src.gate !== 'none' && src.sha ? src.branch : null;
+      gen = 1;
+    }
+    const { map: _m, testWriter: _tw, goal: _g, acceptance: _a, notes: _n, covers: _c, checks: _k, ...rest } = taskSpecOf(p, src.task);
+    const spec = { ...rest, brief, title: `${rest.title || src.task}: leftovers`.slice(0, 72) };
+    if (model) { spec.model = model; if (!vendor) delete spec.vendor; }
+    if (vendor) spec.vendor = vendor;
+    await readPlanSlots();
+    const made = allOrNothing(() => {
+      const r = spawnRows(taskSpawn(p.delegator, p.id, spec, false, planReqs(p)));
+      if (from) update(r.id, { start_from: from });
+      kvSet(db, `leftovers:${r.id}`, JSON.stringify({ plan: p.id, task: src.task, map: mapName, gen: retry ? 1 : gen, from, source: prev?.source || src.id }));
+      if (mapName === src.task) { const rec = planMaps(p)[mapName]; if (rec) setMap(p.id, mapName, { ...rec, followup: r.id }); }
+      return r;
+    });
+    if (!prev) { // the source hands its task to the follow-up; its partial PR is carried by the follow-up's
+      await cleanup(src, 'handed-off', { resumeQueue: false });
+      setStatus(src.id, `handed-off: its leftovers went to ${made.id}`.slice(0, STATUS_MAX));
+      const slug = githubSlug(src.repo);
+      if (slug && src.pr_number && github.prClose) Promise.resolve(github.prClose(slug, src.pr_number, `Partial: its leftovers went to ${made.id}, which goes on from this branch (hauptling).`)).catch(e => log(`close PR ${src.id}: ${e.message}`));
+    }
+    kvDel(db, `dep-lost:${src.id}`);
+    emit(p.delegator, made.id, 'map-leftovers', `${made.id} (plan ${p.id}, task ${src.task}) takes the leftovers of ${prev ? `${prev.source}: ${src.id}, the follow-up before it, was ${src.state}` : `${src.id} (partial)`}${from ? `, going on from ${from}` : ''}`, now(), { plan: p.id, task: src.task, map: mapName, source: src.id, gen });
+    await startQueued(p.delegator);
+    return { plan: p.id, task: src.task, id: made.id, replaces: src.id, state: agentRow(made.id).state };
+  }
+
   /**
    * `hauptling plan map-script P TASK FILE` (a goal's planner: `goal map-script TASK FILE`): replaces a script map's
    * script, not a plan amendment. After a sample that didn't come out clean it runs again (a fresh clone, a fresh
@@ -2784,7 +2930,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const lines = deps.map(n => {
       const d = taskAgent(a.plan, n);
       const where = d?.state === 'merged' ? `merged into ${a.base}` : stack[n] ? `its head ${/^[0-9a-f]{40}$/.test(stack[n]) ? stack[n].slice(0, 8) : stack[n]} is in your branch` : 'in your branch through another task';
-      return `- ${n} (${d?.id || 'no agent'}, ${where}): ${d?.report || '(no report yet)'}`;
+      const map = planTasks(p).find(t => t.name === n)?.map;
+      const files = map ? `\n  A map task: its digest is ${MAP_FILES}/${n}/digest.txt${map.script ? ` (its ledger: ${MAP_FILES}/${n}/ledger.jsonl)` : ''}.` : '';
+      return `- ${n} (${d?.id || 'no agent'}, ${where}): ${d?.report || '(no report yet)'}${files}`;
     });
     return `${scope}\n\n## Builds on\n\n${lines.join('\n')}\n${Object.keys(stack).length ? `Their work is already in your branch and merges before yours: don't redo or revert it; your change is what you add on top. If one of them changes or merges meanwhile, you are told, and your branch is moved onto ${a.base} when you report.` : ''}`;
   }
@@ -3008,6 +3156,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const a = agentRow(id);
     if (!p || !a || taskAgent(planId, a.task)?.id !== id) return; // a replaced agent
     const mapName = mapOfBatch(p, a.task);
+    // A lost leftovers follow-up: the rules spawn it again, or its lost event wakes (not [dep-lost]).
+    if (TASK_LOST.includes(state) && followupOf(id)) return;
     if (mapName) return batchChanged(p, mapName, a, state);
     if (state === 'merged') {
       for (const x of dependentsOf(p, a.task)) {
@@ -3054,14 +3204,26 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const batches = (rec?.batches || []).map(b => {
       const a = taskAgent(p.id, b.name);
       const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
-      return { task: b.name, agent: a?.id ?? null, state: a?.state ?? null, items: b.items.length, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
+      return { task: b.name, agent: a?.id ?? null, state: a?.state ?? null, items: b.items.length, ...(a && followupOf(a.id) ? { followup: true } : {}), ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
     });
     if (t.map.script) {
+      const f = rec?.followup && agentRow(rec.followup);
       // A script map: where its run is (queued, sample, full, sample-failed, reported), its counts and digest, the kept ledger.
       return { kind: 'script', batches, ...(rec ? { state: rec.state, version: rec.version || 1, ...(rec.items ? { items: rec.items.length } : {}) } : {}), ...(t.map.itemsFrom ? { itemsFrom: t.map.itemsFrom } : {}),
-        ...(rec?.counts ? { counts: rec.counts } : {}), ...(rec?.digest ? { digest: rec.digest } : {}), ...(rec?.ledger ? { ledger: rec.ledger } : {}), ...(rec?.error ? { error: rec.error } : {}) };
+        ...(rec?.counts ? { counts: rec.counts } : {}), ...(rec?.digest ? { digest: rec.digest } : {}), ...(rec?.ledger ? { ledger: rec.ledger } : {}), ...(rec?.error ? { error: rec.error } : {}),
+        ...(f ? { followup: { agent: f.id, state: f.state } } : {}) };
     }
     return { kind: 'items', batch: batchSize(t), items: rec?.items ?? t.map.items?.length ?? null, ...(t.map.itemsFrom ? { itemsFrom: t.map.itemsFrom } : {}), ...(rec?.error ? { error: rec.error } : {}), batches };
+  }
+
+  /** The dashboard's map block for an agent of a map task (its own row, a batch: `batchTask`, or a follow-up: `isFollowup`), else null. */
+  function mapPanel(a) {
+    const p = a?.plan && a.task && planRow(a.plan);
+    if (!p) return null;
+    const name = mapOfBatch(p, a.task) || a.task;
+    const t = planTasks(p).find(x => x.name === name);
+    if (!t?.map) return null;
+    return { task: name, ...(name !== a.task ? { batchTask: a.task } : {}), ...(followupOf(a.id) ? { isFollowup: true } : {}), ...mapShow(p, t) };
   }
 
   /** `hauptling plan retry P TASK`: a killed, failed or closed task is spawned again; its dependents follow the task name. */
@@ -3073,6 +3235,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (!t) throw new Error(`Plan ${p.id} has no task ${task} (has: ${tasks.map(x => x.name).join(', ')})`);
     const cur = taskAgent(p.id, task);
     if (cur && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed or closed task`);
+    if (cur && followupOf(cur.id)) { // a lost leftovers follow-up: spawned again, its brief and start kept
+      if (brief != null && !String(brief).trim()) throw new Error('Brief is empty');
+      const r = await spawnFollowup(cur, 'leftovers-lost', { retry: true, vendor, model, brief });
+      if (!r) throw new Error(`${task}'s follow-up ${cur.id} can't be spawned again now`);
+      return r;
+    }
     const mapName = mapOfBatch(p, task);
     if (mapName) return batchRetry(p, mapName, task, cur, { vendor, model, brief });
     const spec = { ...t };
@@ -3297,7 +3465,7 @@ You plan and steer an unattended goal: the spec below becomes merged PRs, writte
    - "covers": the requirement ids it delivers (every requirement must be covered),
    - "difficulty": easy | normal | hard (picks the model; "model" overrides),
    - "checks" (optional): up to 5 test commands, each a list of strings, that the gate runs beside the repo's tests. Each must fail on the task's start point and pass on its head, so name the tests the task adds.
-   - "map" (optional), for the same change over many items (files, endpoints, records): {"items": ["…", …], "brief": "what to do to each item"}, or {"itemsFrom": ["git", "ls-files", "src/*.js"], "brief": "…"} (its output lines are the items, listed when the task starts), plus optional "batch" (items per worker; default by difficulty: easy 20, normal 10, hard 5). The task fans out into one worker task per batch, named TASK.1, TASK.2, …; tasks depending on it start once every batch merged. Each batch gets the task's paths and checks, so checks must pass per batch. For a change a script can make with no judgment (a rename, a codemod, a generated file per item), {"script": "export default async function ({ map, sh, items }) { … }"} instead of "brief" runs it as a Flow with no model and no tokens (\`hauptling flow help\` shows the API; "items"/"itemsFrom" arrive as \`items\`): on a sample of 5 items first, then on all; its changes become the task's PR. A sample that isn't clean comes back to you: fix the script and resubmit it alone with \`hauptling goal map-script TASK FILE\`.
+   - "map" (optional), for the same change over many items (files, endpoints, records): {"items": ["…", …], "brief": "what to do to each item"}, or {"itemsFrom": ["git", "ls-files", "src/*.js"], "brief": "…"} (its output lines are the items, listed when the task starts), plus optional "batch" (items per worker; default by difficulty: easy 20, normal 10, hard 5). The task fans out into one worker task per batch, named TASK.1, TASK.2, …; tasks depending on it start once every batch merged. Each batch gets the task's paths and checks, so checks must pass per batch. For a change a script can make with no judgment (a rename, a codemod, a generated file per item), {"script": "export default async function ({ map, sh, items }) { … }"} instead of "brief" runs it as a Flow with no model and no tokens (\`hauptling flow help\` shows the API; "items"/"itemsFrom" arrive as \`items\`): on a sample of 5 items first, then on all; its changes become the task's PR. A sample that isn't clean comes back to you: fix the script and resubmit it alone with \`hauptling goal map-script TASK FILE\`. Items a script map or a batch leaves (failed, need a look) go to one follow-up worker on the same task by rule; you hear only if that follow-up is lost twice. Dependents get the map's digest at .hauptling/maps/TASK/digest.txt. A script map costs no tokens; an item map is estimated per batch.
 3. Submit it: \`hauptling goal submit .hauptling/plan.json\`. Problems come back at once: fix the file and submit again.${g.approve_plan ? ' The user approves the plan before it starts (you may get a revision request by mail).' : ''}
 4. Write .hauptling/notes.md: what you decided and why, for a planner that may take over from you later. Then end your turn.
 
@@ -3423,7 +3591,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
       goalBlock(g, 'amendments', `the planner wants a ${g.amendments + 1}th amendment; the limit is ${g.amend_limit}. Raise it (\`hauptling goal raise ${g.id} --amendments N\`), adopt the goal, or kill it.`);
       throw new Error(`Amendments are used up (${g.amend_limit}); the user decides now. End your turn.`);
     }
-    const est = goals.estimatePlan(order.filter(t => !amend || !taskAgent(g.plan, t.name)), spendHistory());
+    const est = goals.estimatePlan(order.filter(t => !amend || !taskAgent(g.plan, t.name)), spendHistory(), undefined, mapBatches);
     const left = (() => { const b = goalBudget(g); return b ? b.cap - b.used : null; })();
     const cost = g.budget_usd != null ? est.usd : est.tokens;
     if (left != null && est.known && cost > left) throw new Error(`The plan is estimated at ${g.budget_usd != null ? `$${est.usd.toFixed(2)}` : goals.kfmt(est.tokens)} from past tasks, over the ${g.budget_usd != null ? `$${left.toFixed(2)}` : goals.kfmt(left)} left of the budget: make it smaller, or ask the user (\`hauptling ask\`) to raise the budget.`);
@@ -3667,6 +3835,11 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     g = goalRow(g.id);
     if (taskAgent(g.plan, a.task)?.id !== a.id) return; // replaced already
     if (!TASK_LOST.includes(agentRow(a.id)?.state)) await cleanup(agentRow(a.id), 'killed', { resumeQueue: false }); // exited twice: lost too
+    const f = followupOf(a.id);
+    if (f) { // a leftovers follow-up: spawned again once (exited twice reaches here unruled), then the planner hears
+      if (f.gen < 2 && rulesOn(g.id) && await spawnFollowup(a, 'leftovers-lost').catch(() => null)) return;
+      return wakePlanner(g, `The follow-up for the leftovers of ${a.task} was lost twice (${a.id} ${kind}: ${String(text).slice(0, 100)}). \`hauptling goal retry ${a.task}\` spawns it again (maybe with --model or --brief), or amend.`);
+    }
     const retries = goalJson(g.retries, {});
     const n = retries[a.task] || 0;
     if (n >= g.retry_limit) return goalBlock(g, 'retries', `task ${a.task} was lost again (${kind}) after ${n} retries: \`hauptling goal raise ${g.id} --retries N\` lets the planner retry it, or adopt the goal, or kill it.`, a.id);
@@ -6155,5 +6328,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
+  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
 }
