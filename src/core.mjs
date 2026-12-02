@@ -6,6 +6,8 @@ import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, isDis
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel } from './usage.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
@@ -53,7 +55,7 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
 const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit', 'goal.submit', 'goal.verdict']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
@@ -1429,6 +1431,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       failStart(a, `start lost: no ${a.slot ? 'dir' : 'slot'} recorded`, `${a.id} failed: its start was cut short (broker restart) and can't be continued: no ${a.slot ? 'clone dir' : 'slot'} recorded. Spawn it again.`);
       return { failed: a.id };
     }
+    if (scriptMapOf(a)) { log(`recovering ${a.id}: a script map's start; starting it again`); return { continued: a.id, run: tracked(a, () => mapLaunch(a)) }; }
     const cli = await cliState(a);
     if (cli === 'up') {
       const state = await promote(a);
@@ -1508,7 +1511,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced, isHeld,
-    busy: (id) => launching.has(id) || changing.has(id) || merging.has(id),
+    busy: (id) => launching.has(id) || changing.has(id) || merging.has(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
     relaunch, fail: failAgent, startQueued, git,
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
@@ -1542,6 +1545,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   /** A fresh start. What is known is saved as it becomes known (base by the clone, usage at launch); `state` last. */
   async function launch(a) {
+    if (scriptMapOf(a)) return mapLaunch(a); // no CLI: the broker runs its script (PRD "Software Factory" part 5)
     try { a = await cloneWorker(a); }
     catch (e) { if (!e.stackWait) throw e; return stackWait(a, e); }
     if (await ended(a.id)) return;
@@ -1617,6 +1621,13 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   /** A parked agent is needed again: queued at the front of its delegator's queue, on this host. */
   function unpark(a, why) {
+    const m = scriptMapOf(a);
+    if (m) { // no worker to bring back: its delegator decides
+      if (kvGet(db, `map-rework:${a.id}`) === a.sha) return;
+      kvSet(db, `map-rework:${a.id}`, a.sha || '-');
+      emit(a.delegator, a.id, 'map-rework', `${a.id} (plan ${m.p.id}, script map ${m.t.name}) is needed again (${why}), but a script map has no worker to rework it. Fix it by hand on ${a.branch}, or \`hauptling kill ${a.id}\`, then \`hauptling plan retry ${m.p.id} ${m.t.name}\` (maybe after \`plan map-script\`).`, now(), { plan: m.p.id, task: m.t.name });
+      return;
+    }
     update(a.id, { state: 'queued', unpark: String(why).slice(0, 200), idle: 0, paused_state: null });
     setStatus(a.id, `queued: unparking (${why})`.slice(0, STATUS_MAX));
     later(`unpark ${a.id}`, () => startQueued(a.delegator));
@@ -1866,9 +1877,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    */
   async function autoFix(a) {
     const cfg = await repoConfig(a);
-    if (!Array.isArray(cfg.fix) || !cfg.fix.length || !cfg.fix.every(x => typeof x === 'string') || !host.workerExec) return null;
+    const script = Boolean(scriptMapOf(a)); // a script map's container has ended: the fix gets one of its own
+    if (!Array.isArray(cfg.fix) || !cfg.fix.length || !cfg.fix.every(x => typeof x === 'string') || !(script ? host.startMapJob : host.workerExec)) return null;
     try {
-      await host.workerExec(a.id, cfg.fix, { timeout: 300e3 });
+      if (script) await mapExec(a, cfg.fix);
+      else await host.workerExec(a.id, cfg.fix, { timeout: 300e3 });
     } catch (e) {
       return `auto-fix failed: ${shortError(e.message)}`;
     }
@@ -2344,7 +2357,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   function mapBrief(t, requirements) {
     const m = t.map;
     const own = goals.renderBrief({ ...t, brief: t.brief || '' }, requirements).trim();
-    const what = m.script ? 'A script map: its script runs as a Flow with no model (not run yet by this version: it waits).'
+    const what = m.script ? `A script map: the broker runs its script as a Flow with no model, on a sample of ${MAP_SAMPLE} items first.`
       : `${m.brief.trim()}\n\nItems: ${m.items ? `${m.items.length} listed` : `the output of \`${m.itemsFrom.join(' ')}\``}, in batches of ${batchSize(t)}; each batch is its own worker task.`;
     return `${own || `# ${t.title || t.name}`}\n\n## Map\n\n${what}`;
   }
@@ -2407,8 +2420,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
   /**
    * A map task starts (its dependencies merged): an item map lists its items (`itemsFrom` on its start point) and fans
-   * out into one plan task per batch; its own row waits until they have all merged. A script map waits: script maps
-   * don't run yet. `itemsFrom` failing, or the batches refused, fail the map task (a lost task: `plan retry` redoes it).
+   * out into one plan task per batch; its own row waits until they have all merged. A script map is queued: its own
+   * row runs the script (mapLaunch). `itemsFrom` failing, or the batches refused, fail the map task (a lost task:
+   * `plan retry` redoes it).
    */
   async function fanOut(planId, name, id) {
     const p = planRow(planId);
@@ -2416,12 +2430,6 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (!p || p.state !== 'active' || w?.state !== 'waiting' || taskAgent(planId, name)?.id !== id) return;
     const t = planTasks(p).find(x => x.name === name);
     if (!t?.map) return;
-    if (t.map.script) {
-      setMap(planId, name, { agent: id, kind: 'script', state: 'waiting' });
-      setStatus(id, 'waiting: a script map; script maps are stored but not run yet');
-      emit(p.delegator, id, 'map-waiting', `${id} (plan ${planId}, task ${name}) is a script map: its script is stored, but script maps don't run yet, so it and what depends on it wait. Amend the plan to an item map, or \`hauptling plan cancel ${planId}\`.`, now(), { plan: planId, task: name });
-      return;
-    }
     let items = t.map.items;
     if (t.map.itemsFrom) {
       setStatus(id, `waiting: listing its items (${t.map.itemsFrom.join(' ')})`.slice(0, STATUS_MAX));
@@ -2429,6 +2437,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       catch (e) { return mapFailed(planId, name, id, `"itemsFrom" (${t.map.itemsFrom.join(' ')}) failed: ${shortError(e.message)}`); }
       if (agentRow(id)?.state !== 'waiting' || planRow(planId)?.state !== 'active') return; // killed or cancelled meanwhile
     }
+    if (t.map.script) return mapQueue(p, t, id, items ?? null);
     const size = batchSize(t);
     const tooMany = batchesProblem(items.length, size);
     if (tooMany) return mapFailed(planId, name, id, tooMany);
@@ -2454,7 +2463,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
   /** A map task that couldn't start: failed (a lost plan task), so its dependents are held and a goal retries it. */
   function mapFailed(planId, name, id, why) {
-    setMap(planId, name, { agent: id, kind: 'items', state: 'failed', error: why.slice(0, 400) });
+    const script = Boolean(planTasks(planRow(planId)).find(x => x.name === name)?.map?.script);
+    setMap(planId, name, { agent: id, kind: script ? 'script' : 'items', state: 'failed', error: why.slice(0, 400) });
     update(id, { state: 'failed' });
     setStatus(id, `failed: ${why}`.slice(0, STATUS_MAX));
     emit(planRow(planId).delegator, id, 'failed', `${id} (plan ${planId}, map task ${name}) failed: ${why.slice(0, 400)}. Fix the map (amend the plan), then \`hauptling plan retry ${planId} ${name}\`.`, now(), { plan: planId, task: name });
@@ -2478,6 +2488,197 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvSet(db, `dep-lost:${a.id}`, now());
     const held = dependentsOf(p, mapName).filter(x => !ENDED.includes(x.state) && !TASK_LOST.includes(x.state));
     emit(p.delegator, a.id, 'dep-lost', `${a.id} (plan ${p.id}, batch ${a.task} of map task ${mapName}) ${state}; the map waits for it${held.length ? `, and so do ${held.map(x => `${x.task} (${x.id})`).join(', ')}` : ''}. \`hauptling plan retry ${p.id} ${a.task}\` redoes it.`, now(), { plan: p.id, task: a.task, map: mapName, state, held: held.map(x => ({ task: x.task, agent: x.id })) });
+  }
+
+  // ---------- script maps (PRD "Software Factory" part 5): the map task's own row runs its script as a Flow ----------
+  /** A script map runs on this many items first; a clean sample goes on to the full run. */
+  const MAP_SAMPLE = 5;
+  /** In the map task's clone: the script and its items (kept out of git with the rest of .hauptling/), and its flow. */
+  const MAP_DIR = '.hauptling/map';
+  const MAP_FLOW = 'map';
+  /** A run whose container vanished without a result is started again this many times, then the task fails. */
+  const MAP_LOST_MAX = 2;
+  /** The map task's current agent row running a script map: `{ p, t, rec }`, else null. */
+  function scriptMapOf(a) {
+    if (!a?.plan || !a.task || a.role !== 'impl') return null;
+    const p = planRow(a.plan);
+    const t = p && planTasks(p).find(x => x.name === a.task);
+    if (!t?.map?.script) return null;
+    const rec = planMaps(p)[t.name];
+    return rec?.agent === a.id ? { p, t, rec } : null;
+  }
+  /** Its script and items are in its container right now (not between the sample and a fixed script, not reported). */
+  const mapRunning = (a) => a?.state === 'working' && ['sample', 'full'].includes(scriptMapOf(a)?.rec.state);
+  /** Script maps whose container this broker process waits on. */
+  const mapWaits = new Set();
+  /** A script map started (its dependencies merged, its items listed): its own row is queued and takes a slot like a worker. */
+  async function mapQueue(p, t, id, items, version = 1) {
+    setMap(p.id, t.name, { agent: id, kind: 'script', state: 'queued', version, ...(items ? { items } : {}) });
+    update(id, { state: 'queued', idle: 0 });
+    setStatus(id, `queued: a script map; a sample of ${MAP_SAMPLE} items runs first`);
+    emit(p.delegator, id, 'map-started', `${id} (plan ${p.id}, task ${t.name}): a script map${items ? ` over ${items.length} items` : ''}; it runs as a Flow with no model, on a sample of ${MAP_SAMPLE} items first`, now(), { plan: p.id, task: t.name });
+    await startQueued(p.delegator);
+  }
+  /** `launch` of a script map: a fresh clone and branch of its own, the script and items written into it, then the sample. */
+  async function mapLaunch(a) {
+    a = await cloneWorker(a);
+    if (await ended(a.id)) return;
+    const m = scriptMapOf(a);
+    if (!m) throw new Error('not a script map any more (the plan changed)');
+    step(a.id, 'writing the script');
+    const write = `printf '%s\\n' ${CLONE_EXCLUDES.join(' ')} >> "$0/.git/info/exclude" && mkdir -p "$0/${MAP_DIR}" && cat > "$0/${MAP_DIR}/script.mjs"`;
+    await host.run(a.slot, ['sh', '-c', write, a.dir], { input: m.t.map.script });
+    if (m.rec.items) await host.run(a.slot, ['sh', '-c', 'cat > "$0"', `${a.dir}/${MAP_DIR}/items.json`], { input: JSON.stringify(m.rec.items) });
+    if (!(await stillStarting(a))) return;
+    update(a.id, { ...STARTED, state: 'working', base: a.base, idle: 0 });
+    await mapRun(agentRow(a.id), 'sample');
+  }
+  /** Starts one run (`sample` or `full`) of the script in its container, then waits for its end in the background. */
+  async function mapRun(a, phase, lost = 0) {
+    const m = scriptMapOf(a);
+    if (!m) return;
+    setMap(m.p.id, m.t.name, { ...m.rec, state: phase, lost });
+    const items = m.rec.items ? ` over ${m.rec.items.length} items` : '';
+    setStatus(a.id, (phase === 'sample' ? `working: script map, a sample of ${MAP_SAMPLE} items` : `working: script map, the full run${items}`).slice(0, STATUS_MAX));
+    const argv = ['hauptling', 'flow', 'exec', MAP_FLOW, `${MAP_DIR}/script.mjs`, ...(phase === 'sample' ? ['--sample', String(MAP_SAMPLE)] : []), ...(m.rec.items ? ['--items', `${MAP_DIR}/items.json`] : [])];
+    try {
+      if (!host.startMapJob) throw new Error('this host can\'t run script maps');
+      await host.startMapJob({ slot: a.slot, id: a.id, dir: a.dir, argv });
+    } catch (e) {
+      const cur = agentRow(a.id);
+      if (cur?.state === 'working') failAgent(cur, `script map: starting its ${phase} run failed: ${e.message}`, `${a.id} (plan ${m.p.id}, script map ${m.t.name}) failed: starting its ${phase} run failed: ${shortError(e.message)}. \`hauptling plan retry ${m.p.id} ${m.t.name}\` runs it again.`);
+      return;
+    }
+    mapWait(a.id);
+  }
+  function mapWait(id) {
+    if (mapWaits.has(id)) return;
+    mapWaits.add(id);
+    Promise.resolve().then(() => host.waitMapJob(id))
+      .then(code => { mapWaits.delete(id); return mapEnded(id, code, null); }, e => { mapWaits.delete(id); return mapEnded(id, null, e); })
+      .catch(e => log(`script map ${id}: ${e.message}`));
+  }
+  /** The flow's result in the clone: `{ state, counts, digest, unfinished }`, or null when the runner left none. */
+  async function mapResult(a) {
+    const dir = `${a.dir}/.hauptling/flows/${MAP_FLOW}`;
+    const read = (f) => Promise.resolve(host.run(a.slot, ['cat', `${dir}/${f}`])).then(r => r?.stdout || '', () => '');
+    const [stateText, digestText, ledgerText] = await Promise.all([read('state.json'), read('digest.txt'), read('ledger.jsonl')]);
+    let st = null;
+    try { st = JSON.parse(stateText); } catch {}
+    if (!st || st.state === 'running') return null;
+    const counts = { total: st.total || 0, ok: st.ok || 0, failed: st.failed || 0, look: st.look || 0, pending: st.pending || 0 };
+    const unfinished = [...parseLedger(ledgerText).values()].filter(e => e.status !== 'ok')
+      .map(e => ({ item: String(e.key).slice(String(e.key).indexOf('/') + 1), status: e.status, error: e.error || null }));
+    return { state: st.state, counts, digest: digestText.trim().slice(0, DIGEST_MAX), unfinished };
+  }
+  /** A run's container ended: the sample goes on to the full run or back to the planner; the full run is reported. */
+  async function mapEnded(id, code, err) {
+    const a = agentRow(id);
+    if (!mapRunning(a)) return; // killed, failed or replaced meanwhile
+    const m = scriptMapOf(a);
+    const phase = m.rec.state;
+    await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
+    const r = await mapResult(a);
+    if (!mapRunning(agentRow(id))) return;
+    const where = `(plan ${m.p.id}, script map ${m.t.name})`;
+    if (!r) {
+      const why = err ? shortError(err.message) : `its runner exited ${code} without a result`;
+      if ((m.rec.lost || 0) < MAP_LOST_MAX) { log(`script map ${id}: ${phase} run lost (${why}); starting it again`); return mapRun(a, phase, (m.rec.lost || 0) + 1); }
+      return failAgent(a, `script map: its ${phase} run ended without a result: ${why}`, `${id} ${where} failed: its ${phase} run ended without a result ${MAP_LOST_MAX + 1} times (${why}). \`hauptling plan retry ${m.p.id} ${m.t.name}\` runs it again.`);
+    }
+    const rec = { ...m.rec, lost: 0, flow: r.state, counts: r.counts, digest: r.digest };
+    if (phase === 'sample') {
+      if (r.state === 'finished' && !r.counts.failed && !r.counts.look) { setMap(m.p.id, m.t.name, rec); return mapRun(agentRow(id), 'full'); }
+      setMap(m.p.id, m.t.name, { ...rec, state: 'sample-failed' });
+      update(id, { state: 'waiting', idle: 0 }); // gives up its slot until the script is fixed
+      const how = goalRow(m.p.delegator) ? `hauptling goal map-script ${m.t.name} FILE` : `hauptling plan map-script ${m.p.id} ${m.t.name} FILE`;
+      setStatus(id, `waiting: its sample didn't come out clean (${countsLine(r.counts)}); fix the script`.slice(0, STATUS_MAX));
+      emit(m.p.delegator, id, 'map-sample', `${id} ${where}: its sample run on ${MAP_SAMPLE} items didn't come out clean, so the full run waits. Fix the script (not a plan amendment) and resubmit only it: \`${how}\` (it runs a fresh sample).\n${r.digest}`, now(), { plan: m.p.id, task: m.t.name, counts: r.counts, flow: r.state });
+      await startQueued(a.delegator);
+      return;
+    }
+    const keep = `${dirname(host.workRoot)}/maps/${id}`;
+    await host.run(a.slot, ['sh', '-c', 'mkdir -p "$1" && cp "$0"/ledger.jsonl "$0"/digest.txt "$1"/', `${a.dir}/.hauptling/flows/${MAP_FLOW}`, keep]).catch(e => log(`script map ${id}: keeping its ledger: ${e.message}`));
+    setMap(m.p.id, m.t.name, { ...rec, state: 'reported', ledger: `${keep}/ledger.jsonl` });
+    const clean = r.state === 'finished' && !r.unfinished.length && !r.counts.pending;
+    const text = `Script map ${m.t.name}: ${r.digest.split('\n')[0]}`.slice(0, MAIL_MAX);
+    let res;
+    try { res = await report({ agent: id }, { text, status: clean ? 'done' : 'partial', followups: clean ? [] : leftovers(r, keep) }); }
+    catch (e) {
+      const cur = agentRow(id);
+      if (cur?.state === 'working') failAgent(cur, `script map: its report failed: ${e.message}`, `${id} ${where} failed: its full run ended (${countsLine(r.counts)}) but reporting it failed: ${shortError(e.message)}. \`hauptling plan retry ${m.p.id} ${m.t.name}\` runs it again.`);
+      return;
+    }
+    if (!res.pushed && clean) { // nothing to merge: it just completes, which counts as merged for its dependents
+      await cleanup(agentRow(id), 'merged');
+      setStatus(id, `merged: script map, no changes (${countsLine(r.counts)})`.slice(0, STATUS_MAX));
+      return;
+    }
+    // Reported with its container gone: parked, so it holds no slot while its gate, review and PR run.
+    if (agentRow(id)?.state === 'done') update(id, { state: 'parked', idle: 0 });
+    setStatus(id, `${clean ? 'done' : 'partial'}: script map (${countsLine(r.counts)})`.slice(0, STATUS_MAX));
+  }
+  /** Runs argv in a container like the script's, on the map task's clone (its auto-fix); a non-zero exit throws. */
+  async function mapExec(a, argv) {
+    try {
+      await host.startMapJob({ slot: a.slot, id: a.id, dir: a.dir, argv });
+      const code = await host.waitMapJob(a.id);
+      if (code) throw new Error(`${argv.join(' ')} exited ${code}`);
+    } finally { await host.stopWorker(a.slot, a.id).catch(() => {}); }
+  }
+  const countsLine = (n) => [`${n.ok} ok`, `${n.failed} failed`, n.look ? `${n.look} need a look` : null, n.pending ? `${n.pending} not attempted` : null].filter(Boolean).join(', ');
+  /** A partial script map's followups: why it stopped, then one line per unfinished item (the rest counted), each ≤ MAIL_MAX. */
+  function leftovers(r, keep) {
+    const out = [];
+    if (r.state !== 'finished') out.push(r.digest.split('\n')[0]);
+    if (r.counts.pending) out.push(`${r.counts.pending} items not attempted`);
+    const room = REPORT_LIST_MAX - out.length;
+    const items = r.unfinished.map(e => `${e.status === 'look' ? 'needs a look' : 'failed'}: ${e.item}${e.error ? ` (${e.error})` : ''}`);
+    if (items.length <= room) out.push(...items);
+    else out.push(...items.slice(0, room - 1), `… and ${items.length - room + 1} more unfinished items: ${keep}/ledger.jsonl`);
+    return out.map(x => x.slice(0, MAIL_MAX));
+  }
+  /**
+   * `hauptling plan map-script P TASK FILE` (a goal's planner: `goal map-script TASK FILE`): replaces a script map's
+   * script, not a plan amendment. After a sample that didn't come out clean it runs again (a fresh clone, a fresh
+   * sample); before the task starts, or once it is lost (`plan retry`), the new script is just stored.
+   */
+  async function mapScript({ plan, task, script }) {
+    const p = mustPlan(plan);
+    if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
+    const tasks = planTasks(p);
+    const t = tasks.find(x => x.name === task);
+    if (!t) throw new Error(`Plan ${p.id} has no task ${task}`);
+    if (!t.map?.script) throw new Error(`${task} is not a script map`);
+    const errors = [];
+    checkMap({ ...t, map: { ...t.map, script } }, task, errors);
+    if (errors.length) throw new Error(errors.join('; '));
+    const a = taskAgent(p.id, task);
+    const rec = a && mapRec(p, task);
+    const rerun = rec?.state === 'sample-failed' && a.state === 'waiting';
+    if (a && rec && !rerun && !TASK_LOST.includes(a.state)) throw new Error(`${task} (${a.id}) is ${rec.state === 'reported' ? 'reported' : `${a.state}${['sample', 'full'].includes(rec.state) ? `, in its ${rec.state} run` : ''}`}: a script is replaced only before the task starts, after its sample didn't come out clean, or once it is lost`);
+    db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(tasks.map(x => (x.name === task ? { ...x, map: { ...x.map, script } } : x))), p.id);
+    if (!rerun) return { plan: p.id, task, stored: true, ...(a ? { agent: a.id, state: a.state } : {}) };
+    await mapQueue(planRow(p.id), { ...t, map: { ...t.map, script } }, a.id, rec.items ?? null, (rec.version || 1) + 1);
+    return { plan: p.id, task, agent: a.id, state: agentRow(a.id).state, version: (rec.version || 1) + 1 };
+  }
+  /** Broker start: a script map's run that was going on waits again for its container, or starts again (its ledger kept). */
+  async function recoverMaps() {
+    const out = [];
+    for (const a of db.prepare("SELECT * FROM agents WHERE host = 'hub' AND state = 'working' AND plan IS NOT NULL").all()) {
+      if (!mapRunning(a) || mapWaits.has(a.id)) continue;
+      const phase = scriptMapOf(a).rec.state;
+      const s = await Promise.resolve(host.mapJobState?.(a.id)).catch(() => 'unknown');
+      if (s === 'missing') { log(`recovering ${a.id}: its script map's ${phase} run has no container; starting it again`); await mapRun(a, phase); }
+      else { log(`recovering ${a.id}: waiting again for its script map's ${phase} run (${s})`); mapWait(a.id); }
+      out.push(a.id);
+    }
+    return out;
+  }
+  /** Lifecycle verbs that would start a CLI refuse a script map's row. */
+  function noScriptMap(a, verb) {
+    const m = scriptMapOf(a);
+    if (m) throw new Error(`${a.id} is script map ${m.t.name} (no CLI): it can't be ${verb}. \`hauptling kill ${a.id}\`, then \`hauptling plan retry ${m.p.id} ${m.t.name}\` runs it again.`);
   }
 
   /** Inserts rows in one transaction: all of them, or (on any error) none. */
@@ -2855,7 +3056,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
       return { task: b.name, agent: a?.id ?? null, state: a?.state ?? null, items: b.items.length, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
     });
-    return { kind: t.map.script ? 'script' : 'items', ...(t.map.script ? {} : { batch: batchSize(t), items: rec?.items ?? t.map.items?.length ?? null, ...(t.map.itemsFrom ? { itemsFrom: t.map.itemsFrom } : {}) }), ...(rec?.error ? { error: rec.error } : {}), batches };
+    if (t.map.script) {
+      // A script map: where its run is (queued, sample, full, sample-failed, reported), its counts and digest, the kept ledger.
+      return { kind: 'script', batches, ...(rec ? { state: rec.state, version: rec.version || 1, ...(rec.items ? { items: rec.items.length } : {}) } : {}), ...(t.map.itemsFrom ? { itemsFrom: t.map.itemsFrom } : {}),
+        ...(rec?.counts ? { counts: rec.counts } : {}), ...(rec?.digest ? { digest: rec.digest } : {}), ...(rec?.ledger ? { ledger: rec.ledger } : {}), ...(rec?.error ? { error: rec.error } : {}) };
+    }
+    return { kind: 'items', batch: batchSize(t), items: rec?.items ?? t.map.items?.length ?? null, ...(t.map.itemsFrom ? { itemsFrom: t.map.itemsFrom } : {}), ...(rec?.error ? { error: rec.error } : {}), batches };
   }
 
   /** `hauptling plan retry P TASK`: a killed, failed or closed task is spawned again; its dependents follow the task name. */
@@ -3091,7 +3297,7 @@ You plan and steer an unattended goal: the spec below becomes merged PRs, writte
    - "covers": the requirement ids it delivers (every requirement must be covered),
    - "difficulty": easy | normal | hard (picks the model; "model" overrides),
    - "checks" (optional): up to 5 test commands, each a list of strings, that the gate runs beside the repo's tests. Each must fail on the task's start point and pass on its head, so name the tests the task adds.
-   - "map" (optional), for the same change over many items (files, endpoints, records): {"items": ["…", …], "brief": "what to do to each item"}, or {"itemsFrom": ["git", "ls-files", "src/*.js"], "brief": "…"} (its output lines are the items, listed when the task starts), plus optional "batch" (items per worker; default by difficulty: easy 20, normal 10, hard 5). The task fans out into one worker task per batch, named TASK.1, TASK.2, …; tasks depending on it start once every batch merged. Each batch gets the task's paths and checks, so checks must pass per batch.
+   - "map" (optional), for the same change over many items (files, endpoints, records): {"items": ["…", …], "brief": "what to do to each item"}, or {"itemsFrom": ["git", "ls-files", "src/*.js"], "brief": "…"} (its output lines are the items, listed when the task starts), plus optional "batch" (items per worker; default by difficulty: easy 20, normal 10, hard 5). The task fans out into one worker task per batch, named TASK.1, TASK.2, …; tasks depending on it start once every batch merged. Each batch gets the task's paths and checks, so checks must pass per batch. For a change a script can make with no judgment (a rename, a codemod, a generated file per item), {"script": "export default async function ({ map, sh, items }) { … }"} instead of "brief" runs it as a Flow with no model and no tokens (\`hauptling flow help\` shows the API; "items"/"itemsFrom" arrive as \`items\`): on a sample of 5 items first, then on all; its changes become the task's PR. A sample that isn't clean comes back to you: fix the script and resubmit it alone with \`hauptling goal map-script TASK FILE\`.
 3. Submit it: \`hauptling goal submit .hauptling/plan.json\`. Problems come back at once: fix the file and submit again.${g.approve_plan ? ' The user approves the plan before it starts (you may get a revision request by mail).' : ''}
 4. Write .hauptling/notes.md: what you decided and why, for a planner that may take over from you later. Then end your turn.
 
@@ -3449,6 +3655,8 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
       'review-stuck': () => `${agent} (task ${a?.task || '?'}): its review still requests changes after the fix rounds. Mail it what to do, or amend.`,
       report: () => (data.status === 'partial' ? `${agent} (task ${a?.task || '?'}) reported partial work: ${String(a?.report || text).slice(0, 160)}. Mail it what to finish, or amend.` : null),
       'gate-error': () => `${agent}: ${String(text).slice(0, 180)}`,
+      'map-sample': () => `${agent} (script map ${a?.task || '?'}): its sample run didn't come out clean (${data.counts ? countsLine(data.counts) : data.flow || '?'}); \`hauptling goal status\` shows its digest. Fix the script, then \`hauptling goal map-script ${a?.task || 'TASK'} FILE\`.`,
+      'map-rework': () => `${agent} (script map ${a?.task || '?'}) is needed again but has no worker: ${String(text).replace(/^.*?is needed again /, '').slice(0, 160)}`,
       'checks-weak': () => `${agent} (task ${a?.task || '?'}): ${String(text).replace(/^\S+: /, '').slice(0, 170)}. Mail it stronger tests, or amend the task's checks.`,
     }[kind]?.();
     if (why) await wakePlanner(g, why);
@@ -4622,6 +4830,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    */
   async function recover() {
     const starts = await recoverStarts();
+    const maps = await recoverMaps();
     const over = [...ENDED, 'failed', 'exited'];
     const agents = db.prepare(`SELECT DISTINCT a.id, a.state FROM agents a JOIN tests t ON t.agent = a.id
       WHERE a.host = 'hub' AND a.state IN (${over.map(() => '?').join(',')}) AND t.state IN ('queued', 'running')`).all(...over);
@@ -4645,7 +4854,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const run = ({ job, collect }) => runJob(job, collect).catch(e => log(`test run ${job.id}: ${e.message}`));
     for (const x of adopted.filter(x => !x.job.gpu)) run(x);
     if (gpu.length) Promise.all(gpu.map(run)).then(() => { pumping.gpu = false; return pump(); }).catch(e => log(`test pump: ${e.message}`));
-    return { requeued, ...(adopted.length ? { adopted: adopted.length } : {}), ...(starts.length ? { starts } : {}) };
+    return { requeued, ...(adopted.length ? { adopted: adopted.length } : {}), ...(starts.length ? { starts } : {}), ...(maps.length ? { maps } : {}) };
   }
 
   async function agentTestRequest(who, args) {
@@ -5128,6 +5337,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return r;
   }
   const freeze = ({ agent }) => lifecycle(agent, async a => {
+    noScriptMap(a, 'paused');
     if (a.state === 'paused') return { paused: a.id };
     if (a.state === 'queued') { // not started: startQueued skips it until unpaused
       update(a.id, { state: 'paused', paused_state: 'queued' });
@@ -5254,6 +5464,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
 
   /** `fresh`: a context rotation, so the vendor session is not resumed and the brief asks for the progress note. */
   const restart = ({ agent, fresh = false }) => lifecycle(agent, async a => {
+    noScriptMap(a, 'restarted');
     await holdMerge(a.id, 'restart');
     if (a.state === 'parked' || (isHeld(a) && (a.paused_state !== 'queued' || a.unpark))) {
       // No container: unpark it (front of the queue, any free slot); its saved session resumes.
@@ -5389,7 +5600,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         return !changing.has(a.id) && current.state === a.state && current.updated_at === a.updated_at && seen === a.seen_at;
       };
       try {
-        if (!unchanged()) continue;
+        if (!unchanged() || mapRunning(a)) continue; // a script map's container has no CLI to watch
         const alive = await host.tmuxAlive(a.slot, a.id);
         if (!unchanged()) continue;
         if (!alive && host.cliState) {
@@ -5871,7 +6082,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'goal.detach': (a, who) => { if (who.role !== 'agent') throw new Error('goal detach is for a goal\'s planner (you: `hauptling plan detach`)'); return goalDetach(who, a); },
     'goal.cancelTask': (a, who) => { if (who.role !== 'agent') throw new Error('goal cancel-task is for a goal\'s planner'); return goalCancelTask(who, a); },
     'goal.verdict': (a, who) => { if (who.role !== 'agent') throw new Error('goal verdict is for a goal\'s final reviewer'); return goalVerdict(who, a); },
-    'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel,
+    'goal.mapScript': (a, who) => { if (who.role !== 'agent') throw new Error('goal map-script is for a goal\'s planner (you: `hauptling plan map-script`)'); return mapScript({ ...a, plan: plannerTask(who, a.task).g.plan }); },
+    'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel, 'plan.mapScript': mapScript,
     'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
       const u = recordHostUsage(vendor, normalizeUsage(vendor, scrub(payload)));

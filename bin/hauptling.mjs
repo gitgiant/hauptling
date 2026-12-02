@@ -34,7 +34,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   plan submit PLAN.json [--delegator ID]   a task graph: {"title", "tasks": [{"name", "brief" | "briefFile", "dependsOn": [..],
                                            "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
                                            dependents start from their dependencies' heads once those pass gate and review
-  plan show [PLAN] | plan retry PLAN TASK [--model M] [--brief F] | plan detach PLAN TASK | plan cancel PLAN [--all]
+  plan show [PLAN] | plan retry PLAN TASK [--model M] [--brief F] | plan map-script PLAN TASK FILE | plan detach PLAN TASK | plan cancel PLAN [--all]
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
 Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
@@ -81,7 +81,7 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
   review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show   (reviewers;
                                            facts: what Hauptling checked for this head before you, no model)
   goal submit PLAN.json | goal status | goal mail TASK <text> | goal retry TASK [--model M] [--brief F]
-        goal detach TASK | goal cancel-task TASK   (a goal's planner)
+        goal detach TASK | goal cancel-task TASK | goal map-script TASK FILE   (a goal's planner)
   goal verdict --file VERDICT.json         (a goal's final reviewer: [{"id": "R1", "met": true|false, "reason": "…"}])
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
@@ -383,6 +383,10 @@ async function main() {
         const r = await call('plan.retry', { plan, task, vendor: args.vendor, model: args.model, brief: args.brief ? readFileSync(args.brief, 'utf8') : undefined });
         return out(`${task}: ${r.id} (${r.state})${r.replaces ? `, replaces ${r.replaces}` : ''}`);
       }
+      if (sub === 'map-script') {
+        if (!plan || !task || !args._[3]) throw new Error('plan map-script PLAN TASK SCRIPT.mjs');
+        return out(mapScriptLine(await call('plan.mapScript', { plan, task, script: readFileSync(args._[3], 'utf8') })));
+      }
       if (sub === 'detach') {
         if (!plan || !task) throw new Error('plan detach PLAN TASK');
         const r = await call('plan.detach', { plan, task });
@@ -393,7 +397,7 @@ async function main() {
         const r = await call('plan.cancel', { plan, all: Boolean(args.all) });
         return out(`Plan ${r.plan} cancelled: ${r.killed.length ? `killed ${r.killed.join(', ')}` : 'nothing to kill'}${r.running.length ? `; still running to merge: ${r.running.join(', ')} (kill them one by one, or --all)` : ''}.`);
       }
-      throw new Error('plan submit PLAN.json | show [PLAN] | retry PLAN TASK [--model M] | detach PLAN TASK | cancel PLAN [--all]');
+      throw new Error('plan submit PLAN.json | show [PLAN] | retry PLAN TASK [--model M] | map-script PLAN TASK FILE | detach PLAN TASK | cancel PLAN [--all]');
     }
     case 'goal': return goalCmd(call, args);
     case 'flow': {
@@ -402,7 +406,12 @@ async function main() {
       if (sub === 'run') return out(flow.startFlow({ script: a, id: args.id, fresh: Boolean(args.fresh), bin: process.argv[1] }));
       if (sub === 'status') return out(flow.flowStatus({ id: a }));
       // Internal: the detached runner `flow run` starts. Only a worker has a broker to tell.
-      if (sub === 'exec') { await flow.execFlow({ id: a, script: b, call: process.env.HAUPTLING_AGENT ? call : null, log: (m) => console.error(m) }); return; }
+      // A script map's run (PRD "Software Factory" part 5) adds --sample N and --items FILE (a JSON list).
+      if (sub === 'exec') {
+        const items = args.items ? JSON.parse(readFileSync(args.items, 'utf8')) : null;
+        await flow.execFlow({ id: a, script: b, call: process.env.HAUPTLING_AGENT ? call : null, log: (m) => console.error(m), sample: args.sample ? Number(args.sample) : null, items });
+        return;
+      }
       return out(flow.HELP);
     }
     case 'ask': {
@@ -704,9 +713,18 @@ function repoNames(r) {
 /** A map task's lines under it in `plan show` / `goal status` (PRD "Software Factory" part 5): what it maps, then its batches. */
 function mapLines(m) {
   if (!m) return [];
-  const head = m.kind === 'script' ? 'script map (not run yet)' : `map: ${m.items ?? '?'} items${m.itemsFrom ? ` from \`${m.itemsFrom.join(' ')}\`` : ''}, batches of ${m.batch}`;
+  if (m.kind === 'script') {
+    const where = { queued: 'queued', sample: 'running its sample', full: 'running on all items', 'sample-failed': 'sample not clean: waits for a fixed script', reported: 'reported', failed: 'failed', starting: 'starting' }[m.state] || 'not started';
+    const n = m.counts ? `: ${m.counts.ok} ok, ${m.counts.failed} failed${m.counts.look ? `, ${m.counts.look} need a look` : ''}${m.counts.pending ? `, ${m.counts.pending} not attempted` : ''}` : '';
+    return [`    script map${m.items != null ? ` over ${m.items} items` : ''}${m.version > 1 ? ` (script v${m.version})` : ''}: ${where}${n}${m.error ? `; ${m.error}` : ''}`,
+      ...(m.digest && m.state !== 'reported' ? m.digest.split('\n').map(l => `      ${l}`) : []), ...(m.ledger ? [`      ledger: ${m.ledger}`] : [])];
+  }
+  const head = `map: ${m.items ?? '?'} items${m.itemsFrom ? ` from \`${m.itemsFrom.join(' ')}\`` : ''}, batches of ${m.batch}`;
   return [`    ${head}${m.error ? `; ${m.error}` : ''}`, ...m.batches.map(b => `    ${b.task.padEnd(14)} ${(b.agent || '-').padEnd(30)} ${(b.state || '-').padEnd(8)} ${b.items} items${b.status ? `  · ${b.status}` : ''}${b.pr ? `  ${b.pr}` : ''}`)];
 }
+
+/** `plan map-script` / `goal map-script`: what happened to the script. */
+const mapScriptLine = (r) => (r.stored ? `${r.task}: script stored${r.agent ? ` (${r.agent} is ${r.state}: it runs when the task runs again)` : '; it runs when the task starts'}.` : `${r.task}: script v${r.version} queued; ${r.agent} runs a fresh sample first.`);
 
 function board(agents, { hosts = false } = {}) {
   if (!agents.length) return 'No agents.';
@@ -817,9 +835,13 @@ async function goalCmd(call, args) {
       return out(`${more[0]}: retried as ${r.id} (${r.state}).`);
     }
     if (sub === 'detach') { if (!more[0]) throw new Error('goal detach TASK'); const r = await call('goal.detach', { task: more[0] }); return out(`${more[0]} no longer waits for ${r.dropped.join(', ')}.`); }
+    if (sub === 'map-script') {
+      if (!more[0] || !more[1]) throw new Error('goal map-script TASK SCRIPT.mjs');
+      return out(mapScriptLine(await call('goal.mapScript', { task: more[0], script: readFileSync(more[1], 'utf8') })));
+    }
     if (sub === 'cancel-task') { if (!more[0]) throw new Error('goal cancel-task TASK'); await call('goal.cancelTask', { task: more[0] }); return out(`${more[0]} dropped from the plan.`); }
     if (sub === 'verdict') { if (!args.file) throw new Error('goal verdict --file VERDICT.json'); return out((await call('goal.verdict', { verdict: json(args.file) })).note); }
-    throw new Error('In a worker: goal submit PLAN.json | status | mail TASK <text> | retry TASK | detach TASK | cancel-task TASK | verdict --file F');
+    throw new Error('In a worker: goal submit PLAN.json | status | mail TASK <text> | retry TASK | detach TASK | cancel-task TASK | map-script TASK FILE | verdict --file F');
   }
   const id = more[0];
   const rest = () => more.slice(1).join(' ');

@@ -265,20 +265,3 @@ test('a lost batch holds the map and its dependents; plan retry redoes that batc
   assert.equal(row(m).state, 'merged');
   assert.equal(row(next).state, 'working');
 });
-
-test('a script map is stored and waits with a clear message; it never crashes the plan', async () => {
-  const t = await setup();
-  const { db, core, row, events } = t;
-  const script = 'export default async function (flow) { return flow; }';
-  const r = await t.submit([mapTask('s', { script }), task('next', { dependsOn: ['s'] }), task('free')]);
-  const { s, next, free } = t.ids(r);
-  await settle();
-  assert.equal(row(s).state, 'waiting');
-  assert.match(status(db, s), /script map; script maps are stored but not run yet/);
-  assert.match(events('map-waiting')[0], /is a script map/);
-  assert.equal(row(next).state, 'waiting');
-  assert.equal(row(free).state, 'working');
-  const shown = (await core.call('plan.show', { plan: r.plan })).tasks.find(x => x.task === 's');
-  assert.deepEqual(shown.map, { kind: 'script', batches: [] });
-  assert.equal(JSON.parse(db.prepare('SELECT tasks FROM plans').get().tasks)[0].map.script, script, 'stored with the plan');
-});

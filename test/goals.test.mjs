@@ -39,6 +39,10 @@ function fakeHost() {
     async tmuxCapture() { return ''; },
     attachArgv: () => [],
     async hostGit() { return 'main'; },
+    // Script maps: a job ends when a test resolves it (state.mapEnd[id]).
+    mapJobs: [],
+    async startMapJob(job) { this.mapJobs.push(job); state.mapEnd = state.mapEnd || {}; state.mapWait = state.mapWait || {}; state.mapWait[job.id] = new Promise(r => { state.mapEnd[job.id] = r; }); },
+    async waitMapJob(id) { return state.mapWait[id]; },
   };
 }
 
@@ -536,4 +540,34 @@ test('map tasks in goals: goal submit and amendments refuse a bad map; a fanned-
   await assert.rejects(t.core.call('goal.submit', { plan: { ...plan(), tasks: [plan().tasks[0], { name: 'other', goal: 'x', paths: ['src/o/**'], covers: ['R2'] }] } }, t.as(r.planner)), /task ui has started/);
   const s = await t.core.call('goal.status', { goal: r.goal });
   assert.deepEqual(s.tasks.find(x => x.task === 'ui').map.batches.map(b => b.task), ['ui.1', 'ui.2']);
+});
+
+test('a script map in a goal: a sample that isn\'t clean wakes the planner, which resubmits the script with goal map-script', async () => {
+  const t = await setup();
+  const script = 'export default async function ({ map, items }) { await map(items, async () => 1); }';
+  const p = plan();
+  p.tasks[1] = { name: 'ui', paths: ['src/ui/**'], covers: ['R2'], vendor: 'claude', model: 'haiku-5-5', map: { script, items: ['a', 'b'] } };
+  const r = await planned(t, p);
+  await t.stop(r.planner);
+  const g = t.goal(r.goal);
+  const ui = t.db.prepare("SELECT * FROM agents WHERE plan = ? AND task = 'ui'").get(g.plan);
+  assert.equal(t.row(ui.id).state, 'working');
+  const job = t.host.mapJobs[0];
+  const dir = `${job.dir}/.hauptling/flows/map`;
+  t.host.state.files[`${dir}/state.json`] = JSON.stringify({ state: 'finished', total: 2, ok: 1, failed: 1, look: 0, pending: 0 });
+  t.host.state.files[`${dir}/digest.txt`] = 'Flow map finished in 1 s: 2 items: 1 ok, 1 failed.\n  1× failed: nope (e.g. b)';
+  t.host.state.files[`${dir}/ledger.jsonl`] = '{"key":"map1/b","status":"failed","error":"nope"}';
+  t.host.state.mapEnd[ui.id](0);
+  await settle();
+  assert.equal(t.row(ui.id).state, 'waiting');
+  assert.match(t.events('map-sample')[0], /hauptling goal map-script ui FILE/);
+  const woke = [...t.mailTo(r.planner), ...t.host.typed.filter(x => x[0] === r.planner).map(x => x[1])].join('\n');
+  assert.match(woke, /script map ui\): its sample run didn't come out clean \(1 ok, 1 failed\).*goal map-script ui FILE/);
+  const s = await t.core.call('goal.status', {}, t.as(r.planner));
+  assert.match(s.tasks.find(x => x.task === 'ui').map.digest, /1× failed: nope/);
+  await assert.rejects(t.core.call('goal.mapScript', { task: 'ui', script }), /goal map-script is for a goal's planner/);
+  const res = await t.core.call('goal.mapScript', { task: 'ui', script: `${script} // v2` }, t.as(r.planner)); await settle();
+  assert.equal(res.version, 2);
+  assert.equal(t.row(ui.id).state, 'working');
+  assert.equal(t.host.mapJobs.length, 2);
 });

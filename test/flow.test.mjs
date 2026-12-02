@@ -169,3 +169,21 @@ test('the board shows a running flow while its heartbeat is fresh', () => {
   assert.equal(flowLabel({ flow: null }, at), null);
   assert.equal(flowLabel({ flow: '{bad' }, at), null);
 });
+
+test('a script map\'s run (flow exec --sample N --items FILE): the script gets the items; the sample does N, the full run the rest', async () => {
+  const cwd = tmp();
+  writeFileSync(join(cwd, 'map.mjs'), `export default async ({ map, items }) => { await map(items, async (x) => x.toUpperCase()); };`);
+  writeFileSync(join(cwd, 'items.json'), JSON.stringify(['a', 'b', 'c', 'd', 'e', 'f', 'g']));
+  const exec = (...extra) => new Promise((ok, no) => {
+    const p = spawn(process.execPath, [BIN, 'flow', 'exec', 'map', 'map.mjs', '--items', 'items.json', ...extra], { cwd, env: { ...process.env, HAUPTLING_AGENT: '' }, stdio: 'ignore' });
+    p.on('exit', code => (code ? no(new Error(`exit ${code}`)) : ok()));
+  });
+  await exec('--sample', '5');
+  const state = () => JSON.parse(readFileSync(join(flowDir(cwd, 'map'), 'state.json'), 'utf8'));
+  assert.deepEqual([state().state, state().total, state().ok], ['finished', 5, 5]);
+  assert.equal(readLedger(flowDir(cwd, 'map')).size, 5);
+  await exec();
+  assert.deepEqual([state().total, state().ok], [7, 7]);
+  assert.equal(readLedger(flowDir(cwd, 'map')).get('map1/g').value, 'G');
+  assert.match(readFileSync(join(flowDir(cwd, 'map'), 'digest.txt'), 'utf8'), /7 items: 7 ok/);
+});
