@@ -1114,3 +1114,14 @@ Decided by the user, 2026-12-02. A reported implementer woken for more work (rev
 ## Proposal counts split at the fix (2026-12-02)
 
 Decided by the user, 2026-12-02. A watching proposal's count kept rising after its fix merged because the judge scores agents in batches after they end, and all the new evidence came from agents that started before the merge. Once a proposal's fix has merged, its count shows as "N before fix · M since fix" (by each evidence agent's start time against `merged_at`), in `improve list|show` and on the Improve tab; only "since fix" can reopen it (as today). Before a merge, one count as now.
+
+## Richer pi harness for local workers (2026-12-02)
+
+Decided by the user, 2026-12-02. Local Qwen workers (pi) had pi's built-in tools, a 9-line `APPEND_SYSTEM.md`, a context guard and the Hauptling hooks extension; no codegraph, no batched reads, nothing against thrashing. One local worker spent 66 turns, 75 tool calls and 1.79M input tokens (14 re-reads, serial-read streaks up to 10) on a 25-line edit (proposal ip_1343be, superseded by this).
+
+1. **Context up front:** for a local worker, the broker adds a "Likely relevant" section to the brief at spawn: files and symbols found with codegraph from the brief's paths and names, with the relevant snippets (bounded, e.g. ≤ 400 lines in all).
+2. **Codegraph for pi:** local workers get the same codegraph MCP server as Claude workers (`pi mcp`), and the prompt says when to use it (definitions, callers).
+3. **Re-read de-duplication:** the pi extension answers a repeat read of the same file and range with no edit in between with "unchanged since your read at turn N" instead of the content.
+4. **`read_many`:** a pi tool reading several files or line ranges in one call (bounded output), and a nudge after 4 turns in a row of a single read-only call.
+5. **Worked example:** `APPEND_SYSTEM.md` shows one good exploration step (one batched search, then ranged reads, then the edit) instead of only rules.
+- Judged on the next local tasks: turns, re-reads, input tokens and merge rate per task, against the ip_1343be case.
