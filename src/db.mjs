@@ -80,6 +80,19 @@ CREATE TABLE IF NOT EXISTS plans (
   id TEXT PRIMARY KEY, delegator TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', tasks TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL
 );
+-- Goals (PRD "Software Factory" part 4): an unattended spec → merged PRs, driven by the broker's goal engine. id = its
+-- delegator's id (kind 'goal'). state: planning | approval | running | final | verifying | done | killed | adopted.
+-- pending: a plan (JSON) waiting for "goal approve"; retries: JSON {task: n}; requirements: JSON [{id, text}];
+-- blocks: JSON [{kind, text, agent?, at}] (open blocks: banner, toast); final: JSON, the end stage (gate, bisect, fix);
+-- verdict: the final reviewer's JSON [{id, met, reason}].
+CREATE TABLE IF NOT EXISTS goals (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', repo TEXT NOT NULL, base TEXT NOT NULL DEFAULT '', spec TEXT NOT NULL,
+  issue INTEGER, state TEXT NOT NULL, prior_state TEXT, plan TEXT, pending TEXT, planner TEXT, planner_model TEXT,
+  approve_plan INTEGER NOT NULL DEFAULT 0, budget_usd REAL, budget_tokens INTEGER, amendments INTEGER NOT NULL DEFAULT 0,
+  amend_limit INTEGER NOT NULL DEFAULT 3, retries TEXT NOT NULL DEFAULT '{}', retry_limit INTEGER NOT NULL DEFAULT 2,
+  requirements TEXT, blocks TEXT NOT NULL DEFAULT '[]', final TEXT, verdict TEXT, warned INTEGER NOT NULL DEFAULT 0,
+  paused INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, done_at TEXT
+);
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY, agent TEXT NOT NULL, reviewer TEXT NOT NULL, round INTEGER NOT NULL, sha TEXT NOT NULL,
   verdict TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', findings TEXT NOT NULL DEFAULT '[]', at TEXT NOT NULL
@@ -157,6 +170,11 @@ const ADDED_COLUMNS = [
   // Protected paths: what in its reported change breaks the repo's `protect` globs or `maxDiffLines`, JSON
   // {sha, files, lines, max}, or NULL; its merge waits for `hauptling allow` (kv allowed:<id> = that sha).
   ['agents', ['protected TEXT']],
+  // Software Factory part 4, goals: delegators.kind 'goal' (no CLI: the broker's goal engine takes its events);
+  // agents.difficulty = the spawn's easy|normal|hard (cost estimates); plans.requirements = JSON [{id, text}].
+  ['delegators', ['kind TEXT']],
+  ['agents', ['difficulty TEXT']],
+  ['plans', ['requirements TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
@@ -197,7 +215,7 @@ export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
 
 /** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends. */
-export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait', 'rules', 'allowed', 'protected-told', 'rerun-of', 'review-facts', 'rebased'];
+export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait', 'rules', 'allowed', 'protected-told', 'rerun-of', 'review-facts', 'rebased', 'planner-digest'];
 export function kvCleanAgent(db, id) {
   const del = db.prepare('DELETE FROM kv WHERE key = ?');
   // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.

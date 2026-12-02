@@ -57,7 +57,15 @@ export const prAutoMerge = (slug, n, sha) => gh(['pr', 'merge', String(n), '-R',
 export const prAutoMergeOff = (slug, n) => gh(['pr', 'merge', String(n), '-R', slug, '--disable-auto']);
 export const prMerge = (slug, n, sha) => gh(['pr', 'merge', String(n), '-R', slug, '--squash', '--delete-branch', '--match-head-commit', sha]);
 export async function prView(slug, n) {
-  return JSON.parse(await gh(['pr', 'view', String(n), '-R', slug, '--json', 'state,headRefOid,statusCheckRollup']));
+  return JSON.parse(await gh(['pr', 'view', String(n), '-R', slug, '--json', 'state,headRefOid,statusCheckRollup,mergeCommit']));
 }
 /** One comment on a PR (the review's verdict and findings, PRD "Software Factory"); the body goes on stdin. */
 export const prComment = (slug, n, body) => gh(['pr', 'comment', String(n), '-R', slug, '--body-file', '-'], { input: body });
+
+/** A GitHub issue's title and body (`goal start --issue N`, PRD "Software Factory" part 4). */
+export async function issueView(slug, n) {
+  return JSON.parse(await gh(['issue', 'view', String(n), '-R', slug, '--json', 'title,body,state']));
+}
+/** One comment on an issue (a goal's blocks and its end); the body goes on stdin. */
+export const issueComment = (slug, n, body) => gh(['issue', 'comment', String(n), '-R', slug, '--body-file', '-'], { input: body });
+export const issueClose = (slug, n) => gh(['issue', 'close', String(n), '-R', slug]);

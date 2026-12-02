@@ -15,6 +15,7 @@ import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, now, sanitize
 import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
 import { DONE_WORDS, ruleFor } from './rules.mjs';
+import * as goals from './goals.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -52,9 +53,9 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
-const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit']);
+const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit', 'goal.submit', 'goal.verdict']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
 const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
 /** Why a worker recorded as working has no CLI at all (`host.cliState`). */
@@ -63,6 +64,8 @@ const NO_CLI = { missing: 'no container', stopped: 'container not running', none
 const TOOL_EVENTS = new Set(['PreToolUse', 'PostToolUse']);
 const HEARTBEAT_MS = 10e3;
 const NUDGE_TEXT = 'You went idle without reporting. Run `hauptling report "<what you did>"`, or `hauptling ask "<question>" --choice …` if you are blocked.';
+const PLAN_NUDGE_TEXT = 'You went idle without submitting your plan. Run `hauptling goal submit .hauptling/plan.json` (problems come back at once), write .hauptling/notes.md, then end your turn.';
+const VERIFY_NUDGE_TEXT = 'You went idle without a verdict. Write .hauptling/verdict.json and run `hauptling goal verdict --file .hauptling/verdict.json`.';
 const REVIEW_NUDGE_TEXT = 'You went idle without a verdict. Run `hauptling review approve --summary "<why>"` or `hauptling review changes --file <findings.json> --summary "<why>"`.';
 /** When an adversarial review runs, per delegator (PRD "Software Factory", part 1). */
 export const REVIEW_ORDERS = ['after-gate', 'parallel', 'before-gate'];
@@ -209,10 +212,13 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       data = { ...data, rule: r.rule };
       runRule(delegator, agent, kind, String(text), data, r);
     }
-    db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, line.slice(0, 600), at, quiet ? 1 : 0, data == null ? null : JSON.stringify(data).slice(0, 4000));
+    const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, line.slice(0, 600), at, quiet ? 1 : 0, data == null ? null : JSON.stringify(data).slice(0, 4000));
     if (!quiet) bus.emit(`ev:${delegator}`);
     log(`event ${kind} ${agent || ''}: ${line}`);
-    return r && r.action !== 'wake' ? r : null;
+    const ruled = r && r.action !== 'wake' ? r : null;
+    // A goal's events go to its engine (PRD "Software Factory" part 4), after the rules engine.
+    goalEvent(delegator, Number(ins.lastInsertRowid), agent, kind, String(text), data, Boolean(ruled));
+    return ruled;
   }
 
   // ---------- rules engine (PRD "Software Factory" part 3) ----------
@@ -254,6 +260,15 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   }
   /** `[failed]` twice at the start: a fresh agent with the same brief and options (a plan task through `plan retry`). */
   async function respawn(a) {
+    if (a.role === 'plan' || a.role === 'verify') { // a goal's planner or final reviewer: the goal starts a new one
+      const g = goalRow(a.delegator);
+      if (!g) throw new Error(`${a.id} has no goal`);
+      if (!ENDED.includes(agentRow(a.id)?.state)) await cleanup(agentRow(a.id), 'closed');
+      if (a.role === 'verify') { await goalVerify(g); return { id: goalJson(goalRow(g.id).final, {}).verifier }; }
+      const r = spawnPlanner(g);
+      await startQueued(g.id);
+      return r;
+    }
     if (a.plan && a.task) {
       const r = await planRetry({ plan: a.plan, task: a.task });
       return r;
@@ -268,7 +283,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   function delegatorId(id) {
     if (id) { if (!db.prepare('SELECT 1 FROM delegators WHERE id = ?').get(id)) throw new Error(`No delegator ${id}`); return id; }
     // No id: only unambiguous with one active delegator (several sessions may run at once; PRD "Several delegators").
-    const act = db.prepare('SELECT id, repo FROM delegators WHERE active = 1 ORDER BY created_at').all();
+    const act = db.prepare("SELECT id, repo FROM delegators WHERE active = 1 AND kind IS NOT 'goal' ORDER BY created_at").all();
     if (!act.length) throw new Error('No active delegator; run `hauptling delegator start` (the /delegator skill does this)');
     if (act.length > 1) throw new Error(`Several delegators are active: ${act.map(d => `${d.id} (${d.repo || 'no repo'})`).join(', ')}. Pass --delegator ID; end finished ones with \`hauptling delegator end --delegator ID\`.`);
     return act[0].id;
@@ -295,6 +310,8 @@ export function createCore({ db, host, github, notify = () => false, models = lo
 
   // ---------- spawning ----------
   function briefText(a) {
+    if (a.role === 'plan') return plannerBrief(a);
+    if (a.role === 'verify') return verifierBrief(a);
     const common = `- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn; the answer arrives as your next message.
 - When finished: run \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
 - The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
@@ -406,8 +423,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
     title ||= (brief.match(/^#+\s*(.+)$/m)?.[1] || brief.trim().split('\n')[0]).slice(0, 72);
     const insert = (row) => {
-      db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, depends_on, effort, want_host, gpu, auto, priority, plan, task)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.id, d, row.vendor, row.model, repo, base || '', `hl/${id}`, brief, row.title, testWriter ? 1 : 0, row.state, token(), now(), now(), row.role, row.depends_on ?? null, row.effort ?? null, wantHost, row.gpu ? 1 : 0, row.auto, nextPriority(d), plan, task);
+      db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, depends_on, effort, want_host, gpu, auto, priority, plan, task, difficulty)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.id, d, row.vendor, row.model, repo, base || '', `hl/${id}`, brief, row.title, testWriter ? 1 : 0, row.state, token(), now(), now(), row.role, row.depends_on ?? null, row.effort ?? null, wantHost, row.gpu ? 1 : 0, row.auto, nextPriority(d), plan, task, row.role === 'impl' ? difficulty : null);
       mail.addIdentity(db, row.id, row.vendor, sanitizeModel(row.model), repo);
     };
     let tw = null;
@@ -543,6 +560,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    */
   async function startQueued(d) {
     const started = [];
+    if (goalHolds(d)) return started; // a goal killed, done, paused or out of budget (PRD "Software Factory" part 4)
     await readPlanSlots();
     endHeadroomStretch();
     const wantsGpu = db.prepare("SELECT 1 FROM agents WHERE delegator = ? AND state = 'queued' AND host = 'hub' AND gpu = 1").get(d);
@@ -1612,6 +1630,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     // A reviewer back for a new round reviews its implementer's new head (a new clone already starts there).
     if (a.role === 'review' && !newClone) await syncReviewer(a);
+    // A goal's planner reads the latest base each time it is woken (PRD "Software Factory" part 4).
+    if (a.role === 'plan' && !newClone) await syncToBase(a).catch(e => log(`unpark ${a.id}: moving to the latest base failed: ${e.message}`));
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
     const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: Boolean(a.parked) } });
     if (!restored.length) options.resumeArgv = undefined; // nothing to resume: a fresh launch with the parked preamble
@@ -1776,6 +1796,15 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (event === 'Stop') {
         if (!mail.unread(db, identity)) {
           update(identity, { idle: 1 });
+          // A goal's planner whose turn ended with its plan in (or waiting for approval) parks until it is needed (part 4).
+          if (a.role === 'plan' && a.state === 'working') {
+            const g = goalRow(a.delegator);
+            if (g && (g.plan || g.pending) && g.planner === identity) {
+              update(identity, { state: 'done', gate: 'none' });
+              setStatus(identity, `done: waiting until goal ${g.id} needs it`.slice(0, STATUS_MAX));
+              a.state = 'done';
+            }
+          }
           if (a.state === 'done') kvDel(db, `peer-woken:${identity}`); // its turn for a peer's mail is over
           // Reported and idle: give up the container (PRD "Parking"), once the TUI has finished this turn.
           if (a.state === 'done') setTimeout(() => later(`park ${identity}`, () => park(identity)), parkDelayMs).unref?.();
@@ -1848,6 +1877,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const fields = reportFields({ status, followups, questions });
     if (!['working', 'blocked', 'done'].includes(a.state)) throw new Error(`Agent is ${a.state}`);
     if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
+    if (a.role === 'plan') throw new Error('A planner submits its plan instead of a report: `hauptling goal submit .hauptling/plan.json`, then write .hauptling/notes.md and end your turn');
+    if (a.role === 'verify') throw new Error('The final reviewer gives a verdict instead of a report: `hauptling goal verdict --file .hauptling/verdict.json`');
     if (fields.status === 'question') return reportQuestion(a, body, fields);
     const committed = await commitFor(a, a.title);
     const fixNote = a.role === 'impl' ? await autoFix(a) : null;
@@ -2120,6 +2151,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   const TASK_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
   /** The spawn options a plan task may carry, besides name, brief, dependsOn and paths. */
   const TASK_SPAWN_KEYS = ['title', 'vendor', 'model', 'effort', 'mode', 'difficulty', 'allowTier', 'testWriter', 'gpu', 'review', 'reviewVendor', 'reviewModel'];
+  /** Goal fields a plan task may carry (PRD "Software Factory" part 4; valid in any plan): see goals.checkTaskGoalFields. */
+  const TASK_GOAL_KEYS = ['covers', 'checks', 'goal', 'acceptance', 'notes'];
   const planRow = (id) => db.prepare('SELECT * FROM plans WHERE id = ?').get(id);
   const mustPlan = (id) => { const p = planRow(String(id || '')); if (!p) throw new Error(`No plan ${id}`); return p; };
   const planTasks = (p) => JSON.parse(p.tasks);
@@ -2185,11 +2218,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * (neither depends on the other, directly or not) with overlapping paths. Returns the tasks (dependsOn normalised) in
    * a start order that keeps the plan's own order where it can. Every problem found is in the one error.
    */
-  function checkPlan(input) {
+  function checkPlan(input, { requireRequirements = false } = {}) {
     const tasks = input?.tasks;
     if (!Array.isArray(tasks) || !tasks.length) throw new Error('A plan needs "tasks": a non-empty list');
     if (tasks.length > PLAN_TASKS_MAX) throw new Error(`A plan has at most ${PLAN_TASKS_MAX} tasks (got ${tasks.length}); split it`);
     const errors = [];
+    const requirements = goals.checkRequirements(input.requirements, errors);
+    if (requireRequirements && !requirements.length && !errors.length) errors.push('a goal\'s plan needs "requirements": [{"id": "R1", "text": "…"}, …], the spec\'s requirements numbered');
+    const reqIds = input.requirements != null ? new Set(requirements.map(r => r.id)) : null;
     const names = new Set();
     for (const [i, t] of tasks.entries()) {
       if (!t || typeof t !== 'object' || Array.isArray(t)) { errors.push(`task ${i + 1}: not an object`); continue; }
@@ -2197,12 +2233,17 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (typeof t.name !== 'string' || !TASK_NAME.test(t.name)) errors.push(`${at}: "name" must be 1–40 letters, digits, - or _`);
       else if (names.has(t.name)) errors.push(`${at}: the name is used twice`);
       else names.add(t.name);
-      if (typeof t.brief !== 'string' || !t.brief.trim()) errors.push(`${at}: "brief" is empty`);
+      if ((typeof t.brief !== 'string' || !t.brief.trim()) && (typeof t.goal !== 'string' || !t.goal.trim())) errors.push(`${at}: "brief" is empty (or give a "goal")`);
+      else goals.checkTaskGoalFields(t, at, reqIds, errors);
       if (t.dependsOn != null && (!Array.isArray(t.dependsOn) || t.dependsOn.some(x => typeof x !== 'string'))) errors.push(`${at}: "dependsOn" must be a list of task names`);
       if (!Array.isArray(t.paths) || !t.paths.length || t.paths.some(x => typeof x !== 'string' || !x.trim() || x.startsWith('/') || x.split('/').includes('..'))) errors.push(`${at}: "paths" must list the repo paths or globs it changes, relative to the repo root (e.g. "src/ui/**")`);
       if ('host' in t) errors.push(`${at}: plan tasks run on the hub; "host" isn't allowed`);
-      const unknown = Object.keys(t).filter(k => k !== 'host' && !['name', 'brief', 'dependsOn', 'paths', ...TASK_SPAWN_KEYS].includes(k));
-      if (unknown.length) errors.push(`${at}: unknown field${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')} (allowed: name, brief, dependsOn, paths, ${TASK_SPAWN_KEYS.join(', ')})`);
+      const unknown = Object.keys(t).filter(k => k !== 'host' && !['name', 'brief', 'dependsOn', 'paths', ...TASK_SPAWN_KEYS, ...TASK_GOAL_KEYS].includes(k));
+      if (unknown.length) errors.push(`${at}: unknown field${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')} (allowed: name, brief, dependsOn, paths, ${TASK_GOAL_KEYS.join(', ')}, ${TASK_SPAWN_KEYS.join(', ')})`);
+    }
+    if (!errors.length && requirements.length) {
+      const left = goals.uncovered(requirements, tasks);
+      if (left.length) errors.push(`no task covers ${left.join(', ')}: every requirement needs a task whose "covers" names it`);
     }
     if (!errors.length) {
       for (const t of tasks) for (const dep of t.dependsOn || []) {
@@ -2229,12 +2270,15 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       order.push(next);
       placed.add(next.name);
     }
+    order.requirements = requirements;
     return order;
   }
-  /** A plan task as `spawnRows` options. */
-  function taskSpawn(d, plan, t, hold) {
-    const opts = { delegator: d, brief: t.brief, host: 'hub', plan, task: t.name, hold };
+  const planReqs = (p) => { try { return JSON.parse(p?.requirements || '[]') || []; } catch { return []; } };
+  /** A plan task as `spawnRows` options; its brief rendered from its goal fields (a `difficulty` alone picks by `--mode rule`). */
+  function taskSpawn(d, plan, t, hold, requirements = []) {
+    const opts = { delegator: d, brief: goals.renderBrief(t, requirements), host: 'hub', plan, task: t.name, hold };
     for (const k of TASK_SPAWN_KEYS) if (t[k] != null && k !== 'testWriter') opts[k] = t[k];
+    if (t.difficulty && !t.model && !t.mode) opts.mode = 'rule';
     if (t.testWriter) opts.testWriter = typeof t.testWriter === 'object' ? { vendor: t.testWriter.vendor || null, model: t.testWriter.model || null } : {};
     return opts;
   }
@@ -2246,18 +2290,18 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /** `hauptling plan submit`: every task becomes an agent now; those with dependencies wait for them. */
-  async function planSubmit({ delegator, plan: input }) {
+  async function planSubmit({ delegator, plan: input, requireRequirements = false }) {
     if (satellite) throw new Error('This broker is a satellite: submit plans on the hub');
     const d = delegatorId(delegator);
-    const order = checkPlan(typeof input === 'string' ? JSON.parse(input) : input);
+    const order = checkPlan(typeof input === 'string' ? JSON.parse(input) : input, { requireRequirements });
     if (order.some(t => t.gpu) && !(await host.gpuAvailable?.())) throw new Error('A task asks for a GPU, but this host has none (plan tasks run on the hub)');
     await readPlanSlots();
     const id = `p_${hex(3)}`;
     const title = String(input?.title || '').trim().slice(0, 120);
     const made = allOrNothing(() => {
-      db.prepare('INSERT INTO plans (id, delegator, title, tasks, created_at) VALUES (?, ?, ?, ?, ?)').run(id, d, title, JSON.stringify(order), now());
+      db.prepare('INSERT INTO plans (id, delegator, title, tasks, created_at, requirements) VALUES (?, ?, ?, ?, ?, ?)').run(id, d, title, JSON.stringify(order), now(), order.requirements.length ? JSON.stringify(order.requirements) : null);
       return order.map(t => {
-        try { return { task: t.name, deps: t.dependsOn, ...spawnRows(taskSpawn(d, id, t, t.dependsOn.length > 0)) }; }
+        try { return { task: t.name, deps: t.dependsOn, ...spawnRows(taskSpawn(d, id, t, t.dependsOn.length > 0, order.requirements)) }; }
         catch (e) { throw new Error(`Plan refused: task ${t.name}: ${e.message}`); }
       });
     });
@@ -2599,10 +2643,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const spec = { ...t };
     if (model) { spec.model = model; if (!vendor) delete spec.vendor; }
     if (vendor) spec.vendor = vendor;
-    if (brief != null) { if (!String(brief).trim()) throw new Error('Brief is empty'); spec.brief = String(brief); }
+    if (brief != null) { if (!String(brief).trim()) throw new Error('Brief is empty'); spec.brief = String(brief); delete spec.goal; delete spec.acceptance; delete spec.notes; }
     await readPlanSlots();
     const made = allOrNothing(() => {
-      const r = spawnRows(taskSpawn(p.delegator, p.id, spec, t.dependsOn.length > 0));
+      const r = spawnRows(taskSpawn(p.delegator, p.id, spec, t.dependsOn.length > 0, planReqs(p)));
       db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(tasks.map(x => (x.name === task ? spec : x))), p.id);
       return r;
     });
@@ -2643,6 +2687,785 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const left = rows.filter(a => !victims.includes(a) && ![...ENDED, 'failed'].includes(a.state)).map(a => a.id);
     emit(p.delegator, null, 'plan-cancelled', `plan ${p.id} cancelled: ${killed.length} killed${left.length ? `; still running to merge: ${left.join(', ')}` : ''}`);
     return { plan: p.id, killed, running: left };
+  }
+
+  // ---------- goals (PRD "Software Factory", part 4) ----------
+  // A goal is a delegator of kind 'goal' with no CLI: its events go to this engine (after the rules engine), which
+  // drives a planner worker (role 'plan'), the plan's tasks, a final gate on base and a final reviewer (role 'verify').
+  const goalRow = (id) => db.prepare('SELECT * FROM goals WHERE id = ?').get(id);
+  const mustGoal = (id) => {
+    const g = goalRow(String(id || ''));
+    if (g) return g;
+    const act = db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') ORDER BY created_at").all();
+    if (!id && act.length === 1) return goalRow(act[0].id);
+    throw new Error(id ? `No goal ${id}` : act.length ? `Several goals are live: ${act.map(x => x.id).join(', ')}; name one` : 'No live goal');
+  };
+  const goalOf = (d) => (d && delegatorRow(d)?.kind === 'goal' ? goalRow(d) : null);
+  const goalJson = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
+  function goalSet(id, fields) {
+    const keys = Object.keys(fields);
+    db.prepare(`UPDATE goals SET ${keys.map(k => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...keys.map(k => (fields[k] != null && typeof fields[k] === 'object' ? JSON.stringify(fields[k]) : fields[k])), now(), id);
+    bus.emit('goals');
+    return goalRow(id);
+  }
+  const goalAgents = (g) => db.prepare('SELECT * FROM agents WHERE delegator = ? ORDER BY created_at').all(g.id);
+  /** Every worker of the goal counts: planner, implementers, test writers, reviewers, fix tasks, final reviewer. */
+  function goalSpend(g) {
+    const sum = { usd: 0, tokens: 0, priced: true };
+    for (const a of goalAgents(g)) {
+      const s = goals.agentSpend(goalJson(a.usage, null));
+      sum.usd += s.usd; sum.tokens += s.tokens; sum.priced &&= s.priced;
+    }
+    sum.usd = Math.round(sum.usd * 10000) / 10000;
+    return sum;
+  }
+  const goalBudget = (g) => goals.budgetUse(g, goalSpend(g));
+  const blocksOf = (g) => goalJson(g.blocks, []);
+  /** Opens a block (banner, toast; a comment on the goal's issue). One per kind and agent. */
+  function goalBlock(g, kind, text, agent = null) {
+    g = goalRow(g.id);
+    const list = blocksOf(g);
+    if (list.some(b => b.kind === kind && (b.agent || null) === agent)) return;
+    goalSet(g.id, { blocks: [...list, { kind, text: String(text).slice(0, 400), agent, at: now() }] });
+    emit(g.id, agent, 'goal-blocked', `goal ${g.id} blocked (${kind}): ${text}`, now(), { goal: g.id, block: kind });
+    toast(agent, { title: `Goal ${g.id} needs you`, body: String(text).slice(0, 300), choices: [], links: null, dashboard: `${publicUrl}/` });
+    goalIssueComment(g, `**Hauptling: goal blocked (${kind})**\n\n${text}`);
+  }
+  function goalUnblock(g, kind, agent) {
+    g = goalRow(g.id);
+    const list = blocksOf(g);
+    const left = list.filter(b => !(b.kind === kind && (agent === undefined || (b.agent || null) === agent)));
+    if (left.length !== list.length) goalSet(g.id, { blocks: left });
+    if (kind === 'budget' && left.length !== list.length) later(`goal ${g.id}: start`, () => startQueued(g.id));
+  }
+  function goalIssueComment(g, body) {
+    const slug = githubSlug(g.repo);
+    if (!g.issue || !slug || !github.issueComment) return;
+    Promise.resolve(github.issueComment(slug, g.issue, body.slice(0, 60000))).catch(e => log(`goal ${g.id}: issue comment: ${e.message}`));
+  }
+  /** startQueued holds a goal's queue: killed, done, paused, or out of budget (not while a person drives it). */
+  function goalHolds(d) {
+    const g = goalOf(d);
+    if (!g) return false;
+    if (['killed', 'done'].includes(g.state)) return true;
+    if (g.state === 'adopted') return false;
+    return Boolean(g.paused) || blocksOf(g).some(b => b.kind === 'budget');
+  }
+  /** Vendors with a model whose price models.json doesn't know: a `$` budget can't count them. */
+  const unpricedVendors = () => { const cfg = models(); return enabledVendors(cfg).filter(v => cfg.vendors[v].models.some(m => m.usd_in == null || m.usd_out == null)); };
+  /** The planner's model: `--planner-model`, else Claude's top tier. */
+  function plannerModel(cfg, want) {
+    if (isDisabled(cfg, 'claude')) throw new Error('The planner runs on Claude, which is disabled: `hauptling vendor enable claude`');
+    if (want) return findModel(cfg, 'claude', want);
+    const list = cfg.vendors.claude?.models || [];
+    if (!list.length) throw new Error('models.json has no Claude models for the planner');
+    const top = Math.max(...list.map(m => m.tier));
+    return list.find(m => m.tier === top);
+  }
+
+  /** `hauptling goal start`: the goal's delegator, its row, and its planner. */
+  async function goalStart({ spec, issue, repo, base = '', title, max = 3, approvePlan = false, budget = null, plannerModel: want = null }) {
+    if (satellite) throw new Error('This broker is a satellite: start goals on the hub');
+    if (!repo) throw new Error('--repo is required (GitHub owner/name or URL, or a local path)');
+    checkHost('hub', repo);
+    const slug = githubSlug(repo);
+    if (issue != null) {
+      if (!slug) throw new Error('--issue needs a GitHub repo');
+      const n = Number(issue);
+      if (!Number.isInteger(n) || n <= 0) throw new Error('--issue takes an issue number');
+      const it = await github.issueView(slug, n);
+      spec = `# ${it.title}\n\n${it.body || ''}`.trim();
+      title ||= it.title;
+      issue = n;
+    } else issue = null;
+    if (!spec || !String(spec).trim()) throw new Error('A goal needs --spec FILE or --issue N');
+    spec = String(spec).slice(0, 60000);
+    const b = goals.parseBudget(budget);
+    if (b?.usd) {
+      const unpriced = unpricedVendors();
+      if (unpriced.length) throw new Error(`A dollar budget can't count ${unpriced.join(', ')}: models.json has no prices for some of its models. Give the budget in tokens ("5M"), or \`hauptling vendor disable ${unpriced[0]}\``);
+    }
+    if (!(Number.isInteger(Number(max)) && Number(max) >= 1 && Number(max) <= 20)) throw new Error('--max must be 1–20');
+    const cfg = models();
+    const pm = plannerModel(cfg, want);
+    const id = `g_${hex(3)}`;
+    title = String(title || spec.match(/^#+\s*(.+)$/m)?.[1] || spec.trim().split('\n')[0]).slice(0, 100);
+    allOrNothing(() => {
+      db.prepare("INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds, rules, kind) VALUES (?, NULL, ?, ?, 1, 1, ?, 'hub', 1, 'after-gate', 3, 1, 'goal')").run(id, repo, Number(max), now());
+      db.prepare('INSERT INTO goals (id, title, repo, base, spec, issue, state, approve_plan, budget_usd, budget_tokens, planner_model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, title, repo, base || '', spec, issue, 'planning', approvePlan ? 1 : 0, b?.usd ?? null, b?.tokens ?? null, pm.id, now(), now());
+    });
+    const p = spawnPlanner(goalRow(id));
+    emit(id, null, 'goal-started', `goal ${id} (${title}) on ${repo}: planner ${p.id} (claude ${p.model}) reads the spec${approvePlan ? '; its plan waits for your approval' : ''}${b ? `; budget ${goals.budgetText(goalRow(id))}` : ''}`, now(), { goal: id });
+    await startQueued(id);
+    return { goal: id, title, planner: p.id, model: p.model, state: 'planning' };
+  }
+
+  /** A planner row, queued ahead of the goal's tasks. `digest`: a fresh planner's start (the old one's cache went cold). */
+  function spawnPlanner(g, { digest = null } = {}) {
+    const cfg = models();
+    const entry = plannerModel(cfg, g.planner_model);
+    const id = `claude_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
+    const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(g.id).n;
+    db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, effort, want_host, priority)
+      VALUES (?, ?, 'claude', ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, 'plan', ?, 'hub', ?)`).run(
+      id, g.id, entry.id, g.repo, g.base || '', `hl/${id}`, g.spec, `Plan: ${g.title}`.slice(0, 72), token(), now(), now(), effortFor(cfg, 'claude', entry), front);
+    mail.addIdentity(db, id, 'claude', sanitizeModel(entry.id), g.repo);
+    if (digest) kvSet(db, `planner-digest:${id}`, digest);
+    goalSet(g.id, { planner: id });
+    return { id, model: entry.id };
+  }
+
+  /** The planner's brief: what it is for, its verbs, the spec (and a fresh planner's digest). */
+  function plannerBrief(a) {
+    const g = goalRow(a.delegator);
+    const digest = kvGet(db, `planner-digest:${a.id}`);
+    return `# Planner for goal ${g.id}: ${g.title}
+
+You plan and steer an unattended goal: the spec below becomes merged PRs, written by other workers. You don't write the code: don't edit tracked files, commit or push. Your clone is a read-only checkout of ${g.base || 'the base branch'}, moved to its latest commit whenever you are woken; read the code there.
+
+1. Read the spec and the code. Number the spec's requirements R1…Rn, each one checkable.
+2. Write the plan as JSON to .hauptling/plan.json: {"title": "…", "requirements": [{"id": "R1", "text": "…"}], "tasks": [ … ]}. Per task:
+   - "name" (letters, digits, - or _), "goal" (what to do), "acceptance" (how to tell it is done), "notes" (optional),
+   - "paths": the repo paths or globs it changes (tasks that may run at the same time must not share them),
+   - "dependsOn": task names it builds on (it starts from their heads once they pass gate and review),
+   - "covers": the requirement ids it delivers (every requirement must be covered),
+   - "difficulty": easy | normal | hard (picks the model; "model" overrides),
+   - "checks" (optional): up to 5 test commands, each a list of strings, that the gate runs beside the repo's tests. Each must fail on the task's start point and pass on its head, so name the tests the task adds.
+3. Submit it: \`hauptling goal submit .hauptling/plan.json\`. Problems come back at once: fix the file and submit again.${g.approve_plan ? ' The user approves the plan before it starts (you may get a revision request by mail).' : ''}
+4. Write .hauptling/notes.md: what you decided and why, for a planner that may take over from you later. Then end your turn.
+
+You are woken by mail when the goal needs judgment: a worker's question, a task stuck or lost twice, a review that won't approve, a partial report, the final review's gaps. \`hauptling goal status\` shows the whole state. Act, update notes.md, end your turn. Your verbs (this goal's tasks only):
+- \`hauptling goal mail TASK "text"\` tells a task's worker something (it answers its question).
+- \`hauptling goal retry TASK [--model M] [--brief FILE]\` redoes a lost task (at most ${g.retry_limit} retries per task); \`hauptling goal detach TASK\` lets it go on without its dependencies; \`hauptling goal cancel-task TASK\` drops an unstarted task.
+- \`hauptling goal submit FILE\` with the whole changed plan is an amendment (${g.amend_limit} per goal): keep the names of tasks that started; new and unstarted tasks take the new version.
+You can't merge, kill running work or change settings. Blocked on something only the user can decide: \`hauptling ask "…" --choice "A" --choice "B"\`, then end your turn.
+
+## Spec
+
+${g.spec.trim()}${digest ? `\n\n---\n\n${digest}` : ''}
+
+---
+Hauptling worker notes: you are ${a.id}, the planner of goal ${g.id}. Work only in this clone; write only under .hauptling/.`;
+  }
+
+  /** The final reviewer's brief: the requirements, and the goal's own squash commits on base. */
+  function verifierBrief(a) {
+    const g = goalRow(a.delegator);
+    const reqs = goalJson(g.requirements, []);
+    const commits = goalJson(g.final, {}).commits || [];
+    const range = commits.length ? `The goal's commits on ${g.base}, oldest first: ${commits.map(c => c.slice(0, 12)).join(', ')}. If \`git log --oneline ${commits[0].slice(0, 12)}^..HEAD\` shows only them, read them as one diff (\`git diff ${commits[0].slice(0, 12)}^..${commits.at(-1).slice(0, 12)}\`); otherwise read each with \`git show\`.` : 'The goal\'s commits are on the base branch; `git log` shows them.';
+    return `# Final review of goal ${g.id}: ${g.title}
+
+Every task of this goal has merged and the full test suite passes on ${g.base}. Your clone is at the latest ${g.base}. Judge, for each requirement below, whether the code now meets it. Don't edit, commit or push.
+${range}
+
+Write your verdict as JSON to .hauptling/verdict.json: [{"id": "R1", "met": true, "reason": "…"}, {"id": "R2", "met": false, "reason": "what is missing or wrong"}], one entry per requirement, then run \`hauptling goal verdict --file .hauptling/verdict.json\` and end your turn. A gap needs a reason the planner can act on.
+
+## Requirements
+
+${reqs.map(r => `- ${r.id}: ${r.text}`).join('\n')}
+
+## Spec
+
+${g.spec.trim()}
+
+---
+Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Work only in this clone.`;
+  }
+
+  /** A planner's or final reviewer's clone moved to the latest base (the broker fetches: workers hold no credentials). */
+  async function syncToBase(a) {
+    await git(a, ['fetch', '--quiet', 'origin']);
+    await git(a, ['checkout', '--quiet', '--force', '-B', a.branch, `origin/${a.base}`]);
+  }
+  const lastSeen = (a) => Math.max(Date.parse(db.prepare('SELECT seen_at FROM identities WHERE identity = ?').get(a.id)?.seen_at) || 0, Date.parse(a.last_activity_at) || 0);
+  async function plannerNotes(p) {
+    if (!p?.slot || !p.dir) return '';
+    return host.run(p.slot, ['cat', `${p.dir}/.hauptling/notes.md`]).then(r => r.stdout || '', () => '');
+  }
+  /** The digest a fresh planner starts from. */
+  function goalDigest(g, notes, event) {
+    const p = g.plan && planRow(g.plan);
+    const retries = goalJson(g.retries, {});
+    const tasks = p ? planTasks(p).map(t => { const a = taskAgent(p.id, t.name); return { name: t.name, state: a?.state, agent: a?.id, dependsOn: t.dependsOn, pr: a?.pr_url, covers: t.covers, retries: retries[t.name] || 0, report: a?.report }; }) : [];
+    return goals.plannerDigest({ goal: g, requirements: goalJson(g.requirements, []), tasks, notes, event, budget: goalBudget(g) });
+  }
+
+  /**
+   * The planner is needed: mail it. Parked or reported within WARM_MS of its last turn, it is brought back (its session
+   * resumes); colder, a fresh planner starts from the broker's digest and the old one's notes. No keep-warm turns.
+   */
+  async function wakePlanner(g, text) {
+    g = goalRow(g.id);
+    if (!goals.engineDrives(g)) return null;
+    const line = `${text}`.slice(0, MAIL_MAX - 60) + ' `hauptling goal status` shows the state.';
+    const p = g.planner ? agentRow(g.planner) : null;
+    if (p && ['working', 'blocked', 'spawning', 'restarting', 'queued'].includes(p.state)) {
+      await sendMail('hauptling', p.id, line);
+      return p.id;
+    }
+    if (p && ['done', 'parked', 'paused'].includes(p.state) && Date.now() - lastSeen(p) < goals.WARM_MS) {
+      reworkAgent(p.id, 'the goal needs judgment');
+      await sendMail('hauptling', p.id, line);
+      later(`goal ${g.id}: planner`, () => startQueued(g.id));
+      return p.id;
+    }
+    const notes = await plannerNotes(p);
+    if (p && !ENDED.includes(p.state)) await cleanup(p, 'closed').catch(e => log(`goal ${g.id}: closing planner ${p.id}: ${e.message}`));
+    const fresh = spawnPlanner(goalRow(g.id), { digest: goalDigest(goalRow(g.id), notes, text) });
+    emit(g.id, fresh.id, 'planner-fresh', `goal ${g.id}: ${p ? `planner ${p.id}'s cache went cold; ` : ''}fresh planner ${fresh.id} starts from the broker's digest`);
+    await startQueued(g.id);
+    return fresh.id;
+  }
+
+  /** Known spend per model and difficulty from past implementers (for estimates): [{model, difficulty, usd, tokens}]. */
+  function spendHistory() {
+    return db.prepare("SELECT model, difficulty, usage FROM agents WHERE role = 'impl' AND state = 'merged' AND usage IS NOT NULL ORDER BY updated_at DESC LIMIT 500").all()
+      .map(r => { const s = goals.agentSpend(goalJson(r.usage, null)); return { model: r.model, difficulty: r.difficulty, usd: s.usd || null, tokens: s.tokens || null }; });
+  }
+  /** Other live goals' unmerged tasks whose paths may overlap this plan's: a warning, not a refusal. */
+  function goalOverlaps(g, order) {
+    const out = [];
+    for (const o of db.prepare("SELECT * FROM goals WHERE id != ? AND repo = ? AND plan IS NOT NULL AND state NOT IN ('done', 'killed')").all(g.id, g.repo)) {
+      const op = planRow(o.plan);
+      if (!op) continue;
+      for (const t of planTasks(op)) {
+        if (taskAgent(op.id, t.name)?.state === 'merged') continue;
+        for (const mine of order) {
+          const hit = mine.paths.find(x => t.paths.some(y => mayOverlap(x, y)));
+          if (hit) out.push(`${mine.name} / ${o.id}:${t.name} (${hit})`);
+        }
+      }
+    }
+    return out.slice(0, 10);
+  }
+
+  /** `hauptling goal submit` from the planner: the first plan, or an amendment. Errors go back to it. */
+  async function goalSubmit(who, { plan: input }) {
+    const r = agentRow(who.agent);
+    if (r?.role !== 'plan') throw new Error('Only a goal\'s planner submits its plan; delegators use `hauptling plan submit`');
+    let g = goalRow(r.delegator);
+    if (!g || g.planner !== r.id) throw new Error('You are no longer this goal\'s planner. End your turn.');
+    if (!goals.engineDrives(g)) throw new Error(`Goal ${g.id} is ${g.state}: nothing to submit. End your turn.`);
+    if (typeof input === 'string') { try { input = JSON.parse(input); } catch (e) { throw new Error(`The plan is not JSON: ${e.message}`); } }
+    const order = checkPlan(input, { requireRequirements: true });
+    if (!g.base && r.base) g = goalSet(g.id, { base: r.base });
+    const amend = Boolean(g.plan);
+    const free = kvGet(db, `goal-free-amend:${g.id}`);
+    if (amend && !free && g.amendments >= g.amend_limit) {
+      goalBlock(g, 'amendments', `the planner wants a ${g.amendments + 1}th amendment; the limit is ${g.amend_limit}. Raise it (\`hauptling goal raise ${g.id} --amendments N\`), adopt the goal, or kill it.`);
+      throw new Error(`Amendments are used up (${g.amend_limit}); the user decides now. End your turn.`);
+    }
+    const est = goals.estimatePlan(order.filter(t => !amend || !taskAgent(g.plan, t.name)), spendHistory());
+    const left = (() => { const b = goalBudget(g); return b ? b.cap - b.used : null; })();
+    const cost = g.budget_usd != null ? est.usd : est.tokens;
+    if (left != null && est.known && cost > left) throw new Error(`The plan is estimated at ${g.budget_usd != null ? `$${est.usd.toFixed(2)}` : goals.kfmt(est.tokens)} from past tasks, over the ${g.budget_usd != null ? `$${left.toFixed(2)}` : goals.kfmt(left)} left of the budget: make it smaller, or ask the user (\`hauptling ask\`) to raise the budget.`);
+    const estNote = est.known ? `estimate ${g.budget_usd != null || !est.tokens ? `$${est.usd.toFixed(2)}` : goals.kfmt(est.tokens)}${est.unknown.length ? ` (no history for ${est.unknown.length} task(s))` : ''}` : 'no cost history yet: no estimate';
+    const overlap = goalOverlaps(g, order);
+    const warn = overlap.length ? `; may overlap other goals' unmerged tasks: ${overlap.join(', ')}` : '';
+    if (g.approve_plan) {
+      goalSet(g.id, { pending: JSON.stringify({ ...input, amend }), state: 'approval', prior_state: amend ? 'running' : 'planning' });
+      emit(g.id, r.id, 'plan-ready', `goal ${g.id}: ${amend ? 'amended plan' : 'plan'} with ${order.length} tasks waits for your approval (${estNote}${warn}). \`hauptling goal approve ${g.id}\` or \`hauptling goal revise ${g.id} "what to change"\`.`, now(), { goal: g.id, tasks: order.length, amend, estimate: est });
+      goalBlock(goalRow(g.id), 'approval', `${amend ? 'an amended plan' : 'the plan'} (${order.length} tasks, ${estNote}) waits for your approval`);
+      return { status: 'approval', note: 'The plan waits for the user\'s approval. Write .hauptling/notes.md, then end your turn; a revision request would come as mail.' };
+    }
+    const res = await applyGoalPlan(goalRow(g.id), input, { amend, note: `${estNote}${warn}` });
+    return { status: amend ? 'amended' : 'started', ...res, note: `${amend ? 'Amendment applied' : 'Plan started'} (${estNote}). Write .hauptling/notes.md, then end your turn; you are woken when the goal needs you.` };
+  }
+
+  /** A checked goal plan goes live: the first one through `planSubmit`, an amendment through `planAmend`. */
+  async function applyGoalPlan(g, input, { amend, note = '' }) {
+    const { amend: _a, ...plan } = input;
+    if (!amend) {
+      const r = await planSubmit({ delegator: g.id, plan: plan, requireRequirements: true });
+      goalSet(g.id, { plan: r.plan, requirements: JSON.stringify(checkPlan(plan, { requireRequirements: true }).requirements), state: 'running', pending: null, prior_state: null });
+      emit(g.id, null, 'goal-planned', `goal ${g.id}: plan ${r.plan} started, ${r.tasks.length} tasks${note ? ` (${note})` : ''}`, now(), { goal: g.id, plan: r.plan });
+      return { plan: r.plan, tasks: r.tasks.length };
+    }
+    const r = await planAmend(g.plan, plan, { requireRequirements: true });
+    const free = kvGet(db, `goal-free-amend:${g.id}`);
+    kvDel(db, `goal-free-amend:${g.id}`);
+    goalSet(g.id, { requirements: JSON.stringify(r.requirements), amendments: g.amendments + (free ? 0 : 1), state: 'running', pending: null, prior_state: null, final: null });
+    emit(g.id, null, 'goal-amended', `goal ${g.id}: amendment ${goalRow(g.id).amendments}/${g.amend_limit}: ${r.added.length} new, ${r.replaced.length} replaced, ${r.dropped.length} dropped${note ? ` (${note})` : ''}`, now(), { goal: g.id, ...r, requirements: undefined });
+    if (r.allMerged) later(`goal ${g.id}: final gate`, () => goalFinalGate(goalRow(g.id)));
+    return { plan: g.plan, added: r.added, replaced: r.replaced, dropped: r.dropped };
+  }
+
+  /**
+   * An amendment: tasks that started keep their agent and their old spec; new tasks, and unstarted ones that changed,
+   * get the new version (an unstarted one is replaced); unstarted tasks left out are dropped. Dropping a started task
+   * is refused. The merged plan is checked whole, as at submit.
+   */
+  async function planAmend(planId, input, opts = {}) {
+    const p = mustPlan(planId);
+    const old = planTasks(p);
+    const unstarted = (a) => !a || TASK_LOST.includes(a.state) || (['queued', 'waiting'].includes(a.state) && !a.dir && !(a.depends_on && agentRow(a.depends_on)?.dir));
+    const errors = [];
+    const fresh = checkPlan(input, opts);
+    for (const t of old) {
+      const a = taskAgent(p.id, t.name);
+      if (!fresh.some(n => n.name === t.name) && a && !unstarted(a)) errors.push(`task ${t.name} has started (${a.state}, ${a.id}): keep it in the plan`);
+    }
+    if (errors.length) throw new Error(`Amendment refused:\n- ${errors.join('\n- ')}`);
+    const merged = fresh.map(t => { const prev = old.find(o => o.name === t.name); const a = prev && taskAgent(p.id, t.name); return a && !unstarted(a) ? prev : t; });
+    const order = checkPlan({ ...input, tasks: merged }, opts);
+    const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    const added = [], replaced = [], dropped = [];
+    const stale = [];
+    await readPlanSlots();
+    allOrNothing(() => {
+      db.prepare("UPDATE plans SET tasks = ?, requirements = ?, state = 'active', title = COALESCE(NULLIF(?, ''), title) WHERE id = ?").run(JSON.stringify(order), order.requirements.length ? JSON.stringify(order.requirements) : null, String(input.title || '').slice(0, 120), p.id);
+      for (const t of order) {
+        const prev = old.find(o => o.name === t.name);
+        const a = prev && taskAgent(p.id, t.name);
+        if (a && !unstarted(a)) continue;
+        if (prev && a && !TASK_LOST.includes(a.state) && same(prev, t)) continue;
+        try { spawnRows(taskSpawn(p.delegator, p.id, t, t.dependsOn.length > 0, order.requirements)); }
+        catch (e) { throw new Error(`Amendment refused: task ${t.name}: ${e.message}`); }
+        (prev ? replaced : added).push(t.name);
+        if (a && !TASK_LOST.includes(a.state)) stale.push(a);
+      }
+      for (const t of old) if (!order.some(n => n.name === t.name)) { dropped.push(t.name); const a = taskAgent(p.id, t.name); if (a && !TASK_LOST.includes(a.state) && a.state !== 'merged') stale.push(a); }
+    });
+    for (const a of stale) {
+      for (const x of [a, a.depends_on && agentRow(a.depends_on)].filter(Boolean)) if (!ENDED.includes(x.state)) await cleanup(x, 'killed', { resumeQueue: false }).catch(e => log(`amend ${p.id}: ${x.id}: ${e.message}`));
+    }
+    for (const t of order) if (t.dependsOn.length) { const a = taskAgent(p.id, t.name); if (a?.state === 'waiting') setStatus(a.depends_on && agentRow(a.depends_on)?.state === 'waiting' ? a.depends_on : a.id, `waiting: for ${t.dependsOn.join(', ')}`.slice(0, STATUS_MAX)); }
+    releasePlan(p.id);
+    await startQueued(p.delegator);
+    const allMerged = order.every(t => taskAgent(p.id, t.name)?.state === 'merged');
+    return { added, replaced, dropped, requirements: order.requirements, allMerged };
+  }
+
+  /** The planner's task verbs, limited to its own goal. */
+  function plannerTask(who, task) {
+    const r = agentRow(who.agent);
+    if (r?.role !== 'plan') throw new Error('Only a goal\'s planner uses goal task verbs');
+    const g = goalRow(r.delegator);
+    if (!g || g.planner !== r.id) throw new Error('You are no longer this goal\'s planner. End your turn.');
+    if (!g.plan) throw new Error('No plan yet: submit one first (`hauptling goal submit FILE`)');
+    if (task != null && !planTasks(planRow(g.plan)).some(t => t.name === task)) throw new Error(`The plan has no task ${task}`);
+    return { r, g };
+  }
+  async function goalMail(who, { task, text }) {
+    const { r, g } = plannerTask(who, task);
+    const a = taskAgent(g.plan, task);
+    if (!a || ENDED.includes(a.state)) throw new Error(`${task} has no live worker (${a?.state || 'none'})`);
+    const body = bounded(text, MAIL_MAX, 'Mail');
+    const open = db.prepare('SELECT id FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1').get(a.id);
+    if (open) return { task, agent: a.id, ...(await answer({ ask: open.id, text: body.slice(0, 250) })) };
+    return { task, agent: a.id, sent: await sendMail(r.id, a.id, body) };
+  }
+  async function goalRetry(who, { task, model, brief }) {
+    const { g } = plannerTask(who, task);
+    const retries = goalJson(g.retries, {});
+    if ((retries[task] || 0) >= g.retry_limit) {
+      goalBlock(g, 'retries', `task ${task} was retried ${retries[task]} times (the limit); the planner wants another. Raise it (\`hauptling goal raise ${g.id} --retries N\`), adopt the goal, or kill it.`, taskAgent(g.plan, task)?.id || null);
+      throw new Error(`${task} was retried ${retries[task]} times, the limit: the user decides now. End your turn.`);
+    }
+    const res = await planRetry({ plan: g.plan, task, model, brief });
+    goalSet(g.id, { retries: { ...retries, [task]: (retries[task] || 0) + 1 } });
+    return res;
+  }
+  async function goalCancelTask(who, { task }) {
+    const { g } = plannerTask(who, task);
+    const a = taskAgent(g.plan, task);
+    if (a && !['queued', 'waiting'].includes(a.state) && !TASK_LOST.includes(a.state)) throw new Error(`${task} has started (${a.state}): only unstarted tasks can be cancelled`);
+    const p = planRow(g.plan);
+    const deps = planTasks(p).filter(t => t.dependsOn.includes(task)).map(t => t.name);
+    if (deps.length) throw new Error(`${deps.join(', ')} depend on ${task}: amend the plan instead`);
+    const covers = planTasks(p).find(t => t.name === task)?.covers || [];
+    const left = goals.uncovered(planReqs(p), planTasks(p).filter(t => t.name !== task));
+    if (covers.length && left.length) throw new Error(`${task} is the only task covering ${left.join(', ')}: amend the plan instead`);
+    db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(planTasks(p).filter(t => t.name !== task)), p.id);
+    for (const x of [a, a?.depends_on && agentRow(a.depends_on)].filter(Boolean)) if (!ENDED.includes(x.state)) await cleanup(x, 'killed', { resumeQueue: false });
+    if (planTasks(planRow(p.id)).every(t => taskAgent(p.id, t.name)?.state === 'merged')) later(`goal ${g.id}: final gate`, () => goalFinalGate(goalRow(g.id)));
+    return { cancelled: task };
+  }
+  async function goalDetach(who, { task }) {
+    const { g } = plannerTask(who, task);
+    return planDetach({ plan: g.plan, task });
+  }
+
+  /** `hauptling goal approve`: the waiting plan or amendment goes live. */
+  async function goalApprove({ goal }) {
+    const g = mustGoal(goal);
+    if (g.state !== 'approval' || !g.pending) throw new Error(`Goal ${g.id} has no plan waiting for approval`);
+    const input = JSON.parse(g.pending);
+    goalUnblock(g, 'approval');
+    const res = await applyGoalPlan(g, input, { amend: Boolean(input.amend), note: 'approved' });
+    return { goal: g.id, approved: true, ...res };
+  }
+  /** `hauptling goal revise "text"`: back to the planner, which submits again (not an amendment). */
+  async function goalRevise({ goal, text }) {
+    const g = mustGoal(goal);
+    if (g.state !== 'approval' || !g.pending) throw new Error(`Goal ${g.id} has no plan waiting for approval`);
+    const amend = Boolean(JSON.parse(g.pending).amend);
+    goalSet(g.id, { pending: null, state: g.prior_state || (amend ? 'running' : 'planning'), prior_state: null });
+    goalUnblock(g, 'approval');
+    if (amend) kvSet(db, `goal-free-amend:${g.id}`, '1');
+    const planner = await wakePlanner(goalRow(g.id), `The user asks you to revise the ${amend ? 'amendment' : 'plan'}: ${bounded(text, 2000, 'Revision')}`.slice(0, 260) + ' Submit again.');
+    return { goal: g.id, planner };
+  }
+
+  /** Every goal event, after the rules engine: routine ones are its or the rules'; judgment ones wake the planner. */
+  function goalEvent(d, eventId, agent, kind, text, data, ruled) {
+    const g = goalOf(d);
+    if (!g || g.state === 'adopted') return;
+    // Nobody `wait`s on a goal: its events are the engine's (the dashboard still shows them).
+    db.prepare('UPDATE events SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL').run(now(), eventId);
+    if (!goals.engineDrives(g) || ruled) return;
+    later(`goal ${g.id}: ${kind}`, () => goalReact(g, agent, kind, text, data || {}));
+  }
+  /** Events the engine itself sent, or that need nothing from it (a lost dependency is handled where the task was lost). */
+  const ENGINE_KINDS = new Set(['plan-ready', 'planner-fresh', 'plan-started', 'plan-cancelled', 'dep-lost']);
+  async function goalReact(g, agent, kind, text, data) {
+    g = goalRow(g.id);
+    if (!goals.engineDrives(g) || kind.startsWith('goal-') || ENGINE_KINDS.has(kind)) return;
+    goalBudgetCheck(g);
+    const a = agent ? agentRow(agent) : null;
+    const fin = goalJson(g.final, {});
+    if (kind === 'plan-done') return goalFinalGate(g);
+    if (a && fin.fix === a.id) {
+      if (kind === 'merged') return goalFinalGate(g);
+      if (['killed', 'failed', 'closed', 'exited'].includes(kind)) return goalFixLost(g, a, kind, text);
+    }
+    if (a?.role === 'plan') {
+      if (['failed', 'exited', 'stuck'].includes(kind) && a.id === g.planner) {
+        const n = Number(kvGet(db, `goal-planner-lost:${g.id}`) || 0);
+        if (n >= 1 || kind === 'stuck') return goalBlock(g, 'planner', `the planner ${a.id} ${kind}: ${String(text).slice(0, 200)}. Look at it (\`hauptling attach ${a.id}\`), \`hauptling restart ${a.id}\`, adopt the goal, or kill it.`, a.id);
+        kvSet(db, `goal-planner-lost:${g.id}`, String(n + 1));
+        if (kind !== 'stuck' && g.state === 'planning' && !g.plan) { await cleanup(a, 'closed').catch(() => {}); return wakePlanner(goalRow(g.id), `The planner before you ${kind}: start over from the spec.`); }
+      }
+      return;
+    }
+    if (a?.role === 'verify') {
+      if (['killed', 'failed', 'exited', 'closed'].includes(kind) && fin.verifier === a.id) {
+        if (fin.verifierLost) return goalBlock(g, 'verifier', `the final reviewer ${a.id} ${kind} twice: \`hauptling goal raise ${g.id}\` to try again, adopt the goal, or kill it.`, a.id);
+        goalSet(g.id, { final: { ...fin, verifierLost: true } });
+        return goalVerify(goalRow(g.id));
+      }
+      if (kind === 'stuck') return goalBlock(g, 'verifier', `the final reviewer ${a.id} is stuck: ${String(text).slice(0, 200)}`, a.id);
+      return;
+    }
+    if (kind === 'protected') return goalBlock(g, 'protected', `${agent} passed but ${String(text).replace(/^.*its change /, '').slice(0, 200)} — \`hauptling allow ${agent}\` (or the dashboard's Allow) merges it`, agent);
+    if (kind === 'failed' && (data.class === 'disk' || /no space left/i.test(text))) return goalBlock(g, 'disk', String(text).slice(0, 300), agent);
+    if (a?.plan && a.role === 'impl' && ['killed', 'failed', 'closed', 'exited'].includes(kind) && a.plan === g.plan) return goalTaskLost(g, a, kind, text);
+    if (a && ['killed', 'failed', 'closed', 'exited'].includes(kind) && a.role === 'tests') {
+      const impl = db.prepare("SELECT * FROM agents WHERE depends_on = ? AND state = 'waiting'").get(a.id);
+      if (impl) { await cleanup(impl, 'killed', { resumeQueue: false }).catch(() => {}); return goalTaskLost(g, { ...impl, state: 'killed' }, kind, `its test writer ${a.id} ${kind}`); }
+      return;
+    }
+    const why = {
+      question: () => `${agent} (task ${a?.task || '?'}) asks: ${(data.questions || []).join(' | ') || text}. Answer with \`hauptling goal mail ${a?.task || 'TASK'} "…"\`.`,
+      stuck: () => `${agent} (task ${a?.task || '?'}) may be stuck: ${String(text).slice(0, 160)}.`,
+      'review-stuck': () => `${agent} (task ${a?.task || '?'}): its review still requests changes after the fix rounds. Mail it what to do, or amend.`,
+      report: () => (data.status === 'partial' ? `${agent} (task ${a?.task || '?'}) reported partial work: ${String(a?.report || text).slice(0, 160)}. Mail it what to finish, or amend.` : null),
+      'gate-error': () => `${agent}: ${String(text).slice(0, 180)}`,
+    }[kind]?.();
+    if (why) await wakePlanner(g, why);
+  }
+
+  /** A plan task lost (killed, failed, its PR closed): one retry by the engine, then the planner, then a block. */
+  async function goalTaskLost(g, a, kind, text) {
+    g = goalRow(g.id);
+    if (taskAgent(g.plan, a.task)?.id !== a.id) return; // replaced already
+    if (!TASK_LOST.includes(agentRow(a.id)?.state)) await cleanup(agentRow(a.id), 'killed', { resumeQueue: false }); // exited twice: lost too
+    const retries = goalJson(g.retries, {});
+    const n = retries[a.task] || 0;
+    if (n >= g.retry_limit) return goalBlock(g, 'retries', `task ${a.task} was lost again (${kind}) after ${n} retries: \`hauptling goal raise ${g.id} --retries N\` lets the planner retry it, or adopt the goal, or kill it.`, a.id);
+    if (n === 0) {
+      goalSet(g.id, { retries: { ...retries, [a.task]: 1 } });
+      const r = await planRetry({ plan: g.plan, task: a.task }).catch(e => ({ error: e.message }));
+      if (r.error) return wakePlanner(g, `Task ${a.task} (${a.id}) ${kind}; retrying it failed: ${r.error}`);
+      emit(g.id, r.id, 'goal-retry', `goal ${g.id}: task ${a.task} ${kind} (${a.id}); retried as ${r.id} (rules: 1/${g.retry_limit})`);
+      return;
+    }
+    return wakePlanner(g, `Task ${a.task} was lost twice (${a.id} ${kind}: ${String(text).slice(0, 100)}). \`hauptling goal retry ${a.task}\` (maybe with --model or --brief), detach its dependents, or amend.`);
+  }
+
+  /** Budget: 80% → a warning; at the cap the goal blocks (no new task starts) until raised or adopted. */
+  function goalBudgetCheck(g) {
+    g = goalRow(g.id);
+    if (!g || g.state === 'adopted') return;
+    const b = goalBudget(g);
+    if (!b) return;
+    if (b.over) return goalBlock(g, 'budget', `the budget is spent (${b.unit === 'usd' ? `$${b.used.toFixed(2)} of $${b.cap.toFixed(2)}` : `${goals.kfmt(b.used)} of ${goals.kfmt(b.cap)} tokens`}); running workers finish their turn, nothing new starts. \`hauptling goal raise ${g.id} --budget …\` or adopt it.`);
+    if (b.warn && !g.warned) {
+      goalSet(g.id, { warned: 1 });
+      emit(g.id, null, 'goal-budget', `goal ${g.id}: ${b.pct}% of its budget spent`, now(), { goal: g.id, pct: b.pct });
+    }
+  }
+
+  /** The commit at the tip of the goal's base branch. */
+  async function goalBaseHead(g) {
+    const base = g.base || 'main';
+    if (!githubSlug(g.repo)) return (await host.hostGit(g.repo, ['rev-parse', `refs/heads/${base}`])).trim();
+    const out = (await host.run(slots()[0], ['git', 'ls-remote', cloneUrl(g), `refs/heads/${base}`], { env: await authEnv(g) })).stdout;
+    const sha = out.trim().split(/\s/)[0];
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`${base} not found on ${g.repo}`);
+    return sha;
+  }
+  /** The goal's own squash commits on base, oldest first (a PR's merge commit, or a local task's merged head). */
+  async function goalCommits(g) {
+    const rows = goalAgents(g).filter(a => a.state === 'merged' && a.role === 'impl').sort((x, y) => Date.parse(x.updated_at) - Date.parse(y.updated_at));
+    const slug = githubSlug(g.repo);
+    const out = [];
+    for (const a of rows) {
+      if (slug && a.pr_number) { const pr = await github.prView(slug, a.pr_number).catch(() => null); if (pr?.mergeCommit?.oid) { out.push(pr.mergeCommit.oid); continue; } }
+      if (a.sha) out.push(a.sha);
+    }
+    return out;
+  }
+  /** A test job of the goal's end (final gate or a bisect step): full suite at `sha`. */
+  function goalJob(g, sha, step) {
+    const job = requestTest({ requester: 'hauptling', sha, purpose: 'goal', repo: g.repo, branch: g.base || null, reuse: passedOn(g.repo, sha, false, false) });
+    kvSet(db, `goal-job:${job.id}`, JSON.stringify({ goal: g.id, step, sha }));
+    if (job.reused) later(`goal ${g.id}: ${step}`, () => goalJobResult(job.id, job.report));
+    return job;
+  }
+  /** Every task merged: the full gate on base. */
+  async function goalFinalGate(g) {
+    g = goalRow(g.id);
+    if (!goals.engineDrives(g) || g.state === 'approval') return;
+    const sha = await goalBaseHead(g);
+    const prev = goalJson(g.final, {});
+    goalSet(g.id, { state: 'final', final: { stage: 'gate', sha, fix: null, fixLosses: prev.fixLosses || 0 } });
+    const job = goalJob(goalRow(g.id), sha, 'gate');
+    goalSet(g.id, { final: { ...goalJson(goalRow(g.id).final, {}), job: job.id } });
+    emit(g.id, null, 'goal-final', `goal ${g.id}: every task merged; final gate ${job.id} on ${g.base || 'base'} (${sha.slice(0, 8)})`, now(), { goal: g.id, job: job.id, sha });
+  }
+  /** A final-gate or bisect job ended. */
+  async function goalJobResult(id, report) {
+    const meta = goalJson(kvGet(db, `goal-job:${id}`), null);
+    if (!meta) return;
+    kvDel(db, `goal-job:${id}`);
+    const g = goalRow(meta.goal);
+    if (!g || g.state !== 'final' || report.status === 'cancelled') return;
+    const fin = goalJson(g.final, {});
+    if (meta.step === 'gate') {
+      if (fin.job !== id) return;
+      if (report.status === 'pass') return goalVerify(g);
+      const commits = await goalCommits(g);
+      const failing = (report.failures || []).slice(0, 5).map(f => f.test_id).filter(Boolean);
+      goalSet(g.id, { final: { ...fin, stage: 'bisect', failing, commits, results: { [fin.sha]: 'fail' } } });
+      emit(g.id, null, 'goal-final', `goal ${g.id}: final gate failed (${report.failed} failed${failing.length ? `: ${failing.join('; ')}` : ''}); bisecting ${commits.length} goal commit(s)`, now(), { goal: g.id, job: id, status: report.status });
+      return goalBisect(goalRow(g.id));
+    }
+    if (meta.step === 'bisect' && fin.stage === 'bisect') {
+      goalSet(g.id, { final: { ...fin, results: { ...fin.results, [meta.sha]: report.status === 'pass' ? 'pass' : 'fail' } } });
+      return goalBisect(goalRow(g.id));
+    }
+  }
+  /** One bisect step, or its end: a fix task naming the culprit (no amendment). */
+  async function goalBisect(g) {
+    const fin = goalJson(g.final, {});
+    const next = goals.bisectNext(fin.commits || [], fin.results || {});
+    if (next.test) { const job = goalJob(g, next.test, 'bisect'); goalSet(g.id, { final: { ...fin, job: job.id } }); return; }
+    if (!next.culprit) return goalBlock(g, 'final-gate', `the final gate fails on ${g.base || 'base'} (${(fin.failing || []).join('; ') || 'see the job'}), but at none of the goal's commits: something else on ${g.base || 'base'} broke it. Fix it, then \`hauptling goal raise ${g.id}\` reruns the final gate; or adopt the goal.`);
+    const culprit = goalAgents(g).find(a => a.sha === next.culprit) || null;
+    const slug = githubSlug(g.repo);
+    let task = culprit;
+    if (!task && slug) for (const a of goalAgents(g).filter(x => x.state === 'merged' && x.pr_number)) { const pr = await github.prView(slug, a.pr_number).catch(() => null); if (pr?.mergeCommit?.oid === next.culprit) { task = a; break; } }
+    const brief = `# Fix the final gate of goal ${g.id}
+
+Every task of goal ${g.id} (${g.title}) merged, but the full test suite now fails on ${g.base || 'the base branch'}. A bisect over the goal's commits names ${next.culprit.slice(0, 12)}${task ? ` (task ${task.task || task.title}, ${task.pr_url || task.id})` : ''} as the first commit where it fails.
+Failing: ${(fin.failing || []).join('; ') || 'see the test job'}.
+
+Find why and fix it with the smallest change; keep what that commit was for. Run the whole suite before you report.`;
+    const r = await spawn({ delegator: g.id, repo: g.repo, base: g.base || undefined, brief, title: `Fix final gate: ${g.title}`.slice(0, 72), mode: 'rule', difficulty: 'hard', host: 'hub', allowTier: true });
+    goalSet(g.id, { final: { ...fin, stage: 'fix', culprit: next.culprit, fix: r.id } });
+    emit(g.id, r.id, 'goal-final', `goal ${g.id}: bisect names ${next.culprit.slice(0, 8)}${task ? ` (${task.task || task.id})` : ''}; fix task ${r.id}`, now(), { goal: g.id, culprit: next.culprit, fix: r.id });
+  }
+  /** The fix task was lost: once more, then the planner amends. */
+  async function goalFixLost(g, a, kind, text) {
+    const fin = goalJson(g.final, {});
+    const losses = (fin.fixLosses || 0) + 1;
+    if (losses < 2) {
+      if (!ENDED.includes(agentRow(a.id)?.state)) await cleanup(agentRow(a.id), 'killed', { resumeQueue: false });
+      const r = await respawn({ ...a, plan: null });
+      goalSet(g.id, { final: { ...fin, fix: r.id, fixLosses: losses } });
+      emit(g.id, r.id, 'goal-final', `goal ${g.id}: fix task ${a.id} ${kind}; respawned as ${r.id}`);
+      return;
+    }
+    goalSet(g.id, { state: 'running', final: { ...fin, stage: null, fix: null, fixLosses: losses } });
+    return wakePlanner(g, `The final gate fails on ${g.base || 'base'} (${(fin.failing || []).join('; ') || 'tests'}); bisect named ${String(fin.culprit).slice(0, 8)}, and its fix task was lost twice (${kind}). Amend the plan with a task that fixes it.`);
+  }
+
+  /** The final gate passed: a fresh reviewer (another vendor than the planner's if one has headroom) judges each requirement. */
+  async function goalVerify(g) {
+    g = goalRow(g.id);
+    const fin = goalJson(g.final, {});
+    const commits = fin.commits?.length ? fin.commits : await goalCommits(g);
+    const cfg = models();
+    const hard = (v) => { try { return pick(cfg, v, 'rule', 'hard'); } catch { return null; } };
+    const vendor = vendorsAfter(cfg, 'claude').filter(v => v !== 'claude').find(v => hard(v) && roomy(v, hard(v).id)) || 'claude';
+    const entry = vendor === 'claude' ? plannerModel(cfg, null) : hard(vendor);
+    const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
+    const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(g.id).n;
+    db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, effort, want_host, priority)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, 'verify', ?, 'hub', ?)`).run(id, g.id, vendor, entry.id, g.repo, g.base || '', `hl/${id}`, g.spec, `Final review: ${g.title}`.slice(0, 72), token(), now(), now(), effortFor(cfg, vendor, entry), front);
+    mail.addIdentity(db, id, vendor, sanitizeModel(entry.id), g.repo);
+    goalSet(g.id, { state: 'verifying', final: { ...fin, stage: 'verify', commits, verifier: id } });
+    emit(g.id, id, 'goal-final', `goal ${g.id}: final gate passed; final reviewer ${id} (${vendor} ${entry.id}) checks ${goalJson(g.requirements, []).length} requirement(s)`, now(), { goal: g.id, verifier: id });
+    await startQueued(g.id);
+  }
+  /** `hauptling goal verdict --file v.json` from the final reviewer. */
+  async function goalVerdict(who, { verdict }) {
+    const v = agentRow(who.agent);
+    if (v?.role !== 'verify') throw new Error('Only a goal\'s final reviewer gives a verdict');
+    const g = goalRow(v.delegator);
+    const fin = goalJson(g?.final, {});
+    if (!g || g.state !== 'verifying' || fin.verifier !== v.id) throw new Error('No final review is waiting on you. End your turn.');
+    if (typeof verdict === 'string') { try { verdict = JSON.parse(verdict); } catch (e) { throw new Error(`The verdict is not JSON: ${e.message}`); } }
+    const list = goals.checkVerdict(verdict, goalJson(g.requirements, []));
+    goalSet(g.id, { verdict: JSON.stringify(list) });
+    update(v.id, { state: 'done', report: `${list.filter(x => x.met).length}/${list.length} requirements met`, gate: 'none' });
+    later(`goal ${g.id}: close verifier`, () => cleanup(agentRow(v.id), 'closed'));
+    const gaps = list.filter(x => !x.met);
+    if (!gaps.length) { await goalDone(goalRow(g.id)); return { recorded: true, note: 'All requirements met: the goal is done. End your turn.' }; }
+    goalSet(g.id, { state: 'running', final: { ...fin, stage: null } });
+    emit(g.id, v.id, 'goal-final', `goal ${g.id}: final review found ${gaps.length} gap(s): ${gaps.map(x => `${x.id}: ${x.reason}`).join(' | ').slice(0, 400)}`, now(), { goal: g.id, gaps: gaps.map(x => x.id) });
+    const cur = goalRow(g.id);
+    if (cur.amendments >= cur.amend_limit) goalBlock(cur, 'amendments', `the final review found gaps (${gaps.map(x => x.id).join(', ')}) but the amendments are used up. Raise them, adopt the goal, or kill it.`);
+    else await wakePlanner(cur, `The final review found gaps: ${gaps.map(x => `${x.id}: ${x.reason}`).join(' | ')}`.slice(0, 220) + ' Amend the plan to close them.');
+    return { recorded: true, note: 'Gaps go to the planner. End your turn.' };
+  }
+  async function goalDone(g) {
+    goalSet(g.id, { state: 'done', done_at: now(), blocks: [] });
+    const p = g.planner && agentRow(g.planner);
+    if (p && !ENDED.includes(p.state)) await cleanup(p, 'closed').catch(e => log(`goal ${g.id}: planner: ${e.message}`));
+    db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(g.id);
+    const merged = goalAgents(g).filter(a => a.state === 'merged' && a.role === 'impl');
+    const spent = goalSpend(g);
+    const text = `goal ${g.id} (${g.title}) done: ${merged.length} PR(s) merged, every requirement met; spent ${spent.usd ? `$${spent.usd.toFixed(2)}, ` : ''}${goals.kfmt(spent.tokens)} tokens`;
+    emit(g.id, null, 'goal-done', text, now(), { goal: g.id, merged: merged.length });
+    toast(null, { title: `Goal ${g.id} done`, body: text, choices: [], links: null, dashboard: `${publicUrl}/` });
+    const slug = githubSlug(g.repo);
+    if (g.issue && slug) {
+      goalIssueComment(g, `**Hauptling: goal done.** ${merged.length} PR(s) merged:\n${merged.map(a => `- ${a.pr_url || a.title}`).join('\n')}`);
+      Promise.resolve(github.issueClose?.(slug, g.issue)).catch(e => log(`goal ${g.id}: closing issue: ${e.message}`));
+    }
+  }
+
+  /** `hauptling goal status [ID]` (also the planner's own goal): its row, tasks, budget, planner, blocks. */
+  function goalStatus({ goal } = {}, who = { role: 'admin' }) {
+    let g;
+    if (who.role === 'agent') { const r = agentRow(who.agent); if (!['plan', 'verify'].includes(r?.role)) throw new Error('goal status is for a goal\'s planner'); g = goalRow(r.delegator); }
+    else g = mustGoal(goal);
+    const p = g.plan && planRow(g.plan);
+    const planner = g.planner ? agentRow(g.planner) : null;
+    const retries = goalJson(g.retries, {});
+    const tasks = p ? planTasks(p).map(t => {
+      const a = taskAgent(p.id, t.name);
+      const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
+      return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status, retries: retries[t.name] || 0, report: a?.report ?? null, spent: a ? goals.agentSpend(goalJson(a.usage, null)) : null };
+    }) : [];
+    const warmLeft = planner && ['done', 'parked'].includes(planner.state) ? Math.max(0, Math.round((goals.WARM_MS - (Date.now() - lastSeen(planner))) / 60e3)) : null;
+    const { spec, ...row } = g;
+    return {
+      ...row, spec, requirements: goalJson(g.requirements, []), blocks: blocksOf(g), final: goalJson(g.final, null), verdict: goalJson(g.verdict, null), retries,
+      pending: g.pending ? JSON.parse(g.pending) : null, budget: goalBudget(g), spent: goalSpend(g), tasks,
+      merged: tasks.filter(t => t.state === 'merged').length,
+      planner: planner ? { id: planner.id, state: planner.state, model: planner.model, warmMinutes: warmLeft } : null,
+    };
+  }
+  const goalList = () => db.prepare('SELECT id FROM goals ORDER BY created_at DESC LIMIT 50').all().map(({ id }) => {
+    const s = goalStatus({ goal: id });
+    return { id, title: s.title, state: s.state, repo: s.repo, merged: s.merged, tasks: s.tasks.length, blocks: s.blocks.length, budget: s.budget };
+  });
+
+  /** `hauptling goal adopt`: a delegator session drives it; the engine and planner go idle, caps and budget stop. */
+  function goalAdopt({ goal }) {
+    const g = mustGoal(goal);
+    if (!goals.engineDrives(g)) throw new Error(`Goal ${g.id} is ${g.state}`);
+    goalSet(g.id, { state: 'adopted', prior_state: g.state });
+    emit(g.id, null, 'goal-adopted', `goal ${g.id} adopted: a delegator session drives it now; \`hauptling goal release ${g.id}\` hands it back`);
+    later(`goal ${g.id}: start`, () => startQueued(g.id));
+    return { goal: g.id, delegator: g.id, note: `Run \`hauptling resume --delegator ${g.id}\` in the delegator session (/delegator), then pass --delegator ${g.id}.` };
+  }
+  /** `hauptling goal release`: back to the engine, its counters reset; the planner hears what changed. */
+  async function goalRelease({ goal }) {
+    const g = mustGoal(goal);
+    if (g.state !== 'adopted') throw new Error(`Goal ${g.id} is not adopted`);
+    const p = g.plan && planRow(g.plan);
+    const back = p && planTasks(p).every(t => taskAgent(p.id, t.name)?.state === 'merged') ? 'running' : g.prior_state === 'approval' ? (g.plan ? 'running' : 'planning') : g.prior_state || (g.plan ? 'running' : 'planning');
+    goalSet(g.id, { state: back, prior_state: null, amendments: 0, retries: '{}', blocks: [], pending: null, warned: 0 });
+    db.prepare('UPDATE events SET consumed_at = ? WHERE delegator = ? AND consumed_at IS NULL').run(now(), g.id);
+    emit(g.id, null, 'goal-released', `goal ${g.id} released back to the engine; counters reset`);
+    if (back === 'running' && p && planTasks(p).every(t => taskAgent(p.id, t.name)?.state === 'merged')) await goalFinalGate(goalRow(g.id));
+    else await wakePlanner(goalRow(g.id), 'A person drove this goal for a while and handed it back: check the state and carry on.');
+    return { goal: g.id, state: goalRow(g.id).state };
+  }
+  /** `hauptling goal kill`: the planner and every queued, waiting and running task; merged work is never touched. */
+  async function goalKill({ goal }) {
+    const g = mustGoal(goal);
+    if (['done', 'killed'].includes(g.state)) throw new Error(`Goal ${g.id} is ${g.state}`);
+    goalSet(g.id, { state: 'killed', done_at: now() });
+    if (g.plan && planRow(g.plan)?.state === 'active') db.prepare("UPDATE plans SET state = 'cancelled' WHERE id = ?").run(g.plan);
+    const killed = [];
+    for (const a of goalAgents(g).filter(x => ![...ENDED, 'failed'].includes(x.state))) {
+      try { await cleanup(a, 'killed', { resumeQueue: false }); killed.push(a.id); } catch (e) { log(`goal kill ${a.id}: ${e.message}`); }
+    }
+    for (const t of db.prepare("SELECT id, state FROM tests WHERE purpose = 'goal' AND state IN ('queued', 'running')").all()) if (goalJson(kvGet(db, `goal-job:${t.id}`), {}).goal === g.id) cancelTests([t], 'goal killed');
+    db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(g.id);
+    emit(g.id, null, 'goal-killed', `goal ${g.id} killed: ${killed.length} worker(s) stopped; merged work stays`);
+    return { goal: g.id, killed };
+  }
+  /** `hauptling goal raise`: more budget, max, amendments or retries; the blocks they caused clear. Without options: clears every block (and reruns a blocked final gate). */
+  async function goalRaise({ goal, budget, max, amendments, retries }) {
+    const g = mustGoal(goal);
+    const f = {};
+    if (budget != null) {
+      const b = goals.parseBudget(budget);
+      if (b?.usd && unpricedVendors().length) throw new Error(`A dollar budget can't count ${unpricedVendors().join(', ')} (no prices in models.json): give tokens`);
+      Object.assign(f, { budget_usd: b?.usd ?? null, budget_tokens: b?.tokens ?? null, warned: 0 });
+    }
+    if (amendments != null) f.amend_limit = Math.max(g.amendments, Number(amendments));
+    if (retries != null) f.retry_limit = Number(retries);
+    if (max != null) { if (!(Number(max) >= 1 && Number(max) <= 20)) throw new Error('--max must be 1–20'); db.prepare('UPDATE delegators SET max_agents = ? WHERE id = ?').run(Number(max), g.id); }
+    if (Object.keys(f).length) goalSet(g.id, f);
+    const kinds = { budget: budget != null, amendments: amendments != null, retries: retries != null };
+    const plain = !Object.values(kinds).some(Boolean) && max == null;
+    const before = blocksOf(goalRow(g.id));
+    for (const b of before) if (plain || kinds[b.kind]) goalUnblock(goalRow(g.id), b.kind, b.agent ?? null);
+    if (plain && before.some(b => b.kind === 'final-gate')) await goalFinalGate(goalRow(g.id));
+    if (plain && before.some(b => b.kind === 'verifier')) await goalVerify(goalRow(g.id));
+    if (kinds.retries || kinds.amendments) await wakePlanner(goalRow(g.id), `The user raised ${[kinds.retries && `retries to ${f.retry_limit} per task`, kinds.amendments && `amendments to ${f.amend_limit}`].filter(Boolean).join(' and ')}: carry on.`);
+    goalBudgetCheck(goalRow(g.id));
+    await startQueued(g.id);
+    return { goal: g.id, blocks: blocksOf(goalRow(g.id)), budget: goalBudget(goalRow(g.id)) };
+  }
+  /** `hauptling goal ask ID "text"`: a note from you; the planner is woken (unparked) with it. */
+  async function goalAsk({ goal, text }) {
+    const g = mustGoal(goal);
+    const planner = await wakePlanner(g, `From the user: ${bounded(text, 2000, 'Note')}`.slice(0, 240));
+    if (!planner) throw new Error(`Goal ${g.id} is ${g.state}: no planner to ask`);
+    return { goal: g.id, planner };
+  }
+  /** `hauptling goal spec ID --file F`: the spec changes (an amendment); the planner replans from it. */
+  async function goalSpec({ goal, spec }) {
+    const g = mustGoal(goal);
+    if (!goals.engineDrives(g)) throw new Error(`Goal ${g.id} is ${g.state}`);
+    if (!String(spec || '').trim()) throw new Error('The spec is empty');
+    if (g.plan && g.amendments >= g.amend_limit) throw new Error(`Amendments are used up (${g.amend_limit}); \`hauptling goal raise ${g.id} --amendments N\` first`);
+    goalSet(g.id, { spec: String(spec).slice(0, 60000), amendments: g.plan ? g.amendments + 1 : g.amendments });
+    if (g.plan) kvSet(db, `goal-free-amend:${g.id}`, '1');
+    const planner = await wakePlanner(goalRow(g.id), 'The user edited the spec: `hauptling goal status --spec` prints the new one (your brief has the old). Submit the plan again for it.');
+    return { goal: g.id, planner };
+  }
+  function goalPause({ goal, paused }) {
+    const g = mustGoal(goal);
+    goalSet(g.id, { paused: paused ? 1 : 0 });
+    if (!paused) later(`goal ${g.id}: start`, () => startQueued(g.id));
+    return { goal: g.id, paused: Boolean(paused) };
+  }
+  /** Every poll: budgets of live goals. */
+  function goalTick() {
+    for (const { id } of db.prepare("SELECT id FROM goals WHERE state IN ('planning', 'approval', 'running', 'final', 'verifying')").all()) {
+      try { goalBudgetCheck(goalRow(id)); } catch (e) { log(`goal ${id}: ${e.message}`); }
+    }
   }
 
   // ---------- adversarial review (PRD "Software Factory", part 1) ----------
@@ -3685,6 +4508,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `gpu:wait:${id}`);
     kvDel(db, `test:progress:${id}`);
     bus.emit(`test:${id}`);
+    if (t.purpose === 'goal') await goalJobResult(id, report).catch(e => log(`goal job ${id}: ${e.stack || e.message}`));
     if (t.purpose === 'rerun' && t.agent) {
       await rerunResult(t, report).catch(e => log(`rerun ${id}: ${e.stack || e.message}`));
     }
@@ -4328,7 +5152,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
           if (!nudged && delegatorRow(a.delegator)?.nudge !== 0 && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) {
             // One canned mail per idle episode (the episode ends with a report, an ask, a restart or rework).
             kvSet(db, `nudged:${a.id}`, new Date(at).toISOString());
-            await sendMail('hauptling', a.id, a.role === 'review' ? REVIEW_NUDGE_TEXT : NUDGE_TEXT);
+            await sendMail('hauptling', a.id, { review: REVIEW_NUDGE_TEXT, plan: PLAN_NUDGE_TEXT, verify: VERIFY_NUDGE_TEXT }[a.role] || NUDGE_TEXT);
             log(`nudged ${a.id}: idle without report for ${min(quiet)} min`);
             continue;
           }
@@ -4363,6 +5187,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     await watch();
     await watchTests().catch(e => log(`test watchdog: ${e.message}`));
     syncTests();
+    goalTick();
     for (const a of db.prepare("SELECT * FROM agents WHERE state IN ('done','parked','working','queued','spawning','blocked') AND pr_number IS NOT NULL AND host = 'hub'").all()) {
       if (!['done', 'parked', 'working'].includes(a.state) && !peerWoken(a.id)) continue;
       try {
@@ -4509,7 +5334,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     let d;
     if (!delegator && repo) {
       const names = [repo].flat().filter(Boolean);
-      d = db.prepare(`SELECT id FROM delegators WHERE active = 1 AND repo IN (${names.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT 1`).get(...names)?.id;
+      d = db.prepare(`SELECT id FROM delegators WHERE active = 1 AND kind IS NOT 'goal' AND repo IN (${names.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT 1`).get(...names)?.id;
       if (!d) return { delegator: null, repo: names[0] };
     } else d = delegatorId(delegator);
     if (cli) db.prepare('UPDATE delegators SET cli = ? WHERE id = ?').run(cli, d);
@@ -4731,6 +5556,16 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'review.show': (a, who) => reviewShow(a, who),
     'review.facts': (a, who) => reviewFactsGet(who, a),
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
+    // Goals (PRD "Software Factory" part 4): the user's verbs, then the planner's and the final reviewer's.
+    'goal.start': goalStart, 'goal.list': goalList, 'goal.approve': goalApprove, 'goal.revise': goalRevise, 'goal.adopt': goalAdopt,
+    'goal.release': goalRelease, 'goal.kill': goalKill, 'goal.raise': goalRaise, 'goal.ask': goalAsk, 'goal.spec': goalSpec, 'goal.pause': goalPause,
+    'goal.status': (a, who) => goalStatus(a, who),
+    'goal.submit': (a, who) => { if (who.role !== 'agent') throw new Error('goal submit is for a goal\'s planner'); return goalSubmit(who, a); },
+    'goal.mail': (a, who) => { if (who.role !== 'agent') throw new Error('goal mail is for a goal\'s planner (you: `hauptling goal ask`)'); return goalMail(who, a); },
+    'goal.retry': (a, who) => { if (who.role !== 'agent') throw new Error('goal retry is for a goal\'s planner (you: `hauptling plan retry`)'); return goalRetry(who, a); },
+    'goal.detach': (a, who) => { if (who.role !== 'agent') throw new Error('goal detach is for a goal\'s planner (you: `hauptling plan detach`)'); return goalDetach(who, a); },
+    'goal.cancelTask': (a, who) => { if (who.role !== 'agent') throw new Error('goal cancel-task is for a goal\'s planner'); return goalCancelTask(who, a); },
+    'goal.verdict': (a, who) => { if (who.role !== 'agent') throw new Error('goal verdict is for a goal\'s final reviewer'); return goalVerdict(who, a); },
     'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel,
     'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
@@ -4803,5 +5638,5 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
+  return { call, authenticate, emit, goalPanel: () => goalList().map(x => goalStatus({ goal: x.id })), vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
 }
