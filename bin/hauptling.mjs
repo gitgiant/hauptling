@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/util.mjs';
 import { cliArgs, raiseBudget } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
+import { trendsText } from '../src/trends.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -71,7 +72,8 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
   flaky list [--repo R] | flaky clear [--repo R] [--test T]   gate tests that failed, then passed when rerun (known flaky:
                                            3+ times in 14 days; still rerun, never skipped)
-  improve stats [--repo R] [--role R] [--since D]   ended agents' metrics per role × model, flagged ones, lint hits
+  improve stats [--repo R] [--role R] [--since D]   ended agents' metrics per role × model, flagged ones, lint hits,
+        [--model M] [--judge M] [--days N]   then trends (90 days; scores of one judge model) and merged fixes
   improve show AGENT                       an ended agent's metrics, outlier flags and transcript lint hits
   improve backfill                         keep and measure ended agents whose transcripts are still in the slots
   improve list [--state S|all]             fix proposals from judged transcripts, most seen first (default: not closed)
@@ -344,7 +346,8 @@ async function main() {
       if (sub !== 'stats') throw new Error('improve stats|show|list|approve|reject|set|submit|backfill (`hauptling help`)');
       if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
       const r = await call('improve.stats', { repo: args.repo && normalizeRepo(args.repo), role: args.role, since: args.since ? new Date(args.since).toISOString() : undefined });
-      return out(args.json ? r : improveStatsText(r));
+      const t = await call('improve.trends', { repo: args.repo && normalizeRepo(args.repo), role: args.role, model: args.model, judge: args.judge, days: args.since ? Math.max(1, Math.ceil((Date.now() - Date.parse(args.since)) / 86400e3)) : args.days });
+      return out(args.json ? { ...r, trends: t } : `${improveStatsText(r)}\n${trendsText(t)}`);
     }
     case 'flaky': {
       const sub = args._[0] || 'list';

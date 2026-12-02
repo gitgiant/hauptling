@@ -7,6 +7,8 @@ import { cpus, freemem, hostname, totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { kvGet, kvSet, QUEUE_ORDER, IN_QUEUE, HELD, isHeld } from './db.mjs';
 import { readOnlyQuery } from './dbquery.mjs';
+import * as judge from './judge.mjs';
+import { trends } from './trends.mjs';
 import { createTerminals, HISTORY_MAX, SCREEN_MAX } from './terminal.mjs';
 import { token as newToken, testTiming, timingText } from './util.mjs';
 import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, scrubText } from './report.mjs';
@@ -20,6 +22,7 @@ import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, sc
  *   GET  /dash/agent/<id>/diff|events, /dash/history, /dash/db/tables, /dash/db/table
  *   POST /dash/db/query     ad-hoc read-only SQL
  *   POST /dash/do/<call>    actions (see ACTIONS), need `X-Hauptling: 1`; goal plans use `goal.task`
+ *   GET  /dash/improve, /dash/improve/proposal/<ip_…>, /dash/improve/trends?role&model&repo&judge&days   the Improve tab
  *   POST /dash/agents/<id>/move   reorder the queue: {before|after: id} or {top|bottom: true}, need `X-Hauptling: 1`
  *   POST /dash/report/preview|send   F2 "Report an issue": the scrubbed body, and filing it with `gh issue create`
  *   POST /dash/update/check|apply   is origin/main ahead; update to it and restart (PRD "Update from the dashboard")
@@ -131,7 +134,7 @@ export function headline(a, at = Date.now()) {
   }
 }
 
-const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'plan.retry', 'plan.detach', 'plan.cancel', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
+const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'plan.retry', 'plan.detach', 'plan.cancel', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke', 'improve.approve', 'improve.reject']);
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -553,6 +556,21 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
       AND (id LIKE ? OR title LIKE ? OR repo LIKE ? OR branch LIKE ? OR IFNULL(report, '') LIKE ?) ORDER BY updated_at DESC LIMIT 200`).all(like, like, like, like, like).map(a => ({ ...pub(a), headline: headline(a) }));
   }
 
+  // ---------- improve: the self-improvement loop (PRD "Self-improvement loop", part C) ----------
+  /** The proposals (every state) and what happened to the loop's workers lately, which no delegator CLI reads. */
+  function improvePanel() {
+    const mask = masker(db);
+    const events = db.prepare('SELECT agent, kind, text, at FROM events WHERE delegator = ? ORDER BY id DESC LIMIT 50').all(judge.DELEGATOR);
+    return { proposals: judge.listProposals(db, { state: 'all' }), events: events.map(e => ({ ...e, text: mask(e.text) })) };
+  }
+  /** A proposal with its evidence; `known`: the agent has a row to open (delegators and hosts' agents don't). */
+  function improveProposal(id) {
+    const p = judge.showProposal(db, id);
+    const known = (a) => Boolean(a && agentRow(a));
+    return { ...p, worker_known: known(p.worker), evidence: p.evidence.map(e => ({ ...e, known: known(e.agent) })) };
+  }
+  const improveTrends = (q) => trends(db, { role: q.role, model: q.model, repo: q.repo, judge: q.judge, days: q.days, hauptlingRepo: judge.settings(db).repo });
+
   // ---------- usage: vendors panel + spend ----------
   const VENDOR_LIST = ['claude', 'codex', 'agy'];
   async function usage() {
@@ -779,6 +797,10 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         if (p === '/dash/board') { json(res, 200, await snapshot()); return true; }
         if (p === '/dash/history') { json(res, 200, history(url.searchParams.get('q') || '')); return true; }
         if (p === '/dash/usage') { json(res, 200, await usage()); return true; }
+        if (p === '/dash/improve') { json(res, 200, improvePanel()); return true; }
+        if (p === '/dash/improve/trends') { json(res, 200, improveTrends(Object.fromEntries(url.searchParams))); return true; }
+        const ip = /^\/dash\/improve\/proposal\/(ip_\w+)$/.exec(p);
+        if (ip) { json(res, 200, improveProposal(ip[1])); return true; }
         if (p === '/dash/hostinfo') { json(res, 200, await hostInfo()); return true; }
         const ts = /^\/dash\/term\/([\w.-]+)\/stream$/.exec(p);
         if (ts) { try { termStream(req, res, ts[1]); } catch (e) { json(res, 404, { error: e.message }); } return true; }
