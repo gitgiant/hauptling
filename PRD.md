@@ -1082,3 +1082,16 @@ Asked for by the user, 2026-12-02 ("do it": the follow-ups and the next candidat
 - Decided while building, task flags and diff (assumed, nothing users see changes): `plan show` and `goal status` (CLI, planners) get no flags; only dashboard rows do. The diff view's git now runs with the same env as Clone's other intents (GitHub auth on GitHub repos). Adapters take `raw` for output as printed (the stat keeps its leading space).
 - **Unverified live (task flags, diff):** needs `hauptling broker restart`. Then Retry, Detach and Cancel show on the right plan and goal tasks, map lines count lost batches, and an agent's diff tab shows on real Docker.
 
+
+## Balancing by headroom (2026-12-02)
+
+Decided by the user (design interview, 2026-12-02). The rotation was round robin, skipping a vendor at `headroomPct` (80%) of any window, and a pinned `--vendor`/`--model` skipped it entirely: the delegator pinned claude on every task while claude's week window stood at 79% and agy's Gemini week at 10%.
+
+- **Local first:** when a local endpoint is free and the task's tier is 1 or lower, it goes to local, with no scoring. Local Qwen counts as tier 1 (was 0); a failed local worker escalates once to a paid vendor, as today.
+- **Score:** per usage window, pace = share of the window left ÷ share of its time left (above 1: under pace), so 5 h and week windows compare fairly. A vendor's score is its worst window (for the pool the model draws on). Among vendors that have the needed tier, the highest score wins.
+- **Reserve per vendor:** config `reserve` (% of each window), default `{claude: 20, codex: 30, agy: 30}`: left for the user's own use. A window counts as full at 100 − reserve, and pace is measured on the part above it. The plan is detected from the sign-in where possible (claude `subscriptionType`/`rateLimitTier`, codex `chatgpt_plan_type`; agy if its usage readings carry a tier) and shown; it doesn't change the reserve. `headroomPct` is replaced by the reserve.
+- **Hard tasks:** config `hard` (default `[claude, codex]`): the vendors allowed for hard tasks (difficulty hard, or tier 3 asked for); Opus on agy counts as claude. For easy and normal work, tiers are equal across vendors.
+- **Pins:** a pinned vendor (spawn, plan task, `--model`) in its reserve is moved to the best allowed vendor of the same tier, with a line saying why; `--force-vendor` keeps the pin.
+- **When:** the vendor is chosen when the task starts (queued and plan tasks re-scored then, renamed as today). Reviewers are scored the same way, excluding the implementer's vendor. Running workers never move.
+- **API billing:** API-billed vendors only when every allowed plan vendor is in its reserve, or when pinned.
+- **Shown:** each spawn's line gives the scores it chose between; `hauptling usage` shows pace and reserve per window, and the plan type.
