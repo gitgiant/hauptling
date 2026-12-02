@@ -1041,3 +1041,7 @@ Decided by the user, 2026-12-02. One Codex reviewer of a large refactor (PR #110
   - Last reviewed sha not behind the head (rebased) → the round brief says so and carries the whole change.
   - The context budget mails under event kind `review-turns` (data `context`, `budget_k`). It reads the current session's latest usage; a vendor reporting neither tokens nor a window size is never mailed.
 - **Unverified live:** needs `hauptling broker restart`. Then round 2 of a review shows a new vendor session on the same reviewer, `.hauptling/brief.md` starts "# Review round 2", and a reviewer past 100k context gets one "Context budget" mail.
+
+## One Recent section (2026-12-02)
+
+Decided by the user, 2026-12-02. Completed plans stayed inside their delegator's group, and ended goals had their own "Goals, ended in the last week" section. Both move into the board's collapsed "Recent, last 24 h" section beside the ended agents, with the same 24 h window: plans completed (every task merged, or cancelled) and goals ended in the last 24 h. Older ones stay reachable by `hauptling plan show` and `goal status`. A delegator's group shows only its unfinished plans.
