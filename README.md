@@ -63,4 +63,8 @@ Or run `hauptling delegator run --repo <path|owner/name> [--cli claude|codex|agy
 - `src/github.mjs` — PRs and merges via the host `gh` login.
 - `models.json` — shipped defaults; override in `~/.hauptling/models.json`.
 
+## Local models
+
+A llama.cpp router on the tailnet serves as a free model source. Register endpoints with `hauptling local add <name> <url>`; manage them with `hauptling local list|test|pause|unpause`. `hauptling models` lists what's available. Tier 0 (cost $0): easy tasks may run as pi workers on a local model. Separately, the broker routes triage verdicts, transcript summaries, flow decisions and failure digests through local models, with deterministic fallbacks when the endpoint is down or paused.
+
 Tests: `npm test`.
