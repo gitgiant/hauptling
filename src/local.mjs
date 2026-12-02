@@ -538,6 +538,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       }),
       off: JOBS.filter(j => !jobOn(j)),
       triage_stopped: triage.stopped(db),
+      decision_triage_stopped: triage.stopped(db, 'decision'),
     };
   }
 
@@ -587,6 +588,7 @@ export function listText(r) {
   }
   if (r.off?.length) lines.push(`Off (take their fallback): ${r.off.join(', ')}. On again: hauptling local set JOB on`);
   if (r.triage_stopped) lines.push(`Triage doesn't escalate (missed ${r.triage_stopped.missed}/${r.triage_stopped.fine} on the sample). Again: hauptling local set triage on`);
+  if (r.decision_triage_stopped) lines.push(`Decision triage doesn't escalate (missed ${r.decision_triage_stopped.missed}/${r.decision_triage_stopped.fine} on the sample). Again: hauptling local set triage on`);
   const jobs = r.usage?.jobs || [];
   if (jobs.length) lines.push(`Last 24 h: ${jobs.map(j => `${j.key} ${j.ok}/${j.calls} ok, ${j.tokens_in + j.tokens_out} tok, ${j.gpu_s} GPU s`).join('; ')}`);
   return lines.join('\n');

@@ -162,6 +162,17 @@ CREATE TABLE IF NOT EXISTS triage (
   agent TEXT NOT NULL, rubric TEXT NOT NULL, failed INTEGER NOT NULL, note TEXT NOT NULL, model TEXT, at TEXT NOT NULL,
   PRIMARY KEY (agent, rubric)
 );
+-- Decision model triage (src/triage.mjs): p(failed) per agent × rubric; active 1 = calibrated, so it decided;
+-- flagged 1 = active and at or over the threshold; call: its decision_calls row, labelled from the paid judge's score.
+CREATE TABLE IF NOT EXISTS triage_decisions (
+  agent TEXT NOT NULL, rubric TEXT NOT NULL, p REAL NOT NULL, threshold REAL, active INTEGER NOT NULL, flagged INTEGER NOT NULL,
+  call INTEGER, model TEXT, at TEXT NOT NULL, ended_at TEXT NOT NULL, PRIMARY KEY (agent, rubric)
+);
+-- Lint candidates (src/candidates.mjs): turns a decision model finds over a lint question's threshold. Never scores.
+CREATE TABLE IF NOT EXISTS lint_candidates (
+  agent TEXT NOT NULL, question TEXT NOT NULL, turn INTEGER NOT NULL, p REAL NOT NULL, advisory INTEGER NOT NULL,
+  note TEXT NOT NULL, call INTEGER, model TEXT, at TEXT NOT NULL, PRIMARY KEY (agent, question, turn)
+);
 -- Local model requests (src/local.mjs, PRD "Local models"): broker jobs and the worker proxy alike; cost $0, no points.
 -- outcome: ok, a fallback reason (down, paused, busy, …) or "error <status>"; gpu_ms from llama.cpp's timings, else wall time.
 CREATE TABLE IF NOT EXISTS local_calls (
@@ -198,6 +209,8 @@ const ADDED_COLUMNS = [
   // Standing checks (PRD "Starts never stay stuck" → "Standing checks"): the agent's open [stuck] causes, JSON [{cause, text, since}].
   ['agents', ['stuck TEXT']],
   ['asks', ['nonce TEXT']],
+  // reason_only: a chat verdict asked only for the reason of a rubric the decision model flagged (not measured).
+  ['triage', ['reason_only INTEGER NOT NULL DEFAULT 0']],
   // Test watchdog: attempt counts reruns after a lost runner; retry_note says why ("retrying (2/3): …").
   ['tests', ['attempt INTEGER NOT NULL DEFAULT 1', 'retry_note TEXT']],
   // Host jobs (PRD "Host tests in the gate"): on_host = 1 runs the repo's "host" command on the host, not in a container.

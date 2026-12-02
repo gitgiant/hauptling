@@ -7,6 +7,7 @@ import { cliArgs, raiseBudget, onOff } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
 import { trendsText } from '../src/trends.mjs';
 import { qualityText } from '../src/triage.mjs';
+import { candidatesText } from '../src/candidates.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -85,6 +86,8 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
         [--model M] [--judge M] [--days N]   then trends (90 days; scores of one judge model) and merged fixes
   improve show AGENT                       an ended agent's metrics, outlier flags and transcript lint hits
   improve backfill                         keep and measure ended agents whose transcripts are still in the slots
+  improve candidates [--since D] [--question Q]   turns a decision model suspects of an anti-pattern, per question;
+                                           --since: also look through agents ended since D not looked through yet
   improve list [--state S|all]             fix proposals from judged transcripts, most seen first (default: not closed)
   improve show PROPOSAL                    a proposal: failure, cause, suggested change, evidence, its fixing worker
   improve approve PROPOSAL | reject PROPOSAL   approve: one \`Improve:\` worker on its target repo; reject: closed
@@ -180,7 +183,8 @@ function improveShowText(r) {
   lines.push(r.hits.length ? 'Lint hits:' : 'No lint hits.');
   for (const h of r.hits) lines.push(`  ${h.lint}${h.at ? ` @ ${h.at}` : ''}: ${h.note}`);
   if (r.queue && r.queue.outcome !== 'unpicked') lines.push(`Judging: ${r.queue.reason}${r.queue.outcome ? `, ${r.queue.outcome}` : r.queue.judge ? `, with ${r.queue.judge}` : ', waiting for a batch'}.`);
-  for (const x of r.triage || []) lines.push(`  triage ${x.rubric.padEnd(10)} likely ${x.failed ? 'failed' : 'fine'}: ${x.note} (${x.model || '?'})`);
+  for (const x of r.decisions || []) lines.push(`  decision ${x.rubric.padEnd(10)} p(failed) ${Math.round(x.p * 100) / 100}${x.active ? `, ${x.flagged ? 'at or over' : 'under'} ${x.threshold}` : ', advisory'} (${x.model || '?'})`);
+  for (const x of r.triage || []) lines.push(`  triage ${x.rubric.padEnd(10)} likely ${x.failed ? 'failed' : 'fine'}${x.reason_only ? ' (reason for the decision flag)' : ''}: ${x.note} (${x.model || '?'})`);
   for (const x of r.scores || []) lines.push(`  ${x.rubric.padEnd(10)} ${x.label == null ? 'n/a' : x.label}  ${x.reason} (${x.judge_model || x.judge})`);
   const t = r.transcript;
   lines.push(!t ? 'No transcript kept.' : t.pruned_at ? `Transcript pruned ${t.pruned_at}.` : `Transcript: ${t.files.length} file(s), ${num(t.bytes)} bytes, kept ${t.saved_at}${t.pinned ? ' (pinned)' : ''}.`);
@@ -334,6 +338,11 @@ async function main() {
         const r = await call('improve.show', { agent: args._[1] });
         return out(args.json ? r : improveShowText(r));
       }
+      if (sub === 'candidates') {
+        if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
+        const r = await call('improve.candidates', { since: args.since ? new Date(args.since).toISOString() : undefined, question: args.question });
+        return out(args.json ? r : candidatesText(r));
+      }
       if (sub === 'list') { const r = await call('improve.list', { state: args.state }); return out(args.json ? r : improveListText(r)); }
       if (sub === 'approve') {
         if (!args._[1]) throw new Error('improve approve PROPOSAL');
@@ -356,7 +365,7 @@ async function main() {
         const r = await call('improve.submit', { scores });
         return out(`${r.recorded} score(s) recorded${r.proposals.length ? `; ${r.proposals.map(p => p.text).join('; ')}` : ''}. ${r.note}`);
       }
-      if (sub !== 'stats') throw new Error('improve stats|show|list|approve|reject|set|submit|backfill (`hauptling help`)');
+      if (sub !== 'stats') throw new Error('improve stats|show|list|approve|reject|set|submit|backfill|candidates (`hauptling help`)');
       if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
       const r = await call('improve.stats', { repo: args.repo && normalizeRepo(args.repo), role: args.role, since: args.since ? new Date(args.since).toISOString() : undefined });
       const t = await call('improve.trends', { repo: args.repo && normalizeRepo(args.repo), role: args.role, model: args.model, judge: args.judge, days: args.since ? Math.max(1, Math.ceil((Date.now() - Date.parse(args.since)) / 86400e3)) : args.days });
