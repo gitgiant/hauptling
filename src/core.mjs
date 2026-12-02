@@ -85,7 +85,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['test-rounds', 'flaky', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
+const QUIET_KINDS = new Set(['test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -2075,7 +2075,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         const pr = await github.prView(slug, a.pr_number).catch(() => null);
         if (pr?.state !== 'MERGED') {
           if (pr?.headRefOid && pr.headRefOid !== a.sha) return headMoved(a, pr.headRefOid);
-          return mergeFailed(a, e.message);
+          return mergeFailed(a, e.message, { conflict: /conflict|not mergeable|dirty/i.test(e.message) || pr?.mergeable === 'CONFLICTING' });
         }
       }
     } else {
@@ -2104,8 +2104,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /** A refused merge: the delegator is told, and with `rework` the worker gets it back to rebase and report again. */
-  async function mergeFailed(a, message, { rework = true } = {}) {
+  async function mergeFailed(a, message, { rework = true, conflict = false } = {}) {
     emit(a.delegator, a.id, 'merge-failed', `${a.id} merging into ${a.base} failed: ${message.slice(0, 400)}`, now(), { sha: a.sha, error: message.slice(0, 400) });
+    if (rework && conflict && await rebaseReported(agentRow(a.id)).catch(e => { log(`rebase ${a.id}: ${e.message}`); return null; })) return message;
     const current = agentRow(a.id);
     if (rework && !ENDED.includes(current.state)) {
       reworkAgent(a.id, 'merge failed');
@@ -2444,14 +2445,82 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (!githubSlug(a.repo)) { update(a.id, { stack: null, stack_base: null }); return null; }
     await git(a, ['fetch', '--quiet', 'origin', a.base]);
     if (REPORTED.includes(a.state) && await git(a, ['rev-parse', 'HEAD']) !== a.sha) return null;
-    try { await git(a, ['rebase', '--quiet', '--onto', `origin/${a.base}`, a.stack_base]); }
-    catch {
-      await git(a, ['rebase', '--abort']).catch(() => {});
-      update(a.id, { stack: null, stack_base: null });
-      return 'conflict';
-    }
+    const r = await rebase(a, ['--onto', `origin/${a.base}`, a.stack_base]);
     update(a.id, { stack: null, stack_base: null });
-    return 'clean';
+    return r;
+  }
+
+  // ---------- mechanical conflicts (PRD "Software Factory" part 3) ----------
+  /** Built-in generated files and the command that writes each again (run in the file's directory). */
+  const REGENERATE = {
+    '**/package-lock.json': ['npm', 'install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'],
+    '**/pnpm-lock.yaml': ['pnpm', 'install', '--lockfile-only', '--ignore-scripts'],
+    '**/yarn.lock': ['yarn', 'install', '--mode=update-lockfile'],
+    '**/Cargo.lock': ['cargo', 'generate-lockfile'],
+    '**/uv.lock': ['uv', 'lock'],
+  };
+  /**
+   * `git rebase <args>` in the agent's clone. A stop whose conflicts are all in generated files (the repo's
+   * `regenerate` globs, then REGENERATE) is finished here: each such file is taken from the new base and written again
+   * by its command in the worker's container (only while it has one), then the rebase continues; up to 20 stops.
+   * Returns 'clean' or 'conflict' (aborted).
+   */
+  async function rebase(a, args) {
+    try { await git(a, ['rebase', '--quiet', ...args]); return 'clean'; } catch {}
+    const cfg = await repoConfig(a).catch(() => ({}));
+    const own = cfg.regenerate && typeof cfg.regenerate === 'object' && !Array.isArray(cfg.regenerate) ? cfg.regenerate : {};
+    const rules = [...Object.entries(own), ...Object.entries(REGENERATE)]
+      .filter(([g, argv]) => typeof g === 'string' && Array.isArray(argv) && argv.length && argv.every(x => typeof x === 'string'))
+      .map(([g, argv]) => ({ re: globRegex(g), argv }));
+    const live = Boolean(host.workerExec && a.slot && !a.parked && ['working', 'blocked', 'done'].includes(agentRow(a.id)?.state));
+    for (let stop = 0; live && stop < 20; stop++) {
+      const files = (await git(a, ['diff', '--name-only', '--diff-filter=U']).catch(() => '')).split('\n').filter(Boolean);
+      if (!files.length) break;
+      const plan = files.map(f => ({ f, rule: rules.find(r => r.re.test(f)) }));
+      if (plan.some(x => !x.rule)) break;
+      try {
+        for (const { f, rule } of plan) {
+          await git(a, ['checkout', '--ours', '--', f]); // during a rebase "ours" is the new base
+          const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.';
+          await host.workerExec(a.id, ['sh', '-c', 'cd "$1" && shift && exec "$@"', 'sh', dir, ...rule.argv], { timeout: 600e3 });
+          await git(a, ['add', '--', f]);
+        }
+      } catch (e) {
+        log(`rebase ${a.id}: regenerating ${files.join(', ')} failed: ${e.message}`);
+        break;
+      }
+      try {
+        await git(a, ['-c', 'core.editor=true', 'rebase', '--continue']);
+        log(`rebase ${a.id}: regenerated ${files.join(', ')}`);
+        return 'clean';
+      } catch (e) {
+        // `--continue` stopped at a later commit's conflicts: those are looked at next; anything else gives up.
+        if (await git(a, ['diff', '--name-only', '--diff-filter=U']).catch(() => '')) continue;
+        log(`rebase ${a.id}: continuing failed: ${e.message}`);
+        break;
+      }
+    }
+    await git(a, ['rebase', '--abort']).catch(() => {});
+    return 'conflict';
+  }
+  /**
+   * A PR that won't merge (conflicts with base) while its worker is reported: the broker rebases it onto base itself.
+   * Clean (or only generated files in the way): pushed and gated again, a review approval kept. Else null.
+   */
+  async function rebaseReported(a) {
+    if (!githubSlug(a.repo) || !REPORTED.includes(a.state) || a.stack_base || heldMerge(a.id)) return null;
+    if (kvGet(db, `rebased:${a.id}`) === a.sha) return null; // its own rebase didn't merge either: the worker takes over
+    await git(a, ['fetch', '--quiet', 'origin', a.base]);
+    if (await git(a, ['rev-parse', 'HEAD']) !== a.sha) return null;
+    if (await rebase(a, [`origin/${a.base}`]) !== 'clean') return null;
+    if (await git(a, ['rev-parse', 'HEAD']) === a.sha) return null; // nothing moved: not a conflict a rebase fixes
+    const sha = await pushBranch(a);
+    kvSet(db, `rebased:${a.id}`, sha);
+    const keep = approved(a);
+    update(a.id, { sha, gate: null, ...(keep ? { review_sha: sha } : {}) });
+    emit(a.delegator, a.id, 'rebased', `${a.id}: its PR conflicted with ${a.base}; the broker rebased it (${sha.slice(0, 8)}), gate runs again${keep ? ', review approval kept' : ''}`, now(), { sha });
+    gate(a.id).catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
+    return sha;
   }
   const restackHow = (a, from) => `run \`git rebase --onto origin/${a.base} ${from.slice(0, 12)}\` (it keeps only your own commits), resolve the conflicts, test, then report again`;
   /** A reported plan task after its last dependency merged: restacked, pushed and gated again (a clean move keeps its review approval). */
