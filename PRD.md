@@ -1153,3 +1153,12 @@ Decided by the user, 2026-12-02 (design interview). The Board answered "what is 
   - Start time once, as "22m" (clock time on hover).
   - Cost once: live usage and the report's spend line merge into one line ("context 12% · ~$0.71 · 125k in / 23k out · week +1 · 5h +5"); test rounds only when above 0; billing only when it is API (plan is the default).
 - **Look:** a full redesign in a "flight strips" direction (an air-traffic strip board): each agent a long strip tinted by its vendor, its step track reading across like a route; Needs you is the rack at the top; plans are strip holders; Recent a folded rack of dimmed finished strips; on a phone a strip's track shrinks to its current step. Dark and light themes stay. A static mock-up with real board data is approved by the user before the plan builds structure and look together.
+
+## Reset-aware balancing (2026-12-02)
+
+Decided by the user, 2026-12-02. With every enabled vendor in its reserve, queued work waited for "one to free up", but nothing acted at the moment a window reset: readings past `resets_at` only counted as reset when something next re-scored, and a vendor about to reset could lose a task to a worse one minutes before.
+
+- **Wake at resets:** the broker keeps a timer for the next known `resets_at` across all vendors' windows. When it fires it refreshes that vendor's usage reading (no model tokens), then re-scores every queued task and queued plan task: each moves (renamed as today) to the best vendor now, and those that can start, start. Same on enabling a vendor or a key.
+- **Wait for a near reset:** when choosing a vendor, a window in reserve that resets within `resetSoonMin` (config, default 15) is scored as it will be after the reset. If that vendor then wins, the task is queued for it ("waits for agy Gemini 5h reset at 16:53") rather than started on a worse vendor now; the reset timer starts it.
+- **Shown:** a queued task's line and `hauptling usage` name the reset it waits for; `hauptling usage` lists the next resets.
+- Running workers never move.
