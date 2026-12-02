@@ -5873,13 +5873,14 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
   /** `hauptling improve approve <p>`: one worker on the proposal's target repo, model by rule from its difficulty. */
   async function improveApprove({ proposal }) {
+    const before = judge.proposalRow(db, String(proposal))?.state;
     const p = judge.approve(db, String(proposal));
     let r;
     try {
       const ev = judge.showProposal(db, p.id).evidence;
       r = await spawn({ delegator: improveDelegator(), repo: p.target, brief: judge.improveBrief(p, ev), title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', allowTier: true });
     } catch (e) {
-      db.prepare('UPDATE proposals SET state = ?, updated_at = ? WHERE id = ?').run(judge.proposalRow(db, p.id).state === 'approved' ? 'open' : judge.proposalRow(db, p.id).state, now(), p.id);
+      db.prepare("UPDATE proposals SET state = ?, updated_at = ? WHERE id = ? AND state = 'approved'").run(before, now(), p.id);
       throw e;
     }
     judge.setWorker(db, p.id, r.id);
