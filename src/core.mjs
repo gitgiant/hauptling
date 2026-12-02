@@ -198,6 +198,8 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     const last = mirrored.get(id) || {};
     const diff = Object.fromEntries(Object.entries(cur).filter(([k, v]) => last[k] !== v));
     if (!Object.keys(diff).length) return;
+    // Lifecycle, container and pause go together: the hub reads a state without them as an older satellite's.
+    if (PLACE_FIELDS.some(k => k in diff)) for (const k of PLACE_FIELDS) diff[k] = cur[k];
     mirrored.set(id, cur);
     satellite.queue(id, 'state', JSON.stringify(diff));
   }

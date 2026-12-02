@@ -986,8 +986,8 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - Paused = `paused_at` set (no state). Parked = reported (`done`) with container `none`; `parked` stops being a state too. A transition clears a pause unless it carries `paused_at` (rework while paused, an answer while paused).
   - Lost: `lost` = killed|failed|closed; `lostOrExited` where exited counted (goal kinds, plan view). Event names unchanged.
   - Every lifecycle check excludes paused rows (as when paused was a state); `inQueue` includes paused queued ones. A row without `container` (hand-built, pre-migration) counts as having one.
-  - API, CLI and dashboard `state` (the board, `/dash/history`) is `shown` (paused, parked, or the lifecycle; the Claude mod's pause key reads it); they also carry `lifecycle`. Satellites mirror `container` and `paused_at`.
-  - A satellite on older code still works: the hub translates its `paused`/`parked` states and `paused_state`/`parked` fields on receipt (`mirrorDelta`), and clears `paused_at` when it resumes. Migration gives a queued row that gave way (`parked` 1) `unpark` `unpaused`; restart keeps that mode.
+  - API, CLI and dashboard `state` (the board, `/dash/history`) is `shown` (paused, parked, or the lifecycle; the Claude mod's pause key reads it); they also carry `lifecycle`. Satellites mirror `state`, `container` and `paused_at` together whenever one changes.
+  - A satellite on older code still works: the hub translates its `paused`/`parked` states and `paused_state`/`parked` fields on receipt (`mirrorDelta`), and clears `paused_at` when it resumes. Migration gives a queued row that gave way (`parked` 1, paused again or not) `unpark` `unpaused`; restart keeps that mode.
   - A row the hub ended keeps its lifecycle, pause and container whatever a satellite's late delta says.
   - Event-kind checks `lostKind`, `lostOrExitedKind`, `failedOrExitedKind` replace core's `LOST_KINDS` and goal kind lists.
   - `pastStart` no longer counts a paused queued agent (it has no clone: no more `missing fields` flag for it).

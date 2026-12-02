@@ -172,6 +172,7 @@ test('migration: paused and parked rows from before the pause model', () => {
     [['queued', null, 1, 'restart'], ['queued', 'none', false, 'unpaused']],
     [['spawning', null, 1, 'unpaused'], ['spawning', 'running', false, 'unpaused']],
     [['paused', 'queued', 1, 'unpaused'], ['queued', 'none', true, 'unpaused']],
+    [['paused', 'queued', 1, 'restart'], ['queued', 'none', true, 'unpaused']],
     [['working', null, 0, null], ['working', 'running', false, null]],
     [['killed', null, 0, null], ['killed', 'none', false, null]],
   ];
@@ -211,6 +212,10 @@ test('an old satellite\'s delta: paused/parked states and paused_state/parked fi
   const parked = { state: 'done', container: 'none', paused_at: null, unpark: null };
   assert.deepEqual(pick(A.mirrorDelta(parked, { state: 'paused', paused_state: 'parked', paused_at: at })), ['done', 'none', at, null]);
   assert.deepEqual(pick(A.mirrorDelta(parked, { state: 'queued', unpark: 'gate failed' })), ['queued', 'none', null, 'gate failed']);
+  // Gave way and queued to unpark: an old satellite's pause and resume keep the mid-task mode.
+  const queuedMidTask = { state: 'queued', container: 'none', paused_at: null, unpark: 'unpaused' };
+  assert.deepEqual(pick(A.mirrorDelta(queuedMidTask, { state: 'paused', paused_state: 'queued', paused_at: at })), ['queued', 'none', at, 'unpaused']);
+  assert.deepEqual(pick(A.mirrorDelta({ ...queuedMidTask, paused_at: at }, { state: 'queued', paused_state: null })), ['queued', 'none', null, 'unpaused']);
   assert.deepEqual(pick(A.mirrorDelta(working, { state: 'killed' })), ['killed', 'none', null, null]);
 });
 

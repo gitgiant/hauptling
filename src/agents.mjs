@@ -177,7 +177,8 @@ function fromLegacy(r) {
   const live = (state) => ([SPAWNING, RESTARTING, WORKING, BLOCKED, DONE].includes(state) ? RUNNING : NONE);
   if (r.state === OLD_PAUSED) {
     const from = r.paused_state;
-    if (from === QUEUED) return { state: QUEUED, container: NONE, paused_at: at, unpark: r.unpark ?? null };
+    // Gave way, then queued to unpark (`parked` 1 recorded the mid-task resume; a restart may have renamed the reason).
+    if (from === QUEUED) return { state: QUEUED, container: NONE, paused_at: at, unpark: r.parked && r.unpark ? UNPAUSED : r.unpark ?? null };
     if (from === OLD_PARKED) return { state: DONE, container: NONE, paused_at: at, unpark: r.unpark ?? null };
     // Parked, then reworked while paused: unpausing unparks it, for that reason.
     if (from === OLD_UNPARK) return { state: WORKING, container: NONE, paused_at: at, unpark: r.unpark || 'reworked while paused' };
@@ -192,7 +193,8 @@ function fromLegacy(r) {
 function toLegacy(a) {
   if (!paused(a)) return { state: parked(a) ? OLD_PARKED : a.state, paused_state: null, parked: unparking(a) && a.unpark === UNPAUSED ? 1 : 0, unpark: a.unpark ?? null };
   const from = is(a, QUEUED) ? QUEUED : pausedReported(a) && !frozen(a) ? OLD_PARKED : !frozen(a) && a.unpark ? OLD_UNPARK : a.state;
-  return { state: OLD_PAUSED, paused_state: from, parked: gaveWay(a) && !a.unpark ? 1 : 0, unpark: a.unpark ?? null, paused_at: a.paused_at };
+  const midTask = (gaveWay(a) && !a.unpark) || (is(a, QUEUED) && a.unpark === UNPAUSED);
+  return { state: OLD_PAUSED, paused_state: from, parked: midTask ? 1 : 0, unpark: a.unpark ?? null, paused_at: a.paused_at };
 }
 
 /** Rows without a `container` are migrated; the rest are left alone. Returns how many were. */

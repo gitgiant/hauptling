@@ -968,3 +968,23 @@ test('satellite state deltas: an ended row keeps its lifecycle, pause and contai
   await post(old.id, { state: 'done', container: 'running', paused_at: null });
   assert.equal(A.shown(row(old)), 'done');
 });
+
+test('a paused satellite worker answered on the hub: both stay paused and frozen, and it resumes from the hub', async (t) => {
+  const { hub, sat, spawn, hubRow, satRow } = await twoHosts(t);
+  const { id } = await spawn();
+  const who = sat.core.authenticate(satRow(id).token, 'x');
+  await sat.core.call('ask', { question: 'Which way?', choices: ['A', 'B'] }, who);
+  await waitFor(() => hub.db.prepare('SELECT * FROM asks').get() && A.blocked(hubRow(id)), 'ask mirrored');
+  await hub.api('pause', { agent: id });
+  await waitFor(() => A.pausedBlocked(hubRow(id)) && A.frozen(hubRow(id)), 'paused, mirrored');
+  const q = hub.db.prepare('SELECT * FROM asks').get();
+  await hub.api('answer', { ask: q.id, choice: 1 });
+  await waitFor(() => satRow(id).state === 'working', 'answered on sat1');
+  const tuple = (r) => [r.state, r.container, Boolean(r.paused_at), A.shown(r)];
+  assert.deepEqual(tuple(satRow(id)), ['working', 'frozen', true, 'paused']);
+  await waitFor(() => hubRow(id).state === 'working', 'mirrored');
+  assert.deepEqual(tuple(hubRow(id)), tuple(satRow(id)), 'the hub sees what the satellite has');
+  assert.equal(A.restartable(hubRow(id)) && A.frozen(hubRow(id)), true, 'Resume stays on offer');
+  await hub.api('unpause', { agent: id });
+  await waitFor(() => A.working(hubRow(id)) && A.working(satRow(id)), 'resumed on both');
+});
