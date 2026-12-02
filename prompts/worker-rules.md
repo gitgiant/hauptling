@@ -7,3 +7,5 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Batch: gather what you need in one turn with parallel tool calls (several reads, greps, commands at once), not one per turn.
 - Small outputs: `git diff --stat` before a full diff, then only the hunks you need; grep (or CodeGraph) before reading a whole file; line ranges of large files.
 - Claude: hand broad exploration to a subagent; its reading stays out of your context.
+- A choice that changes no behaviour users see is not a question: go on with your pick and record it in PRD.md under "Decided while building".
+- Ask only about what users would see or the brief leaves open. Questions for your delegator: `hauptling report --status question --question "<what to decide>"`.

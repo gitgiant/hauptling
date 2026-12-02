@@ -107,7 +107,7 @@ test('pause holds its slot, hooks, mail, and CPU and GPU jobs until unpause rest
   assert.deepEqual(host.calls.at(-1), ['unpause', 'hl-w1', id]);
   assert.equal((await core.call('test.claim', { wait: 0 })).job.id, cpu.id);
   assert.equal((await core.call('test.claim', { gpu: true, wait: 0 })).job.id, gpu.id);
-  assert.deepEqual((await core.call('wait', { timeout: 0, all: true })).events.map(e => e.kind), ['paused', 'resumed']);
+  assert.deepEqual((await core.call('wait', { timeout: 0, all: true })).events.map(e => e.kind), ['question', 'paused', 'resumed']);
 });
 
 test('a running merge gate can finish during pause and applies its result on resume', async () => {
