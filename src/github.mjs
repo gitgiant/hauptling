@@ -51,6 +51,9 @@ export async function requiredChecks(slug, base) {
   }
 }
 
+/** The log of one failed Actions job's failed steps, without gh's job, step and time columns. */
+export const failedLog = async (slug, job) => (await gh(['run', 'view', '--job', String(job), '--log-failed', '-R', slug], { timeout: 60e3 })).replace(/^[^\t\n]*\t[^\t\n]*\t\uFEFF?(\d{4}-\d\d-\d\dT[\d:.]+Z )?/gm, '');
+
 /** Both merges are pinned: gh refuses when the PR's head is no longer `sha`. */
 export const prAutoMerge = (slug, n, sha) => gh(['pr', 'merge', String(n), '-R', slug, '--auto', '--squash', '--delete-branch', '--match-head-commit', sha]);
 /** Turns a PR's auto-merge off again (the worker was brought back after its report). */

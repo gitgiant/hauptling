@@ -71,7 +71,7 @@ function usageOf(j, into) {
  * @param {() => object} o.config  models.json (the `local` part is read on every check and call)
  * @param {typeof fetch} [o.fetch]
  */
-export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3 }) {
+export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000 }) {
   /** name → {up, checkedAt, error, models, busy, waiters, ctx} */
   const states = new Map();
   let seq = 0, timer = null;
@@ -126,6 +126,34 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     st.checkedAt = now();
     if (was !== st.up) log(`local: ${ep.name} ${st.up ? `up (${st.models.length} model(s))` : `down: ${st.error}`}`);
     return st;
+  }
+
+  /**
+   * A `load: true` model that isn't loaded is asked for (`POST /models/load`, which returns at once) and `/models` is
+   * polled until it is. Null once it is (or needs no loading), else the fallback {reason, detail}.
+   */
+  async function load(ep, id, deadline, signal) {
+    const known = stateOf(ep.name).models.find(m => m.id === id);
+    if (!known || known.loaded || ep.models[id]?.load !== true) return null;
+    const until = Math.min(deadline, now() + loadMs);
+    const slow = { reason: 'timeout', detail: `loading ${id}` };
+    const abort = (ms) => AbortSignal.any([AbortSignal.timeout(Math.max(1, ms)), ...(signal ? [signal] : [])]);
+    let refused = null;
+    try {
+      const r = await get(`${ep.url}/models/load`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify({ model: id }), signal: abort(until - now()) });
+      if (!r.ok) refused = `HTTP ${r.status} loading ${id}`; // it may be loading already: `/models` tells
+    } catch (e) { return signal?.aborted ? { reason: 'gone' } : e.name === 'TimeoutError' ? slow : { reason: 'error', detail: e.cause?.code || e.message }; }
+    while (now() < until && !signal?.aborted) {
+      const j = await getJson(`${ep.url}/models`, Math.min(checkTimeoutMs, Math.max(1, until - now())), auth(ep)).catch(() => null);
+      const m = (j?.data || j?.models || []).find(x => (x.id ?? x.model ?? x.name) === id);
+      if (m && isLoaded(m)) {
+        await check(ep); // contexts, and what the router unloaded for it
+        return null;
+      }
+      if (refused && m && (m.status?.value ?? m.status) !== 'loading') return { reason: 'error', detail: refused };
+      await new Promise(r => setTimeout(r, loadPollMs));
+    }
+    return signal?.aborted ? { reason: 'gone' } : slow;
   }
 
   /** Checks every endpoint (or one) now. */
@@ -215,6 +243,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const { ep, model } = pick;
     const slot = await acquire(ep.name, PRIORITY[job] ?? PRIORITY.worker, timeoutMs - (now() - t0));
     if (!slot.ok) return fb(slot.reason, { endpoint: ep.name, model });
+    const unready = await load(ep, model, t0 + timeoutMs);
+    if (unready) { slot.release(); return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail }); }
     const ctl = new AbortController();
     const left = timeoutMs - (now() - t0);
     const timer = setTimeout(() => ctl.abort(), Math.max(0, left));
@@ -284,6 +314,11 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     if (!slot.ok) return slot.reason === 'gone' ? undefined : fb(503, slot.reason, { model });
     let released = false;
     const release = () => { if (!released) { released = true; slot.release(); } };
+    if (model) {
+      if (stateOf(ep.name).up === null) await check(ep);
+      const unready = await load(ep, model, now() + loadMs, gone.signal);
+      if (unready) { release(); return unready.reason === 'gone' ? undefined : fb(503, unready.reason, { model, detail: unready.detail }); }
+    }
     const target = new URL(`${ep.url}${m[2]}${url.search}`);
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) if (!['host', 'authorization', 'connection', 'content-length', 'x-hauptling-job', 'x-hauptling-host', 'transfer-encoding'].includes(k)) headers[k] = v;

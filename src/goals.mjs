@@ -475,13 +475,14 @@ export function budgetLine(b) {
  * What a fresh planner starts from when the old one's prompt cache has gone cold: the spec, requirements, the plan
  * with each task's state and PR, amendments, its own notes and what woke it. Markdown, capped.
  */
-export function plannerDigest({ goal, requirements = [], tasks = [], notes = '', event = '', budget = null, estimate = '' }) {
+export function plannerDigest({ goal, requirements = [], tasks = [], notes = '', event = '', budget = null, estimate = '', finalFailure = null }) {
   const lines = [`# Goal ${goal.id}: state of play (written by Hauptling)`, '', `State: ${goal.state}${goal.reason ? ` (${goal.reason})` : ''}. Amendments used: ${goal.amendments}/${goal.amend_limit}.${budget ? ` Budget: ${budgetLine(budget)}.` : ''}${estimate ? ` Last plan ${estimate}.` : ''}`];
   if (requirements.length) lines.push('', '## Requirements', ...requirements.map(r => `- ${r.id}: ${r.text}`));
   if (tasks.length) {
     lines.push('', '## Tasks');
-    for (const t of tasks) lines.push(`- ${t.name}: ${t.state || 'not started'}${t.agent ? ` (${t.agent})` : ''}${t.dependsOn?.length ? `, after ${t.dependsOn.join(', ')}` : ''}${t.pr ? `, ${t.pr}` : ''}${t.covers?.length ? `, covers ${t.covers.join(', ')}` : ''}${t.retries ? `, retried ${t.retries}×` : ''}${t.report ? `\n  report: ${t.report.slice(0, 300)}` : ''}`);
+    for (const t of tasks) lines.push(`- ${t.name}: ${t.state || 'not started'}${t.agent ? ` (${t.agent})` : ''}${t.dependsOn?.length ? `, after ${t.dependsOn.join(', ')}` : ''}${t.pr ? `, ${t.pr}` : ''}${t.covers?.length ? `, covers ${t.covers.join(', ')}` : ''}${t.retries ? `, retried ${t.retries}×` : ''}${t.report ? `\n  report: ${t.report.slice(0, 300)}` : ''}${t.failure ? `\n  last failure (digest): ${t.failure.replace(/\n/g, '\n    ')}` : ''}`);
   }
+  if (finalFailure) lines.push('', '## Last final gate failure (digest)', '', finalFailure);
   if (notes.trim()) lines.push('', '## Your notes from before (.hauptling/notes.md)', '', notes.trim().slice(0, 6000));
   if (event) lines.push('', '## Why you were started', '', event);
   return lines.join('\n').slice(0, 16000);

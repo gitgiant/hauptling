@@ -68,11 +68,11 @@ export function fakeGithub() {
 
 export const settle = async (n = 3) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 25)); };
 
-export async function setup({ models = () => loadModels(join(tmpdir(), 'none.json')) } = {}) {
+export async function setup({ models = () => loadModels(join(tmpdir(), 'none.json')), local = null } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models, saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 5 });
+  const core = createCore({ db, host, local, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models, saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 5 });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const goal = (id) => db.prepare('SELECT * FROM goals WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');

@@ -21,6 +21,8 @@ import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
 import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
+import { decide } from './decide.mjs';
+import { failureDigest, failureText } from './digest.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
 
@@ -65,7 +67,7 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript', 'improve.submit']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'flow.decide', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript', 'improve.submit']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
 const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit', 'goal.submit', 'goal.verdict', 'improve.submit']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
@@ -100,7 +102,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -250,7 +252,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       runRule(delegator, agent, kind, String(text), data, r);
     }
     if (delegator === judge.DELEGATOR) quiet = true; // the self-improvement loop's workers: for the dashboard, no CLI to wake
-    const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, line.slice(0, 600), at, quiet ? 1 : 0, data == null ? null : JSON.stringify(data).slice(0, 4000));
+    const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, line.slice(0, kind === 'failure-digest' ? 1200 : 600), at, quiet ? 1 : 0, data == null ? null : JSON.stringify(data).slice(0, 4000));
     if (!quiet) bus.emit(`ev:${delegator}`);
     log(`event ${kind} ${agent || ''}: ${line}`);
     const ruled = r && r.action !== 'wake' ? r : null;
@@ -3908,8 +3910,8 @@ ${footer}`;
   function goalDigest(g, notes, event) {
     const p = g.plan && planRow(g.plan);
     const retries = goalJson(g.retries, {});
-    const tasks = p ? planTasks(p).map(t => { const a = taskAgent(p.id, t.name); return { name: t.name, state: a?.state, agent: a?.id, dependsOn: t.dependsOn, pr: a?.pr_url, covers: t.covers, retries: retries[t.name] || 0, report: a?.report }; }) : [];
-    return goals.plannerDigest({ goal: g, requirements: goalJson(g.requirements, []), tasks, notes, event, budget: goalBudget(g), estimate: goalEstimate(g) });
+    const tasks = p ? planTasks(p).map(t => { const a = taskAgent(p.id, t.name); return { name: t.name, state: a?.state, agent: a?.id, dependsOn: t.dependsOn, pr: a?.pr_url, covers: t.covers, retries: retries[t.name] || 0, report: a?.report, failure: a && a.state !== 'merged' ? kvGet(db, `fail-digest:${a.id}`) : null }; }) : [];
+    return goals.plannerDigest({ goal: g, finalFailure: kvGet(db, `fail-digest:${g.id}`), requirements: goalJson(g.requirements, []), tasks, notes, event, budget: goalBudget(g), estimate: goalEstimate(g) });
   }
 
   /**
@@ -4387,6 +4389,30 @@ ${footer}`;
     goalSet(g.id, { final: { ...goalJson(goalRow(g.id).final, {}), job: job.id } });
     emit(g.id, null, 'goal-final', `goal ${g.id}: every task merged; final gate ${job.id} on ${g.base || 'base'} (${sha.slice(0, 8)})`, now(), { goal: g.id, job: job.id, sha });
   }
+  // Failure digests (PRD "Local models", Digests): long failure output of a gate or CI run gets a local digest, as a
+  // quiet event for the delegator and in the next planner's digest. Nothing waits on it; no answer, nothing changes.
+  const dropDigest = (key) => { kvDel(db, `fail-job:${key}`); kvDel(db, `fail-digest:${key}`); };
+  /** `key`: the agent or goal that failed; `output`: its failure text, or a promise of it. */
+  function digestFailure({ key, job, delegator, agent, what, command, output }) {
+    if (!local) return;
+    dropDigest(key);
+    kvSet(db, `fail-job:${key}`, job);
+    later(`failure digest ${job}`, async () => {
+      const d = await failureDigest(local, await output(), { agent });
+      if (!d || kvGet(db, `fail-job:${key}`) !== job) return; // passed or failed again meanwhile
+      kvSet(db, `fail-digest:${key}`, `${d.text}\nFull: ${command}`);
+      emit(delegator, agent, 'failure-digest', `${what} failed; digest by ${d.model}, full text: \`${command}\`\n${d.text}`, now(), { job, model: d.model });
+    });
+  }
+  /** A PR's failed Actions jobs: their logs, digested. Other checks have no log to fetch. */
+  function digestCi(a, slug, head, failed) {
+    const jobs = failed.map(c => /\/actions\/runs\/\d+\/job\/(\d+)/.exec(c.detailsUrl || '')?.[1]).filter(Boolean).slice(0, 3);
+    if (!jobs.length || !github.failedLog) return;
+    digestFailure({ key: a.id, job: `ci:${head}`, delegator: a.delegator, agent: a.id, what: `${a.id} CI on ${head.slice(0, 8)}`,
+      command: jobs.map(j => `gh run view --job ${j} --log-failed -R ${slug}`).join('; '),
+      output: async () => (await Promise.all(jobs.map(j => github.failedLog(slug, j)))).join('\n\n') });
+  }
+
   /** A final-gate or bisect job ended. */
   async function goalJobResult(id, report) {
     const meta = goalJson(kvGet(db, `goal-job:${id}`), null);
@@ -4397,7 +4423,8 @@ ${footer}`;
     const fin = goalJson(g.final, {});
     if (meta.step === 'gate') {
       if (fin.job !== id) return;
-      if (report.status === 'pass') return goalVerify(g);
+      if (report.status === 'pass') { dropDigest(g.id); return goalVerify(g); }
+      digestFailure({ key: g.id, job: id, delegator: g.id, agent: null, what: `goal ${g.id} final gate job ${id}`, command: `hauptling test get ${id}`, output: () => failureText(report) });
       const commits = await goalCommits(g);
       const failing = (report.failures || []).slice(0, 5).map(f => f.test_id).filter(Boolean);
       goalSet(g.id, { final: { ...fin, stage: 'bisect', failing, commits, results: { [fin.sha]: 'fail' } } });
@@ -5845,6 +5872,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (pending.length) cancelTests(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
       const kind = gateKind(failed), summary = gateSummary(failed.report);
       reworkAgent(a.id, 'gate failed');
+      digestFailure({ key: a.id, job: failed.id, delegator: a.delegator, agent: a.id, what: `${a.id} ${kind} test job ${failed.id}`, command: `hauptling test get ${failed.id}`, output: () => failureText(failed.report) });
       emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`, now(), { sha: t.sha, job: failed.id, kind, status: failed.report.status, passed: failed.report.passed, failed: failed.report.failed, tests: (failed.report.failures || []).slice(0, 10).map(f => f.test_id) });
       await sendMail('hauptling', a.id, `${kind[0].toUpperCase()}${kind.slice(1)} test job ${failed.id} on ${t.sha.slice(0, 8)} ${summary}. \`hauptling test get ${failed.id}\` for details. Fix, commit, then report again.`.slice(0, MAIL_MAX));
       return;
@@ -6191,6 +6219,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
 
   /** Every gate job of the report passed (and its review approved, when on): merge, or stop at [ready]. */
   async function gatePassed(a) {
+    dropDigest(a.id);
     markCleared(a);
     if (awaitHolds(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a, ' (gate tests passed)');
@@ -6778,6 +6807,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         const failed = (pr.statusCheckRollup || []).filter(c => ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED'].includes(c.conclusion || c.state));
         if (failed.length && a.ci_note !== pr.headRefOid) {
           reworkAgent(a.id, 'CI failed', { ci_note: pr.headRefOid });
+          digestCi(a, slug, pr.headRefOid, failed);
           await sendMail('hauptling', a.id, `CI failed on ${pr.headRefOid.slice(0, 8)}: ${failed.map(c => c.name || c.context).join(', ')}. Reproduce it in your clone, fix, commit, then report again.`.slice(0, MAIL_MAX));
         }
       } catch (e) { log(`poll ${a.id}: ${e.message}`); }
@@ -7123,6 +7153,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'test.claim': claim, 'test.report': testReport, 'test.heartbeat': testHeartbeat,
     'usage.report': (a, who) => usageReport(who, a),
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
+    'flow.decide': (a, who) => decide(local, a, { agent: flowWorker(who).id }),
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
     'review.show': (a, who) => reviewShow(a, who),
     'review.facts': (a, who) => reviewFactsGet(who, a),
