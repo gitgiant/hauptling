@@ -36,21 +36,27 @@ export function taskActions(t) {
 
 const duration = (a, b) => { const m = Math.round((Date.parse(b) - Date.parse(a)) / 60e3); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
 
+const until = (iso) => { const m = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 60e3)); return m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
 const money = (b) => (b.unit === 'usd' ? `$${b.used.toFixed(2)} / $${b.cap.toFixed(2)}` : `${Math.round(b.used / 1e3)}k / ${Math.round(b.cap / 1e3)}k tok`);
 
 export function goalPanel(h, g, { act, select, selected }) {
   const ask = (what, label) => { const text = prompt(label); if (text && text.trim()) act(what, { goal: g.id, text: text.trim() }, `Sent to goal ${g.id}`); };
   const live = !['done', 'killed'].includes(g.state);
   const blocks = g.blocks.map(b => h('div', { class: `goal-block k-${b.kind}`, role: 'alert' },
-    h('strong', { text: b.kind === 'approval' ? 'Plan waiting: ' : `Blocked (${b.kind}): ` }), h('span', { text: b.text }),
+    h('strong', { text: b.kind === 'approval' ? 'Plan waiting: ' : `${b.pause ? 'Paused' : 'Blocked'} (${b.kind}): ` }), h('span', { text: b.text }),
     b.kind === 'approval' ? [
       h('button', { type: 'button', onclick: () => act('goal.approve', { goal: g.id }, `Goal ${g.id}: plan approved`) }, 'Approve'),
       h('button', { type: 'button', onclick: () => ask('goal.revise', 'What should the planner change?') }, 'Revise'),
     ] : b.kind === 'protected' && b.agent ? h('button', { type: 'button', onclick: () => act('allow', { agent: b.agent }, `${b.agent}: allowed`) }, 'Allow merge')
-      : b.kind === 'budget' ? h('button', { type: 'button', onclick: () => { const v = prompt('New budget ($20 or 5M tokens):'); if (v) act('goal.raise', { goal: g.id, budget: v.trim() }, `Goal ${g.id}: budget raised`); } }, 'Raise budget')
+      : b.kind === 'budget' || b.kind === 'points' ? h('button', { type: 'button', onclick: () => { const v = prompt('New budget ($20, 5M tokens, or points such as claude:40pt/5h,claude:300pt/total):'); if (v) act('goal.raise', { goal: g.id, budget: v.trim() }, `Goal ${g.id}: budget raised`); } }, 'Raise budget')
         : b.kind === 'approval' ? null : h('button', { type: 'button', title: 'Clear the block (a blocked final gate runs again)', onclick: () => act('goal.raise', { goal: g.id }, `Goal ${g.id}: unblocked`) }, 'Clear')));
-  const bar = g.budget ? h('div', { class: `goal-budget${g.budget.over ? ' over' : g.budget.warn ? ' warn' : ''}`, title: `Budget: ${money(g.budget)} (${g.budget.pct}%)` },
-    h('span', { class: 'fill', style: `width:${Math.min(100, g.budget.pct)}%` }), h('span', { class: 'label', text: `${money(g.budget)} · ${g.budget.pct}%` })) : null;
+  const meter = (b, label, title) => h('div', { class: `goal-budget${b.over ? ' over' : b.warn ? ' warn' : ''}`, title },
+    h('span', { class: 'fill', style: `width:${Math.min(100, b.pct)}%` }), h('span', { class: 'label', text: label }));
+  // Usage-window points: one bar per cap (PRD "Software Factory" part 4, Budget).
+  const bar = !g.budget ? null : g.budget.unit === 'points'
+    ? g.budget.caps.map(u => meter(u, `${u.vendor} ${u.per === 'total' ? 'total' : `/${u.per}`}: ${Math.round(u.used * 10) / 10} / ${u.pt} pt · ${u.pct}%${u.resets_at ? ` · resets in ${until(u.resets_at)}` : ''}`,
+      `Points of ${u.vendor}'s ${u.per === 'total' ? 'windows charged to this goal overall' : `${u.per} window charged to this goal in the current period`}`))
+    : meter(g.budget, `${money(g.budget)} · ${g.budget.pct}%`, `Budget: ${money(g.budget)} (${g.budget.pct}%)`);
   const retries = Object.values(g.retries || {}).reduce((n, x) => n + x, 0);
   const p = g.planner;
   const factParts = [

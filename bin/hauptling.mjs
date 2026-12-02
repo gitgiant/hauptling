@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/util.mjs';
 import { cliArgs } from '../src/cliargs.mjs';
+import { budgetLine } from '../src/goals.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -39,11 +40,15 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
 Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
-  goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--budget $20|5M] [--planner-model M]
+  goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--budget B] [--planner-model M]
+                                           B: $20 or 5M tokens (API keys), or usage-window points per vendor:
+                                           claude:30pt/5h,codex:20pt/week,claude:200pt/total (a vendor at a cap
+                                           gets no new tasks: they go to another; all capped: pause or block)
   goal list | goal status [ID] [--spec]    state, tasks, budget, planner, blocks
   goal approve ID | goal revise ID <text>  the plan (or amendment) waiting with --approve-plan
   goal ask ID <text>                       a note to the planner (wakes it)
-  goal raise ID [--budget B] [--max N] [--amendments N] [--retries N]   more room; with no option: clear its blocks
+  goal raise ID [--budget B] [--max N] [--amendments N] [--retries N]   more room (point caps given replace those
+                                           of the same vendor and period); with no option: clear its blocks
   goal spec ID --file F                    edit the spec (counts as an amendment); the planner replans
   goal task ID TASK retry|detach|cancel    the planner's task verbs, yourself (a retry may pass the limit)
   goal again ID                            a new goal with an ended one's spec, repo, limits and budget
@@ -810,7 +815,7 @@ async function goalCmd(call, args) {
   const [sub, ...more] = args._;
   const worker = Boolean(process.env.HAUPTLING_AGENT);
   const json = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${file}: not readable JSON (${e.message})`); } };
-  const money = (b) => (!b ? '' : b.unit === 'usd' ? `$${b.used.toFixed(2)} of $${b.cap.toFixed(2)} (${b.pct}%)` : `${Math.round(b.used / 1e3)}k of ${Math.round(b.cap / 1e3)}k tokens (${b.pct}%)`);
+  const money = (b) => (!b ? '' : budgetLine(b));
   const verdictOf = (s, id) => { const v = s.verdict?.find(x => x.id === id); return v ? (v.met ? ' [met]' : ` [gap: ${v.reason}]`) : ''; };
   const status = (s) => [
     `Goal ${s.id} (${s.title}) on ${s.repo}: ${s.state}${s.paused ? ' (paused)' : ''}; ${s.merged}/${s.tasks.length} tasks merged; amendments ${s.amendments}/${s.amend_limit}${s.budget ? `; budget ${money(s.budget)}` : ''}`,
@@ -850,7 +855,7 @@ async function goalCmd(call, args) {
   const rest = () => more.slice(1).join(' ');
   switch (sub) {
     case 'start': {
-      if (!args.spec && !args.issue) throw new Error('goal start --spec FILE | --issue N [--repo R] [--max 3] [--approve-plan] [--budget $20|5M]');
+      if (!args.spec && !args.issue) throw new Error('goal start --spec FILE | --issue N [--repo R] [--max 3] [--approve-plan] [--budget $20|5M|claude:30pt/5h,…]');
       const repo = args.repo ? normalizeRepo(args.repo) : repoNames('.').at(-1);
       const r = await call('goal.start', { spec: args.spec ? readFileSync(args.spec, 'utf8') : undefined, issue: args.issue ? Number(args.issue) : undefined, repo, base: args.base, title: args.title, max: args.max ? Number(args.max) : 3, approvePlan: Boolean(args.approvePlan), budget: args.budget, plannerModel: args.plannerModel });
       return out(`Goal ${r.goal} (${r.title}) started: planner ${r.planner} (claude ${r.model}) reads the spec. \`hauptling goal status ${r.goal}\` or the dashboard follow it.`);
