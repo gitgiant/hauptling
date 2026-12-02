@@ -83,7 +83,7 @@ test('prepare local writes the agent dir; launch argv and sessions sit in the sl
 test('hooks: pi input reads like Claude\'s; context and blocks come back for the extension', () => {
   assert.deepEqual(HOOK_EVENTS.local, Object.values(HOOK_EVENT));
   const raw = hookRaw({ event: 'SessionStart', sessionId: 'sess-1', sessionFile: '/s/x.jsonl', model: 'Qwen', cwd: '/work' });
-  assert.deepEqual(hookInput('local', raw), { sessionId: 'sess-1', model: 'Qwen', cwd: '/work', subagent: false });
+  assert.deepEqual(hookInput('local', raw), { sessionId: 'sess-1', model: 'Qwen', cwd: '/work', tool: undefined, subagent: false });
   assert.deepEqual(hookOutput('local', 'SessionStart', { context: 'id' }), { context: 'id' });
   assert.deepEqual(hookOutput('local', 'PostToolUse', { context: 'mail' }), { context: 'mail' });
   assert.equal(hookOutput('local', 'Stop', { context: 'x' }), null);
@@ -148,7 +148,7 @@ test('the pi extension maps events to hooks: mail at the prompt and after tools,
   await fire('session_start', { reason: 'startup' });
   const [hookArgs, raw] = calls[0];
   assert.deepEqual(hookArgs, ['hook', 'local', 'SessionStart']);
-  assert.deepEqual(hookInput('local', raw), { sessionId: 'sess-1', model: 'Qwen3.6-35B-A3B', cwd: '/work', subagent: false });
+  assert.deepEqual(hookInput('local', raw), { sessionId: 'sess-1', model: 'Qwen3.6-35B-A3B', cwd: '/work', tool: undefined, subagent: false });
 
   const r = await fire('before_agent_start', { messageType: 'user', prompt: 'go' });
   assert.equal(r.message.customType, 'hauptling');

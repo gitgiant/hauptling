@@ -221,7 +221,7 @@ function note(dir, line) {
 /** Normalizes a vendor's hook stdin. */
 export function hookInput(vendor, raw) {
   if (vendor === 'agy') return { sessionId: raw.conversationId, model: raw.modelName, cwd: raw.workspacePaths?.[0], subagent: false };
-  return { sessionId: raw.session_id, model: raw.model, cwd: raw.cwd, subagent: Boolean(raw.agent_id || raw.subagent) };
+  return { sessionId: raw.session_id, model: raw.model, cwd: raw.cwd, tool: raw.tool, subagent: Boolean(raw.agent_id || raw.subagent) };
 }
 
 /** Vendor-specific hook stdout for injected context (while working) or a stop block (mail arrived at Stop). */
