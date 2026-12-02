@@ -169,6 +169,7 @@ test('spend line: a window that reset mid-task or had no reading at launch shows
     rounds: 2,
   });
   assert.equal(line, '1.5M in/40k out tok · ~$1.20 · week +3 · 2 test rounds');
+  assert.equal(spendLine({ usage: { tokens_in: 1.6e6, cache_read_tokens: 1.4e6, tokens_out: 5000 }, rounds: 1 }), '1.6M in (1.4M cached)/5k out tok · 1 test round');
 });
 
 test('effort: spawn override > model entry > tier default; vendors without effortArgs refuse an override', () => {

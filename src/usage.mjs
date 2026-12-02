@@ -29,17 +29,25 @@ export const poolLabel = (vendor, pool) => (vendor === 'agy' ? `agy ${pool ? 'Cl
 
 const windowName = (minutes) => (minutes === 300 ? '5h' : minutes === 10080 ? 'week' : `${minutes}m`);
 
-/** API-equivalent cost from models.json prices (USD per million tokens); null when a price is unknown. */
-export function estimateCost(price, tokensIn, tokensOut) {
+/** What a cache read costs, as a share of the input price, for a model without `usd_cache` in models.json. */
+export const CACHE_PRICE_RATIO = 0.1;
+
+/**
+ * API-equivalent cost from models.json prices (USD per million tokens); null when a price is unknown.
+ * `cacheRead`: the part of `tokensIn` read from the prompt cache, priced at `usd_cache`.
+ */
+export function estimateCost(price, tokensIn, tokensOut, cacheRead = 0) {
   if (!price || num(price.usd_in) == null || num(price.usd_out) == null || tokensIn == null || tokensOut == null) return null;
-  return Math.round(((tokensIn * price.usd_in + tokensOut * price.usd_out) / 1e6) * 10000) / 10000;
+  const read = Math.min(Math.max(num(cacheRead) || 0, 0), tokensIn);
+  const usdCache = num(price.usd_cache) ?? price.usd_in * CACHE_PRICE_RATIO;
+  return Math.round((((tokensIn - read) * price.usd_in + read * usdCache + tokensOut * price.usd_out) / 1e6) * 10000) / 10000;
 }
 
 function withCost(u, reported, price, { api = false, estimatedFlag = false } = {}) {
   // API work is never free: a 0 beside used tokens means the vendor didn't count it.
   const uncounted = api && reported === 0 && (u.tokens_in > 0 || u.tokens_out > 0);
   if (num(reported) != null && !uncounted) return { ...u, cost_usd: reported, cost_estimated: Boolean(estimatedFlag) };
-  return { ...u, cost_usd: estimateCost(price, u.tokens_in, u.tokens_out), cost_estimated: true };
+  return { ...u, cost_usd: estimateCost(price, u.tokens_in, u.tokens_out, u.cache_read_tokens), cost_estimated: true };
 }
 
 function claude(j, price, api) {
@@ -77,7 +85,7 @@ function codex(p, price, api) {
   const ctx = num(info.model_context_window) && num(last.total_tokens) != null ? (last.total_tokens / info.model_context_window) * 100 : null;
   const limits = ['primary', 'secondary'].map(k => p.rate_limits?.[k]).filter(l => l && num(l.used_percent) != null)
     .map(l => ({ window: windowName(l.window_minutes), used_pct: pct(l.used_percent), resets_at: iso(l.resets_at) }));
-  // input_tokens includes the cached ones; a goal's token budget weighs those less (PRD "Software Factory" part 4).
+  // input_tokens includes the cached ones, which cost less and weigh less in a goal's token budget (PRD "Software Factory" part 4).
   const u = { model: null, tokens_in: num(total.input_tokens), tokens_out: num(total.output_tokens), ...(num(total.cached_input_tokens) != null ? { cache_read_tokens: num(total.cached_input_tokens) } : {}), context_pct: pct(ctx), limits };
   return withCost(u, null, price, { api });
 }
@@ -205,7 +213,8 @@ const kfmt = (n) => (n == null ? '?' : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n
 export function spendLine({ usage, start, now, rounds }) {
   const parts = [];
   if (usage) {
-    parts.push(`${kfmt(usage.tokens_in)} in/${kfmt(usage.tokens_out)} out tok`);
+    const cached = usage.cache_read_tokens > 0 ? ` (${kfmt(usage.cache_read_tokens)} cached)` : '';
+    parts.push(`${kfmt(usage.tokens_in)} in${cached}/${kfmt(usage.tokens_out)} out tok`);
     if (usage.cost_usd != null) parts.push(`${usage.cost_estimated ? '~' : ''}$${usage.cost_usd.toFixed(2)}`);
   }
   for (const [w, n] of Object.entries(now || {})) {

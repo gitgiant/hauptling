@@ -4487,24 +4487,39 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   /**
-   * The reviewer's vendor and model: another enabled vendor with headroom at its "hard" rule tier; with none, the
-   * implementer's vendor with a different model at the same or a higher tier. `review_with` overrides both.
+   * `list`'s models for a reviewer wanting `tier`: those at the nearest tier (at or above it first), cheapest first,
+   * unknown prices last.
+   */
+  function reviewModels(list, tier) {
+    const rank = (m) => (m.tier >= tier ? m.tier - tier : 100 + tier - m.tier);
+    const price = (m) => (m.usd_in == null || m.usd_out == null ? Number.MAX_VALUE : m.usd_in + m.usd_out);
+    const best = Math.min(...list.map(rank));
+    return list.filter(m => rank(m) === best).sort((x, y) => price(x) - price(y));
+  }
+
+  /**
+   * The reviewer's vendor and model: the implementer's tier, at least 2; on another enabled vendor with headroom, else
+   * the implementer's vendor with a different model at that tier or higher. `review_with` overrides.
    */
   function reviewerChoice(cfg, a) {
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
-    const hard = (v) => { try { return pick(cfg, v, 'rule', 'hard'); } catch { return null; } };
+    const own = cfg.vendors[a.vendor]?.models || [];
+    const tier = Math.max(2, own.find(m => m.id === a.model)?.tier ?? 0);
+    const fitting = (v) => reviewModels(cfg.vendors[v]?.models || [], tier);
+    const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
     if (want.vendor || want.model) {
       const vendor = want.vendor || impliedVendor(cfg, want.model);
       if (!vendor) throw new Error(`No vendor has model ${want.model}`);
-      return { vendor, entry: want.model ? findModel(cfg, vendor, want.model) : hard(vendor) };
+      const entry = want.model ? findModel(cfg, vendor, want.model) : withRoom(vendor) || fitting(vendor)[0];
+      if (!entry) throw new Error(`No models for ${vendor}`);
+      return { vendor, entry };
     }
-    const other = vendorsAfter(cfg, a.vendor).filter(v => v !== a.vendor).find(v => hard(v) && roomy(v, hard(v).id));
-    if (other) return { vendor: other, entry: hard(other) };
-    const models = cfg.vendors[a.vendor]?.models || [];
-    const tier = models.find(m => m.id === a.model)?.tier ?? 0;
-    const entry = models.filter(m => m.id !== a.model && m.tier >= tier).sort((x, y) => x.tier - y.tier)[0]
-      || models.filter(m => m.id !== a.model).sort((x, y) => y.tier - x.tier)[0]
-      || models.find(m => m.id === a.model);
+    for (const vendor of vendorsAfter(cfg, a.vendor).filter(v => v !== a.vendor)) {
+      const entry = withRoom(vendor);
+      if (entry) return { vendor, entry };
+    }
+    const others = own.filter(m => m.id !== a.model);
+    const entry = reviewModels(others, tier)[0] || own.find(m => m.id === a.model);
     return { vendor: a.vendor, entry, note: 'same vendor: no other has headroom' };
   }
 
