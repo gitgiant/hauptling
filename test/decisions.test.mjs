@@ -33,12 +33,16 @@ async function fakeRouter({ status = 200 } = {}) {
       const body = JSON.parse(raw);
       seen.push(body);
       if (status !== 200) return json(status, { error: { message: 'no scoring runner' } });
-      // The shape llama.cpp b12887 answers with (seen live): answers nested, the answer under the type's name, legend.
+      // llama.cpp b12887 (probed live): criteria must be an object (noul, choice) or a list of strings (score).
+      for (const [name, q] of Object.entries(body.questions)) {
+        const ok = q.type === 'score' ? Array.isArray(q.criteria) && q.criteria.every(c => typeof c === 'string') : q.criteria?.constructor === Object;
+        if (!ok || 'options' in q || 'levels' in q) return json(400, { error: { message: `questions.${name}: bad "criteria"` } });
+      }
       const answers = {};
       for (const [name, q] of Object.entries(body.questions)) {
-        if (q.type === 'noul') { const y = /bad/.test(body.state) ? 0.93 : 0.2; answers[name] = { type: 'noul', noul: y >= 0.5 ? 'yes' : 'no', probabilities: [1 - y, y], legend: ['no', 'yes'], confidence: Math.max(y, 1 - y) }; }
-        if (q.type === 'choice') { const p = q.options.map((o, i) => (i === 1 ? 0.85 : 0.15 / (q.options.length - 1))); answers[name] = { type: 'choice', choice: q.options[1].name, probabilities: p, legend: q.options.map(o => o.name), confidence: 0.85 }; }
-        if (q.type === 'score') { const p = q.levels.map((_, i) => (i === q.levels.length - 1 ? 0.8 : 0.2 / (q.levels.length - 1))); answers[name] = { type: 'score', score: 9, probabilities: p, legend: q.levels.map(l => l.name), confidence: 0.8 }; }
+        if (q.type === 'noul') answers[name] = { noul: /bad/.test(body.state) ? 0.93 : 0.2 };
+        if (q.type === 'choice') { const keys = Object.keys(q.criteria); answers[name] = { choice: keys[1], probabilities: Object.fromEntries(keys.map((k, i) => [k, i === 1 ? 0.85 : 0.15 / (keys.length - 1)])), confidence: 0.85 }; }
+        if (q.type === 'score') { const n = q.criteria.length; answers[name] = { score: 1.7, legend: q.criteria, probabilities: q.criteria.map((_, i) => (i === n - 1 ? 0.8 : 0.2 / (n - 1))), confidence: 0.8 }; }
       }
       return json(200, { model: body.model, answers, usage: { prompt_tokens: 40 } });
     }
@@ -71,8 +75,11 @@ test('decision job: several questions of all three types in one /v1/systemone re
   assert.equal(body.model, 'kev-4b');
   assert.equal(body.state, 'a bad thing');
   assert.deepEqual(Object.keys(body.questions), ['bad', 'kind', 'sev']);
-  assert.deepEqual(body.questions.kind.options.map(o => o.name), ['bug', 'feature', 'chore']);
-  assert.deepEqual(body.questions.sev.levels.map(o => o.name), ['low', 'mid', 'high']);
+  assert.deepEqual(body.questions, {
+    bad: { type: 'noul', instructions: Q.bad.instructions, criteria: { yes: 'bad means broken' } },
+    kind: { type: 'choice', instructions: Q.kind.instructions, criteria: Q.kind.criteria },
+    sev: { type: 'score', instructions: Q.sev.instructions, criteria: ['low', 'mid', 'high'] },
+  });
   assert.deepEqual([r.bad.answer, r.bad.p, r.bad.p_yes, r.bad.model], [true, 0.93, 0.93, 'kev-4b']);
   assert.deepEqual([r.kind.answer, r.kind.p], ['feature', 0.85]);
   assert.equal(r.sev.level, 'high');
@@ -119,7 +126,11 @@ test('decision job: fallbacks per question (paused, off, error, bad answer, too 
   assert.deepEqual((await local.decide({ state: 'x'.repeat(D.STATE_MAX + 1), questions: { q: Q.bad } })).q, { fallback: 'input too long' });
   const g = await fakeRouter({ status: 501 });
   t.after(g.close);
-  assert.match((await setup(g.url).local.decide({ state: 'x', questions: { q: Q.bad } })).q.detail, /501: no scoring runner/);
+  const lines = [];
+  const failing = setup(g.url, {}, { log: (l) => lines.push(l) });
+  assert.match((await failing.local.decide({ state: 'x', questions: { q: Q.bad } })).q.detail, /501: no scoring runner/);
+  assert.match(lines.join('\n'), /desk decision call failed \(kev-4b\): HTTP 501: no scoring runner/);
+  assert.equal(failing.db.prepare("SELECT outcome FROM local_calls WHERE job = 'decision'").get().outcome, 'error');
   assert.deepEqual(D.parseAnswer(D.adhoc(Q.kind), { answer: 'nope' }), null);
   await assert.rejects(local.decide({ state: 'x', questions: { q: 'no-such-question' } }), /no question "no-such-question"/);
 });
@@ -133,6 +144,17 @@ test('parseAnswer: the response shapes it accepts', () => {
   assert.equal(D.parseAnswer(choice, { probabilities: [{ name: 'bug', p: 0.6 }, { name: 'feature', p: 0.3 }, { name: 'chore', p: 0.1 }] }).answer, 'bug');
   assert.equal(D.parseAnswer(choice, { answer: 'chore', confidence: 0.55 }).p, 0.55);
   assert.deepEqual([D.parseAnswer(score, { expected: 0.4, confidence: 0.6 }).level, D.parseAnswer(score, { expected: 3, confidence: 1 })], ['low', null]);
+});
+
+test('wire format: level definitions go into the level strings; the live answer shapes parse', () => {
+  const score = D.adhoc({ type: 'score', instructions: 'How big?', criteria: [{ name: 'lo', means: 'small' }, 'hi'] });
+  assert.deepEqual(D.requestBody('s', [{ name: 'q', q: score }]).questions.q.criteria, ['lo: small', 'hi']);
+  const s = D.parseAnswer(score, { score: 0.25, legend: ['lo: small', 'hi'], probabilities: { hi: 0.25, 'lo: small': 0.75 }, confidence: 0.75 });
+  assert.deepEqual([s.answer, s.level, s.p, s.probabilities], [0.25, 'lo', 0.75, { lo: 0.75, hi: 0.25 }]);
+  const n = D.parseAnswer(D.adhoc(Q.bad), { noul: 0.1 });
+  assert.deepEqual([n.answer, n.p, n.p_yes], [false, 0.9, 0.1]);
+  const c = D.parseAnswer(D.adhoc(Q.kind), { choice: 'chore', probabilities: { bug: 0.1, feature: 0.2, chore: 0.7 }, confidence: 0.7 });
+  assert.deepEqual([c.answer, c.p, c.confidence], ['chore', 0.7, 0.7]);
 });
 
 test('catalogue: validation and loading; the shipped questions are valid', () => {
@@ -202,7 +224,7 @@ test('flows: decide.yesno/choice/score ask the decision model first, mapped to n
   const d = createDecide({ ask: (q) => decide(local, q, { agent: 'w1' }) });
   assert.deepEqual(await d.yesno('very bad', { means: 'broken' }), { answer: true, p: 0.93, model: 'kev-4b' });
   assert.equal((await d.choice('x', { up: { means: 'rising' }, down: { means: 'falling' } })).answer, 'down');
-  assert.equal(f.seen.at(-1).questions.q.options.length, 3);
+  assert.equal(Object.keys(f.seen.at(-1).questions.q.criteria).length, 3);
   assert.equal((await d.score('x', { means: 'severity' }, [1, 3])).answer, 2.7);
   assert.deepEqual(await d.yesno('fine', { means: 'broken' }), { answer: false, p: 0.8, model: 'kev-4b' });
   // No decision model on the endpoint: the chat model answers (job decide).
