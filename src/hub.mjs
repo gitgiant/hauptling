@@ -51,7 +51,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
   let rpcSeq = 0;
   // Core binds these (it is created after the hub): `receive` takes each new satellite event inside the events
   // transaction (default: a plain delegator event); `onState` runs after a heartbeat (placement may now fit).
-  let receive = (host, a, kind, text, at) => emit(a.delegator, a.id, kind, text, at);
+  let receive = (host, a, kind, text, at, data) => emit(a.delegator, a.id, kind, text, at, data);
   let onState = () => {};
   let onResult = () => {}; // (host, command, result) once a command is acknowledged
   const row = (name) => db.prepare('SELECT * FROM hosts WHERE name = ?').get(name);
@@ -126,7 +126,9 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
           continue;
         }
         const at = typeof e.at === 'string' && !Number.isNaN(Date.parse(e.at)) ? e.at : undefined;
-        try { receive(name, a, kind, String(e.text ?? ''), at); }
+        let data = null;
+        if (typeof e.data === 'string') { try { const d = JSON.parse(e.data); if (d && typeof d === 'object' && !Array.isArray(d)) data = d; } catch {} }
+        try { receive(name, a, kind, String(e.text ?? ''), at, data); }
         catch (err) { log(`hub ${name} event ${e.id} (${kind} for ${a.id}) not applied: ${err.message}`); }
       }
       db.prepare('UPDATE hosts SET last_seq = ? WHERE name = ?').run(last, name);

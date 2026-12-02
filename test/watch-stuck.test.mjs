@@ -47,7 +47,7 @@ async function setup({ vendor = 'claude' } = {}) {
   const host = fakeHost();
   const toasts = [];
   const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
-  await core.call('delegator.start', { repo: 'x/y' });
+  await core.call('delegator.start', { repo: 'x/y', rules: false }); // the watcher's own verdicts, not the rules engine's actions
   const { id } = await core.call('spawn', { brief: 'task', vendor, mode: 'cheapest' });
   await settle();
   const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);

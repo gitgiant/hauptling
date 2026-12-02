@@ -114,7 +114,7 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
         let size = 0;
         const batch = db.prepare('SELECT * FROM outbox ORDER BY seq LIMIT 100').all().filter((r, i) => (size += r.text.length + 200) <= BATCH_BYTES || i === 0);
         if (!batch.length) return;
-        const { acked } = await post('/hub/events', { events: batch.map(r => ({ id: r.seq, agent: r.agent, kind: r.kind, text: r.text, at: r.at })) });
+        const { acked } = await post('/hub/events', { events: batch.map(r => ({ id: r.seq, agent: r.agent, kind: r.kind, text: r.text, at: r.at, ...(r.data ? { data: r.data } : {}) })) });
         prune(acked);
         if (!(acked >= batch.at(-1).seq)) return;
       }
@@ -124,8 +124,9 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
   }
 
   /** Queues an event for the hub; sent at once when linked, else on reconnect. */
-  function queue(agent, kind, text, at = now()) {
-    const { lastInsertRowid } = db.prepare('INSERT INTO outbox (agent, kind, text, at) VALUES (?, ?, ?, ?)').run(agent ?? null, kind, String(text).slice(0, MIRROR_KINDS.has(kind) ? MIRROR_MAX : 600), at);
+  function queue(agent, kind, text, at = now(), data = null) {
+    // data: the event's typed fields (PRD "Software Factory" part 3), JSON, for the hub's rules engine.
+    const { lastInsertRowid } = db.prepare('INSERT INTO outbox (agent, kind, text, at, data) VALUES (?, ?, ?, ?, ?)').run(agent ?? null, kind, String(text).slice(0, MIRROR_KINDS.has(kind) ? MIRROR_MAX : 600), at, data == null ? null : JSON.stringify(data).slice(0, 4000));
     if (connected) flush().catch(e => log(`satellite: sending events failed: ${e.message}`));
     return Number(lastInsertRowid);
   }

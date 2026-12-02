@@ -139,6 +139,12 @@ const ADDED_COLUMNS = [
   // {task: sha}, the dependency heads it started from (still unmerged then); stack_base = the commit its own work starts
   // on (that head, or the broker's merge of several), null once restacked onto base.
   ['agents', ['plan TEXT', 'task TEXT', 'stack TEXT', 'stack_base TEXT']],
+  // Software Factory part 3, deterministic core: events.data = the event's typed fields (JSON) beside its prose, read by
+  // the rules engine (src/rules.mjs); outbox.data carries them from a satellite; delegators.rules = the rules engine
+  // acts on its routine events (on by default).
+  ['events', ['data TEXT']],
+  ['outbox', ['data TEXT']],
+  ['delegators', ['rules INTEGER NOT NULL DEFAULT 1']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
@@ -179,7 +185,7 @@ export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
 
 /** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends. */
-export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait'];
+export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait', 'rules'];
 export function kvCleanAgent(db, id) {
   const del = db.prepare('DELETE FROM kv WHERE key = ?');
   // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.

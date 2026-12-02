@@ -268,7 +268,7 @@ test('a newer report supersedes the agent\'s older gate jobs; only the newest sh
 
 test('required checks → auto-merge; queue beyond 3; ask → toast → answer; round 5 blocks', async () => {
   const { db, core, gh, host, toasts } = setup(fakeGithub({ required: ['ci'] }));
-  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  await core.call('delegator.start', { repo: 'gitgiant/demo', rules: false });
   const ids = [];
   for (let i = 0; i < 4; i++) ids.push((await core.call('spawn', { brief: `task ${i}`, mode: 'cheapest' })).id);
   await settle();
@@ -319,7 +319,7 @@ test('testRoundAsk in the host config overrides the test-round cap; an unusable 
   for (const [setting, asks] of [[2, [2, 4, 6]], ['nope', [5]], [0, [5]]]) {
     const { db, core, host, toasts } = setup();
     host.testRoundAsk = () => setting;
-    await core.call('delegator.start', { repo: 'gitgiant/demo' });
+    await core.call('delegator.start', { repo: 'gitgiant/demo', rules: false });
     const { id } = await core.call('spawn', { brief: 'task', mode: 'cheapest' });
     await settle();
     const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
@@ -894,7 +894,7 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
   const { id: d2 } = await ctx.core.call('delegator.start', { repo: 'gitgiant/demo' });
   const a2 = await spawnReport(ctx, d2, 'aaaa111');
   assert.deepEqual(gateJobs(ctx.db), ['queued']);
-  assert.deepEqual(await ctx.core.call('delegator.set', { delegator: d2, gate: false }), { delegator: d2, gate: false, automerge: true, nudge: true, review: false, reviewOrder: 'after-gate', fixRounds: 3 });
+  assert.deepEqual(await ctx.core.call('delegator.set', { delegator: d2, gate: false }), { delegator: d2, gate: false, automerge: true, nudge: true, review: false, reviewOrder: 'after-gate', fixRounds: 3, rules: true });
   assert.deepEqual(gateJobs(ctx.db), ['done']);
   assert.equal(JSON.parse(ctx.db.prepare("SELECT report FROM tests WHERE purpose = 'gate'").get().report).status, 'cancelled');
   assert.deepEqual(ctx.gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);

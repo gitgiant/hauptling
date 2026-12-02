@@ -10,10 +10,11 @@ const USAGE = `hauptling — delegate coding tasks to Claude, Codex and agy work
 
 Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   (optional when only one delegator is active; required when several are)
-  delegator start [--repo R] [--cli claude|codex|agy] [--max 3] [--no-gate] [--no-automerge] [--review [--review-order O] [--fix-rounds 3]] [--host H]
-                                           new delegator session; --review: another vendor's worker reviews each PR before it merges
+  delegator start [--repo R] [--cli claude|codex|agy] [--max 3] [--no-gate] [--no-automerge] [--review [--review-order O] [--fix-rounds 3]] [--no-rules] [--host H]
+                                           new delegator session; --review: another vendor's worker reviews each PR before it merges;
+                                           --no-rules: routine events (exited, stuck, …) wake you instead of being handled by the broker
   delegator set [--delegator ID] [--gate on|off] [--automerge on|off] [--review on|off] [--review-order after-gate|parallel|before-gate]
-        [--fix-rounds N] [--nudge on|off] [--host H|auto]   gate off: reports merge with no test job
+        [--fix-rounds N] [--rules on|off] [--nudge on|off] [--host H|auto]   gate off: reports merge with no test job
                                            (cancels a queued gate and merges); automerge off: stop at [ready]
                                            --host: run its agents on H (hub = this machine, or a satellite); auto: place each
                                            --nudge off: no reminder mail before an idle worker is marked blocked
@@ -34,7 +35,8 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
                                            dependents start from their dependencies' heads once those pass gate and review
   plan show [PLAN] | plan retry PLAN TASK [--model M] [--brief F] | plan detach PLAN TASK | plan cancel PLAN [--all]
-  wait [--timeout 270] [--until-event]     block until the next event (max 280 s; run again on timeout); --until-event never times out
+  wait [--timeout 270] [--until-event] [--json]   block until the next event (max 280 s; run again on timeout); --until-event
+                                           never times out; --json: one object per line with the event's typed fields (data)
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
   models prefer [cheap|balanced|best]      show or set the highest tier workers may use (spawn --allow-tier overrides)
@@ -89,7 +91,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready'] });
+  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'] });
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -160,8 +162,8 @@ async function main() {
         const onoff = (k) => { if (args[k] == null) return undefined; if (!['on', 'off'].includes(args[k])) throw new Error(`--${k} takes on or off`); return args[k] === 'on'; };
         // --review is also spawn's flag (no value), so its on|off arrives as the next word.
         if (args.review === true) { if (!['on', 'off'].includes(args._[1])) throw new Error('--review takes on or off'); args.review = args._[1]; }
-        const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), review: onoff('review'), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), host: args.host });
-        return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, review ${r.review ? `on (${r.reviewOrder}, ${r.fixRounds} fix rounds)` : 'off'}, nudge ${r.nudge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
+        const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), review: onoff('review'), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), rules: onoff('rules'), host: args.host });
+        return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, review ${r.review ? `on (${r.reviewOrder}, ${r.fixRounds} fix rounds)` : 'off'}, rules ${r.rules ? 'on' : 'off'}, nudge ${r.nudge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
       }
       if (args._[0] === 'stats') {
         const r = await call('delegator.stats', { delegator: args.delegator });
@@ -178,7 +180,7 @@ async function main() {
         return attachSession(s.sid);
       }
       if (args._[0] !== 'start') { const list = await call('delegator.list'); return out(list.map(d => `${d.id} ${d.active ? 'active' : 'ended'} ${d.cli || ''} ${d.repo || ''} max ${d.max_agents}${d.host ? ` host ${d.host}` : ''}`).join('\n') || 'none'); }
-      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args.noGate, automerge: !args.noAutomerge, review: Boolean(args.review), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
+      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args.noGate, automerge: !args.noAutomerge, review: Boolean(args.review), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), rules: !args.noRules, host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
       return out(`Delegator ${r.id} started${r.host ? ` on ${r.host}` : ''}. Pass --delegator ${r.id} on every spawn, wait, status, handoff and resume.`);
     }
     case 'resume': {
@@ -215,6 +217,8 @@ async function main() {
       let r;
       do r = await call('wait', { delegator: args.delegator, timeout: Math.min(Number(args.timeout || 270), 280), untilEvent: Boolean(args.untilEvent) });
       while (args.untilEvent && !r.events.length);
+      // --json: one JSON object per line ({kind, agent, text, at, data}), for scripts that read the typed fields.
+      if (args.json) return out(r.events.map(e => JSON.stringify(e)).join('\n'));
       return out(r.events.length ? r.events.map(e => `[${e.kind}] ${e.text}`).join('\n') : 'No events yet (timed out). Run `hauptling wait` again.');
     }
     case 'status': {

@@ -14,6 +14,7 @@ import { SESSION_RE } from './delegators.mjs';
 import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, now, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
+import { DONE_WORDS, ruleFor } from './rules.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -81,7 +82,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
+const QUIET_KINDS = new Set(['test-rounds', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -185,16 +186,78 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   }
   const slots = () => JSON.parse(kvGet(db, 'slots') || '["hl-w1","hl-w2","hl-w3"]');
 
-  function emit(delegator, agent, kind, text, at = now()) {
-    if (satellite && agent) { // the hub's delegator waits for it
-      satellite.queue(agent, kind, String(text).slice(0, 600), at);
+  /**
+   * An event for the delegator: its prose line, and `data`, its typed fields (PRD "Software Factory" part 3), which
+   * the rules engine reads. Returns the rule that took it (its action runs shortly after), or null.
+   */
+  function emit(delegator, agent, kind, text, at = now(), data = null) {
+    if (satellite && agent) { // the hub's delegator waits for it (and runs its rules)
+      satellite.queue(agent, kind, String(text).slice(0, 600), at, data);
       log(`event ${kind} ${agent} (to hub): ${text}`);
-      return;
+      return null;
     }
-    const quiet = isQuietEvent(kind, text);
-    db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet) VALUES (?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, String(text).slice(0, 600), at, quiet ? 1 : 0);
+    let quiet = isQuietEvent(kind, text);
+    let line = String(text);
+    const r = agent ? takeRule(delegator, agent, kind, data) : null;
+    if (r?.action === 'wake') toast(agent, { title: `${agent}: ${kind}`, body: line.slice(0, 300), choices: [], links: null, dashboard: `${publicUrl}/` });
+    else if (r) {
+      line = `${line.slice(0, 540)} → ${DONE_WORDS[r.action]} (rules)`;
+      quiet = true;
+      data = { ...data, rule: r.rule };
+      runRule(delegator, agent, kind, String(text), data, r);
+    }
+    db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, line.slice(0, 600), at, quiet ? 1 : 0, data == null ? null : JSON.stringify(data).slice(0, 4000));
     if (!quiet) bus.emit(`ev:${delegator}`);
-    log(`event ${kind} ${agent || ''}: ${text}`);
+    log(`event ${kind} ${agent || ''}: ${line}`);
+    return r && r.action !== 'wake' ? r : null;
+  }
+
+  // ---------- rules engine (PRD "Software Factory" part 3) ----------
+  /** The delegator's rules setting (on unless turned off). */
+  const rulesOn = (delegator) => delegatorRow(delegator)?.rules !== 0;
+  /** How often each rule fired for an agent: kv `rules:<id>` = JSON {key: n}. */
+  const ruleCounts = (id) => { try { return JSON.parse(kvGet(db, `rules:${id}`) || '{}'); } catch { return {}; } };
+  /** The rule for this event (counted as fired), or null. */
+  function takeRule(delegator, agent, kind, data) {
+    if (!data || !rulesOn(delegator)) return null;
+    const counts = ruleCounts(agent);
+    const r = ruleFor({ kind, data, count: (k) => counts[k] || 0 });
+    if (!r) return null;
+    if (r.action !== 'wake') { counts[r.key] = (counts[r.key] || 0) + 1; kvSet(db, `rules:${agent}`, JSON.stringify(counts)); }
+    return r;
+  }
+  /** Runs a rule's action after its delay; one that fails sends the event again, waking, with why (and no rule). */
+  function runRule(delegator, agent, kind, text, data, r) {
+    const act = async () => {
+      const a = agentRow(agent);
+      if (!a) return;
+      // A start that failed before its clone has nothing to restart: a fresh agent instead.
+      if (r.action === 'restart') return a.state === 'failed' && !a.dir && r.rule === 'start' ? respawn(a) : restart({ agent });
+      if (r.action === 'unstick') {
+        const u = await unstick({ agent });
+        if (u.did.length === 1 && u.did[0] === 'nothing wrong') throw new Error(`unstick found nothing to repair (${u.found.join('; ') || a.state})`);
+        return u;
+      }
+      if (r.action === 'merge') return merge({ agent });
+      if (r.action === 'respawn') return respawn(a);
+      // keep-going: nothing to do; the caller acted on the returned rule.
+    };
+    const go = () => act().catch(e => {
+      log(`rule ${r.rule} ${agent}: ${e.message}`);
+      emit(delegator, agent, kind, `${text.slice(0, 400)} (rules: ${DONE_WORDS[r.action]} failed: ${shortError(e.message)})`, now(), { ...data, rule: undefined, noRule: true, ruleFailed: r.rule });
+    });
+    const t = setTimeout(go, r.delayMs || 0);
+    t.unref?.();
+  }
+  /** `[failed]` twice at the start: a fresh agent with the same brief and options (a plan task through `plan retry`). */
+  async function respawn(a) {
+    if (a.plan && a.task) {
+      const r = await planRetry({ plan: a.plan, task: a.task });
+      return r;
+    }
+    const r = await spawn({ delegator: a.delegator, vendor: a.vendor, model: a.model, repo: a.repo, base: a.base, brief: a.brief, title: a.title, effort: a.effort || undefined, gpu: Boolean(a.gpu), host: a.want_host || undefined, review: Boolean(a.review), allowTier: true });
+    kvSet(db, `rules:${r.id}`, kvGet(db, `rules:${a.id}`) || '{}'); // its counts go along: no endless respawns
+    return r;
   }
 
   const mustSessions = () => { if (!sessions) throw new Error('This broker runs no delegator sessions'); return sessions; };
@@ -1274,10 +1337,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }).finally(() => launching.delete(a.id));
   }
   /** A start that can't go on: `failed`, its tests cancelled, `[failed]` to the delegator, the slot to the next queued agent. */
-  function failStart(a, why, text, stepError = shortError(why)) {
+  function failStart(a, why, text, stepError = shortError(why), data = { cause: 'failed', error: String(why).slice(0, 400) }) {
     update(a.id, { state: 'failed', report: String(why).slice(0, 600), step_error: stepError, idle: 0 });
     cancelAgentTests(a.id, 'failed');
-    emit(a.delegator, a.id, 'failed', text);
+    emit(a.delegator, a.id, 'failed', text, now(), data);
     startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
   }
   /** A start that ran on after its agent was failed (watchdog) or killed: the container it made goes, and a killed one's clone. */
@@ -1398,7 +1461,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       update(a.id, { state: 'failed', report: `start failed: ${why}`, step_error: why, idle: 0 });
       cancelAgentTests(a.id, 'failed');
       if (a.slot) await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
-      emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` continues it (clone and branch kept), or spawn it again.`);
+      emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` continues it (clone and branch kept), or spawn it again.`, now(), { cause: 'start-stuck', step: a.step || 'starting' });
       await startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
     }
   }
@@ -1777,7 +1840,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const outside = ahead ? await outsidePaths(agentRow(a.id)).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
     update(a.id, { state: 'done', report: body, sha, idle: 0, gate: ahead ? null : 'none' });
     setStatus(a.id, `done: ${a.title}`.slice(0, STATUS_MAX));
-    emit(a.delegator, a.id, 'report', `${a.id}: ${body}\n  spent: ${spend(a)}${outside.length ? `\n  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}` : ''}`);
+    emit(a.delegator, a.id, 'report', `${a.id}: ${body}\n  spent: ${spend(a)}${outside.length ? `\n  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}` : ''}`, now(), { sha, commits: ahead, ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
     if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
     return { sha, pushed: Boolean(ahead), branch: a.branch, committed };
@@ -1887,7 +1950,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     ? 'Host tests run only for agents on the hub'
     : `Host tests aren't allowed for ${githubSlug(a.repo) || a.repo} on this host; the user can allow them with \`hauptling host-tests allow ${githubSlug(a.repo) || a.repo}\``);
 
-  const emitReady = (a, why = '') => emit(a.delegator, a.id, 'ready', `${a.id} ready to merge${why}${a.pr_url ? ` (${a.pr_url})` : ''}: run \`hauptling merge ${a.id}\` (or the dashboard's Merge button)`);
+  const emitReady = (a, why = '') => emit(a.delegator, a.id, 'ready', `${a.id} ready to merge${why}${a.pr_url ? ` (${a.pr_url})` : ''}: run \`hauptling merge ${a.id}\` (or the dashboard's Merge button)`, now(), { sha: a.sha, pr: a.pr_number || null });
 
   /** The gate is passed or off: merge now, or stop at [ready] when the delegator turned auto-merge off. */
   async function land(a) {
@@ -1934,7 +1997,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       }
       const note = unreadNote(a);
       await cleanup(a, 'merged');
-      emit(a.delegator, a.id, 'merged', `${a.id} pushed to ${a.base} (pushToMain)`);
+      emit(a.delegator, a.id, 'merged', `${a.id} pushed to ${a.base} (pushToMain)`, now(), { sha: a.sha, base: a.base, ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
       emitUnread(a, note);
     } else if (slug) {
       try {
@@ -1967,7 +2030,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       }
       const note = unreadNote(a);
       await cleanup(a, 'merged');
-      emit(a.delegator, a.id, 'merged', `${a.id} merged into ${a.base}`);
+      emit(a.delegator, a.id, 'merged', `${a.id} merged into ${a.base}`, now(), { sha: a.sha, base: a.base, ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
       emitUnread(a, note);
     }
     return null;
@@ -1975,7 +2038,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   /** A refused merge: the delegator is told, and with `rework` the worker gets it back to rebase and report again. */
   async function mergeFailed(a, message, { rework = true } = {}) {
-    emit(a.delegator, a.id, 'merge-failed', `${a.id} merging into ${a.base} failed: ${message.slice(0, 400)}`);
+    emit(a.delegator, a.id, 'merge-failed', `${a.id} merging into ${a.base} failed: ${message.slice(0, 400)}`, now(), { sha: a.sha, error: message.slice(0, 400) });
     const current = agentRow(a.id);
     if (rework && !ENDED.includes(current.state)) {
       reworkAgent(a.id, 'merge failed');
@@ -2299,7 +2362,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       releasePlan(planId);
       if (planTasks(p).every(t => taskAgent(planId, t.name)?.state === 'merged')) {
         db.prepare("UPDATE plans SET state = 'done' WHERE id = ? AND state = 'active'").run(planId);
-        emit(p.delegator, null, 'plan-done', `plan ${planId}${p.title ? ` (${p.title})` : ''}: every task merged`);
+        emit(p.delegator, null, 'plan-done', `plan ${planId}${p.title ? ` (${p.title})` : ''}: every task merged`, now(), { plan: planId });
       }
       return;
     }
@@ -2307,7 +2370,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const held = dependentsOf(p, a.task).filter(x => !ENDED.includes(x.state) && !TASK_LOST.includes(x.state));
     if (!held.length) return;
     kvSet(db, `dep-lost:${id}`, now());
-    emit(p.delegator, id, 'dep-lost', `${id} (plan ${planId}, task ${a.task}) ${state}; held until it is redone: ${held.map(x => `${x.task} (${x.id})`).join(', ')}. \`hauptling plan retry ${planId} ${a.task}\` redoes it; \`hauptling plan detach ${planId} <task>\` lets one go on without it; or kill them.`);
+    emit(p.delegator, id, 'dep-lost', `${id} (plan ${planId}, task ${a.task}) ${state}; held until it is redone: ${held.map(x => `${x.task} (${x.id})`).join(', ')}. \`hauptling plan retry ${planId} ${a.task}\` redoes it; \`hauptling plan detach ${planId} <task>\` lets one go on without it; or kill them.`, now(), { plan: planId, task: a.task, state, held: held.map(x => ({ task: x.task, agent: x.id })) });
   }
 
   /** `hauptling plan show [P]`: the delegator's plans, or one plan's tasks. */
@@ -2543,7 +2606,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const rv = reviewOf(a);
     if (verdict === 'approve') {
       update(a.id, { review_state: 'approved', review_fixes: 0 });
-      emit(a.delegator, a.id, 'review-approved', `${a.id} approved by ${r.id} (round ${rev.round})${text ? `: ${text}` : ''}`);
+      emit(a.delegator, a.id, 'review-approved', `${a.id} approved by ${r.id} (round ${rev.round})${text ? `: ${text}` : ''}`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha });
       const cur = agentRow(a.id);
       if (cur.sha === rev.sha && awaitingMerge(cur) && !heldMerge(a.id)) await reviewPassed(cur);
       return { recorded: 'approve', note: 'Approved. End your turn; keep the session open in case the worker reports again.' };
@@ -2553,11 +2616,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (rv && fixes > rv.rounds) {
       update(a.id, { review_state: 'stuck', review_fixes: 0 });
       setStatus(a.id, `blocked: review still requests changes after ${rv.rounds} fix round(s)`.slice(0, STATUS_MAX));
-      emit(a.delegator, a.id, 'review-stuck', `${a.id} stuck: review: ${r.id} still requests changes after ${rv.rounds} fix round(s): ${gist}. Not merging. Reply to ${a.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${a.id}\` to merge it as it is, or kill it.`);
+      emit(a.delegator, a.id, 'review-stuck', `${a.id} stuck: review: ${r.id} still requests changes after ${rv.rounds} fix round(s): ${gist}. Not merging. Reply to ${a.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${a.id}\` to merge it as it is, or kill it.`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fixes: rv.rounds, findings: list.length });
       return { recorded: 'changes', note: 'Recorded. The fix rounds are used up, so the delegator decides now. End your turn.' };
     }
     update(a.id, { review_state: 'changes', review_fixes: fixes });
-    emit(a.delegator, a.id, 'review-changes', `${a.id} changes requested by ${r.id} (round ${rev.round}, fix ${fixes}/${rv?.rounds ?? '?'}): ${gist}`);
+    emit(a.delegator, a.id, 'review-changes', `${a.id} changes requested by ${r.id} (round ${rev.round}, fix ${fixes}/${rv?.rounds ?? '?'}): ${gist}`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fix: fixes, findings: list.length });
     if (awaitingMerge(a) && !heldMerge(a.id)) {
       reworkAgent(a.id, 'review requested changes');
       await sendMail('hauptling', a.id, `Review round ${rev.round} requested changes (${list.length} finding(s)): ${gist}`.slice(0, MAIL_MAX - 90) + ` \`hauptling review show\` lists them. Fix, commit, then report again.`);
@@ -2659,9 +2722,13 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     testSynced(id);
     if (a && round % testRoundAsk() === 0 && PAUSABLE.includes(a.state)) {
       const q = `${a.id} is on test round ${round}. Keep iterating?`;
-      update(a.id, { state: 'blocked' });
-      setStatus(a.id, `blocked: test round ${round}`);
-      postAsk(a, q, ['Keep going', 'Stop and report what you have']);
+      // The rules engine answers the first such ask for you (quiet event); later ones go to the user.
+      const ruled = emit(a.delegator, a.id, 'test-rounds', q, now(), { round });
+      if (!ruled) {
+        update(a.id, { state: 'blocked' });
+        setStatus(a.id, `blocked: test round ${round}`);
+        postAsk(a, q, ['Keep going', 'Stop and report what you have']);
+      }
     }
     bus.emit('tests');
     pump().catch(e => log(`test pump: ${e.message}`));
@@ -3398,7 +3465,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (pending.length) cancelTests(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
       const kind = gateKind(failed), summary = gateSummary(failed.report);
       reworkAgent(a.id, 'gate failed');
-      emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`);
+      emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`, now(), { sha: t.sha, job: failed.id, kind, status: failed.report.status, passed: failed.report.passed, failed: failed.report.failed, tests: (failed.report.failures || []).slice(0, 10).map(f => f.test_id) });
       await sendMail('hauptling', a.id, `${kind[0].toUpperCase()}${kind.slice(1)} test job ${failed.id} on ${t.sha.slice(0, 8)} ${summary}. \`hauptling test get ${failed.id}\` for details. Fix, commit, then report again.`.slice(0, MAIL_MAX));
       return;
     }
@@ -3434,9 +3501,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (a.gate === 'push') return mergeNow(a);
     if (githubSlug(a.repo)) {
       if (await mergeNow(a)) return;
-      emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`);
+      emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
       await poll();
-    } else emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`);
+    } else emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`, now(), { sha: a.sha, local: true });
   }
 
   /**
@@ -3501,7 +3568,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       rows = take();
     }
     if (!rows.length && !untilEvent) kvSet(db, `wait_timeouts:${d}`, Number(kvGet(db, `wait_timeouts:${d}`) || 0) + 1);
-    return { events: rows.map(r => ({ kind: r.kind, agent: r.agent, text: r.text, at: r.at })) };
+    return { events: rows.map(r => ({ kind: r.kind, agent: r.agent, text: r.text, at: r.at, ...(r.data ? { data: JSON.parse(r.data) } : {}) })) };
   }
 
   /** What `wait` handed this delegator, per event kind: events, bytes as printed, and the wake-ups each kind caused. */
@@ -3874,7 +3941,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
             setStatus(a.id, `failed: ${a.title}`.slice(0, STATUS_MAX));
             cancelAgentTests(a.id, 'failed');
             await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
-            emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` starts it again on its branch, or spawn it again.`);
+            emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` starts it again on its branch, or spawn it again.`, now(), { cause: 'no-cli', cli });
             await startQueued(a.delegator);
             continue;
           }
@@ -3884,7 +3951,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
           if (!unchanged()) continue;
           update(a.id, { state: 'exited', idle: 0 });
           setStatus(a.id, `exited: ${a.title}`.slice(0, STATUS_MAX));
-          emit(a.delegator, a.id, 'exited', `${a.id} TUI exited${tail ? `: ${tail}` : ''}. \`hauptling attach ${a.id}\` to look, \`hauptling kill ${a.id}\` to free its slot.`);
+          emit(a.delegator, a.id, 'exited', `${a.id} TUI exited${tail ? `: ${tail}` : ''}. \`hauptling attach ${a.id}\` to look, \`hauptling kill ${a.id}\` to free its slot.`, now(), { cause: 'exited', error: tail.slice(0, 300) });
           await startQueued(a.delegator);
           continue;
         }
@@ -3999,11 +4066,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (fixRounds != null && !(Number.isInteger(Number(fixRounds)) && Number(fixRounds) >= 0 && Number(fixRounds) <= 20)) throw new Error('Fix rounds must be a whole number from 0 to 20');
   }
 
-  function delegatorStart({ cli, repo, max = 3, gate = true, automerge = true, review = false, reviewOrder = 'after-gate', fixRounds = 3, host: bind, tmux }) {
+  function delegatorStart({ cli, repo, max = 3, gate = true, automerge = true, review = false, reviewOrder = 'after-gate', fixRounds = 3, rules = true, host: bind, tmux }) {
     const h = checkHost(bind, repo);
     checkReview({ reviewOrder, fixRounds });
     const id = `d_${hex(3)}`;
-    db.prepare('INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, cli || null, repo || null, Number(max), gate ? 1 : 0, automerge ? 1 : 0, now(), h, review ? 1 : 0, reviewOrder, Number(fixRounds));
+    db.prepare('INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds, rules) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, cli || null, repo || null, Number(max), gate ? 1 : 0, automerge ? 1 : 0, now(), h, review ? 1 : 0, reviewOrder, Number(fixRounds), rules ? 1 : 0);
     pairSession(id, tmux);
     return { id, ...(h ? { host: h } : {}) };
   }
@@ -4022,9 +4089,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * Changes a delegator's merge settings. Turning the gate off lands its reported agents whose gate job is
    * still queued or running (the job is cancelled); turning it on affects later reports only.
    */
-  async function delegatorSet({ delegator, gate, automerge, nudge, review, reviewOrder, fixRounds, host: bind }) {
+  async function delegatorSet({ delegator, gate, automerge, nudge, review, reviewOrder, fixRounds, rules, host: bind }) {
     const d = delegatorId(delegator);
     checkReview({ reviewOrder, fixRounds });
+    if (rules != null) db.prepare('UPDATE delegators SET rules = ? WHERE id = ?').run(rules ? 1 : 0, d);
     if (review != null) db.prepare('UPDATE delegators SET review = ? WHERE id = ?').run(review ? 1 : 0, d);
     if (reviewOrder != null) db.prepare('UPDATE delegators SET review_order = ? WHERE id = ?').run(reviewOrder, d);
     if (fixRounds != null) db.prepare('UPDATE delegators SET fix_rounds = ? WHERE id = ?').run(Number(fixRounds), d);
@@ -4056,7 +4124,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         await reviewPassed(agentRow(a.id)).catch(e => emit(d, a.id, 'gate-error', `${a.id}: ${e.message}`));
       }
     }
-    return { delegator: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), nudge: Boolean(row.nudge), review: Boolean(row.review), reviewOrder: row.review_order, fixRounds: row.fix_rounds, ...(row.host ? { host: row.host } : {}) };
+    return { delegator: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), nudge: Boolean(row.nudge), review: Boolean(row.review), reviewOrder: row.review_order, fixRounds: row.fix_rounds, rules: row.rules !== 0, ...(row.host ? { host: row.host } : {}) };
   }
 
   /** Marks a delegator ended, so commands without --delegator stop considering it. Refused while it has live agents. */
@@ -4139,7 +4207,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * events transaction. Mirror kinds update the hub's rows; the rest are delegator events, as if local.
    * Its `state` never revives an agent the hub already ended (killed while its host was offline).
    */
-  function receive(name, a, kind, text, at) {
+  function receive(name, a, kind, text, at, data = null) {
     const json = () => { try { return JSON.parse(text); } catch { throw new Error(`bad ${kind} payload`); } };
     if (kind === 'state') {
       const { status, ...fields } = json();
@@ -4181,7 +4249,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       later(`mail from ${a.id}`, () => sendMail(a.id, String(m.to), String(m.text), { worker: true }));
       return;
     }
-    emit(a.delegator, a.id, kind, text, at);
+    emit(a.delegator, a.id, kind, text, at, data);
     if (kind === 'tests-ready') {
       // The spec tests are on GitHub: the implementer can start on any host.
       const impl = db.prepare("SELECT id FROM agents WHERE depends_on = ? AND state = 'waiting'").get(a.id);
@@ -4196,7 +4264,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const a = agentRow(c.agent?.id);
     if (!a || a.host !== name || a.state !== 'spawning') return;
     update(a.id, { state: 'failed', report: `spawn on ${name} failed: ${r?.error}`.slice(0, 600) });
-    emit(a.delegator, a.id, 'failed', `${a.id} failed to start on ${name}: ${r?.error}`);
+    emit(a.delegator, a.id, 'failed', `${a.id} failed to start on ${name}: ${r?.error}`, now(), { cause: 'spawn', host: name, error: String(r?.error ?? '').slice(0, 400) });
     placeSoon();
   }
 

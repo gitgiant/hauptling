@@ -185,7 +185,7 @@ test('watchdog: a start past its step limit fails with "stuck at …", frees the
   const db = openDb(':memory:');
   const host = fakeHost();
   const core = broker(db, host);
-  await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
+  await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1, rules: false });
   const release = host.hold();
   const { id } = await core.call('spawn', { brief: 'task one', vendor: 'claude', mode: 'cheapest' });
   const { id: next } = await core.call('spawn', { brief: 'task two', vendor: 'claude', mode: 'cheapest' });

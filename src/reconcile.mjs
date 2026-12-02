@@ -207,7 +207,7 @@ export function createReconciler(ctx) {
         if (!e.text && at - e.since >= minutes * 60e3) {
           const a = byId.get(id) || agentRow(id);
           e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo}`;
-          emit(a.delegator, id, 'stuck', e.text);
+          emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since) });
           out.stuck.push({ id, cause });
         }
         next[cause] = e;
