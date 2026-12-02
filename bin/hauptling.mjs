@@ -35,6 +35,17 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
                                            dependents start from their dependencies' heads once those pass gate and review
   plan show [PLAN] | plan retry PLAN TASK [--model M] [--brief F] | plan detach PLAN TASK | plan cancel PLAN [--all]
+                                           tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
+                                           the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
+Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
+  goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--budget $20|5M] [--planner-model M]
+  goal list | goal status [ID] [--spec]    state, tasks, budget, planner, blocks
+  goal approve ID | goal revise ID <text>  the plan (or amendment) waiting with --approve-plan
+  goal ask ID <text>                       a note to the planner (wakes it)
+  goal raise ID [--budget B] [--max N] [--amendments N] [--retries N]   more room; with no option: clear its blocks
+  goal spec ID --file F                    edit the spec (counts as an amendment); the planner replans
+  goal pause ID | goal unpause ID | goal adopt ID | goal release ID | goal kill ID
+                                           adopt: a delegator session (/delegator) drives it; release hands it back
   wait [--timeout 270] [--until-event] [--json]   block until the next event (max 280 s; run again on timeout); --until-event
                                            never times out; --json: one object per line with the event's typed fields (data)
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
@@ -67,6 +78,9 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
   review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show   (reviewers;
                                            facts: what Hauptling checked for this head before you, no model)
+  goal submit PLAN.json | goal status | goal mail TASK <text> | goal retry TASK [--model M] [--brief F]
+        goal detach TASK | goal cancel-task TASK   (a goal's planner)
+  goal verdict --file VERDICT.json         (a goal's final reviewer: [{"id": "R1", "met": true|false, "reason": "…"}])
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
   mail peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]
@@ -97,7 +111,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = parseArgs(rest, { repeat: ['choice', 'artifacts', 'followup', 'question'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'] });
+  const args = parseArgs(rest, { repeat: ['choice', 'artifacts', 'followup', 'question'], bool: ['approve-plan', 'test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'] });
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -374,6 +388,7 @@ async function main() {
       }
       throw new Error('plan submit PLAN.json | show [PLAN] | retry PLAN TASK [--model M] | detach PLAN TASK | cancel PLAN [--all]');
     }
+    case 'goal': return goalCmd(call, args);
     case 'flow': {
       const flow = await import('../src/flow.mjs');
       const [sub, a, b] = args._;
@@ -753,4 +768,72 @@ function hiddenPrompt(question) {
     const done = () => { stdin.setRawMode(false); stdin.pause(); stdin.off('data', onData); process.stderr.write('\n'); };
     stdin.on('data', onData);
   });
+}
+
+/** `hauptling goal …` (PRD "Software Factory" part 4): your verbs on the host, the planner's and final reviewer's in a worker. */
+async function goalCmd(call, args) {
+  const [sub, ...more] = args._;
+  const worker = Boolean(process.env.HAUPTLING_AGENT);
+  const json = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${file}: not readable JSON (${e.message})`); } };
+  const money = (b) => (!b ? '' : b.unit === 'usd' ? `$${b.used.toFixed(2)} of $${b.cap.toFixed(2)} (${b.pct}%)` : `${Math.round(b.used / 1e3)}k of ${Math.round(b.cap / 1e3)}k tokens (${b.pct}%)`);
+  const verdictOf = (s, id) => { const v = s.verdict?.find(x => x.id === id); return v ? (v.met ? ' [met]' : ` [gap: ${v.reason}]`) : ''; };
+  const status = (s) => [
+    `Goal ${s.id} (${s.title}) on ${s.repo}: ${s.state}${s.paused ? ' (paused)' : ''}; ${s.merged}/${s.tasks.length} tasks merged; amendments ${s.amendments}/${s.amend_limit}${s.budget ? `; budget ${money(s.budget)}` : ''}`,
+    ...(s.planner ? [`  planner ${s.planner.id} (${s.planner.model}): ${s.planner.state}${s.planner.warmMinutes != null ? `, warm ${s.planner.warmMinutes} min more` : ''}`] : []),
+    ...s.blocks.map(b => `  BLOCKED (${b.kind}): ${b.text}`),
+    ...(s.requirements.length ? ['  requirements:', ...s.requirements.map(r => `    ${r.id}: ${r.text}${verdictOf(s, r.id)}`)] : []),
+    ...s.tasks.map(t => `  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.covers.length ? ` covers ${t.covers.join(',')}` : ''}${t.retries ? ` retried ${t.retries}x` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`),
+    ...(s.final ? [`  end: ${s.final.stage || '-'}${s.final.culprit ? `, culprit ${s.final.culprit.slice(0, 8)}` : ''}${s.final.fix ? `, fix ${s.final.fix}` : ''}${s.final.verifier ? `, final reviewer ${s.final.verifier}` : ''}`] : []),
+  ].join('\n');
+  if (worker) {
+    if (sub === 'submit') {
+      if (!more[0]) throw new Error('goal submit PLAN.json');
+      return out((await call('goal.submit', { plan: json(more[0]) })).note);
+    }
+    if (sub === 'status') { const s = await call('goal.status', {}); return out(args.spec ? s.spec : status(s)); }
+    if (sub === 'mail') {
+      const [task, ...t] = more;
+      if (!task || !t.length) throw new Error('goal mail TASK <text>');
+      const r = await call('goal.mail', { task, text: t.join(' ') });
+      return out(`Sent to ${r.agent} (${task}).`);
+    }
+    if (sub === 'retry') {
+      if (!more[0]) throw new Error('goal retry TASK [--model M] [--brief FILE]');
+      const r = await call('goal.retry', { task: more[0], model: args.model, brief: args.brief ? readFileSync(args.brief, 'utf8') : undefined });
+      return out(`${more[0]}: retried as ${r.id} (${r.state}).`);
+    }
+    if (sub === 'detach') { if (!more[0]) throw new Error('goal detach TASK'); const r = await call('goal.detach', { task: more[0] }); return out(`${more[0]} no longer waits for ${r.dropped.join(', ')}.`); }
+    if (sub === 'cancel-task') { if (!more[0]) throw new Error('goal cancel-task TASK'); await call('goal.cancelTask', { task: more[0] }); return out(`${more[0]} dropped from the plan.`); }
+    if (sub === 'verdict') { if (!args.file) throw new Error('goal verdict --file VERDICT.json'); return out((await call('goal.verdict', { verdict: json(args.file) })).note); }
+    throw new Error('In a worker: goal submit PLAN.json | status | mail TASK <text> | retry TASK | detach TASK | cancel-task TASK | verdict --file F');
+  }
+  const id = more[0];
+  const rest = () => more.slice(1).join(' ');
+  switch (sub) {
+    case 'start': {
+      if (!args.spec && !args.issue) throw new Error('goal start --spec FILE | --issue N [--repo R] [--max 3] [--approve-plan] [--budget $20|5M]');
+      const repo = args.repo ? normalizeRepo(args.repo) : repoNames('.').at(-1);
+      const r = await call('goal.start', { spec: args.spec ? readFileSync(args.spec, 'utf8') : undefined, issue: args.issue ? Number(args.issue) : undefined, repo, base: args.base, title: args.title, max: args.max ? Number(args.max) : 3, approvePlan: Boolean(args.approvePlan), budget: args.budget, plannerModel: args.plannerModel });
+      return out(`Goal ${r.goal} (${r.title}) started: planner ${r.planner} (claude ${r.model}) reads the spec. \`hauptling goal status ${r.goal}\` or the dashboard follow it.`);
+    }
+    case 'list': case undefined: {
+      const rows = await call('goal.list');
+      return out(rows.length ? rows.map(g => `${g.id}  ${g.state.padEnd(9)} ${g.merged}/${g.tasks} merged${g.blocks ? `  BLOCKED x${g.blocks}` : ''}${g.budget ? `  ${money(g.budget)}` : ''}  ${g.title}`).join('\n') : 'No goals.');
+    }
+    case 'status': { const s = await call('goal.status', { goal: id }); return out(args.spec ? s.spec : status(s)); }
+    case 'approve': { const r = await call('goal.approve', { goal: id }); return out(`Goal ${r.goal}: approved; plan ${r.plan} runs.`); }
+    case 'revise': { const r = await call('goal.revise', { goal: id, text: rest() }); return out(`Goal ${r.goal}: sent back to the planner ${r.planner}.`); }
+    case 'ask': { const r = await call('goal.ask', { goal: id, text: rest() }); return out(`Goal ${r.goal}: told the planner ${r.planner}.`); }
+    case 'raise': {
+      const n = (k) => (args[k] == null ? undefined : Number(args[k]));
+      const r = await call('goal.raise', { goal: id, budget: args.budget, max: n('max'), amendments: n('amendments'), retries: n('retries') });
+      return out(`Goal ${r.goal}: ${r.blocks.length ? `still blocked: ${r.blocks.map(b => b.kind).join(', ')}` : 'no blocks'}${r.budget ? `; budget ${money(r.budget)}` : ''}.`);
+    }
+    case 'spec': { if (!args.file) throw new Error('goal spec ID --file F'); const r = await call('goal.spec', { goal: id, spec: readFileSync(args.file, 'utf8') }); return out(`Goal ${r.goal}: spec changed; the planner ${r.planner} replans.`); }
+    case 'pause': case 'unpause': { const r = await call('goal.pause', { goal: id, paused: sub === 'pause' }); return out(`Goal ${r.goal} ${r.paused ? 'paused: nothing new starts' : 'unpaused'}.`); }
+    case 'adopt': { const r = await call('goal.adopt', { goal: id }); return out(`Goal ${r.goal} adopted. ${r.note}`); }
+    case 'release': { const r = await call('goal.release', { goal: id }); return out(`Goal ${r.goal} released: ${r.state}.`); }
+    case 'kill': { const r = await call('goal.kill', { goal: id }); return out(`Goal ${r.goal} killed: ${r.killed.length} worker(s) stopped; merged work stays.`); }
+    default: throw new Error('goal start | list | status | approve | revise | ask | raise | spec | pause | unpause | adopt | release | kill');
+  }
 }
