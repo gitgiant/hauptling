@@ -1102,3 +1102,11 @@ Decided by the user (design interview, 2026-12-02). The rotation was round robin
 - **When:** the vendor is chosen when the task starts (queued and plan tasks re-scored then, renamed as today). Reviewers are scored the same way, excluding the implementer's vendor. Running workers never move.
 - **API billing:** API-billed vendors only when every allowed plan vendor is in its reserve, or when pinned.
 - **Shown:** each spawn's line gives the scores it chose between; `hauptling usage` shows pace and reserve per window, and the plan type.
+
+## Lean fix rounds (2026-12-02)
+
+Decided by the user, 2026-12-02. A reported implementer woken for more work (review changes, a failed gate or CI, a rebase, mail) resumes its session with all its context: the Agents task (PR #110) went from $8.59 at its first report to $18.45, mostly from three fix rounds and a rebase at ~186k context per turn. Unlike a reviewer, a fixer needs the session's reasons (deliberate choices, the tests that matter), so it isn't simply restarted fresh.
+
+- **Compact first:** when a reported worker is woken and its live context is over `fixContextK` (config, default 100k tokens), the broker has its CLI compact the session (Claude Code and Codex: `/compact`, with a focus line naming the coming work) before the findings or mail are delivered. Under the threshold it resumes as today.
+- **Fresh with a handoff note:** at report time every implementer writes a short "Decisions and why" note (≤ 15 lines) into the PR description. A CLI without compaction, a lost session, or a compaction that fails starts a fresh session on the same branch with the brief, that note, the findings and the diff.
+- Shown: the wake line says which it did (resumed, compacted from N k, fresh); measures record context before and after.
