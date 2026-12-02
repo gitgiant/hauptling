@@ -127,8 +127,8 @@ test('changes requested: the implementer is mailed and reworked; its next report
   await pass(await claim()); await settle();
   assert.equal(row(id).reviewer, rid, 'the same reviewer');
   assert.equal(row(rid).state, 'working');
+  assert.equal(row(rid).session_id, null, 'in a fresh session');
   assert.ok(host.calls.some(c => c.includes('checkout') && c.includes(`origin/hl/${id}`) && c.includes(row(rid).dir)), 'its clone moves to the new head');
-  assert.match(db.prepare('SELECT text FROM mail WHERE recipient = ? ORDER BY id DESC').get(rid).text, /Review round 2/);
   await core.call('review.submit', { verdict: 'approve' }, as(rid)); await settle();
   assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
   assert.deepEqual(db.prepare('SELECT round, sha, verdict FROM reviews ORDER BY id').all().map(x => [x.round, x.sha, x.verdict]), [[1, 'aaaa1111', 'changes'], [2, 'bbbb2222', 'approve']]);

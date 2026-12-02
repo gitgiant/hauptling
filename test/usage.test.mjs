@@ -38,7 +38,7 @@ const CODEX_LINE = JSON.stringify({ timestamp: '2026-11-21T12:36:28.491Z', type:
 
 test('usage: Claude status line → tokens, reported cost, context %, 5h/week used', () => {
   const u = normalizeUsage('claude', CLAUDE);
-  assert.deepEqual({ ...u, limits: undefined }, { model: 'claude-opus-5-5', tokens_in: 52000, tokens_out: 4100, context_pct: 26, cost_usd: 1.2345, cost_estimated: false, limits: undefined });
+  assert.deepEqual({ ...u, limits: undefined }, { model: 'claude-opus-5-5', tokens_in: 52000, tokens_out: 4100, context_pct: 26, context_window: 200000, cost_usd: 1.2345, cost_estimated: false, limits: undefined });
   assert.deepEqual(u.limits, [{ window: '5h', used_pct: 91.5, resets_at: new Date(1795265351e3).toISOString() }, { window: 'week', used_pct: 40, resets_at: new Date(1795446077e3).toISOString() }]);
   assert.equal(statusText(u), 'hauptling · ctx 26% · $1.23 · 5h 92% · week 40%');
   assert.deepEqual(normalizeUsage('claude', { model: { id: 'x' } }).limits, [], 'no rate_limits before the first response');
