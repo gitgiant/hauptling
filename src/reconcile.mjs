@@ -30,6 +30,8 @@ export const STATE_BUDGETS = {
   'parked with its container': 2,
   'missing fields': 0,
   paused: null,
+  // PRD "Questions never sit unseen": an `ask` or a report `--status question` nobody answered.
+  'unanswered question': 20,
   // Part 2 (PRD "No stuck agents, part 2"): a running worker's screen and heartbeat, judged by the minute watcher;
   // its verdict carries the minutes it used (stallMinutes, idleMinutes and QUIET_BUDGETS in src/screens.mjs).
   'prompt on screen': 2,
@@ -87,6 +89,13 @@ const CHECKS = [
     const v = x.watched(a);
     return v?.cause === cause && { what: v.what, todo: v.todo, since: v.since, minutes: v.minutes };
   }]),
+  ['unanswered question', (a, x) => {
+    const q = x.question(a);
+    return q && {
+      what: 'waiting on a question', since: q.since, once: true,
+      todo: `answer with \`hauptling reply ${a.id} "<answer>"\` (asked: ${q.text.slice(0, 200)})`,
+    };
+  }],
   ['queued with nothing in the way', (a, x) => a.state === 'queued' && !a.unpark && !a.gpu && !x.blocker(a) && !x.starting(a.delegator) && {
     what: 'queued with nothing in the way', todo: `nothing recorded holds it back: see broker.log for start errors, or \`hauptling kill ${a.id}\` and spawn it again`,
   }],
@@ -171,7 +180,18 @@ export function createReconciler(ctx) {
     const gateOf = db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? ORDER BY created_at DESC, rowid DESC LIMIT 1");
     const starting = new Set(rows.filter(a => a.state === 'spawning' || a.state === 'restarting').map(a => a.delegator));
     const delegator = (id) => ctx.delegatorRow(id) || {};
+    const askOf = db.prepare('SELECT question, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1');
     return {
+      /** The question a worker waits on: its open ask while blocked, else its unanswered report `--status question`. */
+      question(a) {
+        const ask = a.state === 'blocked' && askOf.get(a.id);
+        if (ask) return { text: ask.question, since: Date.parse(ask.at) };
+        const at = a.report_status === 'question' && ['working', 'blocked'].includes(a.state) && kvGet(db, `question:${a.id}`);
+        if (!at) return null;
+        let list = [];
+        try { list = JSON.parse(a.questions || '[]'); } catch {}
+        return { text: list.join(' | '), since: Date.parse(at) };
+      },
       gateFor(a) {
         const t = a.sha ? gateOf.get(a.id, a.sha) : null;
         if (!t) return null;
@@ -207,8 +227,12 @@ export function createReconciler(ctx) {
         if (!e.text && at - e.since >= minutes * 60e3) {
           const a = byId.get(id) || agentRow(id);
           e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo}`;
-          emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since) });
-          out.stuck.push({ id, cause });
+          // `once`: told once per `since`, even when the cause cleared meanwhile (a pause) and came back.
+          if (!f.once || kvGet(db, `question-told:${id}`) !== String(e.since)) {
+            emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since) });
+            out.stuck.push({ id, cause });
+          }
+          if (f.once) kvSet(db, `question-told:${id}`, String(e.since));
         }
         next[cause] = e;
       }

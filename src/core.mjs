@@ -1939,7 +1939,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** A starting agent whose CLI is up: `working` (`blocked` with an open question), start fields cleared. */
   async function promote(a) {
     const open = db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id);
-    const state = open ? 'blocked' : a.unpark && peerWoken(a.id) ? 'done' : 'working';
+    const state = open || asking(a.id) ? 'blocked' : a.unpark && peerWoken(a.id) ? 'done' : 'working';
     update(a.id, { ...STARTED, state, unpark: null, parked: 0, idle: 0, base: await baseOf(a), usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
     mail.touch(db, a.id);
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
@@ -2195,7 +2195,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     await host.startWorker(options);
     if (await stillStarting(a)) {
       // One paused while it waited for your answer still does; one a peer woke is still reported.
-      const state = a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id) ? 'blocked' : peerWoken(a.id) ? 'done' : 'working';
+      const state = asking(a.id) || (a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) ? 'blocked' : peerWoken(a.id) ? 'done' : 'working';
       update(a.id, { ...STARTED, state, unpark: null, parked: 0, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
       setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
     } else if ([...ENDED, 'failed'].includes(agentRow(a.id).state)) return; // else its worker called in first (proof of life): still unparked
@@ -2297,6 +2297,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * Mail between hosts: on the hub, a recipient on a satellite gets it through a `mail` command (the hub's copy
    * is marked read); on a satellite, mail from a worker to an identity it doesn't know goes up to the hub.
    */
+  /** A report `--status question` nobody answered yet: its worker stays `blocked` whatever its hooks say. */
+  const asking = (id) => Boolean(kvGet(db, `question:${id}`));
+  function questionAnswered(id) {
+    if (!asking(id)) return;
+    kvDel(db, `question:${id}`);
+    const a = agentRow(id);
+    if (a.state === 'paused' && a.paused_state === 'blocked') update(id, { paused_state: 'working' });
+    if (a.state !== 'blocked') return;
+    update(id, { state: 'working' });
+    setStatus(id, `working: ${a.title}`.slice(0, STATUS_MAX));
+  }
   async function sendMail(from, to, text, { worker = false, hold = true } = {}) {
     if (satellite && agentRow(from) && !isFamily(to)) {
       let local = null;
@@ -2314,6 +2325,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         hub.command(a.host, 'mail', { agent: r, from, text, worker });
       } else {
         if (a) {
+          if (from === 'user' || from === a.delegator) questionAnswered(r);
           const why = `mail from ${from}: "${String(text).slice(0, 120)}"`;
           // Another worker has no say over a merge: its mail only wakes (PRD "Brought back after its report").
           if (!worker && hold) await holdMerge(r, why);
@@ -2343,7 +2355,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       update(identity, { last_activity_at: now() });
       if (a.state === 'restarting') return {};
       // Activity after a stall (e.g. you answered a permission prompt in the TUI): back to working.
-      if (a.state === 'blocked' && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(identity)) {
+      if (a.state === 'blocked' && !asking(identity) && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(identity)) {
         kvDel(db, `watch:${identity}`);
         update(identity, { state: 'working' });
         setStatus(identity, `working: ${a.title}`.slice(0, STATUS_MAX));
@@ -2462,6 +2474,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (ahead && a.role === 'impl') kvSet(db, `report-stat:${a.id}`, JSON.stringify({ sha, stat: (await git(a, ['diff', '--stat', `origin/${a.base}...HEAD`]).catch(() => '')).slice(-4000) }));
     kvDel(db, `held-merge:${a.id}`); // reported again: gate and merge start afresh on this head
     kvDel(db, `peer-woken:${a.id}`);
+    kvDel(db, `question:${a.id}`);
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
     const outside = ahead ? await outsidePaths(agentRow(a.id)).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
@@ -2490,6 +2503,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
     update(a.id, { state: 'blocked', idle: 0, report_status: 'question', questions: JSON.stringify(fields.questions) });
+    kvSet(db, `question:${a.id}`, now()); // unanswered since (until a reply or its next report)
     setStatus(a.id, `question: ${fields.questions[0]}`.slice(0, STATUS_MAX));
     emit(a.delegator, a.id, 'question', `${a.id} asks its delegator: ${fields.questions.join(' | ')}${body !== fields.questions[0] ? `\n  context: ${body}` : ''}\n  Answer with \`hauptling reply ${a.id} "<answer>"\`.`, now(), { questions: fields.questions, context: body });
     return { status: 'question', note: 'Question sent to your delegator. End your turn now; the answer arrives as your next message.' };
@@ -4547,6 +4561,7 @@ ${footer}`;
     const body = bounded(text, MAIL_MAX, 'Mail');
     const open = db.prepare('SELECT id FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1').get(a.id);
     if (open) return { task, agent: a.id, ...(await answer({ ask: open.id, text: body.slice(0, 250) })) };
+    questionAnswered(a.id); // the planner's mail answers too
     return { task, agent: a.id, sent: await sendMail(r.id, a.id, body) };
   }
   async function goalRetry(who, args) { return retryTask(plannerTask(who, args.task).g, args); }
@@ -5454,18 +5469,26 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (a.review_state === 'reviewing' && awaitingMerge(a) && !heldMerge(a.id)) later(`review ${a.id}`, () => awaitReview(agentRow(a.id)));
   }
 
-  /** Stores a question and notifies you; the answer page is keyed by a random nonce, not a token. */
-  function postAsk(a, question, choices, remoteId = null) {
+  /**
+   * Stores a question and notifies you; the answer page is keyed by a random nonce, not a token. A worker's own
+   * question (`own`, not the broker's test-round ask) also reaches its delegator as `[question]`.
+   */
+  function postAsk(a, question, choices, { remoteId = null, own = true } = {}) {
     const nonce = token();
     const r = db.prepare('INSERT INTO asks (agent, question, choices, at, nonce, remote_id) VALUES (?, ?, ?, ?, ?, ?)').run(a.id, question, JSON.stringify(choices), now(), nonce, remoteId);
     const id = Number(r.lastInsertRowid);
     if (satellite) { // the hub notifies you and keeps the answer page
-      satellite.queue(a.id, 'ask', JSON.stringify({ ask: id, question, choices }));
+      satellite.queue(a.id, 'ask', JSON.stringify({ ask: id, question, choices, own }));
       return id;
     }
     const page = `${publicUrl}/ask/${id}?k=${nonce}`;
     notify({ title: `${a.id} asks`, body: question, choices, links: { page, choice: (i) => `${page}&choice=${i}` }, dashboard: `${publicUrl}/` });
     log(`ask ${id} from ${a.id}: ${page}`);
+    if (own && a.delegator) {
+      const how = `\n  Answer with \`hauptling reply ${a.id} "<answer>"\`, or on ${page}`;
+      const what = `${a.id} asks: ${question}${choices.length ? `\n  choices: ${choices.join(' | ')}` : ''}`;
+      emit(a.delegator, a.id, 'question', `${what.slice(0, 600 - how.length)}${how}`, now(), { questions: [question], choices, ask: id });
+    }
     return id;
   }
 
@@ -5534,7 +5557,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (!ruled) {
         update(a.id, { state: 'blocked' });
         setStatus(a.id, `blocked: test round ${round}`);
-        postAsk(a, q, ['Keep going', 'Stop and report what you have']);
+        postAsk(a, q, ['Keep going', 'Stop and report what you have'], { own: false });
       }
     }
     bus.emit('tests');
@@ -6802,6 +6825,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   function refreshAgent(a, state, idle = a.idle) {
+    if (state === 'working' && asking(a.id)) state = 'blocked';
     update(a.id, { state, idle, paused_state: null });
     mail.touch(db, a.id);
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
@@ -6945,7 +6969,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     }
     if (view.background) found.push('background work running');
     const open = db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id);
-    if (open) found.push('waiting for your answer to its question');
+    if (open || asking(a.id)) found.push('waiting for your answer to its question');
     else if (a.state === 'blocked') {
       refreshAgent(a, 'working'); // its quiet clock starts again
       did.push('back to working: no prompt on screen and no open question');
@@ -7479,7 +7503,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     }
     if (kind === 'ask') {
       const q = json();
-      postAsk(a, bounded(q.question, MAIL_MAX, 'Question'), (Array.isArray(q.choices) ? q.choices : []).map(c => bounded(String(c), 80, 'Choice')), Number(q.ask) || null);
+      postAsk(a, bounded(q.question, MAIL_MAX, 'Question'), (Array.isArray(q.choices) ? q.choices : []).map(c => bounded(String(c), 80, 'Choice')), { remoteId: Number(q.ask) || null, own: q.own !== false });
       return;
     }
     if (kind === 'notify') {
