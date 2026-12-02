@@ -8,6 +8,7 @@ import { createCore } from '../src/core.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import * as judge from '../src/judge.mjs';
 import { slotSources } from '../src/improve.mjs';
 
@@ -15,7 +16,6 @@ import { slotSources } from '../src/improve.mjs';
 // with codex off), its files are written, its submission is checked and stored, proposals are approved into
 // `Improve:` workers; the cap and the 80% window hold batches back. The judge's output is faked.
 const CLAUDE = readFileSync(new URL('./fixtures/transcripts/claude-session.jsonl', import.meta.url), 'utf8');
-const settle = (ms = 60) => new Promise(r => setTimeout(r, ms));
 
 function fakeHost(root, written) {
   const slot = (s) => join(root, 'slots', s);
@@ -23,7 +23,7 @@ function fakeHost(root, written) {
     workRoot: '/hl/work', slot, home: join(root, 'host-home'),
     async run(_s, argv, opts = {}) {
       if (argv[0] === 'sh' && typeof argv[3] === 'string' && argv[3].includes('/.hauptling/score/')) written.set(argv[3].replace(/^.*\/\.hauptling\/score\//, ''), opts.input);
-      const g = argv[0] === 'git' ? argv.slice(3) : null; if (g?.[0] === 'rev-parse') return { stdout: g[1] === '--abbrev-ref' ? 'main\n' : 'abc1234def\n' }; if (g?.[0] === 'rev-list') return { stdout: '1\n' }; if (argv[0] === 'cat') throw new Error('no file'); return { stdout: '' };
+      if (argv[0] === 'cat') throw new Error('no file'); return { stdout: '' };
     },
     async startWorker() {}, async stopWorker() {}, async pauseWorker() {}, async unpauseWorker() {}, async tmuxType() {},
     async tmuxAlive() { return true; }, async tmuxCapture() { return ''; }, async tmuxScreen() { return 'screen'; },
@@ -43,7 +43,8 @@ async function setup({ cap, local = null } = {}) {
   cfg.vendors.codex.enabled = false; // as on the user's host
   const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) };
   const settings = staticSettings({ flakyRerun: false });
-  const core = createCore({ db, host, settings, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => cfg, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, scoreCloseMs: 0, judgeRand: () => 0.99, local });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => cfg, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, scoreCloseMs: 0, judgeRand: () => 0.99, local });
   await core.call('slots.set', { slots: ['hl-w1', 'hl-w2', 'hl-w3'] });
   if (cap != null) judge.setSettings(db, { cap });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -68,14 +69,14 @@ async function setup({ cap, local = null } = {}) {
     return ids;
   }
   const scorers = () => db.prepare("SELECT * FROM agents WHERE role = 'score' ORDER BY created_at").all();
-  return { root, db, core, row, who, ended, scorers, written };
+  return { root, db, clones, core, row, who, ended, scorers, written };
 }
 
 test('a full batch of claude agents starts one agy Score worker on the Hauptling repo, with condensed transcripts and rubrics', async () => {
   const { db, core, ended, scorers, written } = await setup();
   const ids = ended(judge.BATCH);
   await core.call('improve.set', { sample: 20 }); // kicks the batches
-  await settle(150);
+  await settle(6);
   const [s] = scorers();
   assert.ok(s, 'a Score worker was spawned');
   assert.deepEqual([s.vendor, s.delegator, s.repo, s.title, s.want_host], ['agy', 'improve', 'gitgiant/hauptling', `Score: ${judge.BATCH} transcript(s)`, 'hub']);
@@ -92,7 +93,7 @@ test('a full batch of claude agents starts one agy Score worker on the Hauptling
   // One Score worker per judge vendor at a time: ten more wait.
   ended(judge.BATCH);
   await core.call('improve.set', { cap: 10 });
-  await settle(100);
+  await settle(4);
   assert.equal(scorers().length, 1);
 });
 
@@ -100,7 +101,7 @@ test('submit: refused with the problems listed, then stored; quiet proposal even
   const { db, core, row, who, ended, scorers } = await setup();
   const ids = ended(judge.BATCH);
   await core.call('improve.set', {});
-  await settle(150);
+  await settle(6);
   const [s] = scorers();
   await core.call('hook', { vendor: 'agy', event: 'SessionStart', sessionId: 'x' }, who(s.id));
   await assert.rejects(core.call('report', { text: 'done' }, who(s.id)), /submits scores instead of a report/);
@@ -116,7 +117,7 @@ test('submit: refused with the problems listed, then stored; quiet proposal even
   const ev = db.prepare("SELECT kind, quiet, text FROM events WHERE delegator = 'improve' ORDER BY id").all();
   assert.ok(ev.some(e => e.kind === 'proposal' && e.text.includes(p.id)), 'a [proposal] event');
   assert.deepEqual(ev.filter(e => !e.quiet), [], 'quiet: they wake no delegator');
-  await settle(60);
+  await settle(3);
   assert.equal(row(s.id).state, 'closed', 'closed after its submit');
   assert.equal(db.prepare('SELECT COUNT(*) n FROM judge_queue WHERE done_at IS NULL').get().n, 0);
   const shown = await core.call('improve.show', { agent: ids[0] });
@@ -147,10 +148,10 @@ test('a Score worker that ends without submitting hands its batch back', async (
   const { db, core, ended, scorers } = await setup();
   ended(judge.BATCH);
   await core.call('improve.set', {});
-  await settle(150);
+  await settle(6);
   const [s] = scorers();
   await core.call('kill', { agent: s.id });
-  await settle(150);
+  await settle(6);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM judge_queue WHERE judge = ? AND done_at IS NULL').get(s.id).n, 0);
   const next = scorers().find(x => x.id !== s.id);
   assert.ok(next, 'a new Score worker took the batch');
@@ -163,15 +164,15 @@ test('cap and window: no Score worker on a vendor over its daily points or at 80
   db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, created_at, updated_at, role, points_5h)
     VALUES ('agy_gemini_aaaaa', 'improve', 'agy', 'gemini-4-neon-medium', 'gitgiant/hauptling', '', 'b', 'x', 'Score: 1', 'closed', 'tk', ?, ?, 'score', 10)`).run(new Date().toISOString(), new Date().toISOString());
   await core.call('improve.set', {});
-  await settle(100);
+  await settle(4);
   assert.equal(scorers().filter(x => x.state !== 'closed').length, 0, 'agy spent its 10 points today');
   db.prepare("INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', 'agy', '5h', 85, ?, ?)").run(new Date(Date.now() + 3600e3).toISOString(), new Date().toISOString());
   await core.call('improve.set', { cap: '20pt' });
-  await settle(100);
+  await settle(4);
   assert.equal(scorers().filter(x => x.state !== 'closed').length, 0, 'agy at 85% of its Gemini 5h window');
   db.prepare("UPDATE slot_usage SET used_pct = 40").run();
   await core.call('improve.set', { cap: '20pt' });
-  await settle(150);
+  await settle(6);
   assert.equal(scorers().filter(x => x.state !== 'closed').length, 1);
 });
 
@@ -189,7 +190,7 @@ test('an agent that ends is drawn for judging when measured (with a kept transcr
       writeFileSync(join(dir, `${sessionId}.jsonl`), CLAUDE);
     }
     await core.call('kill', { agent: id });
-    await settle(100);
+    await settle(4);
     return id;
   };
   const a = await spawnOne('sess-j1', true);
@@ -207,7 +208,7 @@ test('long transcripts reach the judge with a local summary; a sampled miss too 
   const line = (i) => JSON.stringify({ type: 'assistant', timestamp: '2026-12-01T10:00:00Z', sessionId: 's1', message: { id: `m${i}`, role: 'assistant', content: [{ type: 'text', text: `step ${i} ${'y'.repeat(600)}` }] } });
   writeFileSync(join(root, 'transcripts', ids[0], 'claude/projects/-work/s1.jsonl'), Array.from({ length: 50 }, (_, i) => line(i)).join('\n'));
   await core.call('improve.set', {});
-  await settle(150);
+  await settle(6);
   const [s] = scorers();
   assert.deepEqual(jobs, ['summary']);
   assert.match(written.get(`${ids[0]}.md`), /summarised by local model qwen[\s\S]*Read x again[\s\S]*step 49 /);

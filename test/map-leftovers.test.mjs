@@ -6,32 +6,25 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
 /**
  * Map tasks' leftovers (PRD "Software Factory" part 5): a partial script map or batch hands what it left to one
  * follow-up worker (the rules engine), which is spawned again once when lost; dependents get the map's digest path.
- * Fakes as in test/map-script.test.mjs.
+ * Fakes as in test/map-script.test.mjs; git runs in real clones.
  */
 function fakeHost() {
   const calls = [];
   const inputs = [];
   const files = new Map();
   const waits = new Map();
-  const state = { heads: new Map(), n: 0, ahead: 1, mapState: new Map() };
-  const headOf = (dir) => { if (!state.heads.has(dir)) state.heads.set(dir, `${(++state.n).toString(16).padStart(4, '0')}aaaa`); return state.heads.get(dir); };
+  const state = { mapState: new Map() };
   const host = {
     calls, inputs, files, state, workRoot: '/hl/work', mapJobs: [],
     async run(user, argv, opts = {}) {
       calls.push([user, ...argv]);
       if (opts.input) inputs.push({ argv, input: opts.input });
-      const dir = argv[0] === 'git' ? argv[2] : null;
-      const g = dir ? argv.slice(3).filter((x, i, all) => x !== '-c' && all[i - 1] !== '-c') : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${headOf(dir)}\n` };
-      if (g?.[0] === 'status') return { stdout: '' };
-      if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
-      if (g?.[0] === 'diff' && g[1] === '--name-only') return { stdout: '' };
       if (argv[0] === 'cat') { if (files.has(argv[1])) return { stdout: files.get(argv[1]) }; throw new Error('no file'); }
       if (argv[0] === 'rm' && argv[1] === '-rf') for (const k of [...files.keys()]) if (k.startsWith(`${argv[2]}/`)) files.delete(k);
       return { stdout: '' };
@@ -73,7 +66,7 @@ function fakeHost() {
   return host;
 }
 
-function fakeGithub() {
+function fakeGithub(shaOf) {
   const log = [];
   const merged = new Set();
   let next = 5;
@@ -85,20 +78,20 @@ function fakeGithub() {
     requiredChecks: async () => [],
     prAutoMerge: async (s, n) => log.push(['auto', n]),
     prMerge: async (s, n) => { log.push(['merge', n]); merged.add(n); },
-    prView: async (s, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: 'x', statusCheckRollup: [] }),
+    prView: async (s, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: shaOf(n), statusCheckRollup: [] }),
     prComment: async () => {},
     prClose: async (s, n, comment) => { log.push(['close', n, comment]); },
   };
 }
 
-const settle = () => new Promise(r => setTimeout(r, 30));
-const makeCore = (db, host, gh) => createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+const makeCore = (db, host, gh, clones) => createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
 
 async function setup({ rules = true } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
-  const gh = fakeGithub();
-  const core = makeCore(db, host, gh);
+  const gh = fakeGithub((n) => db.prepare('SELECT sha FROM agents WHERE pr_number = ?').get(n)?.sha);
+  const clones = tempClones();
+  const core = makeCore(db, host, gh, clones);
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 20, automerge: false, rules });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const runner = core.authenticate('RUN', 'ADMIN');
@@ -117,7 +110,7 @@ async function setup({ rules = true } = {}) {
   const report = async (id, extra = {}) => { await core.call('report', { text: `did ${row(id).task}`, ...extra }, as(id)); await settle(); };
   const current = (plan, name) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY created_at DESC, rowid DESC").all(plan, name);
   const ev = (kind) => db.prepare('SELECT * FROM events WHERE kind = ? ORDER BY id').all(kind);
-  return { db, host, gh, core, d, row, passAll, events, submit, ids, shown, finish, as, report, current, ev };
+  return { db, host, gh, clones, core, d, row, passAll, events, submit, ids, shown, finish, as, report, current, ev };
 }
 
 const SCRIPT = 'export default async function ({ map, sh, items }) { await map(items, async (f) => sh(["touch", f])); }';
@@ -327,7 +320,7 @@ test('broker start: a partial report whose follow-up was lost in a restart gets 
   await settle();
   assert.equal(before, 1);
   assert.equal(t.current(r.plan, 'm.1').length, 1, 'nothing spawned: the counter is spent');
-  const core = makeCore(t.db, t.host, t.gh);
+  const core = makeCore(t.db, t.host, t.gh, t.clones);
   assert.deepEqual((await core.recover()).followups, [b1]);
   await settle();
   assert.equal(t.current(r.plan, 'm.1').length, 2);

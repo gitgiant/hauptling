@@ -7,14 +7,14 @@ import { createCore } from '../src/core.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
 // PRD "Host tests in the gate": a repo's "host" suite runs on the host as a second gate job, for allowed repos only.
 
-const settle = () => new Promise(r => setTimeout(r, 20));
 
-/** Fake host: git answers from a tiny model; container and host jobs block until the test finishes them. */
+/** Fake host: container and host jobs block until the test finishes them; the clones are real (test/clone-fixture.mjs). */
 function fakeHost(config) {
-  const state = { head: 'abc1234def', config };
+  const state = { config };
   const runs = [], hostRuns = [], killed = [];
   const finish = (list) => (job, status = 'pass', failures = []) => {
     const r = list.find(x => x.job.id === job.id);
@@ -23,10 +23,6 @@ function fakeHost(config) {
   return {
     state, runs, hostRuns, killed,
     async run(user, argv) {
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${state.head}\n` };
-      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
       if (argv[0] === 'cat' && argv[1].endsWith('hauptling.json')) { if (!state.config) throw new Error('no file'); return { stdout: JSON.stringify(state.config) }; }
       return { stdout: '' };
     },
@@ -56,7 +52,8 @@ async function setup(config = { pushToMain: true, host: ['npm', 'run', 'test:mod
     fileAt: async () => { throw new Error('HTTP 404'); }, ...gh,
   };
   const settings = staticSettings({ flakyRerun: false, hostTests: ['gitgiant/demo'] });
-  const core = createCore({ db, host, settings, github, ...(satellite ? { satellite } : {}), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings, clone: clones.clone, github, ...(satellite ? { satellite } : {}), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -65,7 +62,7 @@ async function setup(config = { pushToMain: true, host: ['npm', 'run', 'test:mod
   const events = () => db.prepare('SELECT kind, text FROM events WHERE agent = ? ORDER BY id').all(id);
   const tests = () => db.prepare('SELECT id, on_host, gpu, purpose, state, report FROM tests WHERE agent = ? ORDER BY rowid').all(id).map(t => ({ ...t, report: t.report ? JSON.parse(t.report) : null }));
   const report = async () => { await core.call('report', { text: 'done' }, who); await settle(); };
-  return { db, host, core, id, who, agent, events, tests, report, settings, finishCpu: host._finish(host.runs), finishHost: host._finish(host.hostRuns) };
+  return { db, host, clones, core, id, who, agent, events, tests, report, settings, finishCpu: host._finish(host.runs), finishHost: host._finish(host.hostRuns) };
 }
 
 test('allowed repo with "host": the gate is a container job and a host job on the same sha; it merges only when both pass', async () => {
@@ -107,7 +104,7 @@ test('host job fails: [gate-failed] with its failures to the worker, the contain
   const failed = g.events().find(e => e.kind === 'gate-failed');
   assert.match(failed.text, /host gate tests fail: 1 passed, 1 failed — npm run test:mod -- --strict/);
   const mail = g.db.prepare('SELECT text FROM mail WHERE recipient = ? ORDER BY id DESC').get(g.id).text;
-  assert.match(mail, /^Host gate test job t_\w+ on abc1234d fail/);
+  assert.match(mail, new RegExp(`^Host gate test job t_\\w+ on ${g.agent().sha.slice(0, 8)} fail`));
   const [cpu] = g.tests();
   assert.equal(cpu.report.status, 'cancelled');
   assert.deepEqual(g.host.killed, [cpu.id], 'the running container job is stopped');
@@ -161,10 +158,11 @@ test('test request --host: a host job for the worker\'s HEAD (allowed repos only
   const g = await setup({ host: ['run-host'] });
   const r = await g.core.call('test.request', { host: true }, g.who);
   await settle();
+  const head = g.clones.head(g.id);
   const row = g.tests().find(t => t.id === r.id);
   assert.deepEqual([row.on_host, row.purpose], [1, 'agent']);
   assert.equal(g.host.hostRuns.length, 1);
-  assert.equal(g.host.hostRuns[0].job.sha, 'abc1234def');
+  assert.equal(g.host.hostRuns[0].job.sha, head);
   assert.equal(g.host.runs.length, 0, 'no container ran it');
   // A second one waits: one host job at a time; an external runner gets nothing.
   const second = await g.core.call('test.request', { host: true }, g.who);

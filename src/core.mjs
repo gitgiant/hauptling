@@ -1930,7 +1930,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     log(`start of ${a.id} ran on after it was ${A.shown(a)}: removing its container`);
     if (!a.slot) return;
     await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
-    if (A.killed(a) && a.dir) await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
+    if (A.killed(a) && a.dir) await clone.remove(a).catch(() => {});
   }
   /** Before a start's next step: true (and cleaned up) when the agent was failed or killed meanwhile. */
   async function ended(id) {
@@ -2117,7 +2117,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'plan') await savePlannerNotes(a).catch(e => log(`cleanup ${a.id}: saving planner notes failed: ${e.message}`));
     if (a.slot) {
       await host.stopWorker(a.slot, a.id, { paused: A.frozen(a) });
-      await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
+      await clone.remove(a).catch(() => {});
     }
     keepTranscript(agentRow(a.id) || a); // before a parked agent's saved session is dropped
     await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));

@@ -7,13 +7,13 @@ import { openDb } from '../src/db.mjs';
 import { createCore, isQuietEvent, QUIET_HOLD_MS } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
 // Quiet events and delivery counters (PRD "Leaner long sessions", part A): Docker and gh stubbed.
 
 const host = () => ({
   workRoot: '/hl/work',
   async run(slot, argv) {
-    if (argv[0] === 'git' && argv[3] === 'rev-parse') return { stdout: 'main\n' };
     if (argv[0] === 'cat') throw new Error('no file');
     return { stdout: '' };
   },
@@ -21,22 +21,22 @@ const host = () => ({
   async pauseWorker() { throw new Error('nothing to freeze'); }, async unpauseWorker() { throw new Error('nothing to thaw'); },
   dropSession() {}, saveSession() { return []; }, attachArgv: () => [],
 });
-const tick = (ms = 20) => new Promise(r => setTimeout(r, ms));
 
 /** One running agent (its report wakes) and one queued one (pausing and unpausing it makes two quiet events). */
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'hl-quiet-'));
+  const clones = tempClones();
   const db = openDb(join(dir, 'hauptling.db'));
-  const core = createCore({ db, host: host(), github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(dir, 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host: host(), github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(dir, 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone });
   const { id: delegator } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
   const ids = [];
   for (let i = 0; i < 2; i++) ids.push((await core.call('spawn', { delegator, brief: `task ${i}`, vendor: 'claude', mode: 'cheapest' })).id);
-  await tick();
+  await settle();
   db.prepare('DELETE FROM events').run(); // whatever spawning emitted
   const quiet = async () => { await core.call('pause', { agent: ids[1] }); await core.call('unpause', { agent: ids[1] }); };
   const unread = () => db.prepare('SELECT kind FROM events WHERE consumed_at IS NULL ORDER BY id').all().map(e => e.kind);
   const done = () => { db.close(); rmSync(dir, { recursive: true, force: true }); };
-  return { db, core, delegator, ids, quiet, unread, done };
+  return { db, core, clones, delegator, ids, quiet, unread, done };
 }
 
 test('which events are quiet: no-action kinds, and gate-passed only when the PR merged by itself', () => {
@@ -54,7 +54,7 @@ test('quiet events do not end a wait; they come with the next waking event, in o
   assert.deepEqual((await s.core.call('wait', { delegator: s.delegator, timeout: 0.15 })).events, [], 'held back');
   assert.ok(Date.now() - t0 >= 140, 'it waited out its timeout');
   const pending = s.core.call('wait', { delegator: s.delegator, timeout: 5 });
-  await tick();
+  await settle();
   await s.quiet();
   await s.core.call('report', { text: 'done' }, { role: 'agent', agent: s.ids[0] });
   const kinds = (await pending).events.map(e => e.kind);
@@ -83,7 +83,7 @@ test('delegator stats: events, bytes and wake-ups per kind; an empty timeout cou
   await s.core.call('report', { text: 'done' }, { role: 'agent', agent: s.ids[0] });
   const got = (await s.core.call('wait', { delegator: s.delegator, timeout: 1 })).events;
   let returned = 1; // what the report set off (its gate) may follow
-  await tick(100);
+  await settle(4);
   while ((await s.core.call('wait', { delegator: s.delegator, timeout: 0.01, untilEvent: true })).events.length) returned++;
   await s.core.call('wait', { delegator: s.delegator, timeout: 0.01 });
   await s.quiet();

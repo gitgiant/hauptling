@@ -9,6 +9,7 @@ import { createCore } from '../src/core.mjs';
 import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import { movable, canDrop, dropSide, keyMove } from '../web/dashboard/queue.js';
 import * as A from '../src/agents.mjs';
 
@@ -17,7 +18,6 @@ import * as A from '../src/agents.mjs';
 const host = () => ({
   workRoot: '/hl/work',
   async run(slot, argv) {
-    if (argv[0] === 'git' && argv[3] === 'rev-parse') return { stdout: 'main\n' };
     if (argv[0] === 'cat') throw new Error('no file');
     return { stdout: '' };
   },
@@ -25,24 +25,24 @@ const host = () => ({
   async pauseWorker() { throw new Error('nothing to freeze'); }, async unpauseWorker() { throw new Error('nothing to thaw'); },
   dropSession() {}, saveSession() { return []; }, attachArgv: () => [],
 });
-const tick = () => new Promise(r => setTimeout(r, 20));
 
 /** A delegator that runs one agent at a time: the first spawn starts, the rest queue. */
 async function setup(spawns = 4) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-queue-'));
   const dbPath = join(dir, 'hauptling.db');
+  const clones = tempClones();
   const db = openDb(dbPath);
   const h = host();
-  const core = createCore({ db, host: h, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(dir, 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host: h, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(dir, 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone });
   const { id: delegator } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
   const ids = [];
   for (let i = 0; i < spawns; i++) ids.push((await core.call('spawn', { delegator, brief: `task ${i}`, vendor: 'claude', mode: 'cheapest' })).id);
-  await tick();
+  await settle();
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const order = async (d = delegator) => (await core.call('queue.list', { delegator: d })).queue.map(q => q.id);
-  const finish = async (id) => { await core.call('kill', { agent: id }); await tick(); };
+  const finish = async (id) => { await core.call('kill', { agent: id }); await settle(); };
   const done = () => { db.close(); rmSync(dir, { recursive: true, force: true }); };
-  return { db, dbPath, core, h, delegator, ids, row, order, finish, done };
+  return { db, dbPath, core, h, clones, delegator, ids, row, order, finish, done };
 }
 
 test('a paused queued agent is skipped, keeps its place, and starts by priority once unpaused', async () => {
@@ -71,7 +71,7 @@ test('unpausing with a free place starts it at once; a paused test writer keeps 
   await s.finish(s.ids[0]);
   assert.equal(s.row(r.id).state, 'waiting');
   await s.core.call('unpause', { agent: r.testWriter.id });
-  await tick();
+  await settle();
   assert.equal(s.row(r.testWriter.id).state, 'working');
   s.done();
 });
@@ -108,6 +108,7 @@ test('delegators have independent queues', async () => {
   await s.core.call('queue.move', { agent: ids[2], top: true });
   assert.deepEqual(await s.order(), [s.ids[1]]);
   assert.deepEqual(await s.order(other), [ids[2], ids[1]]);
+  await settle(); // the other delegator's first agent is still starting
   s.done();
 });
 

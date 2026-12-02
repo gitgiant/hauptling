@@ -8,11 +8,11 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import { readScreen, SCREENS, QUIET_BUDGETS } from '../src/screens.mjs';
 import { HOOK_EVENTS, canInject } from '../src/vendors.mjs';
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/screens/${name}.txt`, import.meta.url), 'utf8');
-const settle = () => new Promise(r => setTimeout(r, 20));
 const ago = (m) => new Date(Date.now() - m * 60e3).toISOString();
 
 function fakeHost() {
@@ -23,10 +23,6 @@ function fakeHost() {
     workRoot: '/hl/work',
     async run(user, argv) {
       calls.push(argv.join(' '));
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234\n' };
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -46,7 +42,8 @@ async function setup({ vendor = 'claude' } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const toasts = [];
-  const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'x/y', rules: false }); // the watcher's own verdicts, not the rules engine's actions
   const { id } = await core.call('spawn', { brief: 'task', vendor, mode: 'cheapest' });
   await settle();
@@ -60,7 +57,7 @@ async function setup({ vendor = 'claude' } = {}) {
   /** The reconciler's pass after the watcher's: it reports the watcher's verdicts as [stuck]. */
   const events = async () => { await core.reconcile(); return (await core.call('wait', { timeout: 0 })).events; };
   const stuck = async () => { await core.reconcile(); return JSON.parse(row().stuck || '[]').map(x => x.cause); };
-  return { db, host, core, toasts, id, row, who, quiet, events, stuck };
+  return { db, host, clones, core, toasts, id, row, who, quiet, events, stuck };
 }
 
 // ---------- screen table ----------
@@ -259,7 +256,8 @@ test('launch: interrupted after the clone, the row already has base (and usage_s
   const db = openDb(':memory:');
   const host = fakeHost();
   host.startHangs = true;
-  const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'x/y' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -267,6 +265,7 @@ test('launch: interrupted after the clone, the row already has base (and usage_s
   assert.ok(host.calls.includes(`start ${id}`), 'the container start began');
   assert.equal(a.state, 'spawning');
   assert.equal(a.base, 'main');
+  assert.ok(clones.exists(id), 'the clone is there');
   assert.ok(a.branch && a.dir && a.slot);
   assert.ok(a.usage_start);
 });

@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { setTimeout } from 'node:timers/promises';
 import { createCore } from '../src/core.mjs';
 import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import { openDb } from '../src/db.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
 const ago = (hours) => new Date(Date.now() - hours * 3600e3).toISOString();
 const task = (name, extra = {}) => ({
@@ -16,15 +16,12 @@ const task = (name, extra = {}) => ({
 
 async function setup(t) {
   const db = openDb(':memory:');
-  const settle = () => setTimeout(30);
+  const clones = tempClones();
   t.after(async () => { await settle(); db.close(); });
   const host = {
     workRoot: '/hl/work',
     async run(_user, argv) {
       if (argv[0] === 'cat') throw new Error('no file');
-      if (argv.includes('--abbrev-ref')) return { stdout: 'main\n' };
-      if (argv.includes('rev-parse')) return { stdout: 'abc123\n' };
-      if (argv.includes('rev-list')) return { stdout: '1\n' };
       return { stdout: '' };
     },
     async startWorker() {}, async tmuxType() {}, async stopWorker() {},
@@ -43,10 +40,10 @@ async function setup(t) {
     },
     requiredChecks: async () => [],
     prMerge: async (_repo, number) => merged.add(number),
-    prView: async (_repo, number) => ({ state: merged.has(number) ? 'MERGED' : 'OPEN', headRefOid: 'abc123', statusCheckRollup: [] }),
+    prView: async (_repo, number) => ({ state: merged.has(number) ? 'MERGED' : 'OPEN', headRefOid: db.prepare('SELECT sha FROM agents WHERE pr_number = ?').get(number)?.sha, statusCheckRollup: [] }),
   };
   const core = createCore({
-    db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null },
+    db, host, clone: clones.clone, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null },
     notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')),
     workerUrl: 'http://w', runnerToken: 'RUN',
   });
@@ -86,7 +83,7 @@ async function setup(t) {
     assert.equal(await dash.handle(req, res, url), true);
     return res;
   }
-  return { db, core, dash, host, d, submit, mergeTask, goalPlan, post };
+  return { db, core, dash, host, clones, d, submit, mergeTask, goalPlan, post };
 }
 
 test('the board shows interactive plan tasks and map batches and keeps their older agents selectable', async (t) => {

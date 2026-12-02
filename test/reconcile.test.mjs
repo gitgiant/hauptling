@@ -1,6 +1,7 @@
 // PRD "Standing checks": the reconciler, state budgets, [stuck] once per cause, [report-failed].
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb, kvGet } from '../src/db.mjs';
@@ -8,34 +9,21 @@ import { createCore, STATE_BUDGETS, START_LIMITS } from '../src/core.mjs';
 import { createReconciler } from '../src/reconcile.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
 /**
- * Fake worker host with a Docker listing. `containers`: agent id → { cli, slot }; `trees`: clone dirs that are git
- * work trees; `branches`: dir → checked-out branch. `docker = false` makes the listing throw (Docker not answering).
+ * Fake worker host with a Docker listing. `containers`: agent id → { cli, slot }. `docker = false` makes the listing
+ * throw (Docker not answering). The clones are real (test/clone-fixture.mjs).
  */
 function fakeHost() {
   const calls = [];
   const containers = new Map();
-  const trees = new Set();
-  const branches = new Map();
-  let pushFails = null;
   return {
-    calls, containers, trees, branches, workRoot: '/hl/work', docker: true,
-    failPush(msg) { pushFails = msg; },
+    calls, containers, workRoot: '/hl/work', docker: true,
     async run(slot, argv) {
       calls.push(argv.join(' '));
-      if (argv[0] === 'git' && argv[1] === 'clone') { trees.add(argv.at(-1)); return { stdout: '' }; }
-      if (argv[0] === 'rm') { trees.delete(argv.at(-1)); return { stdout: '' }; }
-      if (argv[0] === 'test') { if (!trees.has(argv.at(-1))) throw new Error('missing'); return { stdout: '' }; }
       if (argv[0] === 'cat') throw new Error('no file');
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[1] === '--is-inside-work-tree') { if (!trees.has(argv[2])) throw new Error('not a git repository'); return { stdout: 'true\n' }; }
-      if (g?.[1] === '--abbrev-ref') return { stdout: `${branches.get(argv[2]) || 'main'}\n` };
-      if (g?.[0] === 'push' && pushFails) throw new Error(pushFails);
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
-      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
-      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
       return { stdout: '' };
     },
     async startWorker(o) {
@@ -74,14 +62,14 @@ const github = {
   prMerge: async () => {},
   prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
 };
-const settle = () => new Promise(r => setTimeout(r, 20));
 const MIN = 60e3;
 
 async function setup({ max = 3 } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const logs = [];
-  const core = createCore({ db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', log: (m) => logs.push(m) });
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', log: (m) => logs.push(m) });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max });
   const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
   const events = (x, kind) => db.prepare(`SELECT kind, text FROM events WHERE agent = ?${kind ? ' AND kind = ?' : ''} ORDER BY id`).all(...(kind ? [x, kind] : [x]));
@@ -90,7 +78,16 @@ async function setup({ max = 3 } = {}) {
   const set = (x, fields) => db.prepare(`UPDATE agents SET ${Object.keys(fields).map(k => `${k} = ?`).join(', ')} WHERE id = ?`).run(...Object.values(fields), x);
   const report = async (x) => { await core.call('report', { text: 'done' }, who(x)); await settle(); };
   const reconcile = async (at = Date.now()) => { const r = await core.reconcile(at); await Promise.all(r.relaunched.map(x => x.run)); await settle(); return r; };
-  return { db, host, core, d, row, events, spawn, who, set, logs, report, reconcile };
+  /** The agent's clone gone (nothing left to ask). */
+  const unclone = (x) => { clones.started(row(x)); rmSync(clones.path(row(x)), { recursive: true, force: true }); };
+  /** Origin refuses every push with `msg` on stderr (a pre-receive hook); null lets pushes through again. */
+  const failPush = (msg) => {
+    const hook = join(clones.origin, 'hooks', 'pre-receive');
+    if (msg == null) return rmSync(hook, { force: true });
+    writeFileSync(hook, `#!/bin/sh\necho ${JSON.stringify(msg)} >&2\nexit 1\n`);
+    chmodSync(hook, 0o755);
+  };
+  return { db, host, clones, core, d, row, events, spawn, who, set, logs, report, reconcile, unclone, failPush };
 }
 const nothingDone = (r) => assert.deepEqual({ ...r, relaunched: r.relaunched.map(x => x.id) }, { relaunched: [], failed: [], removed: [], started: [], filled: [], stuck: [] });
 
@@ -236,11 +233,10 @@ test('empty base, branch or dir: filled from the clone; what nothing tells is fl
   const a = await env.spawn('one');
   const b = await env.spawn('two');
   const dir = env.row(a).dir;
-  env.host.branches.set(dir, env.row(a).branch);
   const branch = env.row(a).branch;
   env.set(a, { base: '', branch: '', dir: null });
   env.set(b, { base: '' });
-  env.host.trees.delete(env.row(b).dir); // no clone left to ask
+  env.unclone(b); // no clone left to ask
   const r = await env.reconcile();
   assert.deepEqual(r.filled, [a]);
   assert.equal(env.row(a).dir, dir);
@@ -266,7 +262,7 @@ test('parked with a container, and reported with nothing pending, are flagged', 
   const r = await env.reconcile(t0 + 5 * MIN);
   assert.deepEqual(r.stuck.sort((x, y) => x.id.localeCompare(y.id)), [{ id: a, cause: 'parked with its container' }, { id: b, cause: 'reported with nothing pending' }].sort((x, y) => x.id.localeCompare(y.id)));
   assert.match(env.events(a, 'stuck')[0].text, new RegExp(`parked with its container still there for 5 min; \`docker rm -f hl-${a}\``));
-  assert.match(env.events(b, 'stuck')[0].text, /reported with nothing pending \(no gate job for abc1234d\) for 5 min; `hauptling merge/);
+  assert.ok(env.events(b, 'stuck')[0].text.includes(`reported with nothing pending (no gate job for ${env.row(b).sha.slice(0, 8)}) for 5 min; \`hauptling merge`));
   assert.equal(JSON.parse(env.row(b).stuck)[0].cause, 'reported with nothing pending');
 });
 
@@ -347,7 +343,7 @@ test('budgets: parked awaiting a gate, unparking; paused is exempt', async () =>
 test('[stuck] reaches the delegator through wait', async () => {
   const env = await setup();
   const a = await env.spawn('one');
-  env.host.trees.delete(env.row(a).dir);
+  env.unclone(a);
   env.set(a, { base: '' });
   await env.core.call('wait', { delegator: env.d, timeout: 0, all: true }); // drain the spawn's events
   const waiting = env.core.call('wait', { delegator: env.d, timeout: 5 });
@@ -361,18 +357,18 @@ test('[stuck] reaches the delegator through wait', async () => {
 test('[report-failed]: a refused or failing report reaches the delegator once per error, the worker still gets it', async () => {
   const env = await setup();
   const a = await env.spawn('one');
-  env.host.failPush('remote: Permission to gitgiant/demo.git denied');
+  env.failPush('Permission to gitgiant/demo.git denied');
   await assert.rejects(env.core.call('report', { text: 'done' }, env.who(a)), /Permission .* denied/);
   await assert.rejects(env.core.call('report', { text: 'done' }, env.who(a)), /Permission .* denied/);
   let ev = env.events(a, 'report-failed');
   assert.equal(ev.length, 1);
-  assert.equal(ev[0].text, `${a}: remote: Permission to gitgiant/demo.git denied`);
+  assert.match(ev[0].text, new RegExp(`^${a}: git push: remote: Permission to gitgiant/demo\\.git denied`));
 
-  env.host.failPush('fatal: unable to access github.com');
+  env.failPush('unable to access github.com');
   await assert.rejects(env.core.call('report', { text: 'done' }, env.who(a)));
   assert.equal(env.events(a, 'report-failed').length, 2, 'a new error is told');
 
-  env.host.failPush(null);
+  env.failPush(null);
   await env.core.call('report', { text: 'done' }, env.who(a));
   assert.equal(env.row(a).state, 'done');
   assert.equal(kvGet(env.db, `callfail:${a}`), null, 'the report went through: cleared');
@@ -388,13 +384,15 @@ test('on a satellite, [stuck] and the open causes go to the hub', async () => {
   const db = openDb(':memory:');
   const host = fakeHost();
   const sent = [];
-  const core = createCore({ db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN',
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN',
     satellite: { queue: (id, kind, text) => sent.push({ id, kind, text }) } });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
   db.prepare("UPDATE agents SET base = '' WHERE id = ?").run(id);
-  host.trees.clear();
+  clones.started(id);
+  rmSync(clones.path(id), { recursive: true, force: true });
   sent.length = 0;
   await core.reconcile();
   assert.match(sent.find(s => s.kind === 'stuck').text, new RegExp(`^${id} stuck: no base recorded`));

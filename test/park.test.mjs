@@ -9,6 +9,7 @@ import { loadModels } from '../src/models.mjs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as A from '../src/agents.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
 // Parking (PRD "Parking"): Docker and gh stubbed; the session copy itself is covered by sessions.test.mjs.
 
@@ -17,16 +18,12 @@ function fakeHost() {
   const typed = [];
   const starts = [];
   const sessions = { saved: [], restored: [], dropped: [] };
-  const state = { ahead: '1', head: 'abc1234def', saved: null };
+  const state = { saved: null };
   return {
     calls, typed, starts, sessions, state,
     workRoot: '/hl/work',
     async run(slot, argv, opts = {}) {
       calls.push([slot, ...argv]);
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${state.head}\n` };
-      if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
       if (argv[0] === 'cat') { if (!state.config) throw new Error('no file'); return { stdout: JSON.stringify(state.config) }; }
       if (argv[0] === 'sh') state.brief = opts.input;
       return { stdout: '' };
@@ -47,28 +44,29 @@ function fakeHost() {
   };
 }
 
+/** `gh.head`: the PR's head as GitHub reports it (unset: not reported). */
 function fakeGithub() {
   const gh = {
     merged: false,
+    head: undefined,
     gitAuthEnv: async () => ({}),
     prFind: async () => null,
     prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }),
     requiredChecks: async () => [],
     prAutoMerge: async () => {},
     prMerge: async () => { gh.merged = true; },
-    prView: async () => ({ state: gh.merged ? 'MERGED' : 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: gh.checks || [] }),
+    prView: async () => ({ state: gh.merged ? 'MERGED' : 'OPEN', headRefOid: gh.head, statusCheckRollup: gh.checks || [] }),
   };
   return gh;
 }
-
-const settle = () => new Promise(r => setTimeout(r, 20));
 
 async function setup({ slots = ['hl-w1'] } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
   const settings = staticSettings({ flakyRerun: false });
-  const core = createCore({ db, host, settings, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')),
+  const clones = tempClones();
+  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')),
     workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0 });
   host.unreadAtStart = (id) => db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id).n;
   await core.call('slots.set', { slots });
@@ -89,11 +87,11 @@ async function setup({ slots = ['hl-w1'] } = {}) {
     await settle();
     return id;
   }
-  return { db, host, gh, core, row, who, runner, kinds, parked, claim, settings };
+  return { db, host, gh, clones, core, row, who, runner, kinds, parked, claim, settings };
 }
 
 test('report → parked: container removed, slot free, a queued agent starts in that slot', async () => {
-  const { host, core, row, who, kinds, db } = await setup();
+  const { host, core, row, who, kinds, db, clones } = await setup();
   const { id: a } = await core.call('spawn', { brief: 'first', vendor: 'claude', mode: 'cheapest' });
   await settle();
   const { id: b, state } = await core.call('spawn', { brief: 'second', vendor: 'claude', mode: 'cheapest' });
@@ -101,7 +99,6 @@ test('report → parked: container removed, slot free, a queued agent starts in 
   await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'sess-a' }, who(a));
   await core.call('report', { text: 'did it' }, who(a));
   await settle();
-  const before = host.calls.length;
   assert.equal(row(a).state, 'done'); // the TUI is still finishing the turn that reported
   await core.call('hook', { vendor: 'claude', event: 'Stop' }, who(a));
   await settle();
@@ -113,7 +110,8 @@ test('report → parked: container removed, slot free, a queued agent starts in 
   assert.equal(row(b).state, 'working');
   assert.equal(row(b).slot, 'hl-w1');
   assert.equal(row(a).dir, `/hl/work/${a}`); // the clone stays
-  assert.ok(!host.calls.slice(before).some(c => c[1] === 'rm' && c.includes(row(a).dir)));
+  assert.ok(clones.exists(a));
+  assert.ok(!clones.log.some(([k, id]) => k === 'remove' && id === a));
   const ev = await kinds();
   assert.ok(ev.includes('report') && ev.includes('parked'), ev.join());
   // The gate still runs for a parked agent; attach explains instead of failing on a missing container.
@@ -227,14 +225,15 @@ test('CI failure and restart unpark a parked worker too', async () => {
   const { gh, core, row, parked, host } = await setup();
   const a = await parked();
   assert.equal(row(a).pr_number, 5);
+  const sha = gh.head = row(a).sha;
   gh.checks = [{ name: 'lint', conclusion: 'FAILURE' }];
   await core.poll();
   await settle();
   assert.equal(row(a).state, 'working');
-  assert.equal(row(a).ci_note, 'abc1234def');
+  assert.equal(row(a).ci_note, sha);
 
   gh.checks = [];
-  assert.match((await core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, core.authenticate(row(a).token, 'ADMIN'))).context, /CI failed on abc1234d: lint/);
+  assert.match((await core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, core.authenticate(row(a).token, 'ADMIN'))).context, new RegExp(`CI failed on ${sha.slice(0, 8)}: lint`));
   await core.call('report', { text: 'fixed CI' }, core.authenticate(row(a).token, 'ADMIN'));
   await core.call('hook', { vendor: 'claude', event: 'Stop' }, core.authenticate(row(a).token, 'ADMIN'));
   await settle();
@@ -262,7 +261,7 @@ test('no saved session: the unparked worker starts fresh with the parked preambl
 });
 
 test('merge of a parked agent cleans up its clone and saved session without a container', async () => {
-  const { host, gh, core, row, runner, parked, db , claim } = await setup();
+  const { host, gh, core, row, runner, parked, db, claim, clones } = await setup();
   const a = await parked();
   const stops = host.calls.filter(c => c[0] === 'stop').length;
   const job = await claim();
@@ -270,7 +269,7 @@ test('merge of a parked agent cleans up its clone and saved session without a co
   await settle();
   assert.equal(gh.merged, true);
   assert.equal(row(a).state, 'merged');
-  assert.ok(host.calls.some(c => c[1] === 'rm' && c[2] === '-rf' && c[3] === `/hl/work/${a}`));
+  assert.equal(clones.exists(a), false);
   assert.deepEqual(host.sessions.dropped, [a]);
   assert.equal(db.prepare('SELECT value FROM kv WHERE key = ?').get(`screen:${a}`), undefined);
   assert.equal(host.starts.filter(s => s.id === a).length, 1); // never started again to merge
@@ -447,10 +446,11 @@ test('a paused reported worker that gives way is an ordinary parked one', async 
 const gatePass = (core, runner, job) => core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 3, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
 
 test('report → reply → the running gate passes → no merge, [held] once; the next report gates and merges the new head', async () => {
-  const { host, gh, core, row, who, kinds, runner, parked, claim, db } = await setup();
+  const { clones, gh, core, row, who, kinds, runner, parked, claim, db } = await setup();
   const a = await parked();
   const job = await claim(); // the first report's gate job is running
-  assert.equal(job.sha, 'abc1234def');
+  assert.equal(job.sha, clones.head(a));
+  assert.equal(job.sha, clones.tip(row(a).branch));
   await kinds();
   await core.call('reply', { agent: a, text: 'host tests show 1 failure, fix X' });
   await settle();
@@ -467,11 +467,11 @@ test('report → reply → the running gate passes → no merge, [held] once; th
 
   // The fix: a new head, reported again.
   assert.match((await core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, who(a))).context, /fix X[\s\S]*and Y/);
-  host.state.head = 'fedcba9876';
+  const head = clones.commit(a);
   await core.call('report', { text: 'fixed X and Y' }, who(a));
   await settle();
   const next = await claim();
-  assert.equal(next.sha, 'fedcba9876');
+  assert.equal(next.sha, head);
   await gatePass(core, runner, next);
   await settle();
   assert.equal(gh.merged, true);
@@ -493,7 +493,7 @@ test('restart of a reported worker holds its merge too; manual merge refuses whi
 });
 
 test('required checks: GitHub auto-merge goes off when the worker is brought back and on again at its next report', async () => {
-  const { host, gh, core, row, who, kinds, parked } = await setup();
+  const { clones, gh, core, row, who, kinds, parked } = await setup();
   const calls = [];
   gh.requiredChecks = async () => ['ci'];
   gh.prAutoMerge = async (s, n) => { calls.push(['auto', n]); };
@@ -506,7 +506,7 @@ test('required checks: GitHub auto-merge goes off when the worker is brought bac
   await settle();
   assert.deepEqual(calls, [['auto', 5], ['off', 5]]);
   assert.deepEqual((await kinds()).filter(k => k === 'held'), ['held']);
-  host.state.head = 'fedcba9876';
+  clones.commit(a);
   await core.call('report', { text: 'renamed' }, who(a));
   await settle();
   assert.deepEqual(calls, [['auto', 5], ['off', 5], ['auto', 5]]);
@@ -637,14 +637,14 @@ test('a worker naming someone else as the sender is still a worker', async () =>
 });
 
 test('a peer-woken worker reports again: a fresh gate on the new head supersedes the running one', async () => {
-  const { host, gh, core, row, who, runner, claim, a, job, ask, db } = await withPeer();
+  const { clones, gh, core, row, who, runner, claim, a, job, ask, db } = await withPeer();
   await ask();
-  host.state.head = 'fedcba9876';
+  const head = clones.commit(a);
   await core.call('report', { text: 'changed it' }, who(a));
   await settle();
   assert.equal(JSON.parse(db.prepare('SELECT report FROM tests WHERE id = ?').get(job.id).report).status, 'cancelled');
   const next = await claim();
-  assert.equal(next.sha, 'fedcba9876');
+  assert.equal(next.sha, head);
   await gatePass(core, runner, next);
   await settle();
   assert.equal(gh.merged, true);
@@ -665,29 +665,29 @@ test('a gate failing while the peer-woken worker waits for a slot reworks it', a
 
 // Merges are pinned to the reported commit (PRD "Merge gate").
 const movedEvents = (events) => events.filter(e => e.kind === 'merge-failed').map(e => e.text);
-const moved = /not merged: its head moved past the reported commit \(abc1234d → fedcba98\)/;
+const moved = (from, to) => new RegExp(`not merged: its head moved past the reported commit \\(${from.slice(0, 8)} → ${to.slice(0, 8)}\\)`);
 
 test('the PR head moved: gh refuses the pinned merge, nothing merges, worker and delegator are told once; the next report merges', async () => {
-  const { host, gh, core, row, who, runner, claim, a, job, events, db } = await withPeer();
+  const { clones, gh, core, row, who, runner, claim, a, job, events, db } = await withPeer();
   const pins = [];
-  let head = 'fedcba9876';
+  const reported = row(a).sha;
+  const head = clones.commit(a); // committed in the clone and on the PR (pushed outside hauptling), not reported
   gh.prView = async () => ({ state: gh.merged ? 'MERGED' : 'OPEN', headRefOid: head, statusCheckRollup: [] });
   gh.prMerge = async (s, n, sha) => { pins.push(sha); if (sha !== head) throw new Error('Head branch was modified'); gh.merged = true; };
   await gatePass(core, runner, job);
   await settle();
   await core.poll();
   await settle();
-  assert.deepEqual(pins, ['abc1234def']);
+  assert.deepEqual(pins, [reported]);
   assert.equal(gh.merged, false);
   const ev = await events();
   assert.equal(movedEvents(ev).length, 1);
-  assert.match(movedEvents(ev)[0], moved);
+  assert.match(movedEvents(ev)[0], moved(reported, head));
   assert.ok(!ev.some(e => ['held', 'gate-passed'].includes(e.kind)), ev.map(e => e.kind).join());
   const mails = () => db.prepare("SELECT text FROM mail WHERE recipient = ? AND sender = 'hauptling'").all(a);
   assert.equal(mails().length, 1);
   assert.match(mails()[0].text, /not merged.*hauptling report/);
   await assert.rejects(core.call('merge', { agent: a }), /merge works after it reports/);
-  host.state.head = head;
   await core.call('report', { text: 'again' }, who(a));
   await settle();
   await gatePass(core, runner, await claim());
@@ -706,14 +706,16 @@ test('a reported worker whose test request would move the head: auto-merge goes 
   await s.core.call('mail.send', { from: 'claude_x_abcde', to: a, text: 'x' }, { role: 'agent', agent: 'claude_x_abcde' });
   await settle();
   await s.kinds();
-  const run = s.host.run;
-  s.host.run = async function (slot, argv, ...rest) { if (argv.includes('push')) log.push('push'); return run.call(this, slot, argv, ...rest); };
+  const push = s.clones.clone.push;
+  s.clones.clone.push = (...args) => { log.push('push'); return push(...args); };
+  const reported = s.row(a).sha;
   await s.core.call('test.request', {}, s.who(a)); // same head: nothing to hold
-  s.host.state.head = 'fedcba9876';
+  const head = s.clones.commit(a);
   await s.core.call('test.request', {}, s.who(a));
   await s.core.call('test.request', {}, s.who(a));
   await settle();
-  assert.deepEqual(log, ['auto abc1234def', 'push', 'off', 'push', 'push']);
+  assert.deepEqual(log, [`auto ${reported}`, 'push', 'off', 'push', 'push']);
+  assert.equal(s.clones.tip(s.row(a).branch), head);
   const ev = (await s.core.call('wait', { timeout: 0, all: true })).events;
   assert.equal(movedEvents(ev).length, 1);
   assert.ok(!ev.some(e => e.kind === 'held'));
@@ -725,7 +727,7 @@ for (const kind of ['local', 'pushToMain']) {
     const { id: d } = await s.core.call('delegator.start', { repo: kind === 'local' ? '/tmp/demo' : 'gitgiant/demo', automerge: false });
     if (kind === 'pushToMain') s.host.state.config = { pushToMain: true };
     const git = [];
-    let tip = 'abc1234def';
+    let tip = null;
     s.host.hostGit = async (repo, args) => { git.push(args[0]); return args[1]?.startsWith('refs/heads/') ? tip : args[0] === 'status' ? '' : 'main'; };
     const { id: a } = await s.core.call('spawn', { delegator: d, brief: 'a', vendor: 'claude', mode: 'cheapest' });
     await settle();
@@ -733,12 +735,12 @@ for (const kind of ['local', 'pushToMain']) {
     await settle();
     await gatePass(s.core, s.runner, await s.claim());
     await settle();
-    tip = s.host.state.head = 'fedcba9876';
-    const run = s.host.run;
-    const pushes = [];
-    s.host.run = async function (slot, argv, ...rest) { if (argv.includes('push')) pushes.push(argv); return run.call(this, slot, argv, ...rest); };
+    const base = s.clones.tip('main');
+    tip = s.clones.commit(a);
+    const seen = s.clones.log.length;
     await assert.rejects(s.core.call('merge', { agent: a }), /head moved past the reported commit/);
-    assert.deepEqual(pushes, []);
+    assert.deepEqual(s.clones.log.slice(seen).filter(([k]) => k === 'push' || k === 'pushToBase'), []);
+    assert.equal(s.clones.tip('main'), base);
     assert.ok(!git.includes('merge') && !git.includes('fetch'));
     assert.notEqual(s.row(a).state, 'merged');
     assert.equal(movedEvents((await s.core.call('wait', { delegator: d, timeout: 0, all: true })).events).length, 1);

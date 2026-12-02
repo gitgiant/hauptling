@@ -6,6 +6,7 @@ import { openDb, kvGet } from '../src/db.mjs';
 import { createCore, PROGRESS_NOTE } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
 // Worker context rotation (PRD "Leaner long sessions", part C): Docker and gh stubbed.
 
@@ -16,9 +17,6 @@ function fakeHost() {
     starts, state,
     workRoot: '/hl/work',
     async run(slot, argv, opts = {}) {
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
       if (argv[0] === 'cat') throw new Error('no file');
       if (argv[0] === 'stat') { if (argv.at(-1).endsWith(PROGRESS_NOTE) && state.noteMtime) return { stdout: `${state.noteMtime}\n` }; throw new Error('no such file'); }
       if (argv[0] === 'sh') state.brief = opts.input;
@@ -32,12 +30,12 @@ function fakeHost() {
   };
 }
 
-const settle = () => new Promise(r => setTimeout(r, 20));
 
 async function setup() {
   const db = openDb(':memory:');
   const host = fakeHost();
-  const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}), prFind: async () => null }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')),
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}), prFind: async () => null }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')),
     workerUrl: 'http://w', runnerToken: 'RUNNER', parkDelayMs: 0, log: (m) => process.env.LOG && console.error(m) });
   await core.call('slots.set', { slots: ['hl-w1'] });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
@@ -50,7 +48,7 @@ async function setup() {
   const mails = () => db.prepare('SELECT text FROM mail WHERE recipient = ?').all(id).map(m => m.text);
   const stop = async () => { await core.call('hook', { vendor: 'claude', event: 'Stop' }, who); await settle(); };
   const noteNow = () => { host.state.noteMtime = Math.ceil(Date.now() / 1000) + 1; };
-  return { db, host, core, id, row, who, reading, mails, stop, noteNow };
+  return { db, host, clones, core, id, row, who, reading, mails, stop, noteNow };
 }
 
 test('at 60% one mail asks for the progress note', async () => {

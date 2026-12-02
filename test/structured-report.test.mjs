@@ -7,22 +7,16 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
-const settle = (ms = 30) => new Promise(r => setTimeout(r, ms));
-
+/** The host: the repo's hauptling.json and the worker's container exec (`fix` makes the clone dirty); git runs in real clones. */
 function fakeHost() {
   const calls = [];
-  const state = { dirty: '', ahead: '1', head: 'abc1234def', config: null, fixDirty: false, fixFails: false };
+  const state = { config: null, fixDirty: false, fixFails: false, dirty: () => {} };
   return {
     calls, state, workRoot: '/hl/work',
     async run(user, argv) {
       calls.push(argv.join(' '));
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${state.head}\n` };
-      if (g?.[0] === 'status') { const d = state.dirty; return { stdout: d }; }
-      if (g?.[0] === 'commit') { state.dirty = ''; return { stdout: '' }; }
-      if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
       if (argv[0] === 'cat' && argv[1].endsWith('hauptling.json')) { if (!state.config) throw new Error('no file'); return { stdout: JSON.stringify(state.config) }; }
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
@@ -30,7 +24,7 @@ function fakeHost() {
     async workerExec(id, argv) {
       calls.push(`exec ${id} ${argv.join(' ')}`);
       if (state.fixFails) throw new Error('prettier: command not found');
-      if (state.fixDirty) state.dirty = ' M src/a.mjs\n';
+      if (state.fixDirty) state.dirty('src/a.mjs');
     },
     async startWorker() {}, async stopWorker() {}, async tmuxType() {},
     async tmuxAlive() { return true; }, async tmuxCapture() { return ''; },
@@ -38,7 +32,7 @@ function fakeHost() {
   };
 }
 
-function fakeGithub() {
+function fakeGithub(sha) {
   const log = [];
   return {
     log,
@@ -48,24 +42,26 @@ function fakeGithub() {
     requiredChecks: async () => [],
     prAutoMerge: async (s, n) => log.push(['auto', n]),
     prMerge: async (s, n) => log.push(['merge', n]),
-    prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
+    prView: async () => ({ state: 'OPEN', headRefOid: sha(), statusCheckRollup: [] }),
   };
 }
 
 async function setup() {
   const db = openDb(':memory:');
   const host = fakeHost();
-  const gh = fakeGithub();
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const gh = fakeGithub(() => row().sha);
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
+  host.state.dirty = (file) => clones.dirty(id, file);
   db.prepare('DELETE FROM events').run();
   const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const who = core.authenticate(row().token, 'ADMIN');
   const events = () => db.prepare('SELECT kind, text, quiet, data FROM events ORDER BY id').all().map(e => ({ ...e, data: e.data ? JSON.parse(e.data) : null }));
   const gateJobs = () => db.prepare("SELECT id FROM tests WHERE agent = ? AND purpose = 'gate'").all(id);
-  return { db, host, gh, core, d, id, row, who, events, gateJobs };
+  return { db, host, gh, clones, core, d, id, row, who, events, gateJobs };
 }
 
 test('a plain report is status done: typed data on [report], gate as before', async () => {
@@ -75,7 +71,7 @@ test('a plain report is status done: typed data on [report], gate as before', as
   assert.equal(r.status, 'done');
   assert.equal(s.row().report_status, 'done');
   const ev = s.events().find(e => e.kind === 'report');
-  assert.deepEqual([ev.data.status, ev.data.sha, ev.data.commits], ['done', 'abc1234def', 1]);
+  assert.deepEqual([ev.data.status, ev.data.sha, ev.data.commits], ['done', s.clones.head(s.id), 1]);
   assert.equal(s.gateJobs().length, 1);
 });
 
@@ -102,7 +98,8 @@ test('question: nothing pushed; the worker is blocked and the delegator gets [qu
   const r = await s.core.call('report', { text: 'which table?', status: 'question', questions: ['Use the users or accounts table?'] }, s.who);
   assert.equal(r.status, 'question');
   assert.equal(s.row().state, 'blocked');
-  assert.ok(!s.host.calls.some(c => c.includes('push')), 'nothing pushed');
+  assert.ok(!s.clones.log.some(([k]) => k === 'push' || k === 'pushToBase'), 'nothing pushed');
+  assert.equal(s.clones.tip(s.row().branch), null);
   const ev = s.events().find(e => e.kind === 'question');
   assert.equal(ev.quiet, 0);
   assert.deepEqual(ev.data.questions, ['Use the users or accounts table?']);
@@ -125,10 +122,12 @@ test('auto-fix: the repo\'s fix command runs in the container before the push; i
   s.host.state.fixDirty = true;
   const r = await s.core.call('report', { text: 'done' }, s.who);
   assert.equal(r.fix, 'auto-fix committed changes');
-  const i = s.host.calls.findIndex(c => c.startsWith(`exec ${s.id} npx prettier`));
-  const commit = s.host.calls.findIndex((c, j) => j > i && c.includes('commit --quiet -m hauptling: auto-fix'));
-  const push = s.host.calls.findIndex(c => c.includes(' push '));
-  assert.ok(i >= 0 && commit > i && push > commit, s.host.calls.join('\n'));
+  assert.ok(s.host.calls.some(c => c.startsWith(`exec ${s.id} npx prettier`)), s.host.calls.join('\n'));
+  // The fix's change is its own commit, on top of the work, and that is what was pushed.
+  assert.equal(s.clones.git(s.id, 'log', '-1', '--format=%s'), 'hauptling: auto-fix');
+  assert.deepEqual(s.clones.git(s.id, 'show', '--name-only', '--format=', 'HEAD').split('\n'), ['src/a.mjs']);
+  assert.equal(s.clones.git(s.id, 'status', '--porcelain'), '');
+  assert.equal(s.clones.tip(s.row().branch), s.clones.head(s.id), 'pushed after the fix commit');
   assert.match(s.events().find(e => e.kind === 'report').text, /auto-fix committed changes/);
 });
 

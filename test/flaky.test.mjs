@@ -7,17 +7,12 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
-
-const settle = (ms = 30) => new Promise(r => setTimeout(r, ms));
+import { settle, tempClones } from './clone-fixture.mjs';
 
 function fakeHost() {
   return {
     workRoot: '/hl/work',
     async run(user, argv) {
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
-      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -29,14 +24,15 @@ function fakeHost() {
 
 async function setup() {
   const db = openDb(':memory:');
+  const clones = tempClones();
   const merged = [];
   const gh = {
     gitAuthEnv: async () => ({}), prFind: async () => null,
     prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }),
     requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async (s, n) => merged.push(n),
-    prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
+    prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }),
   };
-  const core = createCore({ db, host: fakeHost(), github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host: fakeHost(), github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -46,7 +42,7 @@ async function setup() {
   await settle();
   const events = () => db.prepare('SELECT kind, text, data FROM events ORDER BY id').all();
   const fail = { status: 'fail', passed: 9, failed: 1, failures: [{ test_id: 'net › retries', loc: 'test/net.test.mjs:40', message: 'timeout' }] };
-  return { db, core, id, row, merged, events, fail };
+  return { db, core, clones, id, row, merged, events, fail };
 }
 
 test('a failed gate job reruns its failing test files once; a pass there passes the gate and records the test as flaky', async () => {

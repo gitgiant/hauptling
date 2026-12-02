@@ -11,9 +11,9 @@ import { staticSettings } from '../src/settings.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels, setVendorEnabled } from '../src/models.mjs';
+import { git, settle, tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
-const settle = () => new Promise(r => setTimeout(r, 20));
 
 function fakeHost() {
   const calls = [];
@@ -21,11 +21,6 @@ function fakeHost() {
     calls, slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
     async run(user, argv) {
       calls.push([user, ...argv]);
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
-      if (g?.[0] === 'status') return { stdout: this.dirty || '' };
-      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
       return { stdout: '' };
     },
     workRoot: '/hl/work',
@@ -74,12 +69,13 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
   const flags = { localOff: false };
   const models = () => { const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg }; if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } }; return m; };
   const settings = staticSettings({ flakyRerun: false });
-  const core = createCore({ db, host, settings, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const events = (kind) => db.prepare('SELECT * FROM events WHERE kind = ? ORDER BY id').all(kind);
   const easy = (brief = '# Small\nDo it.') => core.call('spawn', { delegator: d, brief, mode: 'rule', difficulty: 'easy' });
-  return { db, host, gh, ep, local, core, d, row, events, easy, flags, settings };
+  return { db, host, gh, clones, ep, local, core, d, row, events, easy, flags, settings };
 }
 
 test('rotation: easy work goes to a local worker first while its endpoint can take one; other work never', async () => {
@@ -192,7 +188,8 @@ const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
 test('escalation: a failed local worker is killed and respawned on the next paid vendor at tier 1, from its branch', async () => {
   const s = await setup();
   const id = await running(s);
-  s.host.dirty = ' M a.txt';
+  s.clones.started(id);
+  s.clones.dirty(id, 'a.txt');
   s.core.emit(s.d, id, 'failed', `${id} failed: pi crashed`, undefined, { error: 'pi crashed' });
   await settle(); await settle();
   const to = escalatedTo(s, id);
@@ -203,8 +200,10 @@ test('escalation: a failed local worker is killed and respawned on the next paid
   const cfg = loadModels(join(tmpdir(), 'none.json'));
   assert.equal(cfg.vendors[n.vendor].models.find(m => m.id === n.model).tier, 1);
   assert.equal(n.start_from, s.row(id).branch, 'goes on from the local branch');
-  assert.ok(s.host.calls.some(c => c.includes('commit') && c.some(x => /escalated/.test(x))), 'its work committed');
-  assert.ok(s.host.calls.some(c => c.includes('push') && c.includes(`HEAD:refs/heads/${s.row(id).branch}`)), 'and pushed');
+  const branch = s.row(id).branch;
+  assert.match(git(s.clones.origin, 'log', '-1', '--format=%s', branch), /escalated/, 'its work committed and pushed');
+  assert.equal(git(s.clones.origin, 'show', `${branch}:a.txt`), 'dirty', 'with the uncommitted change');
+  assert.equal(s.clones.exists(id), false, 'the killed clone is removed');
   const ev = s.events('escalated').at(-1);
   assert.match(ev.text, /escalated: failed: pi crashed/);
   assert.equal(ev.quiet, 1, 'quiet: it only wakes when the respawn fails');

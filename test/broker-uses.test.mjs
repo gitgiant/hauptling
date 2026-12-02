@@ -8,12 +8,12 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import * as D from '../src/decisions.mjs';
 import * as bd from '../src/broker-decisions.mjs';
 import * as judge from '../src/judge.mjs';
 import { ruleFor } from '../src/rules.mjs';
 
-const settle = (ms = 40) => new Promise(r => setTimeout(r, ms));
 const ago = (m) => new Date(Date.now() - m * 60e3).toISOString();
 const qid = (q) => (typeof q === 'string' ? q : q.id);
 const cat = D.loadCatalogue();
@@ -50,19 +50,13 @@ function seedLabels(db, q, truth = null) {
   for (let i = 0; i < D.ADVISORY_UNDER; i++) D.labelDecision(db, D.logCall(db, { question: q, version: 1, type: c.type, model: 'kev', p: 0.99, answer: truth, subject: 'seed', at: '2026-11-01T00:00:00.000Z' }), truth);
 }
 
-function fakeHost(state) {
+function fakeHost() {
   const calls = [];
   return {
     calls, screen: '', cli: 'up',
     workRoot: '/hl/work',
     async run(user, argv) {
       calls.push(argv.join(' '));
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${state.sha}\n` };
-      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
-      if (g?.[0] === 'diff' && g[1] === '--stat') return { stdout: ' src/a.mjs | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)\n' };
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -79,19 +73,19 @@ function fakeHost(state) {
 
 async function setup({ answers = {}, sure = [], gate = false, rules = true, local = true, seed = [], spawn = true } = {}) {
   const db = openDb(':memory:');
-  const state = { sha: 'abc1234def' };
-  const host = fakeHost(state);
+  const host = fakeHost();
+  const clones = tempClones();
   const merged = [];
   const gh = {
     gitAuthEnv: async () => ({}), prFind: async () => null,
     prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }),
     requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async (s, n) => merged.push(n),
-    prView: async () => ({ state: 'OPEN', headRefOid: state.sha, statusCheckRollup: [] }),
+    prView: async () => ({ state: 'OPEN', headRefOid: row()?.sha, statusCheckRollup: [] }),
   };
   for (const [q, truth] of seed) seedLabels(db, q, truth);
   for (const q of sure) if (!seed.some(([x]) => x === q)) seedLabels(db, q);
   const fl = local ? fakeLocal(db, answers, { sure }) : null;
-  const core = createCore({ db, host, github: gh, local: fl, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host, clone: clones.clone, github: gh, local: fl, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', gate, rules });
   let id = null;
   if (spawn) ({ id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' }));
@@ -105,7 +99,7 @@ async function setup({ answers = {}, sure = [], gate = false, rules = true, loca
     db.prepare('UPDATE identities SET seen_at = ? WHERE identity = ?').run(ago(m), id);
     db.prepare('UPDATE agents SET last_activity_at = ? WHERE id = ?').run(ago(m), id);
   };
-  return { db, host, core, fl, d, id, row, who, merged, events, mails, quiet, state };
+  return { db, host, clones, core, fl, d, id, row, who, merged, events, mails, quiet };
 }
 
 // ---------- failure-class fallback ----------
@@ -326,10 +320,11 @@ test('report checks, advisory: logged on the report and diff stat; the merge goe
   await s.core.call('report', { text: 'Did half; the rest is TODO' }, s.who);
   await settle();
   assert.deepEqual(s.merged, [5]);
+  const sha = s.clones.head(s.id);
   const a = s.fl.asked.find(x => x.ids.includes('report-unfinished'));
   assert.deepEqual(a.ids, ['report-unfinished', 'report-untested']);
   assert.match(a.state, /Did half[\s\S]*Diff stat:[\s\S]*1 file changed/);
-  assert.equal(a.subject, `${s.id}@abc1234def`);
+  assert.equal(a.subject, `${s.id}@${sha.slice(0, 12)}`);
 });
 
 test('report checks, calibrated: hold, one mail; a new report re-checks; the second hold wakes; hauptling merge overrides', async () => {
@@ -365,15 +360,16 @@ test('report checks: a new report that no longer fires merges; a partial report 
   await s.core.call('report', { text: 'Did half' }, s.who);
   await settle();
   assert.deepEqual(s.merged, []);
+  const sha = s.row().sha;
   unfinished = false;
-  s.state.sha = 'fff0000aaa';
+  s.clones.commit(s.id);
   await s.core.call('report', { text: 'Finished the rest, npm test passes' }, s.who);
   await settle();
   assert.deepEqual(s.merged, [5]);
-  const first = calls(s.db, 'report-unfinished').filter(r => r.subject === `${s.id}@abc1234def`);
+  const first = calls(s.db, 'report-unfinished').filter(r => r.subject === `${s.id}@${sha.slice(0, 12)}`);
   assert.equal(first.length, 1);
   assert.equal(first[0].truth, 'yes', 'the work changed after the hold');
-  assert.equal(calls(s.db, 'report-untested').find(r => r.subject === `${s.id}@abc1234def`).truth, 'yes');
+  assert.equal(calls(s.db, 'report-untested').find(r => r.subject === `${s.id}@${sha.slice(0, 12)}`).truth, 'yes');
 });
 
 test('report checks: merged and not reverted for 7 days → labelled no (hourly, from poll)', async () => {

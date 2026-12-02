@@ -14,6 +14,7 @@ import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import { attachRemote, keysFromBytes } from '../src/terminal.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
 /** Hub and satellite tests (PRD "Several hosts"): two brokers in this process, each with its own home, store and port. */
@@ -32,10 +33,11 @@ const waitFor = async (cond, what, ms = DEADLINE_MS) => {
 
 /**
  * A broker in this process. `opts`: a clock function, or {clock, host, github, notify, joinTo: hub broker}; with
- * `joinTo` it joins that hub first and runs as its satellite (`sat`: the link, not started yet).
+ * `joinTo` it joins that hub first and runs as its satellite (`sat`: the link, not started yet). `clones`: the agents'
+ * git (test/clone-fixture.mjs); brokers that share one share the origin, as hub and satellites share GitHub.
  */
 async function startBroker(t, name, opts = {}) {
-  const { clock = () => Date.now(), host = {}, github = {}, notify = () => false, joinTo = null, capabilities = CAPS, settings = staticSettings() } = typeof opts === 'function' ? { clock: opts } : opts;
+  const { clock = () => Date.now(), host = {}, github = {}, notify = () => false, joinTo = null, capabilities = CAPS, settings = staticSettings(), clones = tempClones() } = typeof opts === 'function' ? { clock: opts } : opts;
   const homeDir = mkdtempSync(join(tmpdir(), `hl-${name}-`));
   const db = openDb(join(homeDir, 'hauptling.db'));
   const logs = [];
@@ -47,7 +49,7 @@ async function startBroker(t, name, opts = {}) {
     sat = createSatellite({ db, config, log, heartbeatMs: 40, minDelayMs: 10, maxDelayMs: 40, capabilities: async () => capabilities, onCommand: (c) => core.command(c), onRpc: (op, args) => dash.remote(op, args) });
     t.after(() => sat.stop());
   }
-  core = createCore({ db, host, settings, github, notify, hub, satellite: sat, parkDelayMs: 0, log, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
+  core = createCore({ db, host, settings, clone: clones.clone, github, notify, hub, satellite: sat, parkDelayMs: 0, log, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
   // The real dashboard (part 3): the hub's has its hub, a satellite's none (as in runBroker).
   dash = createDashboard({ db, dbPath: join(homeDir, 'hauptling.db'), core, host, hub: joinTo ? null : hub, log });
   const server = createServer(brokerHandler({ core, hub, dash, adminToken: `ADMIN-${name}`, log }));
@@ -67,7 +69,7 @@ async function startBroker(t, name, opts = {}) {
     const res = await fetch(`${url}${path}`, { method, headers: { ...(cookie ? { cookie } : {}), ...(method === 'POST' ? { 'x-hauptling': '1', 'content-type': 'application/json' } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, json: await res.json().catch(() => null) };
   };
-  return { homeDir, db, hub, core, dash, url, port, api, dashReq, logs, down, up: () => listen(port), sat, config, host, github };
+  return { homeDir, db, hub, core, dash, url, port, api, dashReq, logs, down, up: () => listen(port), sat, config, host, github, clones };
 }
 
 const CAPS = { vendors: { claude: ['hl-w1', 'hl-w2'] }, free: { claude: 2 }, gpu: false, maxWorkers: 6 };
@@ -294,7 +296,7 @@ test('without satellites the hub answers as before and has none to list', async 
 
 // ---------- part 2: placement, commands, mirror ----------
 
-/** A worker host that records what it is asked to do; git answers from a tiny model, test jobs pass. */
+/** A worker host that records what it is asked to do; the dashboard's diff is canned, test jobs pass. */
 function fakeHost({ gpu = false } = {}) {
   const calls = [];
   const typed = [];
@@ -302,10 +304,8 @@ function fakeHost({ gpu = false } = {}) {
     calls, typed, workRoot: '/hl/work',
     async run(slot, argv) {
       calls.push([slot, ...argv]);
+      // The dashboard's own diff (core's git runs on real clones: test/clone-fixture.mjs).
       const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
-      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
       if (g?.[0] === 'merge-base') return { stdout: 'abc1234def567\n' };
       if (g?.[0] === 'diff' && g[1] === '--stat=120') return { stdout: ' a.txt | 1 +\n' };
       if (g?.[0] === 'diff') return { stdout: 'diff --git a/a.txt b/a.txt\n+made on sat1\n' };
@@ -348,7 +348,7 @@ function placementHub({ hubHost = fakeHost(), satellites = {}, settings = static
   const db = openDb(':memory:');
   let core;
   const hub = createHub({ db, emit: (...a) => core.emit(...a) });
-  core = createCore({ db, host: hubHost, settings, github: fakeGithub(), hub, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
+  core = createCore({ db, host: hubHost, settings, clone: tempClones().clone, github: fakeGithub(), hub, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
   const at = new Date().toISOString();
   for (const [name, { online = true, ...caps }] of Object.entries(satellites)) {
     db.prepare('INSERT INTO hosts (name, key_hash, created_at, online, capabilities) VALUES (?, ?, ?, ?, ?)').run(name, `hash-${name}`, at, online ? 1 : 0, JSON.stringify({ ...CAPS, ...caps }));
@@ -438,8 +438,9 @@ test('placement: maxWorkers per host, and the delegator limit counts agents on e
 async function twoHosts(t) {
   const toasts = [];
   const satToasts = [];
-  const hub = await startBroker(t, 'hub', { host: fakeHost(), settings: staticSettings({ maxWorkers: 1 }), github: fakeGithub(), notify: (n) => toasts.push(n) });
-  const sat = await startBroker(t, 'sat1', { joinTo: hub, host: fakeHost(), github: fakeGithub(), notify: (n) => satToasts.push(n) });
+  const clones = tempClones();
+  const hub = await startBroker(t, 'hub', { host: fakeHost(), settings: staticSettings({ maxWorkers: 1 }), github: fakeGithub(), notify: (n) => toasts.push(n), clones });
+  const sat = await startBroker(t, 'sat1', { joinTo: hub, host: fakeHost(), github: fakeGithub(), notify: (n) => satToasts.push(n), clones });
   sat.sat.start();
   await waitFor(() => hub.hub.list()[0]?.capabilities, 'satellite state');
   const d = (await hub.api('delegator.start', { repo: 'gitgiant/demo', max: 5, host: 'sat1' })).result.id;
@@ -451,11 +452,11 @@ async function twoHosts(t) {
   const hubRow = (id) => hub.db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const satRow = (id) => sat.db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const events = async () => (await hub.api('wait', { delegator: d, timeout: 0, all: true })).result.events;
-  return { hub, sat, d, spawn, hubRow, satRow, events, toasts, satToasts };
+  return { hub, sat, clones, d, spawn, hubRow, satRow, events, toasts, satToasts };
 }
 
 test('a spawn on a satellite runs there; report, gate-passed and merged reach the hub\'s wait', async (t) => {
-  const { hub, sat, d, spawn, hubRow, satRow, events } = await twoHosts(t);
+  const { hub, sat, clones, d, spawn, hubRow, satRow, events } = await twoHosts(t);
   const { id, host } = await spawn();
   assert.equal(host, 'sat1');
   assert.ok(sat.host.calls.some(c => c[0] === 'start' && c[2] === id), 'the satellite started the worker');
@@ -466,6 +467,8 @@ test('a spawn on a satellite runs there; report, gate-passed and merged reach th
   assert.equal((await hub.api('agents', { delegator: d })).result[0].status, 'working: Remote task');
 
   // The worker reports to its own broker (the satellite): PR, gate test on the satellite's queue, merge, poll.
+  clones.started(id);
+  const head = clones.head(id);
   const who = sat.core.authenticate(satRow(id).token, 'x');
   await sat.core.call('report', { text: 'did it' }, who);
   await waitFor(() => hubRow(id).state === 'merged', 'merged on the hub');
@@ -478,7 +481,8 @@ test('a spawn on a satellite runs there; report, gate-passed and merged reach th
   const r = hubRow(id);
   assert.equal(r.pr_url, 'https://github.com/gitgiant/demo/pull/7');
   assert.equal(r.gate, 'tests');
-  assert.equal(r.sha, 'abc1234def');
+  assert.equal(r.sha, head);
+  assert.equal(clones.tip(`hl/${id}`), head, 'the satellite pushed the branch the PR merges');
   const [job] = hub.db.prepare('SELECT * FROM tests').all();
   assert.equal(job.host, 'sat1', 'the gate job ran on the satellite; the hub mirrors it');
   assert.equal(job.state, 'done');

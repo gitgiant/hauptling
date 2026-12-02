@@ -77,7 +77,7 @@ export function tempClones({ work = (a) => a.role === 'impl' || a.role === 'test
     inflight++;
     try {
       // The worker's work comes after its start (checkout, then any stack merges): committed before core's next look.
-      if (a.dir && pending.has(path(a)) && k !== 'stack') { pending.delete(path(a)); commit(a); }
+      if (a.dir && pending.has(path(a)) && k !== 'stack') { pending.delete(path(a)); if (existsSync(path(a))) commit(a); }
       const r = await f(a, ...rest);
       if (k === 'checkout' && rest[1]?.fetch === false && rest[0] !== a.branch && work(a)) pending.add(path(a));
       return r;
@@ -86,7 +86,7 @@ export function tempClones({ work = (a) => a.role === 'impl' || a.role === 'test
   const seedDir = join(root, 'seed');
   return {
     clone, origin, root, log, path, commit,
-    started: (who) => { if (pending.delete(path(who))) commit(who); },
+    started: (who) => { if (pending.delete(path(who)) && existsSync(path(who))) commit(who); },
     /** git in `who`'s clone. */
     git: (who, ...args) => git(path(who), ...args),
     head: (who) => git(path(who), 'rev-parse', 'HEAD'),

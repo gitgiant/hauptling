@@ -16,11 +16,12 @@ import { dirname, join } from 'node:path';
  *   git(a: CloneAgent, args: string[], opts?: object): Promise<string>,
  *   fresh(a: CloneAgent): Promise<void>,
  *   exists(a: CloneAgent): Promise<boolean>,
+ *   remove(a: CloneAgent): Promise<void>,
  *   lsRemote(a: CloneAgent, ref: string): Promise<string>,
  * }} CloneAdapter
  * `git` runs git in the clone and resolves its trimmed stdout (rejects on a non-zero exit); `fresh` replaces whatever
- * is at the clone's place with a new clone of its repo; `exists` says whether anything is there; `lsRemote` asks the
- * repo's remote without a clone.
+ * is at the clone's place with a new clone of its repo; `exists` says whether anything is there; `remove` deletes it;
+ * `lsRemote` asks the repo's remote without a clone.
  */
 
 /** The range of an agent's own change: from its stacked start point, else from where it left base. */
@@ -41,6 +42,8 @@ export function createClone(io) {
       await io.fresh(a);
       return git(a, ['rev-parse', '--abbrev-ref', 'HEAD']);
     },
+    /** The clone deleted (nothing there is fine). */
+    async remove(a) { await io.remove(a); },
     /** 'clone' (a git work tree), 'missing' (nothing there) or 'other' (something that is not a work tree). */
     async presence(a) {
       if (await git(a, ['rev-parse', '--is-inside-work-tree']).then(() => true, () => false)) return 'clone';
@@ -197,6 +200,7 @@ export function hostAdapter({ host, url, env }) {
       await host.run(a.slot, ['git', 'clone', '--quiet', url(a), a.dir], { env: await env(a) });
     },
     exists: (a) => host.run(a.slot, ['test', '-e', a.dir]).then(() => true, () => false),
+    async remove(a) { await host.run(a.slot, ['rm', '-rf', a.dir]); },
     async lsRemote(a, ref) { return (await host.run(a.slot, ['git', 'ls-remote', url(a), ref], { env: await env(a) })).stdout; },
   };
 }
@@ -229,6 +233,7 @@ export function localAdapter({ root, origin }) {
       await runGit(null, ['clone', '--quiet', origin, path(a)]);
     },
     exists: async (a) => existsSync(path(a)),
+    remove: async (a) => rmSync(path(a), { recursive: true, force: true }),
     lsRemote: (a, ref) => runGit(null, ['ls-remote', origin, ref]),
   };
 }

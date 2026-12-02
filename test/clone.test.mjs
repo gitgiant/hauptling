@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { changeRange } from '../src/clone.mjs';
+import { changeRange, createClone, hostAdapter } from '../src/clone.mjs';
 import { git, tempClones } from './clone-fixture.mjs';
 
 const agent = (id, extra = {}) => ({ id, slot: 'w1', dir: `/hl/work/${id}`, branch: `hl/${id}`, base: 'main', role: 'impl', ...extra });
@@ -163,4 +163,25 @@ test('checkout with fetch: a clone moves to another branch\'s latest head; commi
   assert.equal(c.head(r), sha);
   assert.equal(c.git(r, 'rev-parse', '--abbrev-ref', 'HEAD'), 'hl/r1');
   assert.deepEqual(await c.clone.commits(r, 'origin/main..HEAD'), [sha]);
+});
+
+test('hostAdapter: git in the slot\'s container with the repo\'s auth env; fresh clones the repo\'s URL; remove and ls-remote', async () => {
+  const calls = [];
+  const host = { workRoot: '/hl/work', async run(slot, argv, opts = {}) { calls.push([slot, argv.join(' '), opts.env?.TOKEN]); if (argv[0] === 'test') throw new Error('absent'); return { stdout: argv[1] === 'ls-remote' ? `${'a'.repeat(40)}\trefs/heads/main\n` : ' out \n' }; } };
+  const io = hostAdapter({ host, url: (a) => `https://github.com/${a.repo}.git`, env: async () => ({ TOKEN: 't' }) });
+  const a = agent('w1', { repo: 'gitgiant/demo' });
+  assert.equal(await io.git(a, ['rev-parse', 'HEAD']), 'out');
+  await io.fresh(a);
+  assert.equal(await io.exists(a), false);
+  await io.remove(a);
+  assert.equal(await createClone(io).remoteHead(a, 'main'), 'a'.repeat(40));
+  assert.deepEqual(calls, [
+    ['w1', 'git -C /hl/work/w1 rev-parse HEAD', 't'],
+    ['w1', 'rm -rf /hl/work/w1', undefined],
+    ['w1', 'mkdir -p /hl/work', undefined],
+    ['w1', 'git clone --quiet https://github.com/gitgiant/demo.git /hl/work/w1', 't'],
+    ['w1', 'test -e /hl/work/w1', undefined],
+    ['w1', 'rm -rf /hl/work/w1', undefined],
+    ['w1', 'git ls-remote https://github.com/gitgiant/demo.git refs/heads/main', 't'],
+  ]);
 });
