@@ -269,3 +269,30 @@ test('review pre-pass: facts for the head (repo commands, debug leftovers, CodeG
   assert.ok(gh.log.some(l => l[0] === 'comment' && /Pre-review facts/.test(l[2])));
   await assert.rejects(core.call('review.facts', {}, as(id)), /Only reviewers/);
 });
+
+/** The reviewer a task spawned with `extra` gets, once its gate passed. */
+async function reviewerFor(extra, overrides = null) {
+  const t = await setup({ review: true }, overrides);
+  const id = await t.spawnImpl({ allowTier: true, ...extra });
+  await t.core.call('report', { text: 'done' }, t.as(id)); await settle();
+  await t.pass(await t.claim()); await settle();
+  const r = t.row(t.row(id).reviewer);
+  return [r.vendor, r.model];
+}
+
+test('reviewer tier follows the implementer, at least tier 2, at the lowest price within it', async () => {
+  assert.deepEqual(await reviewerFor({ model: 'haiku-5-5' }), ['codex', 'gpt-6.2-sol'], 'tier 1 implementer → tier 2');
+  assert.deepEqual(await reviewerFor({ model: 'sonnet-5-5' }), ['codex', 'gpt-6.2-sol']);
+  assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }), ['codex', 'gpt-6.2-astra'], 'tier 3 → tier 3');
+  const noCodex = { vendors: { codex: { enabled: false } } };
+  assert.deepEqual(await reviewerFor({ model: 'haiku-5-5' }, noCodex), ['agy', 'claude-sonnet-5-5-medium'], 'cheapest tier 2 model, not the first listed');
+  const alone = { vendors: { codex: { enabled: false }, agy: { enabled: false } } };
+  assert.deepEqual(await reviewerFor({ model: 'haiku-5-5' }, alone), ['claude', 'sonnet-5-5'], 'same vendor: tier 2 too');
+  assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, alone), ['claude', 'fable-5-2'], 'a different model of tier 3');
+});
+
+test('--review-vendor and --review-model override the tier rule', async () => {
+  assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewModel: 'gpt-6.2-astra' }), ['codex', 'gpt-6.2-astra']);
+  assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewVendor: 'codex', reviewModel: 'gpt-6-luna' }), ['codex', 'gpt-6-luna']);
+  assert.deepEqual(await reviewerFor({ model: 'opus-5-5', reviewVendor: 'claude' }), ['claude', 'opus-5-5'], 'a vendor alone still follows the tier');
+});

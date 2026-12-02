@@ -63,7 +63,7 @@ test('usage: Codex rollout tail → last token_count; cost estimated from models
   const u = normalizeUsage('codex', p, { usd_in: 1.25, usd_out: 10 });
   assert.equal(u.tokens_in, 113086);
   assert.equal(u.context_pct, 6.9);
-  assert.equal(u.cost_usd, 0.1515);
+  assert.equal(u.cost_usd, 0.0378, '11966 fresh × 1.25 + 101120 cached × 0.125 + 1017 out × 10');
   assert.equal(u.cost_estimated, true);
   assert.deepEqual(u.limits.map(l => [l.window, l.used_pct]), [['5h', 1], ['week', 73]]);
   assert.equal(normalizeUsage('codex', p, { usd_in: null, usd_out: null }).cost_usd, null, 'unknown price → unknown cost');
@@ -443,4 +443,14 @@ test('usage: Codex cache reads are kept and summed across sessions, for a goal\'
   acc = accumulate(acc, { ...u, tokens_in: 100, tokens_out: 10, cache_read_tokens: 50 }, { vendor: 'codex', sessionId: 's2' });
   assert.equal(acc.cache_read_tokens, 101170);
   assert.equal(agentSpend(acc).tokens, Math.round(113186 - 101170 + 101170 * 0.1 + 1027));
+});
+
+test('usage: cache reads are priced at the cache rate, 10% of input without usd_cache', () => {
+  const p = { info: { total_token_usage: { input_tokens: 1_600_000, cached_input_tokens: 1_400_000, output_tokens: 5000 } } };
+  const astra = loadModels(join(tmpdir(), 'none.json')).vendors.codex.models.find(m => m.id === 'gpt-6.2-astra');
+  const u = normalizeUsage('codex', p, astra);
+  assert.equal(u.cost_usd, 2.92, '0.2M × 8 + 1.4M × 0.8 + 5k × 40');
+  assert.deepEqual([u.tokens_in, u.cache_read_tokens, u.tokens_out], [1_600_000, 1_400_000, 5000]);
+  assert.equal(normalizeUsage('codex', p, { ...astra, usd_cache: 2 }).cost_usd, 4.6, 'usd_cache wins');
+  assert.equal(normalizeUsage('codex', p, { ...astra, usd_cache: 0 }).cost_usd, 1.8);
 });

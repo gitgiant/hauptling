@@ -217,6 +217,7 @@ test('a goal end to end: planner plans, tasks merge, final gate, final review, d
   const v = row(JSON.parse(g.final).verifier);
   assert.equal(v.role, 'verify');
   assert.notEqual(v.vendor, 'claude', 'another vendor than the planner\'s when one has headroom');
+  assert.deepEqual([v.vendor, v.model], ['codex', 'gpt-6.2-astra'], 'the final reviewer stays at the top tier');
   assert.match(host.inputs.find(x => x.includes('# Final review of goal')), /- R1: The API answers\n- R2: The UI shows it/);
   await assert.rejects(core.call('goal.verdict', { verdict: [{ id: 'R1', met: true }] }, t.as(v.id)), /misses R2/);
   const out = await core.call('goal.verdict', { verdict: [{ id: 'R1', met: true }, { id: 'R2', met: true }] }, t.as(v.id));
