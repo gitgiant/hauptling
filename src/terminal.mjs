@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join as pathJoin } from 'node:path';
-import { HELD, isHeld } from './db.mjs';
+import * as A from './agents.mjs';
 import { shellLine } from './util.mjs';
 import { SESSION_RE as DELEGATOR_RE, SESSION_SIZE as DELEGATOR_SIZE } from './delegators.mjs';
 import { openChannel, tmuxQuote } from './termchannel.mjs';
@@ -38,7 +38,6 @@ const KEYS = new Set(['Enter', 'BSpace', 'Tab', 'BTab', 'Escape', 'Up', 'Down', 
   ...'abcdefghijklmnopqrstuvwxyz'.split('').map(c => `C-${c}`)]);
 const LOGIN = { claude: ['claude', '/login'], codex: ['codex', 'login'], agy: ['agy'] };
 const LOGIN_RE = /^login-(hl-[\w-]+)-(claude|codex|agy)$/;
-const LIVE = ['spawning', 'restarting', 'paused', 'working', 'blocked', 'done'];
 /** Change notifications become at most one frame per this long (30 frames/s). */
 export const FRAME_GAP_MS = 33;
 /** Keys and relayed reads keep a session's channel open this long after their last use. */
@@ -122,12 +121,13 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     if (m) return { kind: 'login', sid, slot: m[1], vendor: m[2] };
     if (DELEGATOR_RE.test(sid)) return { kind: 'delegator', sid };
     const a = agentRow(sid);
-    if (!a || !a.slot || !LIVE.includes(a.state) || isHeld(a)) throw new Error(`No live session ${sid}`);
+    if (!a || !a.slot || !A.active(a)) throw new Error(`No live session ${sid}`);
+    // waits: paused or restarting, so its tmux answers nothing for now.
     if (a.host && a.host !== 'hub') {
       if (!rpc) throw new Error(`${sid} runs on ${a.host}; its terminal is there`);
-      return { kind: 'remote', sid, host: a.host, id: a.id, state: a.state };
+      return { kind: 'remote', sid, host: a.host, id: a.id, state: A.shown(a), waits: A.pausedOrRestarting(a) };
     }
-    return { kind: 'agent', sid, slot: a.slot, id: a.id, state: a.state };
+    return { kind: 'agent', sid, slot: a.slot, id: a.id, state: A.shown(a), waits: A.pausedOrRestarting(a) };
   }
 
   // ---------- channels (PRD "Typing feels instant") ----------
@@ -237,7 +237,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
    */
   async function screen(sid, since = null, sinceHistory = null) {
     const s = resolve(sid);
-    if (s.state === 'paused' || s.state === 'restarting') {
+    if (s.waits) {
       const e = chans.get(sid);
       if (e) shut(e); // a frozen tmux would answer nothing; reopened once it is live
       return { text: null, history: null, alive: true };
@@ -267,16 +267,16 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
 
   function input(sid, on) {
     const s = resolve(sid);
-    if (on && ['paused', 'restarting'].includes(s.state)) throw new Error(`Session is ${s.state}`);
+    if (on && s.waits) throw new Error(`Session is ${s.state}`);
     if (on) inputUntil.set(sid, now() + INPUT_IDLE_MS); else inputUntil.delete(sid);
     if (on && s.kind !== 'remote') lease(sid);
     return inputState(sid);
   }
   function inputState(sid) {
-    const state = agentRow(sid)?.state;
-    if (state === 'paused' || state === 'restarting') {
+    const a = agentRow(sid);
+    if (A.pausedOrRestarting(a)) {
       inputUntil.delete(sid);
-      return { input: false, until: null, state };
+      return { input: false, until: null, state: A.shown(a) };
     }
     const until = inputUntil.get(sid) || 0;
     if (until && until <= now()) inputUntil.delete(sid);
@@ -338,14 +338,14 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
   async function relayKeys(id, batch) {
     const s = resolve(id);
     if (s.kind !== 'agent') throw new Error(`No live session ${id}`);
-    if (['paused', 'restarting'].includes(s.state)) throw new Error(`Session is ${s.state}`);
+    if (s.waits) throw new Error(`Session is ${s.state}`);
     checkKeys(batch);
     await send(s, batch);
     return { ok: true };
   }
 
   /** A worker of this vendor running on the slot, or on one sharing its sign-in: it refreshes the same credential file. */
-  const runningOn = (slot, vendor) => db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND vendor = ? AND (host IS NULL OR host = 'hub') AND state IN ('spawning','restarting','paused','working','blocked','done') AND NOT ${HELD}`).all(vendor)
+  const runningOn = (slot, vendor) => db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND vendor = ? AND (host IS NULL OR host = 'hub') AND ${A.sql.active()}`).all(vendor)
     .find(a => signinSlot(a.slot, vendor) === signinSlot(slot, vendor))?.id || null;
 
   // ---------- window size ----------
@@ -406,7 +406,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     }
     let s;
     try { s = resolve(sid); } catch { drop(sid); return Promise.resolve(); } // the agent ended: its window is gone
-    if (s.state === 'paused' || s.state === 'restarting') {
+    if (s.waits) {
       if (!want) again(sid, z, RESIZE_REFRESH_MS);
       return Promise.resolve();
     }
@@ -438,7 +438,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     leases.get(id)?.();
     leases.delete(id);
     const expire = () => { leases.set(id, later(() => relayResize(id, null).catch(e => log(`terminal size ${id}: ${e.message}`)), RESIZE_LEASE_MS)); };
-    if (s.state === 'paused' || s.state === 'restarting') { expire(); return { ok: true }; } // restored once it is live
+    if (s.waits) { expire(); return { ok: true }; } // restored once it is live
     if (clean) expire();
     await host.tmuxResize(s.slot, s.id, clean);
     return { ok: true };
@@ -458,7 +458,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
 
   /** At broker start nobody is watching yet: this host's agents and delegator sessions get their default size back. */
   async function restoreSizes() {
-    const rows = db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND (host IS NULL OR host = 'hub') AND state IN ('spawning','working','blocked','done')`).all();
+    const rows = db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND (host IS NULL OR host = 'hub') AND (${A.sql.spawning()} OR ${A.sql.atWork()})`).all();
     await Promise.all(rows.filter(a => !sizing.has(a.id)).map(a => Promise.resolve(host.tmuxResize?.(a.slot, a.id, null)).catch(e => log(`terminal size ${a.id}: ${e.message}`))));
     const sessions = await listDelegators().catch(() => []);
     await Promise.all(sessions.filter(d => d.alive && !sizing.has(d.sid)).map(d => delegatorResize(d.sid, null).catch(e => log(`terminal size ${d.sid}: ${e.message}`))));

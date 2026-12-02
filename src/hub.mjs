@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { tx } from './db.mjs';
+import * as A from './agents.mjs';
 import { token } from './util.mjs';
 
 /*
@@ -23,8 +24,6 @@ const HOST_NAME = /^[a-z0-9][a-z0-9.-]{0,62}$/;
 const KIND = /^[a-z][a-z0-9-]{0,39}$/;
 /** Kinds only the hub raises. */
 const HUB_KINDS = new Set(['host-lost']);
-/** Agent states that still hold (or wait for) a worker; ended and failed ones don't care where their host went. */
-const LIVE = ['queued', 'waiting', 'spawning', 'restarting', 'paused', 'working', 'blocked', 'done', 'parked'];
 
 const sha = (s) => createHash('sha256').update(String(s)).digest('hex');
 const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
@@ -243,7 +242,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
       name: h.name, online: Boolean(h.online), revoked: !h.key_hash, linked: links.has(h.name),
       lastSeen: iso(h.last_seen), offlineSince: iso(h.offline_since), lost: Boolean(h.lost_at), joinedAt: h.created_at,
       capabilities: h.capabilities ? JSON.parse(h.capabilities) : null,
-      agents: db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND state IN (${LIVE.map(() => '?').join(',')})`).get(h.name, ...LIVE).n,
+      agents: db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND ${A.sql.live()}`).get(h.name).n,
       pendingCommands: db.prepare('SELECT COUNT(*) n FROM commands WHERE host = ? AND acked_at IS NULL').get(h.name).n,
     }));
   }
@@ -257,7 +256,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
     }
     for (const h of db.prepare('SELECT name, offline_since FROM hosts WHERE online = 0 AND lost_at IS NULL AND offline_since IS NOT NULL AND offline_since <= ?').all(at - LOST_AFTER_MS)) {
       db.prepare('UPDATE hosts SET lost_at = ? WHERE name = ?').run(at, h.name);
-      const rows = db.prepare(`SELECT delegator, GROUP_CONCAT(id, ', ') ids FROM agents WHERE host = ? AND state IN (${LIVE.map(() => '?').join(',')}) GROUP BY delegator`).all(h.name, ...LIVE);
+      const rows = db.prepare(`SELECT delegator, GROUP_CONCAT(id, ', ') ids FROM agents WHERE host = ? AND ${A.sql.live()} GROUP BY delegator`).all(h.name);
       for (const r of rows) emit(r.delegator, null, 'host-lost', `${h.name} has been offline since ${iso(h.offline_since)} (over 24 h); its agents ${r.ids} are unreachable. Nothing was killed: they continue if it comes back, or \`hauptling kill\` them and spawn again.`);
       log(`hub ${h.name} lost (offline over 24 h)`);
     }

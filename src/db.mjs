@@ -341,13 +341,6 @@ export function openDb(path) {
   return db;
 }
 
-/** A delegator's queue order (PRD "Queue priority"): unparking agents first. */
-export const QUEUE_ORDER = 'unpark IS NULL, priority, created_at, rowid';
-/** In the queue: queued, or paused while queued. */
-export const IN_QUEUE = "(state = 'queued' OR (state = 'paused' AND paused_state IS 'queued'))";
-/** Paused with no container (queued, parked, or parked to give way): it counts toward no limit and holds no slot. */
-export const HELD = "(state = 'paused' AND (parked = 1 OR COALESCE(paused_state, '') IN ('queued', 'parked', 'unpark')))";
-export const isHeld = (a) => a?.state === 'paused' && (Boolean(a.parked) || ['queued', 'parked', 'unpark'].includes(a.paused_state));
 export const kvGet = (db, key) => db.prepare('SELECT value FROM kv WHERE key = ?').get(key)?.value ?? null;
 export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run(key);
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));

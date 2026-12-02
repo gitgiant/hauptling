@@ -5,7 +5,8 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, normalize } from 'node:path';
 import { cpus, freemem, hostname, totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { kvGet, kvSet, QUEUE_ORDER, IN_QUEUE, HELD, isHeld } from './db.mjs';
+import { kvGet, kvSet } from './db.mjs';
+import * as A from './agents.mjs';
 import { readOnlyQuery } from './dbquery.mjs';
 import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
@@ -39,11 +40,9 @@ import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, sc
  */
 
 const WEB = fileURLToPath(new URL('../web/dashboard/', import.meta.url));
-const ENDED = ['merged', 'killed', 'closed', 'handed-off'];
-const NO_SESSION = [...ENDED, 'failed', 'queued', 'waiting'];
+/** No clone to show a diff of: not started yet, or nothing runs for it any more. */
+const noClone = (a) => A.unstarted(a) || A.finished(a);
 /** States in which an agent still has (or waits for) a worker on its host, so that host going offline matters. */
-const HOST_LIVE = ['queued', 'waiting', 'spawning', 'restarting', 'paused', 'working', 'blocked', 'done', 'parked'];
-const WORKER_LIVE = ['spawning', 'restarting', 'paused', 'working', 'blocked', 'done'];
 /** A pushed terminal (its session has a channel) is still read this often when nothing says it changed. */
 const TERM_SAFETY_MS = 1000;
 /** A terminal relayed from a satellite ends after this many bytes; reopening starts a new one. */
@@ -73,66 +72,68 @@ export function headline(a, at = Date.now()) {
   const kind = t ? `${t.host ? 'host ' : t.gpu ? 'GPU ' : ''}${t.purpose === 'gate' ? 'merge gate' : 'tests'}` : 'tests';
   const pending = t && !t.status ? (t.state === 'running' ? `Running ${kind}${t.retry ? `, ${t.retry}` : ''}` : t.retry ? `${cap(kind)} ${t.retry}${t.position ? `, ${ordinal(t.position)} in line` : ''}` : t.position ? `${cap(kind)} queued, ${ordinal(t.position)} in line` : `Waiting to run ${kind}`) : null;
   const why = (a.status || '').replace(/^[a-z-]+:\s*/, '');
+  const parked = (text) => (A.parked(a) ? `${text} (parked)` : text);
   if (a.host_state === 'lost') return `Host lost: ${a.host} (offline over 24 h)`;
   if (a.host_state === 'offline') return `Host offline: ${a.host}`;
-  if (a.state === 'parked') return `${headline({ ...a, state: 'done' })} (parked)`;
   if (a.role === 'review') {
     // An adversarial reviewer (PRD "Software Factory"): its verdict is in its status line.
-    if (a.state === 'working') return `Reviewing ${a.depends_on}`;
-    if (a.state === 'done') return cap(why || `review of ${a.depends_on} in`);
-    if (a.state === 'closed') return `Review ended with ${a.depends_on}`;
+    if (A.working(a)) return `Reviewing ${a.depends_on}`;
+    if (A.reported(a)) return parked(cap(why || `review of ${a.depends_on} in`));
+    if (A.closed(a)) return `Review ended with ${a.depends_on}`;
   }
   const inReview = a.review_state && a.review_sha === a.sha;
-  switch (a.state) {
-    case 'paused': return isHeld(a) && a.paused_state !== 'queued' ? 'Paused by you (parked, slot freed)' : 'Paused by you';
-    case 'restarting': return 'Restarting its session';
-    case 'blocked': {
-      if (a.ask) return `Needs your answer: ${a.ask.question}`;
-      if (a.report_status === 'question') return `Asked its delegator: ${why || 'a question'}`;
-      return `Stuck${why ? `: ${why}` : ''}; attach or message it`;
-    }
-    case 'queued': {
-      if (a.headroom) return cap(a.headroom);
-      if (a.unpark) return `Unparking (${a.unpark}): ${a.blocker || `waiting for a free ${a.vendor} slot`}`;
-      return `Queued: ${a.blocker || 'waiting for a free worker slot'}`;
-    }
-    case 'waiting':
-      if (a.plan && !a.depends_on) return `Waiting for ${a.waits_on?.length ? a.waits_on.join(', ') : 'its dependencies'} to pass gate and review`;
-      return `Waiting for its spec tests${a.depends_on ? ` from ${a.depends_on}` : ''}`;
-    case 'spawning': return 'Starting its container';
-    case 'working':
-      if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
-      if (pending) return pending;
-      if (flowLabel(a, at)) return flowLabel(a, at);
-      if (a.ci_note) return `Fixing a CI failure on ${pr || 'its PR'}`;
-      if (a.review_state === 'changes') return 'Fixing review findings';
-      if (t?.status && t.status !== 'pass') return `Working; last ${kind} ${t.status}${score}`;
-      return a.role === 'tests' ? 'Writing the spec tests' : t?.status === 'pass' ? `Working; last ${kind} passed${score}` : 'Working on it';
-    case 'done':
-      if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
-      if (a.status?.startsWith('stacked:')) return `Passed; stacked: ${why}`;
-      if (a.gate === 'partial') return `Partial: ${pr || 'its branch'} open, not merging; the delegator decides`;
-      if (a.status?.startsWith('held:')) return `Passed; needs your OK to merge: ${why}`;
-      if (inReview && a.review_state === 'stuck') return 'Review still requests changes after its fix rounds; the delegator decides';
-      if (inReview && a.review_state === 'reviewing' && !pending) return `Being reviewed${a.reviewer ? ` by ${a.reviewer}` : ''}${a.status?.startsWith('gate passed') ? ' (gate passed)' : ''}`;
-      if (a.gate === 'ci') return `${pr} open, waiting for CI to merge`;
-      if (a.gate === 'tests' || a.gate === 'push') {
-        if (pending) return pending;
-        if (t?.purpose === 'gate' && t.status === 'pass') return a.gate === 'push' ? `Gate passed, pushing to ${a.base}` : pr ? `Gate passed, merging ${pr}` : `Ready to merge into ${a.base}`;
-        if (t?.purpose === 'gate') return `Merge gate ${t.status}${score}; the delegator decides`;
-      }
-      if (a.gate === 'off') return pr ? `Gate off: ${pr} merging or ready to merge` : `Gate off: ready to merge into ${a.base}`;
-      return pr ? `Done: ${pr} waiting for review` : 'Done: report sent to the delegator';
-    case 'merged': return `Merged into ${a.base || 'base'}`;
-    case 'closed': return `${pr || 'PR'} closed without merging`;
-    case 'killed': return 'Killed';
-    case 'handed-off': return 'Spec tests handed to the implementer';
-    case 'exited':
-      if (t?.purpose === 'gate' && t.status) return `Session exited; merge gate ${t.status === 'pass' ? 'passed' : t.status}${score}`;
-      return a.report ? 'Session exited after reporting' : 'Session exited without reporting';
-    case 'failed': return a.report ? `Failed: ${a.report}`.slice(0, 120) : 'Failed';
-    default: return a.state;
+  if (A.paused(a)) return A.held(a) && !A.pausedQueued(a) ? 'Paused by you (parked, slot freed)' : 'Paused by you';
+  if (A.restarting(a)) return 'Restarting its session';
+  if (A.blocked(a)) {
+    if (a.ask) return `Needs your answer: ${a.ask.question}`;
+    if (a.report_status === 'question') return `Asked its delegator: ${why || 'a question'}`;
+    return `Stuck${why ? `: ${why}` : ''}; attach or message it`;
   }
+  if (A.queued(a)) {
+    if (a.headroom) return cap(a.headroom);
+    if (A.unparking(a)) return `Unparking (${a.unpark}): ${a.blocker || `waiting for a free ${a.vendor} slot`}`;
+    return `Queued: ${a.blocker || 'waiting for a free worker slot'}`;
+  }
+  if (A.waiting(a)) {
+    if (a.plan && !a.depends_on) return `Waiting for ${a.waits_on?.length ? a.waits_on.join(', ') : 'its dependencies'} to pass gate and review`;
+    return `Waiting for its spec tests${a.depends_on ? ` from ${a.depends_on}` : ''}`;
+  }
+  if (A.spawning(a)) return 'Starting its container';
+  if (A.working(a)) {
+    if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
+    if (pending) return pending;
+    if (flowLabel(a, at)) return flowLabel(a, at);
+    if (a.ci_note) return `Fixing a CI failure on ${pr || 'its PR'}`;
+    if (a.review_state === 'changes') return 'Fixing review findings';
+    if (t?.status && t.status !== 'pass') return `Working; last ${kind} ${t.status}${score}`;
+    return a.role === 'tests' ? 'Writing the spec tests' : t?.status === 'pass' ? `Working; last ${kind} passed${score}` : 'Working on it';
+  }
+  if (A.reported(a)) {
+    if (a.status === 'gate: waiting for GPU') return parked('Merge gate waiting for the GPU');
+    if (a.status?.startsWith('stacked:')) return parked(`Passed; stacked: ${why}`);
+    if (a.gate === 'partial') return parked(`Partial: ${pr || 'its branch'} open, not merging; the delegator decides`);
+    if (a.status?.startsWith('held:')) return parked(`Passed; needs your OK to merge: ${why}`);
+    if (inReview && a.review_state === 'stuck') return parked('Review still requests changes after its fix rounds; the delegator decides');
+    if (inReview && a.review_state === 'reviewing' && !pending) return parked(`Being reviewed${a.reviewer ? ` by ${a.reviewer}` : ''}${a.status?.startsWith('gate passed') ? ' (gate passed)' : ''}`);
+    if (a.gate === 'ci') return parked(`${pr} open, waiting for CI to merge`);
+    if (a.gate === 'tests' || a.gate === 'push') {
+      if (pending) return parked(pending);
+      if (t?.purpose === 'gate' && t.status === 'pass') return parked(a.gate === 'push' ? `Gate passed, pushing to ${a.base}` : pr ? `Gate passed, merging ${pr}` : `Ready to merge into ${a.base}`);
+      if (t?.purpose === 'gate') return parked(`Merge gate ${t.status}${score}; the delegator decides`);
+    }
+    if (a.gate === 'off') return parked(pr ? `Gate off: ${pr} merging or ready to merge` : `Gate off: ready to merge into ${a.base}`);
+    return parked(pr ? `Done: ${pr} waiting for review` : 'Done: report sent to the delegator');
+  }
+  if (A.merged(a)) return `Merged into ${a.base || 'base'}`;
+  if (A.closed(a)) return `${pr || 'PR'} closed without merging`;
+  if (A.killed(a)) return 'Killed';
+  if (A.handedOff(a)) return 'Spec tests handed to the implementer';
+  if (A.exited(a)) {
+    if (t?.purpose === 'gate' && t.status) return `Session exited; merge gate ${t.status === 'pass' ? 'passed' : t.status}${score}`;
+    return a.report ? 'Session exited after reporting' : 'Session exited without reporting';
+  }
+  if (A.failed(a)) return a.report ? `Failed: ${a.report}`.slice(0, 120) : 'Failed';
+  return A.shown(a);
 }
 
 const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.set', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'plan.retry', 'plan.detach', 'plan.cancel', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke', 'improve.approve', 'improve.reject']);
@@ -371,7 +372,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     }
     const rows = db.prepare(`
       SELECT * FROM agents
-      WHERE state NOT IN (${ENDED.map(s => `'${s}'`).join(',')}) OR updated_at >= ?
+      WHERE NOT ${A.sql.ended()} OR updated_at >= ?
         OR id IN (SELECT value FROM json_each(?))
       ORDER BY created_at
     `).all(since, JSON.stringify([...planAgents]));
@@ -380,7 +381,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const down = new Map(sats.filter(h => !h.online).map(h => [h.name, h.lost_at ? 'lost' : 'offline']));
     // Place in the delegator's queue (hub only: satellites' queues aren't reordered).
     const places = new Map(), counts = new Map();
-    for (const q of db.prepare(`SELECT id, delegator FROM agents WHERE host = 'hub' AND ${IN_QUEUE} ORDER BY ${QUEUE_ORDER}`).all()) {
+    for (const q of db.prepare(`SELECT id, delegator FROM agents WHERE host = 'hub' AND ${A.sql.inQueue()} ORDER BY ${A.sql.queueOrder()}`).all()) {
       counts.set(q.delegator, (counts.get(q.delegator) || 0) + 1);
       places.set(q.id, counts.get(q.delegator));
     }
@@ -394,8 +395,10 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         ...pub(a),
         queue: places.get(a.id) ?? null,
         aliases: db.prepare('SELECT old FROM aliases WHERE new = ?').all(a.id).map(r => r.old),
-        ended: ENDED.includes(a.state),
-        ...(ENDED.includes(a.state) && a.updated_at < since ? { plan_only: true } : {}),
+        ended: A.ended(a),
+        shown: A.shown(a), // the state to show: the lifecycle, or paused/parked
+        is: A.flags(a), // computed checks (live, ended, held, paused, parked, …): the browser keeps no state lists
+        ...(A.ended(a) && a.updated_at < since ? { plan_only: true } : {}),
         usage: a.usage ? JSON.parse(a.usage) : null,
         stuck: a.stuck ? JSON.parse(a.stuck) : null, // open [stuck] causes (PRD "No stuck agents, part 2")
         spend: a.usage_start != null && core.spend ? core.spend(a) : null,
@@ -407,7 +410,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         test: testOf(t) || testOf(hostTest),
         host_test: t && hostTest ? testOf(hostTest) : null,
         ask: ask ? { id: ask.id, question: ask.question, choices: JSON.parse(ask.choices), at: ask.at } : null,
-        ...(down.has(a.host) && HOST_LIVE.includes(a.state) ? { host_state: down.get(a.host) } : {}),
+        ...(down.has(a.host) && A.live(a) ? { host_state: down.get(a.host) } : {}),
       };
     }).map(a => ({ ...a, headline: headline(a) }));
     // Delegator CLIs in the host tmux: `session` on the delegator paired with one; unpaired ones (still starting,
@@ -427,7 +430,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const update = updater?.available();
     // Goals (PRD "Software Factory" part 4): live ones, and those that ended in the last week (their history).
     const goals = core.goalPanel ? core.goalPanel() : [];
-    return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => a.state === 'blocked').length,
+    return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length,
       ...(update ? { update } : {}),
       ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at) }))] } : {}) };
   }
@@ -464,11 +467,11 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   async function diff(a) {
     if (a.host && a.host !== 'hub') {
       if (!hub) return { stat: '', files: [], note: `Runs on ${a.host}; its clone is there` };
-      if (NO_SESSION.includes(a.state)) return { stat: '', files: [], note: `No clone (${a.state})` };
+      if (noClone(a)) return { stat: '', files: [], note: `No clone (${A.shown(a)})` };
       try { return await hub.rpc(a.host, 'diff', { agent: a.id }); }
       catch (e) { return { stat: '', files: [], note: offline(e) ? `${a.host} is offline; the diff is on that host` : e.message }; }
     }
-    if (!a.dir || !a.slot || NO_SESSION.includes(a.state)) return { stat: '', files: [], note: `No clone (${a.state})` };
+    if (!a.dir || !a.slot || noClone(a)) return { stat: '', files: [], note: `No clone (${A.shown(a)})` };
     const g = async (args) => (await host.run(a.slot, ['git', '-C', a.dir, ...args], { timeout: 30e3 })).stdout;
     const base = await g(['merge-base', `origin/${a.base}`, 'HEAD']).then(s => s.trim(), () => `origin/${a.base}`);
     // base → working tree: committed and uncommitted changes together (untracked files listed separately).
@@ -553,7 +556,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
 
   function history(q = '') {
     const like = `%${q}%`;
-    return db.prepare(`SELECT * FROM agents WHERE state IN (${ENDED.map(s => `'${s}'`).join(',')})
+    return db.prepare(`SELECT * FROM agents WHERE ${A.sql.ended()}
       AND (id LIKE ? OR title LIKE ? OR repo LIKE ? OR branch LIKE ? OR IFNULL(report, '') LIKE ?) ORDER BY updated_at DESC LIMIT 200`).all(like, like, like, like, like).map(a => ({ ...pub(a), headline: headline(a) }));
   }
 
@@ -582,7 +585,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const keyOf = new Map(all.filter(l => l.key).map(l => [l.vendor, l.key]));
     const rows = db.prepare('SELECT * FROM slot_usage ORDER BY at DESC').all();
     // A slot runs one worker per vendor: key by both, or a codex worker would hide the claude one on the same slot.
-    const busy = new Map(db.prepare(`SELECT slot, id, vendor FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND state IN ('spawning','restarting','paused','working','blocked','done') AND NOT ${HELD}`).all().map(r => [`${r.slot}:${r.vendor}`, r.id]));
+    const busy = new Map(db.prepare(`SELECT slot, id, vendor FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND ${A.sql.active()}`).all().map(r => [`${r.slot}:${r.vendor}`, r.id]));
     // One account per vendor (signed in on every slot, or one API key): the newest reading of each window, from any slot.
     const vendors = VENDOR_LIST.map(vendor => {
       const latest = new Map();
@@ -624,13 +627,13 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
 
   /** The Hosts panel: each satellite's link state, sign-ins, free slots, GPU and live workers against its cap. */
   function hostsPanel(sats) {
-    const live = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND slot IS NOT NULL AND state IN (${WORKER_LIVE.map(() => '?').join(',')}) AND NOT ${HELD}`);
+    const live = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND slot IS NOT NULL AND ${A.sql.active()}`);
     return sats.map(h => {
       const c = h.capabilities || {};
       return {
         name: h.name, online: h.online, revoked: h.revoked, lost: h.lost, lastSeen: h.lastSeen, offlineSince: h.offlineSince, joinedAt: h.joinedAt,
         vendors: c.vendors && typeof c.vendors === 'object' ? c.vendors : {}, free: c.free && typeof c.free === 'object' ? c.free : {},
-        gpu: c.gpu ?? null, maxWorkers: c.maxWorkers ?? null, workers: live.get(h.name, ...WORKER_LIVE).n, pendingCommands: h.pendingCommands,
+        gpu: c.gpu ?? null, maxWorkers: c.maxWorkers ?? null, workers: live.get(h.name).n, pendingCommands: h.pendingCommands,
         revoke: `hauptling satellite revoke ${h.name}`,
       };
     });
