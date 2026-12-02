@@ -153,30 +153,7 @@ test('fix rounds used up: the task is held with [review-stuck] for the delegator
   assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
 });
 
-test('review before the gate: no gate job until the approval; then the gate runs and merges', async () => {
-  const { db, gh, core, row, as, claim, pass, spawnImpl } = await setup({ review: true, reviewOrder: 'before-gate' });
-  const id = await spawnImpl();
-  await core.call('report', { text: 'done' }, as(id)); await settle();
-  assert.equal(db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ?").get(id).n, 0, 'the gate waits for the review');
-  assert.ok(gh.log.some(l => l[0] === 'create'), 'the PR exists for the review comment');
-  await core.call('review.submit', { verdict: 'approve' }, as(row(id).reviewer)); await settle();
-  await pass(await claim()); await settle();
-  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
-});
-
-test('review in parallel: gate and reviewer start together; the merge waits for both', async () => {
-  const { gh, core, row, as, claim, pass, spawnImpl } = await setup({ review: true, reviewOrder: 'parallel' });
-  const id = await spawnImpl();
-  await core.call('report', { text: 'done' }, as(id)); await settle();
-  const rid = row(id).reviewer;
-  assert.ok(rid, 'the reviewer starts at the report');
-  const job = await claim();
-  assert.ok(job, 'and the gate too');
-  await core.call('review.submit', { verdict: 'approve' }, as(rid)); await settle();
-  assert.equal(gh.log.filter(l => l[0] === 'merge').length, 0, 'the gate is still running');
-  await pass(job); await settle();
-  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
-});
+// Review order (before-gate, parallel, after-gate): the decision table in landing.test.mjs.
 
 test('review off: no reviewer; spawn --review reviews one task; turning review off releases a held report', async () => {
   const { gh, core, d, row, as, claim, pass, spawnImpl } = await setup({});

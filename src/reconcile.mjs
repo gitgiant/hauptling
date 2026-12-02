@@ -106,7 +106,7 @@ const CHECKS = [
  *   relaunch(a): the `restart` path for a worker whose container is gone (a promise; it fails the agent itself),
  *   fail(a, why, text): `failed` with the reason and `[failed]`,
  *   startQueued(delegator) → ids started, blocker(a): why a queued agent waits (null: nothing recorded),
- *   clone: the Clone (src/clone.mjs), heldMerge(id), delegatorRow(id), github(a): a GitHub repo,
+ *   clone: the Clone (src/clone.mjs), heldMerge(id), deferred(id) (Landing has work waiting for the unpause), delegatorRow(id), github(a): a GitHub repo,
  *   watched(a): the minute watcher's open verdict on a blocked worker ({ cause, what, todo, since, minutes }) or null.
  * `reconcile(at)` runs one pass and returns what it did (for tests; `run` promises of relaunches included).
  */
@@ -199,7 +199,7 @@ export function createReconciler(ctx) {
       },
       reported: (a) => A.reported(a) && !ctx.heldMerge(a.id),
       /** Something is still under way for a reported agent: a gate job, a merge, or work held for a pause/restart. */
-      pending: (a) => busy(a.id) || ['queued', 'running'].includes(gateOf.get(a.id, a.sha ?? '')?.state) || Boolean(kvGet(db, `held-gate:${a.id}`) || kvGet(db, `held-land:${a.id}`)),
+      pending: (a) => busy(a.id) || ['queued', 'running'].includes(gateOf.get(a.id, a.sha ?? '')?.state) || Boolean(ctx.deferred?.(a.id)),
       gateOn: (a) => Boolean(delegator(a.delegator).gate),
       automerge: (a) => Boolean(delegator(a.delegator).automerge),
       github: (a) => ctx.github(a),

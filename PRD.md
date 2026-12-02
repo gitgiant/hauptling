@@ -1013,15 +1013,21 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - An unknown key is warned about and dropped; `config()` returns schema keys only. A file that doesn't parse keeps the last good values (it threw before). Numeric strings still count.
   - `reviewContextK` (added on main meanwhile, "Lean review rounds") joined the schema: a number above 0, default 100.
   - A satellite's `maxWorkers` capability is checked on the hub as before (remote data, not this host's settings).
-- **Landing divergences** (asked before unifying; picks pending the delegator's answer). The five copies (`gate`, `land`, `gatePassed`, `resumeMerge`, `reviewPassed`) disagree:
-  - D1. A review approval on a CI-gated PR (`reviewPassed`) arms GitHub's auto-merge without checking deps or protect holds; `gate` and `allow` check them. Pick: holds always apply.
-  - D2. Paused or restarting: `land` and a gate result wait for the unpause; a review approval, `allow` and every CI-gated step merge (or arm auto-merge) anyway. Pick: every automatic step waits for the unpause. (`hauptling merge` already refuses a paused agent.)
-  - D3. `allow` on a CI-gated PR, or after a passed gate (`resumeMerge` → `gatePassed`), doesn't recheck the review approval; `land` and a gate result do. Pick: review approval checked on every path (`hauptling merge` still skips it).
-  - D4. Turning the gate off while a pushToMain agent's gate job runs sets its gate to `off`, so its merge then takes the PR path (it has no PR: the merge fails). Pick: it stays `push` and pushes to base.
-  - D5. Local repo, auto-merge on: gate off merges at once; a passed gate only emits `[gate-passed]` and the rules' merge merges it (rules off: never). Pick: keep.
-  - D6. A CI-gated plan task is never marked cleared (its dependents wait for its merge); the other paths clear on gate and review passed. Pick: keep (no pass signal before GitHub merges).
-  - D7. `[ready]` says "", "(gate tests passed)" or "(review approved)" by path. Pick: keep, taken from the step that just finished.
 - **Unverified live (Settings):** needs `hauptling broker restart`. Then: editing `~/.hauptling/config.json` (say `maxWorkers`) applies without a restart; a bad value logs one `config.json:` line in `broker.log`.
+- **Built** (2026-12-02, Landing): `src/landing.mjs`: `createLanding(ctx)` with the one entry point `advance(id, trigger)` (triggers report, gate, review, allow, unpause, restack, rebased, gate-off, review-off; `merge` for `hauptling merge`, `rule` for the rules' merge), `resume(id)` (unpause), the pure `decide(facts)` → next step, `mergeTargets` (push, github, local) behind `targetOf`, the `landing` table (`landingStore`, `migrate` from the 9 kv families). Core's `gate`, `land`, `gatePassed`, `resumeMerge`, `reviewPassed`, `mergeNow`/`mergeAgent`/`mergeFailed`, `markCleared`, `awaitDeps`/`awaitProtect`/`awaitHolds`, `reviewFirst`/`awaitReview`, `autoMerge` and the `merging` Set are gone. Clone gained host-repo intents (`tip dirty mergeCommit fastForward show`) and `repoAdapter` (`createCore({ repoClone })`): core builds no git argv for local repos either. Tests: `landing`.
+- Decided while building, Landing (asked; the user accepted every pick, 2026-12-02). The five copies (`gate`, `land`, `gatePassed`, `resumeMerge`, `reviewPassed`) disagreed:
+  - D1. A review approval on a CI-gated PR (`reviewPassed`) arms GitHub's auto-merge without checking deps or protect holds; `gate` and `allow` check them. Decided: holds always apply.
+  - D2. Paused or restarting: `land` and a gate result wait for the unpause; a review approval, `allow` and every CI-gated step merge (or arm auto-merge) anyway. Decided: every automatic step waits for the unpause. (`hauptling merge` already refuses a paused agent.)
+  - D3. `allow` on a CI-gated PR, or after a passed gate (`resumeMerge` → `gatePassed`), doesn't recheck the review approval; `land` and a gate result do. Decided: review approval checked on every path (`hauptling merge` still skips it).
+  - D4. Turning the gate off while a pushToMain agent's gate job runs sets its gate to `off`, so its merge then takes the PR path (it has no PR: the merge fails). Decided: it stays `push` and pushes to base.
+  - D5. Local repo, auto-merge on: gate off merges at once; a passed gate only emits `[gate-passed]` and the rules' merge merges it (rules off: never). Decided: keep.
+  - D6. A CI-gated plan task is never marked cleared (its dependents wait for its merge); the other paths clear on gate and review passed. Decided: keep (no pass signal before GitHub merges).
+  - D7. `[ready]` says "", "(gate tests passed)" or "(review approved)" by path. Decided: keep, taken from the step that just finished.
+  - Assumed, not asked (nothing users see changes): a report's gate counts only jobs asked for by that report (column `gated`), so reporting the same head again after a failed gate runs it again, as before. A manual merge still accepts any passed round on the head.
+  - `merging_since` replaces the in-memory set; it is cleared when the broker starts (a merge in flight died with the process). A landing row goes with its agent (`kvCleanAgent`) and moves with a rename.
+  - A reviewer gone mid-round is replaced as before (`requestReview` directly): that is a review rule, not a landing step. A missing delegator throws (`gate-error`), as the old copies did.
+  - Not moved: `requestGate`, `gateResult` (test jobs: failure, flaky reruns, GPU), `holdMerge`/`headMoved` (brought back), `reportHeld` (decisions). They are injected into Landing.
+- **Unverified live (Landing):** needs `hauptling broker restart` (broker code only). Then: an existing held or protected worker still waits after the migration; a report gates and merges (push, PR, local); `allow`, unpause and a review approval go on from where each waited.
 
 ## Questions never sit unseen (2026-12-02)
 
