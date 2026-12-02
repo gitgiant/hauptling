@@ -6843,5 +6843,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) tests.sync();
 
-  return { call, tests, authenticate, emit, clone, goalPanel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests: tests.sync, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress: tests.progress, testScale: tests.scale, testWaits: tests.waits, repoCosts, hostCounts, gpuSample: tests.gpu.sample, poll, watch, watchTests: tests.watch, startQueued, bus, askForPage, answer, pump: tests.pump, recover, gpuReady: tests.gpu.ready, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
+  return { call, tests, authenticate, emit, clone, goalPanel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
 }
