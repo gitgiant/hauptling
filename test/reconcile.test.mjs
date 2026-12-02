@@ -212,7 +212,7 @@ test('free slot and a queue nothing started → started; queued with no stated r
     db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
     agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
     busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [], clone: { presence: async () => 'missing' },
-    blocker: () => reason, heldMerge: () => null, delegatorRow: () => ({ gate: 1, automerge: 1 }), github: () => true,
+    blocker: () => reason, heldMerge: () => null, gateOf: () => null, delegatorRow: () => ({ gate: 1, automerge: 1 }), github: () => true,
   });
   const t0 = Date.now();
   await rec.reconcile(t0);

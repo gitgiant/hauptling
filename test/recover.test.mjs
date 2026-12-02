@@ -69,11 +69,11 @@ test('restart: a running test container is adopted, not requeued, and reported o
   const c = env.fake.add('t_1');
   const stale = env.fake.add('t_old', 'exited');
   assert.deepEqual(await env.core.recover(), { requeued: 0, adopted: 1 });
-  await env.core.pump();
+  await env.core.tests.pump();
   await settle();
   assert.equal(env.row().state, 'running');
   assert.deepEqual(env.fake.removed, [stale.job], 'only the leftover container is removed');
-  await env.core.watchTests();
+  await env.core.tests.watch();
   assert.equal(env.row().state, 'running');
 
   writeReport('t_1');
@@ -105,7 +105,7 @@ test('restart: gone, never started or exited without a report → requeued', asy
     assert.deepEqual(await env.core.recover(), { requeued: 1 }, String(status));
     assert.equal(env.row().state, 'queued');
     assert.equal(env.fake.containers.size, 0);
-    await env.core.pump();
+    await env.core.tests.pump();
     assert.deepEqual(env.runs, ['t_1']);
   }
 });
@@ -116,7 +116,7 @@ test('restart: an adopted GPU job holds the GPU queue; gpu pause --now still kil
   await env.core.recover();
   env.insert('t_2');
   env.db.prepare("UPDATE tests SET state = 'queued', claimed_at = NULL WHERE id = 't_2'").run();
-  await env.core.pump();
+  await env.core.tests.pump();
   assert.deepEqual(env.runs, []);
   await env.core.call('gpu.pause', { now: true });
   await settle();

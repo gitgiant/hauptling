@@ -3,6 +3,7 @@ import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import * as A from './agents.mjs';
 import { createClone, hostAdapter, repoAdapter } from './clone.mjs';
 import { createLanding, mergeTargets } from './landing.mjs';
+import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
@@ -33,7 +34,7 @@ import { brokerAsk, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
-import { staticSettings, testLimits } from './settings.mjs';
+import { staticSettings } from './settings.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -49,7 +50,6 @@ export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
  * `call(name, args, who)` is the whole API; who = {role: admin|agent|runner|satellite, agent?, host?}.
  */
 
-const TEST_ELIGIBLE = `NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = q.agent AND ${A.sql.pausedOrRestarting('a')})`;
 const START_PROMPT = 'Read your brief at .hauptling/brief.md and carry it out.';
 const RESTART_PREAMBLE = 'You were restarted; continue from the current state of the branch and working tree.';
 const RESUME_PROMPT = 'Continue the task from the current state of the branch and working tree.';
@@ -95,8 +95,6 @@ const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
 const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'container', 'paused_at', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions', 'protected'];
-/** Test job columns mirrored to the hub (`test` events). */
-const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
 /** What a satellite's spawn command carries of the hub's agent row. */
 const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'branch', 'brief', 'title', 'test_writer', 'role', 'depends_on', 'start_from', 'effort', 'gpu'];
 /** Mirrored columns whose change may free a place, or make a paused worker hold one. */
@@ -186,7 +184,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   };
 
   // ---------- satellite: mirror to the hub (PRD "Part 2") ----------
-  const mirrored = new Map(); // agent or test id → last values sent
+  const mirrored = new Map(); // agent id → last values sent
   /** On a satellite: sends the agent's changed columns and status line to the hub as one `state` event. */
   function synced(id) {
     if (!satellite) return;
@@ -201,27 +199,6 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (PLACE_FIELDS.some(k => k in diff)) for (const k of PLACE_FIELDS) diff[k] = cur[k];
     mirrored.set(id, cur);
     satellite.queue(id, 'state', JSON.stringify(diff));
-  }
-  /** On a satellite: sends a test job row (an agent's) to the hub when it changed. Big reports lose their excerpts. */
-  function testSynced(id) {
-    if (!satellite) return;
-    const t = db.prepare('SELECT * FROM tests WHERE id = ?').get(id);
-    if (!t?.agent) return;
-    const row = Object.fromEntries(TEST_FIELDS.map(k => [k, t[k] ?? null]));
-    let json = JSON.stringify(row);
-    if (json.length > 60e3 && row.report) {
-      const r = JSON.parse(row.report);
-      json = JSON.stringify({ ...row, report: JSON.stringify({ ...r, failures: (r.failures || []).slice(0, 5).map(({ excerpt: _e, ...f }) => f) }) });
-    }
-    if (mirrored.get(`test:${id}`) === json) return;
-    mirrored.set(`test:${id}`, json);
-    satellite.queue(t.agent, 'test', json);
-  }
-  /** Every poll on a satellite, and at start: catches test rows changed by paths that don't call testSynced. */
-  function syncTests() {
-    if (!satellite) return;
-    const since = new Date(Date.now() - 3600e3).toISOString();
-    for (const { id } of db.prepare("SELECT id FROM tests WHERE agent IS NOT NULL AND (state != 'done' OR done_at > ?)").all(since)) testSynced(id);
   }
   const slots = () => JSON.parse(kvGet(db, 'slots') || '["hl-w1","hl-w2","hl-w3"]');
 
@@ -1093,7 +1070,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   // ---------- usage (phase 4b) ----------
   /** Per-task totals line (token economy): tokens, cost, window points since launch, test rounds. */
   function spend(a) {
-    const rounds = db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'agent'").get(a.id).n;
+    const rounds = tests.rounds(a.id);
     return spendLine({ usage: a.usage ? JSON.parse(a.usage) : null, start: a.usage_start ? JSON.parse(a.usage_start) : null, now: windowSnapshot(db, a.vendor, a.model), rounds });
   }
   const live = (at) => !at || Date.parse(at) > Date.now();
@@ -1511,7 +1488,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       return false;
     }
     if (!a.idle || a.flow || changing.has(id) || mail.unread(db, id)) return false;
-    if (db.prepare("SELECT 1 FROM tests WHERE agent = ? AND state IN ('queued', 'running')").get(id)) return false;
+    if (tests.open({ agent: id }).length) return false;
     const at = JSON.parse(v).at;
     const mtime = Number((await host.run(a.slot, ['stat', '-c', '%Y', `${a.dir}/${PROGRESS_NOTE}`]).catch(() => ({ stdout: '' }))).stdout.trim());
     if (!mtime || mtime * 1000 < Math.floor(at / 1000) * 1000) return false;
@@ -2064,10 +2041,49 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     failStart(a, why, text);
     setStatus(a.id, `failed: ${a.title}`.slice(0, STATUS_MAX));
   }
+  /** The test-job queue (src/test-queue.mjs): core requests and cancels jobs and hears each finished one in `testDone`. */
+  const tests = createTestQueue({
+    db, host, log, bus, cfg, agentRow, github, satellite, hub,
+    cloneUrl: (a) => cloneUrl(a), baseConfig: (repo, base) => baseConfig(repo, base), remote: (a, type, body) => remote(a, type, body),
+    result: (t, report) => testDone(t, report),
+    roundDue: (a, round) => {
+      const q = `${a.id} is on test round ${round}. Keep iterating?`;
+      // The rules engine answers the first such ask for you (quiet event); later ones go to the user.
+      if (emit(a.delegator, a.id, 'test-rounds', q, now(), { round })) return;
+      agents.block(a.id);
+      setStatus(a.id, `blocked: test round ${round}`);
+      postAsk(a, q, ['Keep going', 'Stop and report what you have'], { own: false });
+    },
+  });
+  /** An agent that ended (killed, closed, failed, merged, handed off) gives up all its queued and running test jobs. */
+  const cancelAgentTests = (id, why, options) => tests.cancelFor(id, `agent ${why}`, options);
+  /** A finished test job, by purpose: a goal's final gate, a flaky rerun, a merge gate, or a worker's own job (mail). */
+  async function testDone(t, report) {
+    const id = t.id;
+    if (t.purpose === 'goal') await goalJobResult(id, report).catch(e => log(`goal job ${id}: ${e.stack || e.message}`));
+    if (t.purpose === 'rerun' && t.agent) {
+      await rerunResult(t, report).catch(e => log(`rerun ${id}: ${e.stack || e.message}`));
+    }
+    if (t.purpose === 'gate' && t.agent) {
+      // The job is done and can't be reported again: a gate that breaks here would leave the worker waiting with no one told.
+      await gateResult(agentRow(t.agent), t, report).catch(e => {
+        const a = agentRow(t.agent);
+        log(`gate ${t.agent} after ${id}: ${e.stack || e.message}`);
+        emit(a.delegator, a.id, 'gate-error', `${a.id}: its gate job ${id} ended (${report.status}), but handling the result failed: ${String(e.message).slice(0, 200)}. \`hauptling unstick ${a.id}\` or \`hauptling restart ${a.id}\`.`);
+      });
+    }
+    // A worker's own job: the result reaches it as mail, so it neither waits nor polls (PRD "Faster test loop").
+    if (t.purpose === 'agent' && t.agent && t.requester === t.agent && !A.ended(agentRow(t.agent))) {
+      const kind = t.on_host ? 'Host test' : t.gpu ? 'GPU test' : 'Test';
+      const text = `${kind} job ${id} on ${t.sha.slice(0, 8)} ${gateSummary(report)}${report.status === 'pass' ? '.' : `. \`hauptling test get ${id}\` for details.`}`;
+      await sendMail('hauptling', t.agent, text.slice(0, MAIL_MAX), { worker: true }).catch(e => log(`test mail ${id}: ${e.message}`));
+    }
+  }
+
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced,
     busy: (id) => launching.has(id) || changing.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
-    relaunch, fail: failAgent, startQueued, clone,
+    relaunch, fail: failAgent, startQueued, clone, gateOf: (id, sha) => tests.gateOf(id, sha),
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), deferred: (id) => landing.store.deferred(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
     watched: (a) => watched(a),
@@ -2259,7 +2275,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!a || !awaitingMerge(a) || heldMerge(id)) return;
     landing.store.set(id, { held: JSON.stringify({ sha: a.sha, why: String(why).slice(0, 160) }), held_gate: null, held_land: null });
     kvDel(db, `peer-woken:${id}`);
-    cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')").all(id), 'worker brought back');
+    tests.cancelFor(id, 'worker brought back', { purposes: ['gate', 'rerun'] });
     if (!refused && landing.merging(id)) return; // too late to stop: the merge wins (it is pinned to the reported commit)
     if (refused) emit(a.delegator, a.id, 'merge-failed', `${a.id} not merged: ${why}. The worker was told to report again.`);
     else emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
@@ -2563,11 +2579,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     delegatorRow: (id) => delegatorRow(id), awaitingMerge: (a) => awaitingMerge(a), reportStands: (a) => reportStands(a),
     slug: (a) => githubSlug(a.repo), repoConfig: (a) => repoConfig(a), stackedNote: (a) => stackedNote(a),
     reviewOf: (a) => reviewOf(a), approved: (a) => approved(a), requestReview: (a) => requestReview(a),
-    gateRound: (id, sha) => gateRound(id, sha), requestGate: (a) => requestGate(a), openDeps: (a) => openDeps(a),
+    gateRound: (id, sha) => tests.gateRound(id, sha), requestGate: (a) => requestGate(a), openDeps: (a) => openDeps(a),
     protectOf: (a) => protectOf(a), protectWhy: (p) => protectWhy(p), releasePlan: (plan) => releasePlan(plan),
     reportHeld: (a) => reportHeld(a), headMoved: (a, head) => headMoved(a, head), unreadNote: (a) => unreadNote(a),
     emitUnread: (a, note) => emitUnread(a, note), cleanup: (a, state) => cleanup(a, state), reworkAgent: (id, why) => reworkAgent(id, why),
-    rebaseReported: (a) => rebaseReported(a), gateResult: (a, t, r) => gateResult(a, t, r), testGet: (x) => testGet(x), poll: () => poll(),
+    rebaseReported: (a) => rebaseReported(a), gateResult: (a, t, r) => gateResult(a, t, r), testGet: (x) => tests.get(x), poll: () => poll(),
     targets: mergeTargets({ clone, repoClone, github, slug: (a) => githubSlug(a.repo) }),
   });
 
@@ -2586,10 +2602,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (heldMerge(a.id) || agentRow(a.id).sha !== a.sha) return;
     const job = ({ gpu: g = false, onHost = false }) => {
       const withChecks = !g && !onHost && checkFrom;
-      const req = { agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', gpu: g, onHost, reuse: withChecks ? null : passedOn(a.repo, a.sha, g, onHost) };
-      const r = g && !req.reuse ? gpuRequest(req, cfg) : requestTest(req);
-      if (withChecks) kvSet(db, `checks:${r.id}`, JSON.stringify({ checks, from: checkFrom }));
-      return r;
+      const req = { agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', gpu: g, onHost, reuse: withChecks ? null : tests.passedOn(a.repo, a.sha, g, onHost), checks: withChecks ? { checks, from: checkFrom } : null };
+      return g && !req.reuse ? tests.gpuRequest(req, cfg) : tests.request(req);
     };
     const jobs = [job({})];
     if (gpu) jobs.push(job({ gpu: true }));
@@ -2600,13 +2614,6 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     log(`gate ${a.id}: ${reused.map(j => `${j.id} reuses ${j.reused}`).join(', ')}`);
     await gateResult(agentRow(a.id), { id: reused[0].id, sha: a.sha }, reused[0].report);
   }
-  /** The latest full-suite job (no selector) of this kind that passed on exactly this commit, or null. */
-  function passedOn(repo, sha, gpu, onHost) {
-    const rows = db.prepare("SELECT id, report FROM tests WHERE repo = ? AND sha = ? AND gpu = ? AND on_host = ? AND COALESCE(selector, '') = '' AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC, rowid DESC").all(repo, sha, gpu ? 1 : 0, onHost ? 1 : 0);
-    for (const r of rows) { try { const report = JSON.parse(r.report); if (report.status === 'pass') return { id: r.id, report }; } catch {} }
-    return null;
-  }
-
   // ---------- host tests (PRD "Host tests in the gate") ----------
   /** The repo is on the host's allowlist (`hostTests` in config.json): GitHub owner/name, or a local repo's path. */
   const hostTestsAllowed = (repo) => { const list = cfg().hostTests; return list.includes(repo) || list.includes(githubSlug(repo)); };
@@ -4621,7 +4628,7 @@ ${footer}`;
   }
   /** A test job of the goal's end (final gate or a bisect step): full suite at `sha`. */
   function goalJob(g, sha, step) {
-    const job = requestTest({ requester: 'hauptling', sha, purpose: 'goal', repo: g.repo, branch: g.base || null, reuse: passedOn(g.repo, sha, false, false) });
+    const job = tests.request({ requester: 'hauptling', sha, purpose: 'goal', repo: g.repo, branch: g.base || null, reuse: tests.passedOn(g.repo, sha, false, false) });
     kvSet(db, `goal-job:${job.id}`, JSON.stringify({ goal: g.id, step, sha }));
     if (job.reused) later(`goal ${g.id}: ${step}`, () => goalJobResult(job.id, job.report));
     return job;
@@ -4887,7 +4894,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     for (const a of goalAgents(g).filter(x => !A.finished(x))) {
       try { await cleanup(a, 'killed', { resumeQueue: false }); killed.push(a.id); } catch (e) { log(`goal kill ${a.id}: ${e.message}`); }
     }
-    for (const t of db.prepare("SELECT id, state FROM tests WHERE purpose = 'goal' AND state IN ('queued', 'running')").all()) if (goalJson(kvGet(db, `goal-job:${t.id}`), {}).goal === g.id) cancelTests([t], 'goal killed');
+    tests.cancel(tests.open({ purposes: ['goal'] }).filter(t => goalJson(kvGet(db, `goal-job:${t.id}`), {}).goal === g.id), 'goal killed');
     db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(g.id);
     emit(g.id, null, 'goal-killed', `goal ${g.id} killed: ${killed.length} worker(s) stopped; merged work stays`);
     return { goal: g.id, killed };
@@ -5106,7 +5113,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (!line.startsWith('+') || line.startsWith('+++')) continue;
       for (const [re, what] of LEFTOVERS) if (re.test(line)) { hits.push(`${file}: ${what}: ${line.slice(1).trim().slice(0, 120)}`); break; }
     }
-    const gateJob = a && db.prepare("SELECT report FROM tests WHERE agent = ? AND sha = ? AND purpose = 'gate' AND gpu = 0 AND on_host = 0 AND report IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(a.id, a.sha);
+    const gateJob = a && tests.lastGate(a.id, a.sha);
     const cr = goalJson(gateJob?.report, null);
     if (cr?.checks?.length) {
       const how = (c) => (c.head !== 'pass' ? 'fails on the head' : c.zero ? 'ran zero tests: proves nothing' : c.start === 'pass' ? 'passes on the start point too: proves nothing' : c.start === 'fail' ? 'fails on the start point, passes on the head: proves the change' : 'not run on the start point');
@@ -5357,146 +5364,15 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return { sent: await sendMail('user', a.id, text) };
   }
 
-  // ---------- tests ----------
-  const testRoundAsk = () => cfg().testRoundAsk;
-  /**
-   * `reuse`: a full-suite job that already passed on this commit (`passedOn`). The new job is then done at once
-   * with that result and never runs (PRD "Faster test loop").
-   */
-  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false, reuse = null }) {
-    const a = agent ? agentRow(agent) : null;
-    const round = a && purpose === 'agent' ? db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'agent'").get(a.id).n + 1 : 1;
-    if (a && purpose === 'gate') supersedeGates(a.id, sha);
-    const id = `t_${hex(4)}`;
-    db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at, on_host)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(id, a?.id ?? null, requester, repo || a.repo, sha, branch || a?.branch || null, selector, gpu ? 1 : 0, JSON.stringify(artifacts), Number(timeout_s), round, purpose, now(), onHost ? 1 : 0);
-    if (reuse) {
-      const report = { ...reuse.report, id, reused: reuse.id, duration_s: 0, resources: undefined, notes: `not run again: ${reuse.id} already passed on this commit` };
-      db.prepare("UPDATE tests SET state = 'done', report = ?, claimed_at = ?, done_at = ? WHERE id = ?").run(JSON.stringify(report), now(), now(), id);
-      testSynced(id);
-      bus.emit('tests');
-      return { id, round, reused: reuse.id, report };
-    }
-    testSynced(id);
-    if (a && round % testRoundAsk() === 0 && A.atWork(a)) {
-      const q = `${a.id} is on test round ${round}. Keep iterating?`;
-      // The rules engine answers the first such ask for you (quiet event); later ones go to the user.
-      const ruled = emit(a.delegator, a.id, 'test-rounds', q, now(), { round });
-      if (!ruled) {
-        agents.block(a.id);
-        setStatus(a.id, `blocked: test round ${round}`);
-        postAsk(a, q, ['Keep going', 'Stop and report what you have'], { own: false });
-      }
-    }
-    bus.emit('tests');
-    pump().catch(e => log(`test pump: ${e.message}`));
-    return { id, round };
-  }
-
-  /**
-   * Cancels test jobs: queued ones are marked done/cancelled, running ones too and their container is
-   * stopped. A cancelled job never reaches testReport or gateResult (its late result is discarded).
-   */
-  function cancelTests(rows, notes, { resumeQueue = true } = {}) {
-    for (const { id, state } of rows) {
-      const report = JSON.stringify({ id, status: 'cancelled', passed: 0, failed: 0, skipped: 0, failures: [], notes });
-      db.prepare("UPDATE tests SET state = 'done', report = ?, done_at = ? WHERE id = ?").run(report, now(), id);
-      testSynced(id);
-      kvDel(db, `gpu:need:${id}`);
-      kvDel(db, `gpu:wait:${id}`);
-      bus.emit(`test:${id}`);
-      if (state === 'running' && hostRuns.has(id)) hostRuns.get(id).abort();
-      else if (state === 'running') Promise.resolve(host.killTestJob?.(id)).catch(e => log(`kill test ${id}: ${e.message}`));
-    }
-    if (rows.length && resumeQueue) pump().catch(e => log(`test pump: ${e.message}`));
-  }
-  /** A newer report supersedes the agent's gate jobs for other shas. */
-  function supersedeGates(agentId, sha) {
-    cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose = 'gate' AND state IN ('queued', 'running') AND sha != ?").all(agentId, sha), 'superseded by a newer report');
-  }
-  /** An agent that ended (killed, closed, failed, merged, handed off) gives up all its queued and running test jobs. */
-  function cancelAgentTests(agentId, why, options) {
-    cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND state IN ('queued', 'running')").all(agentId), `agent ${why}`, options);
-  }
-
-  const errorReport = (job, notes) => ({ id: job.id, sha: job.sha, status: 'error', passed: 0, failed: 0, skipped: 0, failures: [], duration_s: 0, notes: String(notes).slice(0, 300) });
-
-  /**
-   * Two queues, each job in a fresh container. A job starts when the host has room for what its repo's runs
-   * were measured to use (PRD "Tests scale with the host"): RAM and cores for both queues, VRAM for GPU jobs
-   * (`--gpus all`). `testConcurrency` (host, and per repo in hauptling.json on the base branch) and
-   * `gpuConcurrency` are upper limits when set. With `"testScaling": "fixed"`: 3 CPU jobs, one per repo, one GPU
-   * job. External runners use test.claim (the same rules; GPU: `hauptling runner --gpu`). With `"gpuRunner": "host"`
-   * in config.json the broker starts no GPU containers and leaves GPU jobs to that runner.
-   */
-  /** Resource-based admission (PRD "Tests scale with the host"): on unless the host can't say what it has, or `"testScaling": "fixed"`. */
-  const scaling = () => Boolean(host.resources) && cfg().testScaling !== 'fixed';
-  /** Most CPU jobs at once: the host's `testConcurrency` if set; else one per core when scaling, 3 when fixed. */
-  const concurrency = () => {
-    const set = cfg().testConcurrency;
-    if (set != null) return set;
-    return scaling() ? Math.max(1, Number(host.resources().cores) || 1) : 3;
-  };
-
-  // ----- measured test cost and admission (PRD "Tests scale with the host") -----
-  const COST_RUNS = 5;
-  /** A job that started less than this ago hasn't claimed its memory yet: its whole estimate stays reserved. */
-  const SETTLE_MS = 120e3;
-  /** A job that has waited this long for room stops younger ones from starting ahead of it. */
-  const STARVE_MS = 300e3;
-  const costKey = (t) => `test:cost:${t.gpu ? 'gpu' : 'cpu'}:${t.repo}`;
-  const costRuns = (t) => { try { return JSON.parse(kvGet(db, costKey(t)) || '[]'); } catch { return []; } };
-  /** A finished run's own numbers (the runner reads its container's cgroup) join the repo's last few. */
-  function recordCost(t, report) {
-    const r = report.resources;
-    if (!r || !['pass', 'fail'].includes(report.status)) return;
-    const mem = Number(r.mem_peak_mb), secs = Number(report.duration_s);
-    if (!(mem > 0 && mem < 1e6)) return;
-    const cores = secs > 1 && Number(r.cpu_s) >= 0 ? Math.round((Number(r.cpu_s) / secs) * 100) / 100 : null;
-    kvSet(db, costKey(t), JSON.stringify([...costRuns(t), { mem, cores }].slice(-COST_RUNS)));
-  }
-  /**
-   * RAM (MiB) and cores a job is counted as: the highest of the repo's last measured runs plus a fifth, never
-   * above its container's limits; a repo with no measured run counts as those limits.
-   */
-  function estimate(t) {
-    const { memMB: memMax, cpus: cpuMax } = testLimits(cfg(), Boolean(t.gpu));
-    const runs = costRuns(t);
-    if (!runs.length) return { memMB: memMax, cores: cpuMax, measured: false };
-    const cores = Math.max(...runs.map(r => r.cores ?? cpuMax));
-    return { memMB: Math.min(memMax, Math.ceil(Math.max(...runs.map(r => r.mem)) * 1.2) + 128), cores: Math.min(cpuMax, Math.max(0.5, Math.round(cores * 12) / 10)), measured: true };
-  }
-  const localTests = () => db.prepare("SELECT id, repo, gpu, claimed_at FROM tests WHERE state = 'running' AND host = 'hub' AND on_host = 0").all();
-  /**
-   * What the host is short of for this job beside the running ones ({ what, need, have }), or null when it fits.
-   * It always fits as the first job. RAM: what is free now, less a margin and the estimates of jobs too young to
-   * have claimed theirs. CPU: cores less the higher of the load and the running jobs' estimates.
-   */
-  function shortOf(t, at = Date.now()) {
-    if (!scaling()) return null;
-    const running = localTests();
-    if (!running.length) return null;
-    const res = host.resources(), e = estimate(t);
-    const young = running.filter(r => at - Date.parse(r.claimed_at) < SETTLE_MS).reduce((n, r) => n + estimate(r).memMB, 0);
-    const margin = Math.max(1024, res.memTotalMB * 0.1);
-    if (res.memFreeMB - young - margin < e.memMB) return { what: 'RAM', need: e.memMB, have: Math.max(0, Math.round(res.memFreeMB - young - margin)) };
-    const busy = Math.max(Number(res.load1) || 0, running.reduce((n, r) => n + estimate(r).cores, 0));
-    return res.cores - busy >= e.cores ? null : { what: 'cores', need: e.cores, have: Math.max(0, Math.round((res.cores - busy) * 10) / 10) };
-  }
-  const fits = (t, at = Date.now()) => !shortOf(t, at);
+  // ---------- tests (src/test-queue.mjs) ----------
   const median = (xs) => { const s = xs.filter(n => n != null && Number.isFinite(n)).sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null; };
   /**
-   * What work costs per repo (host info panel): test jobs (measured RAM, cores, VRAM and the usual run time),
-   * implementation tasks (spawn to first report, tokens, cost: medians of the last 10) and the start steps.
+   * What work costs per repo (host info panel): test jobs (the queue's measures), implementation tasks (spawn to
+   * first report, tokens, cost: medians of the last 10) and the start steps.
    */
   function repoCosts() {
-    const repos = new Map();
+    const repos = new Map(tests.costs().map(r => [r.repo, { ...r, impl: null, start: null }]));
     const of = (repo) => { if (!repos.has(repo)) repos.set(repo, { repo, cpu: null, gpu: null, impl: null, start: null }); return repos.get(repo); };
-    for (const t of db.prepare("SELECT DISTINCT repo, gpu FROM tests WHERE state = 'done'").all()) {
-      const runs = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 5").all(t.repo, t.gpu)
-        .map(r => { try { const j = JSON.parse(r.report); return ['pass', 'fail'].includes(j.status) && !j.reused ? Number(j.duration_s) : null; } catch { return null; } });
-      of(t.repo)[t.gpu ? 'gpu' : 'cpu'] = { secs: median(runs), runs: costRuns(t).length, ...estimate(t), ...(t.gpu ? { vramMB: Number(measuredNeed(t.repo)) || null } : {}) };
-    }
     const tasks = db.prepare(`SELECT a.repo, a.created_at, a.usage, (SELECT MIN(e.at) FROM events e WHERE e.agent = a.id AND e.kind = 'report') reported
       FROM agents a WHERE a.role = 'impl' ORDER BY a.created_at DESC LIMIT 400`).all().filter(a => a.reported);
     for (const repo of new Set(tasks.map(a => a.repo))) {
@@ -5513,113 +5389,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** Workers and test jobs on this host right now, for the host info panel. */
   const hostCounts = () => ({
     workers: { running: workerCount(), max: maxWorkers(), slots: slots().length, queued: db.prepare(`SELECT COUNT(*) n FROM agents WHERE ${A.sql.queued()} AND host = 'hub'`).get().n },
-    tests: { running: localTests().length, queued: db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'queued' AND host = 'hub'").get().n },
+    tests: tests.counts(),
   });
-
-  /** What the queues are working from, for `hauptling test scale` and the dashboard. */
-  function testScale() {
-    const repos = db.prepare("SELECT key FROM kv WHERE key LIKE 'test:cost:%'").all().map(r => { const [, , kind, ...rest] = r.key.split(':'); return { repo: rest.join(':'), gpu: kind === 'gpu' ? 1 : 0 }; })
-      .map(t => ({ repo: t.repo, gpu: Boolean(t.gpu), runs: costRuns(t).length, ...estimate(t), ...(t.gpu ? { vramMB: measuredNeed(t.repo) } : {}) }));
-    return { scaling: scaling(), host: host.resources?.() ?? null, cpuLimit: concurrency(), gpuLimit: gpuLimit() === Infinity ? null : gpuLimit(), running: localTests().length, repos };
-  }
-  const pumping = { gpu: false };
-  async function pump() { await Promise.all([pumpCpu(), pumpGpu(), pumpHost()]); }
-
-  // ---------- host jobs (PRD "Host tests in the gate") ----------
-  /** Running host jobs: id → AbortController (cancelTests aborts it: the child and its commands are killed). */
-  const hostRuns = new Map();
-  /** One host job at a time, oldest first, run by the broker itself in a child process (host.runHostJob). */
-  async function pumpHost() {
-    if (!host.runHostJob || satellite) return;
-    const t = tx(db, () => {
-      if (db.prepare("SELECT 1 FROM tests WHERE state = 'running' AND on_host = 1 AND host = 'hub'").get()) return null;
-      const q = db.prepare(`SELECT q.* FROM tests q WHERE q.state = 'queued' AND q.on_host = 1 AND q.host = 'hub' AND ${TEST_ELIGIBLE} ORDER BY q.created_at, q.rowid LIMIT 1`).get();
-      if (!q) return null;
-      q.claimed_at = now();
-      db.prepare("UPDATE tests SET state = 'running', claimed_at = ? WHERE id = ?").run(q.claimed_at, q.id);
-      return q;
-    });
-    if (!t) return;
-    bus.emit('tests');
-    runHost(jobFor(t)).catch(e => log(`host job ${t.id}: ${e.message}`));
-  }
-  async function runHost(job) {
-    const ac = new AbortController();
-    hostRuns.set(job.id, ac);
-    let report;
-    try {
-      const gitEnv = job.url.startsWith('https://github.com/') ? await github.gitAuthEnv() : {};
-      report = await host.runHostJob(job, { gitEnv, signal: ac.signal, onProgress: ({ step, line, results }) => kvSet(db, `test:progress:${job.id}`, JSON.stringify({ step, line, results, at: Date.now() })) });
-    } catch (e) { report = errorReport(job, e.message); }
-    finally { if (hostRuns.get(job.id) === ac) hostRuns.delete(job.id); }
-    const row = db.prepare('SELECT state, claimed_at FROM tests WHERE id = ?').get(job.id);
-    if (!ac.signal.aborted && row?.state === 'running' && row.claimed_at === job.claimed_at) await testReport({ id: job.id, report }).catch(e => log(`test report ${job.id}: ${e.message}`));
-    pump().catch(e => log(`test pump: ${e.message}`));
-  }
-  async function pumpCpu() {
-    if (!host.runTestJob) return;
-    const loading = loadLimits();
-    if (loading) await loading;
-    while (db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0").get().n < concurrency()) {
-      const t = grab(false);
-      if (!t) break;
-      runJob(jobFor(t)).catch(e => log(`test run ${t.id}: ${e.message}`));
-    }
-  }
-  async function pumpGpu() {
-    if (pumping.gpu || !host.runTestJob || cfg().gpuRunner === 'host') return;
-    pumping.gpu = true;
-    try {
-      // Up to `gpuConcurrency` at once (default 1), each only when its VRAM fits beside the running ones.
-      for (;;) {
-        if (!(await gpuReady())) break;
-        const t = grab(true);
-        if (!t) break;
-        runJob(jobFor(t)).catch(e => log(`test run ${t.id}: ${e.message}`));
-      }
-    } finally { pumping.gpu = false; }
-  }
-  /**
-   * Runs a claimed job to its report; a job cancelled or requeued meanwhile (`gpu pause --now`, the
-   * watchdog) has its result discarded. A report marked `lost` (container ended without a result) goes to
-   * the watchdog. The watchdog can abandon the run, so a hung runner doesn't hold the GPU queue.
-   */
-  async function runJob(job, collect) {
-    let report;
-    const run = { claimed_at: job.claimed_at };
-    const abandoned = new Promise(r => { run.abandon = () => r(null); });
-    localRuns.set(job.id, run);
-    try {
-      const start = collect || (async () => host.runTestJob(job, { env: job.url.startsWith('https://github.com/') ? await github.gitAuthEnv() : {} }));
-      report = await Promise.race([start(), abandoned]);
-    } catch (e) { report = errorReport(job, e.message); }
-    finally { if (localRuns.get(job.id) === run) localRuns.delete(job.id); }
-    if (run.lost) { await run.lost; report = null; } // the watchdog took it: wait until it is requeued or failed
-    const row = db.prepare('SELECT state, claimed_at FROM tests WHERE id = ?').get(job.id);
-    if (report && row.state === 'running' && row.claimed_at === job.claimed_at) {
-      if (report.lost) await runnerLost(job.id, job.claimed_at, report.lost).catch(e => log(`test watchdog ${job.id}: ${e.message}`));
-      else await testReport({ id: job.id, report }).catch(e => log(`test report ${job.id}: ${e.message}`));
-    }
-    // A finished job frees RAM and cores for either queue.
-    pump().catch(e => log(`test pump: ${e.message}`));
-  }
-
-  // ---------- per-repo test limit ----------
-  /** `repo\0base` → { limit, at, loading }. */
-  const limits = new Map();
-  const LIMIT_TTL_MS = 60e3;
-  const limitKey = (repo, base) => `${repo}\0${base}`;
-  /** The repo's own `testConcurrency`; unset: no limit of its own when scaling (the host's resources decide), else 1. */
-  const repoLimit = (t) => limits.get(limitKey(t.repo, t.base || ''))?.limit ?? (scaling() ? Infinity : 1);
-
-  /**
-   * "testConcurrency" in hauptling.json on the base branch, read host-side: a worker controls its clone (refs
-   * included), so that is never asked. Missing or invalid: null (the default applies).
-   */
-  async function readLimit(repo, base) {
-    const n = (await baseConfig(repo, base))?.testConcurrency;
-    return Number.isInteger(n) && n >= 1 ? n : null;
-  }
 
   /** hauptling.json on the base branch, read host-side (never the worker's clone); null when absent or invalid. */
   async function baseConfig(repo, base) {
@@ -5635,284 +5406,15 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   /**
-   * Refreshes the limits the CPU queue needs: those of queued jobs whose repo has another job queued or
-   * running (a lone job may always start). Null when all are fresh, so the queue then moves synchronously.
-   */
-  function loadLimits() {
-    const rows = db.prepare(`SELECT q.repo, COALESCE(a.base, '') base FROM tests q LEFT JOIN agents a ON a.id = q.agent
-      WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND q.on_host = 0
-      AND (SELECT COUNT(*) FROM tests r WHERE r.repo = q.repo AND r.gpu = 0 AND r.host = 'hub' AND r.on_host = 0 AND r.state IN ('queued', 'running')) > 1`).all();
-    const waits = [];
-    for (const { repo, base } of rows) {
-      const key = limitKey(repo, base);
-      const c = limits.get(key) || {};
-      limits.set(key, c);
-      if (!c.loading && !(Date.now() - c.at < LIMIT_TTL_MS)) {
-        c.loading = readLimit(repo, base)
-          .then(n => { c.limit = n; }, e => log(`testConcurrency ${repo}: ${e.message}`))
-          .finally(() => { c.at = Date.now(); c.loading = null; });
-      }
-      if (c.loading) waits.push(c.loading);
-    }
-    return waits.length ? Promise.all(waits) : null;
-  }
-
-  // ---------- test watchdog ----------
-  /** Locally running jobs: id → { claimed_at, abandon() }. Jobs claimed by external runners aren't watched. */
-  const localRuns = new Map();
-  const watchCfg = () => {
-    const c = cfg();
-    return { stallSec: c.testStallSec, retries: c.testRetries };
-  };
-
-  /**
-   * Every poll: a local job whose container is gone or exited without a result, or whose log and runner
-   * heartbeat haven't changed for `testStallSec`, is lost. Jobs still in checkout/image build aren't watched;
-   * `timeout_s` stays the hard cap (the runner's own timeout, never retried).
-   */
-  async function watchTests(at = Date.now()) {
-    if (!host.testLiveness) return;
-    const { stallSec } = watchCfg();
-    for (const [id, run] of [...localRuns]) {
-      const t = db.prepare('SELECT state, claimed_at FROM tests WHERE id = ?').get(id);
-      if (t?.state !== 'running' || t.claimed_at !== run.claimed_at) continue;
-      const l = await host.testLiveness(id).catch(() => ({ state: 'unknown' }));
-      const idle = Math.round((at - (l.activity ?? at)) / 1000);
-      const why = l.state === 'gone' ? 'container gone'
-        : l.state === 'exited' ? 'container exited without a result'
-          : l.state === 'running' && idle > stallSec ? `no output or heartbeat for ${idle}s` : null;
-      if (why) await runnerLost(id, run.claimed_at, why).catch(e => log(`test watchdog ${id}: ${e.message}`));
-    }
-  }
-
-  /**
-   * A job's runner is lost: remove its container, release its runner (for a GPU job, the GPU queue), then
-   * requeue the same row at the front of its repo (same created_at, no extra round), or after `testRetries`
-   * reruns report it failed through the usual path (test wait, gate-failed).
-   */
-  async function runnerLost(id, claimedAt, reason) {
-    const t = db.prepare('SELECT * FROM tests WHERE id = ?').get(id);
-    if (t?.state !== 'running' || t.claimed_at !== claimedAt) return;
-    const max = watchCfg().retries + 1;
-    // Its runJob (if still waiting) holds off until the row is requeued or failed: no late result, and the
-    // GPU queue doesn't move on to another job while the container is being removed.
-    const run = localRuns.get(id);
-    let release = () => {};
-    if (run?.claimed_at === claimedAt) { localRuns.delete(id); run.lost = new Promise(r => { release = r; }); }
-    try {
-      await host.killTestJob?.(id).catch(e => log(`kill test ${id}: ${e.message}`));
-      run?.abandon(); // a hung runner that the kill didn't end
-      if (t.attempt >= max) {
-        log(`test ${id} killed: ${reason}; runner unresponsive (${t.attempt} attempts), failed`);
-        await testReport({ id, report: errorReport(t, `runner unresponsive (${t.attempt} attempts): ${reason}`) });
-        return;
-      }
-      const note = `retrying (${t.attempt + 1}/${max}): ${reason}`;
-      const r = db.prepare("UPDATE tests SET state = 'queued', claimed_at = NULL, attempt = ?, retry_note = ? WHERE id = ? AND state = 'running' AND claimed_at = ?").run(t.attempt + 1, note.slice(0, 300), id, claimedAt);
-      if (!r.changes) return;
-      testSynced(id);
-      kvDel(db, `gpu:wait:${id}`);
-      log(`test ${id} killed: ${note}`);
-      bus.emit('tests');
-    } finally { release(); }
-    pump().catch(e => log(`test pump: ${e.message}`));
-  }
-
-  /** Dashboard "Run now": starts a queued CPU job at once, past the host and per-repo limits. */
-  function testRunNow({ id }) {
-    const t = db.prepare('SELECT * FROM tests WHERE id = ?').get(id);
-    if (!t) throw new Error(`No test ${id}`);
-    if (t.host !== 'hub' && hub) return remote(agentRow(t.agent) || { host: t.host }, 'test-run', { agent: t.agent, test: id });
-    if (t.state !== 'queued') throw new Error(`Test ${id} is ${t.state}, not queued`);
-    if (t.agent && A.pausedOrRestarting(agentRow(t.agent))) throw new Error(`Agent ${t.agent} is paused or restarting`);
-    if (t.gpu) throw new Error('GPU jobs run one at a time; use the GPU queue controls');
-    if (t.on_host) throw new Error('Host jobs run one at a time, in line');
-    if (!host.runTestJob) throw new Error('No local test runner');
-    t.claimed_at = now();
-    db.prepare("UPDATE tests SET state = 'running', claimed_at = ? WHERE id = ? AND state = 'queued'").run(t.claimed_at, id);
-    testSynced(id);
-    runJob(jobFor(t)).catch(e => log(`test run ${id}: ${e.message}`));
-    return { started: id };
-  }
-
-  // ---------- GPU queue ----------
-  const gpuCfg = () => { const c = cfg(); return { memMB: c.gpuMemMB, waitMinutes: c.gpuWaitMinutes, concurrency: c.gpuConcurrency }; };
-  /** Most GPU jobs at once: `gpuConcurrency` if set; else as many as fit when scaling, 1 when fixed. */
-  const gpuLimit = () => gpuCfg().concurrency ?? (scaling() ? Infinity : 1);
-  const gpuRunning = () => db.prepare("SELECT id, repo FROM tests WHERE state = 'running' AND gpu = 1 AND host = 'hub'").all();
-
-  // ----- measured VRAM per repo (PRD "GPU jobs in parallel") -----
-  /** Peaks kept per repo; the need is taken from the highest of them. */
-  const GPU_PEAKS = 5;
-  const GPU_SAMPLE_MS = 5000;
-  /** The repo's measured peaks in MiB, newest last. */
-  const gpuPeaks = (repo) => { try { return JSON.parse(kvGet(db, `gpu:measured:${repo}`) || '[]'); } catch { return []; } };
-  /** A measured peak plus headroom: a fifth and 256 MiB, since the desktop's own use moves during a run. */
-  const measuredNeed = (repo) => { const p = gpuPeaks(repo); return p.length ? Math.ceil(Math.max(...p) * 1.2) + 256 : null; };
-  /** MiB a job is counted as: the repo's `"gpuMemMB"`, else what its runs were measured to use, else the default. */
-  const gpuNeed = (t) => Number(kvGet(db, `gpu:need:${t.id}`)) || measuredNeed(t.repo) || gpuCfg().memMB;
-  /** job id → { repo, startFree, minFree, shared } for running GPU jobs started by this broker process. */
-  const gpuRuns = new Map();
-  let gpuTimer = null;
-  /** A GPU job was just claimed, `free` MiB having been free: start measuring it. */
-  function gpuStarted(t, free) {
-    const others = gpuRunning().filter(r => r.id !== t.id);
-    // Beside another job the two can't be told apart: neither is measured.
-    for (const r of others) if (gpuRuns.has(r.id)) gpuRuns.get(r.id).shared = true;
-    gpuRuns.set(t.id, { repo: t.repo, startFree: free, minFree: free, shared: others.length > 0 });
-    if (!others.length && free != null) kvSet(db, 'gpu:baseline', free); // free VRAM before the batch: what it has claimed since is the difference
-    if (!gpuTimer && host.gpuFreeMB) { gpuTimer = setInterval(() => gpuSample().catch(() => {}), GPU_SAMPLE_MS); gpuTimer.unref?.(); }
-  }
-  /** One reading of free VRAM, kept as each running job's lowest. */
-  async function gpuSample() {
-    const live = new Set(gpuRunning().map(r => r.id));
-    for (const id of gpuRuns.keys()) if (!live.has(id)) gpuRuns.delete(id);
-    if (!gpuRuns.size) { clearInterval(gpuTimer); gpuTimer = null; return; }
-    const free = await host.gpuFreeMB?.().catch(() => null);
-    if (free == null) return;
-    for (const r of gpuRuns.values()) if (r.minFree == null || free < r.minFree) r.minFree = free;
-  }
-  /** A GPU job ended: a run that had the GPU to itself and finished its tests adds its peak to the repo's. */
-  function gpuEnded(id, status) {
-    const r = gpuRuns.get(id);
-    gpuRuns.delete(id);
-    if (!r || r.shared || r.startFree == null || !['pass', 'fail'].includes(status)) return;
-    const peak = r.startFree - r.minFree;
-    if (!(peak > 0)) return;
-    kvSet(db, `gpu:measured:${r.repo}`, JSON.stringify([...gpuPeaks(r.repo), peak].slice(-GPU_PEAKS)));
-    log(`gpu measured ${r.repo}: ${peak} MiB (job ${id}); need now ${measuredNeed(r.repo)} MiB`);
-  }
-  /** VRAM (MiB) the running GPU jobs are counted as but haven't claimed yet, given what is free now. */
-  const gpuReserved = (running, free) => Math.max(0, running.reduce((n, r) => n + gpuNeed(r), 0) - Math.max(0, Number(kvGet(db, 'gpu:baseline') || 0) - free));
-  const nextGpuJob = () => db.prepare(`SELECT q.* FROM tests q WHERE q.state = 'queued' AND q.gpu = 1 AND q.host = 'hub' AND ${TEST_ELIGIBLE} ORDER BY q.created_at, q.rowid LIMIT 1`).get();
-
-  /**
-   * May the next GPU job start? Not while paused. Otherwise it needs enough free VRAM (your desktop
-   * shares the GPU): short → wait (rechecked each minute by poll); waiting past `waitMinutes` →
-   * `error: GPU busy`. Waiting doesn't count toward the job's timeout_s (that starts in the container).
-   */
-  /** The job the last successful `gpuReady` was for, and the free VRAM it saw. */
-  let gpuCheck = null;
-  async function gpuReady(at = Date.now()) {
-    if (kvGet(db, 'gpu:paused')) return false;
-    for (;;) {
-      const t = nextGpuJob();
-      if (!t) return true;
-      if (gpuRunning().length >= gpuLimit()) return false;
-      const need = gpuNeed(t);
-      const free = await host.gpuFreeMB?.().catch(() => null);
-      if (kvGet(db, 'gpu:paused')) return false;
-      if (nextGpuJob()?.id !== t.id) continue;
-      const running = gpuRunning();
-      if (running.length >= gpuLimit() || !fits(t, at)) return false; // RAM and CPU, beside every running test job
-      if (running.length) {
-        // Beside running jobs: what they are counted as but haven't claimed yet stays reserved for them. Our own
-        // jobs holding the memory is not "GPU busy": no wait clock.
-        if (free == null) return false;
-        if (free - gpuReserved(running, free) < need) return false;
-        kvDel(db, `gpu:wait:${t.id}`);
-        gpuCheck = { id: t.id, free };
-        return true;
-      }
-      if (free == null || free >= need) { kvDel(db, `gpu:wait:${t.id}`); gpuCheck = { id: t.id, free }; return true; }
-      const since = Number(kvGet(db, `gpu:wait:${t.id}`) || 0);
-      if (!since) { kvSet(db, `gpu:wait:${t.id}`, at); log(`gpu busy: ${free} MiB free, ${t.id} needs ${need}`); return false; }
-      if (at - since < gpuCfg().waitMinutes * 60e3) return false;
-      kvDel(db, `gpu:wait:${t.id}`);
-      db.prepare("UPDATE tests SET state = 'running', claimed_at = ? WHERE id = ?").run(now(), t.id);
-      await testReport({ id: t.id, report: errorReport(t, `GPU busy: ${free} MiB free, needs ${need} MiB, waited ${gpuCfg().waitMinutes} min`) }).catch(e => log(`test report ${t.id}: ${e.message}`));
-    }
-  }
-
-  /** `gpu pause [--now]`: hold the GPU queue. --now kills the running job and requeues it (same row: no extra round). */
-  async function gpuPause({ now: hard = false } = {}) {
-    kvSet(db, 'gpu:paused', 1);
-    const running = db.prepare("SELECT id FROM tests WHERE state = 'running' AND gpu = 1 AND host = 'hub'").all();
-    if (!hard) return { paused: true, running: running.map(r => r.id) };
-    for (const { id } of running) {
-      db.prepare("UPDATE tests SET state = 'queued', claimed_at = NULL WHERE id = ?").run(id);
-      testSynced(id);
-      await host.killTestJob?.(id).catch(e => log(`kill test ${id}: ${e.message}`));
-    }
-    return { paused: true, requeued: running.map(r => r.id) };
-  }
-  function gpuResume() { kvDel(db, 'gpu:paused'); pump().catch(e => log(`test pump: ${e.message}`)); return { paused: false }; }
-  /**
-   * An external runner's heartbeat: `{ id, progress }` for the job it runs. The progress (step, latest line, result
-   * count; see runner.mjs progressTracker) is kept for the dashboard while the job runs.
-   */
-  function testHeartbeat({ id, progress } = {}) {
-    if (!id || !progress || typeof progress !== 'object') return { ok: true };
-    if (!db.prepare("SELECT 1 FROM tests WHERE id = ? AND state = 'running'").get(id)) return { ok: true };
-    const { step, line, results } = progress;
-    kvSet(db, `test:progress:${id}`, JSON.stringify({ step: String(step || '').slice(0, 16), line: String(line || '').slice(0, 160), results: Number(results) || 0, at: Date.now() }));
-    return { ok: true };
-  }
-
-  /**
-   * A running job's live progress: the external runner's last heartbeat, else the test container's progress.json.
-   * Progress from before `claimedAt` belongs to an earlier attempt (requeued) and is ignored.
-   */
-  function testProgress(id, claimedAt) {
-    const since = claimedAt ? Date.parse(claimedAt) : 0;
-    let p = null;
-    try { p = JSON.parse(kvGet(db, `test:progress:${id}`) || 'null'); } catch {}
-    if (!p || p.at < since) p = host.testProgress?.(id) ?? null;
-    return p && p.at >= since ? p : null;
-  }
-
-  async function gpuStatus() {
-    const c = gpuCfg();
-    const running = db.prepare("SELECT id, repo, agent, purpose, claimed_at, timeout_s FROM tests WHERE state = 'running' AND gpu = 1 AND host = 'hub'").all();
-    const queued = db.prepare("SELECT id, repo, agent, purpose, created_at FROM tests WHERE state = 'queued' AND gpu = 1 AND host = 'hub' ORDER BY created_at").all()
-      .map(t => ({ ...t, waiting_since: kvGet(db, `gpu:wait:${t.id}`) ? new Date(Number(kvGet(db, `gpu:wait:${t.id}`))).toISOString() : null }));
-    const measured = db.prepare("SELECT key, value FROM kv WHERE key LIKE 'gpu:measured:%'").all().map(r => ({ repo: r.key.slice('gpu:measured:'.length), peaksMB: gpuPeaks(r.key.slice('gpu:measured:'.length)), needMB: measuredNeed(r.key.slice('gpu:measured:'.length)) }));
-    const need = (t) => ({ ...t, needMB: gpuNeed(t) });
-    return { available: Boolean(await host.gpuAvailable?.()), paused: Boolean(kvGet(db, 'gpu:paused')), freeMB: await host.gpuFreeMB?.().catch(() => null) ?? null, needMB: c.memMB, concurrency: gpuLimit() === Infinity ? null : gpuLimit(), measured, running: running.map(need), queued: queued.map(need) };
-  }
-
-  /** Checks a GPU request before it is queued: a GPU on this host and a "gpu" command in hauptling.json. */
-  async function checkGpu(cfg) {
-    if (!(await host.gpuAvailable?.())) throw new Error('no GPU on this host (GPU tests disabled; see `hauptling doctor`)');
-    if (cfg && !Array.isArray(cfg.gpu)) throw new Error('--gpu needs a "gpu": [argv] command in hauptling.json (same {selector} and {junit} placeholders as "test")');
-  }
-  function gpuRequest(args, cfg) {
-    const r = requestTest({ ...args, gpu: true });
-    if (cfg?.gpuMemMB) kvSet(db, `gpu:need:${r.id}`, Number(cfg.gpuMemMB));
-    return r;
-  }
-
-  /**
-   * Broker start: cancel ended agents’ jobs; adopt the running jobs whose container still runs or left a result;
-   * requeue the rest first in line and remove their containers.
+   * Broker start: the starts, maps and follow-ups left mid-way, and the test queue's own recovery (cancel ended
+   * agents' jobs, adopt or requeue running ones).
    */
   async function recover() {
     const starts = await recoverStarts();
     const maps = await recoverMaps();
     const followups = await recoverLeftovers();
-    const over = db.prepare(`SELECT DISTINCT a.id, a.state FROM agents a JOIN tests t ON t.agent = a.id
-      WHERE a.host = 'hub' AND ${A.sql.settled('a')} AND t.state IN ('queued', 'running')`).all();
-    for (const a of over) cancelAgentTests(a.id, a.state, { resumeQueue: false });
-    const adopted = [];
-    let requeued = 0;
-    for (const t of db.prepare("SELECT * FROM tests WHERE state = 'running' AND host = 'hub'").all()) {
-      const job = jobFor(t);
-      const found = !t.on_host && await host.adoptTestJob?.(job).catch(e => { log(`adopt test ${t.id}: ${e.message}`); return null; });
-      if (found) { adopted.push({ job, collect: found.collect }); continue; }
-      db.prepare("UPDATE tests SET state = 'queued', claimed_at = NULL WHERE id = ?").run(t.id);
-      testSynced(t.id);
-      requeued++;
-    }
-    await host.removeTestContainers?.(adopted.map(x => x.job.id)).catch(e => log(`remove test containers: ${e.message}`));
-    if (requeued) log(`requeued ${requeued} test job(s) after restart`);
-    if (adopted.length) log(`adopted ${adopted.map(x => x.job.id).join(', ')} after restart`);
-    // An adopted GPU job holds the GPU queue until it ends.
-    const gpu = adopted.filter(x => x.job.gpu);
-    if (gpu.length) pumping.gpu = true;
-    const run = ({ job, collect }) => runJob(job, collect).catch(e => log(`test run ${job.id}: ${e.message}`));
-    for (const x of adopted.filter(x => !x.job.gpu)) run(x);
-    if (gpu.length) Promise.all(gpu.map(run)).then(() => { pumping.gpu = false; return pump(); }).catch(e => log(`test pump: ${e.message}`));
-    return { requeued, ...(adopted.length ? { adopted: adopted.length } : {}), ...(starts.length ? { starts } : {}), ...(maps.length ? { maps } : {}), ...(followups.length ? { followups } : {}) };
+    const t = await tests.recover();
+    return { ...t, ...(starts.length ? { starts } : {}), ...(maps.length ? { maps } : {}), ...(followups.length ? { followups } : {}) };
   }
 
   async function agentTestRequest(who, args) {
@@ -5924,7 +5426,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (suite !== 'run') throw new Error(hostRefusal(a, suite));
     }
     const cfg = args.gpu ? await repoConfig(a) : null;
-    if (args.gpu) await checkGpu(cfg);
+    if (args.gpu) await tests.checkGpu(cfg);
     // A reported worker's push would move the branch its merge is pinned to (PRD "Merge gate").
     if (landing.merging(a.id)) throw new Error('Your report is being merged right now; request the test after it');
     await commitFor(a, `wip: ${a.title}`);
@@ -5935,177 +5437,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (args.sha && !head.startsWith(args.sha)) throw new Error(`--sha ${args.sha} is not your HEAD (${head})`);
     const { host: onHost, ...rest } = args;
     const req = { ...rest, agent: a.id, requester: a.id, sha: head, onHost: Boolean(onHost) };
-    return args.gpu ? gpuRequest(req, cfg) : requestTest(req);
+    return args.gpu ? tests.gpuRequest(req, cfg) : tests.request(req);
   }
 
-  /** The oldest queued CPU job whose repo runs fewer CPU jobs than its limit. */
-  function nextCpuJob() {
-    const running = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0 AND repo = ?");
-    const queue = db.prepare(`SELECT q.*, a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND q.on_host = 0 AND ${TEST_ELIGIBLE} ORDER BY q.created_at, q.rowid`).all();
-    const at = Date.now();
-    for (const t of queue) {
-      if (running.get(t.repo).n >= repoLimit(t)) continue;
-      if (fits(t, at)) return t;
-      // No room for it: smaller jobs behind it may go first, until it has waited long enough.
-      if (at - Date.parse(t.created_at) >= STARVE_MS) return undefined;
-    }
-    return undefined;
-  }
-
-  /**
-   * Why the oldest queued job of each queue hasn't started (host info panel): the checks of `nextCpuJob` and
-   * `gpuReady` in their order, read-only. [{ queue, id, repo, agent, waited_s, queued, reason }], a queue with
-   * nothing waiting left out.
-   */
-  async function testWaits(at = Date.now()) {
-    const out = [];
-    const short = (s) => (s.what === 'RAM' ? `short on RAM: needs ${s.need} MiB, ${s.have} MiB to spare` : `short on cores: needs ${s.need}, ${s.have} idle`);
-    const external = 'waits for an external runner (`hauptling runner`)';
-    for (const gpu of [0, 1]) {
-      const all = db.prepare(`SELECT q.*, a.base, (${A.sql.pausedOrRestarting('a')}) agent_waits, (${A.sql.paused('a')}) agent_paused FROM tests q LEFT JOIN agents a ON a.id = q.agent
-        WHERE q.state = 'queued' AND q.gpu = ? AND q.host = 'hub' AND q.on_host = 0 ORDER BY q.created_at, q.rowid`).all(gpu);
-      if (!all.length) continue;
-      const t = all.find(q => !q.agent_waits);
-      const first = t || all[0];
-      let reason = null;
-      if (!t) reason = `its agent is ${first.agent_paused ? 'paused' : 'restarting'}`;
-      else if (!host.runTestJob) reason = external;
-      else if (gpu) {
-        const running = gpuRunning();
-        const s = shortOf(t, at);
-        if (kvGet(db, 'gpu:paused')) reason = 'the GPU queue is paused (`hauptling gpu resume`)';
-        else if (cfg().gpuRunner === 'host') reason = 'left to the host GPU runner (`hauptling runner --gpu`)';
-        else if (running.length >= gpuLimit()) reason = `all ${gpuLimit()} GPU job slots are in use`;
-        else if (s) reason = short(s);
-        else {
-          const need = gpuNeed(t), free = await host.gpuFreeMB?.().catch(() => null) ?? null;
-          const held = running.length && free != null ? gpuReserved(running, free) : 0;
-          if (running.length && free == null) reason = 'free VRAM is unknown while another GPU job runs';
-          else if (free != null && free - held < need) {
-            reason = `short on VRAM: needs ${need} MiB, ${free} MiB free${held ? `, ${held} MiB of it held for running jobs` : ` (fails as "GPU busy" after ${gpuCfg().waitMinutes} min)`}`;
-          }
-        }
-      } else {
-        const s = shortOf(t, at);
-        const cpu = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0").get().n;
-        const mine = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0 AND repo = ?").get(t.repo).n;
-        if (cpu >= concurrency()) reason = `all ${concurrency()} CPU job slots are in use`;
-        else if (mine >= repoLimit(t)) reason = `${t.repo} already runs its limit of ${repoLimit(t)}`;
-        else if (s) reason = short(s);
-      }
-      out.push({ queue: gpu ? 'gpu' : 'cpu', id: first.id, repo: first.repo, agent: first.agent, waited_s: Math.max(0, Math.round((at - Date.parse(first.created_at)) / 1000)), queued: all.length, reason: reason || 'nothing: it starts on the next check' });
-    }
-    const hostQueued = db.prepare("SELECT * FROM tests WHERE state = 'queued' AND on_host = 1 AND host = 'hub' ORDER BY created_at, rowid").all();
-    if (hostQueued.length) {
-      const first = hostQueued[0], busy = db.prepare("SELECT id FROM tests WHERE state = 'running' AND on_host = 1 AND host = 'hub'").get();
-      const reason = busy ? `host jobs run one at a time; ${busy.id} is running` : !host.runHostJob ? 'this broker runs no host jobs' : null;
-      out.push({ queue: 'host', id: first.id, repo: first.repo, agent: first.agent, waited_s: Math.max(0, Math.round((at - Date.parse(first.created_at)) / 1000)), queued: hostQueued.length, reason: reason || 'nothing: it starts on the next check' });
-    }
-    return out;
-  }
-
-  /** Claims the oldest queued job of a queue (CPU: skipping repos at their limit). */
-  const grab = (gpu) => tx(db, () => {
-    const t = gpu ? nextGpuJob() : nextCpuJob();
-    if (!t) return null;
-    t.claimed_at = now();
-    db.prepare("UPDATE tests SET state = 'running', claimed_at = ? WHERE id = ?").run(t.claimed_at, t.id);
-    if (gpu) gpuStarted(t, gpuCheck?.id === t.id ? gpuCheck.free : null);
-    testSynced(t.id);
-    return t;
-  });
-  function jobFor(t) {
-    const a = t.agent ? agentRow(t.agent) : null;
-    // A worker's own CPU request without a selector runs the tests for what it changed (stage 3).
-    const select = a && t.requester === t.agent && t.purpose !== 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base } : null;
-    const shards = shardsFor(t);
-    const checks = t.purpose === 'gate' ? goalJson(kvGet(db, `checks:${t.id}`), null) : null;
-    return { id: t.id, repo: t.repo, url: cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), ...(select ? { select } : {}), ...(shards > 1 ? { shards } : {}), ...(checks ? { checks: checks.checks, checkFrom: checks.from } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
-  }
-
-  /** A full suite slower than this (median, a sharded run counted as its time × shards) is split into shards. */
-  const SHARD_OVER_S = 180;
-  /**
-   * How many shards a starting job runs (PRD "Faster test loop", stage 3): 1 unless it is a full-suite run whose
-   * repo and kind has a median test time over SHARD_OVER_S; then the cores free beside the other running jobs, at
-   * most `testShards` (default 4). The runner ignores it when the repo declares no "shard" command.
-   */
-  function shardsFor(t) {
-    if (t.selector || t.on_host || !scaling()) return 1;
-    const max = cfg().testShards;
-    if (!(max > 1)) return 1;
-    const times = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = 0 AND state = 'done' AND report IS NOT NULL AND (selector IS NULL OR selector = '') ORDER BY done_at DESC LIMIT 20").all(t.repo, t.gpu ? 1 : 0)
-      .map(x => { try { const r = JSON.parse(x.report); return ['pass', 'fail'].includes(r.status) && !r.reused && Number(r.test_s) > 0 ? Number(r.test_s) * (Number(r.shards) || 1) : null; } catch { return null; } });
-    const mid = median(times);
-    if (mid == null || mid <= SHARD_OVER_S) return 1;
-    const res = host.resources();
-    const busy = Math.max(Number(res.load1) || 0, localTests().filter(r => r.id !== t.id).reduce((n, r) => n + estimate(r).cores, 0));
-    const n = Math.min(max, Math.floor((Number(res.cores) || 0) - busy));
-    return n >= 2 ? n : 1;
-  }
-
-  async function claim({ wait = 25, gpu = false } = {}) {
-    const next = async () => {
-      const loading = !gpu && loadLimits();
-      if (loading) await loading;
-      // GPU: the same gate as the broker's own queue (gpu pause, `gpuConcurrency`, free VRAM).
-      if (gpu && !(await gpuReady())) return null;
-      return grab(gpu);
-    };
-    let t = await next();
-    if (!t && wait > 0) {
-      await new Promise(r => { const timer = setTimeout(r, wait * 1000); bus.once('tests', () => { clearTimeout(timer); r(); }); });
-      t = await next();
-    }
-    return { job: t ? jobFor(t) : null };
-  }
-
-  async function testReport({ id, report }) {
-    const t = db.prepare('SELECT * FROM tests WHERE id = ?').get(id);
-    if (!t) throw new Error(`No test ${id}`);
-    if (t.state === 'done') throw new Error(`Test ${id} already reported`);
-    if (report.sha !== t.sha) throw new Error(`Report is for ${report.sha}, request was ${t.sha}: rejected`);
-    if (!['pass', 'fail', 'error', 'timeout'].includes(report.status)) throw new Error('Bad status');
-    report = { ...report, id, notes: report.notes?.slice(0, 300), failures: (report.failures || []).slice(0, 20).map(f => ({ ...f, message: String(f.message || '').slice(0, 300), excerpt: String(f.excerpt || '').split('\n').slice(0, 20).join('\n') })) };
-    db.prepare("UPDATE tests SET state = 'done', report = ?, done_at = ? WHERE id = ?").run(JSON.stringify(report), now(), id);
-    testSynced(id);
-    recordCost(t, report);
-    if (t.gpu) gpuEnded(id, report.status);
-    kvDel(db, `gpu:need:${id}`);
-    kvDel(db, `gpu:wait:${id}`);
-    kvDel(db, `test:progress:${id}`);
-    kvDel(db, `checks:${id}`);
-    bus.emit(`test:${id}`);
-    if (t.purpose === 'goal') await goalJobResult(id, report).catch(e => log(`goal job ${id}: ${e.stack || e.message}`));
-    if (t.purpose === 'rerun' && t.agent) {
-      await rerunResult(t, report).catch(e => log(`rerun ${id}: ${e.stack || e.message}`));
-    }
-    if (t.purpose === 'gate' && t.agent) {
-      // The job is done and can't be reported again: a gate that breaks here would leave the worker waiting with no one told.
-      await gateResult(agentRow(t.agent), t, report).catch(e => {
-        const a = agentRow(t.agent);
-        log(`gate ${t.agent} after ${id}: ${e.stack || e.message}`);
-        emit(a.delegator, a.id, 'gate-error', `${a.id}: its gate job ${id} ended (${report.status}), but handling the result failed: ${String(e.message).slice(0, 200)}. \`hauptling unstick ${a.id}\` or \`hauptling restart ${a.id}\`.`);
-      });
-    }
-    // A worker's own job: the result reaches it as mail, so it neither waits nor polls (PRD "Faster test loop").
-    if (t.purpose === 'agent' && t.agent && t.requester === t.agent && !A.ended(agentRow(t.agent))) {
-      const kind = t.on_host ? 'Host test' : t.gpu ? 'GPU test' : 'Test';
-      const text = `${kind} job ${id} on ${t.sha.slice(0, 8)} ${gateSummary(report)}${report.status === 'pass' ? '.' : `. \`hauptling test get ${id}\` for details.`}`;
-      await sendMail('hauptling', t.agent, text.slice(0, MAIL_MAX), { worker: true }).catch(e => log(`test mail ${id}: ${e.message}`));
-    }
-    return { ok: true };
-  }
-
-  /**
-   * The gate jobs of the agent's latest gating of `sha` (from its latest container CPU job on; cancelled ones left
-   * out), each with its parsed report (null while queued or running).
-   */
-  function gateRound(agentId, sha) {
-    const rows = db.prepare("SELECT rowid, id, gpu, on_host, state, report FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? ORDER BY rowid").all(agentId, sha);
-    const start = rows.findLast(x => !x.gpu && !x.on_host)?.rowid ?? 0;
-    return rows.filter(x => x.rowid >= start).map(x => ({ ...x, report: x.report ? JSON.parse(x.report) : null })).filter(x => x.report?.status !== 'cancelled');
-  }
   const gateKind = (t) => (t.on_host ? 'host gate' : t.gpu ? 'GPU gate' : 'gate');
   const gateSummary = (r) => `${r.status}: ${r.passed} passed, ${r.failed} failed${r.failures?.length ? ` — ${r.failures.slice(0, 2).map(f => f.test_id).join('; ')}` : ''}`;
 
@@ -6121,7 +5455,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       return;
     }
     if (!reportStands(a)) return; // back at work (a sibling job failed the gate first)
-    const round = gateRound(a.id, t.sha);
+    const round = tests.gateRound(a.id, t.sha);
     const failed = round.find(x => x.id === t.id && x.report && x.report.status !== 'pass') || round.find(x => x.report && x.report.status !== 'pass');
     // Its class (decision model, PRD "Decision models"): labelled by the flaky rerun; a calibrated flaky/infra answer reruns it.
     const cls = failed ? await gateClass(a, failed) : null;
@@ -6132,7 +5466,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (failed && await flakyRerun(a, failed, { infra })) return;
     if (failed) {
       const pending = round.filter(x => !x.report);
-      if (pending.length) cancelTests(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
+      if (pending.length) tests.cancel(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
       const kind = gateKind(failed), summary = gateSummary(failed.report);
       reworkAgent(a.id, 'gate failed');
       digestFailure({ key: a.id, job: failed.id, delegator: a.delegator, agent: a.id, what: `${a.id} ${kind} test job ${failed.id}`, command: `hauptling test get ${failed.id}`, output: () => failureText(failed.report) });
@@ -6152,14 +5486,14 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const current = agentRow(a.id);
       if (heldMerge(a.id)) return;
       if (A.shown(current) !== A.shown(a) || current.sha !== t.sha) return gateResult(current, t, r);
-      if (gpu && !gateRound(a.id, t.sha).some(x => x.gpu)) {
-        gpuRequest({ agent: a.id, requester: 'hauptling', sha: t.sha, purpose: 'gate' }, cfg);
+      if (gpu && !tests.gateRound(a.id, t.sha).some(x => x.gpu)) {
+        tests.gpuRequest({ agent: a.id, requester: 'hauptling', sha: t.sha, purpose: 'gate' }, cfg);
         setStatus(a.id, 'gate: waiting for GPU');
         emit(a.delegator, a.id, 'gate-cpu-passed', `${a.id} gate tests ${gateSummary(cpu.report)}; GPU gate queued`);
         return;
       }
     }
-    const pending = gateRound(a.id, t.sha).filter(x => !x.report);
+    const pending = tests.gateRound(a.id, t.sha).filter(x => !x.report);
     if (pending.length) {
       setStatus(a.id, `gate: waiting for ${[...new Set(pending.map(x => (x.on_host ? 'host tests' : x.gpu ? 'GPU' : 'tests')))].join(' and ')}`);
       return;
@@ -6450,11 +5784,11 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (failed.gpu || failed.on_host || (failed.report.status !== 'fail' && !infra) || failed.report.flaky) return false;
     if (!cfg().flakyRerun) return false; // config.json "flakyRerun": false turns reruns off
     const prior = kvGet(db, `rerun-of:${failed.id}`);
-    if (prior) return ['queued', 'running'].includes(db.prepare('SELECT state FROM tests WHERE id = ?').get(prior)?.state);
+    if (prior) return ['queued', 'running'].includes(tests.row(prior)?.state);
     const fails = failed.report.failures || [];
     const files = fails.map(f => String(f.loc || '').replace(/:\d+(:\d+)?$/, '')).filter(Boolean);
     const selector = fails.length && files.length === fails.length ? [...new Set(files)].join(' ') : '';
-    const job = requestTest({ agent: a.id, requester: 'hauptling', sha: failed.report.sha || a.sha, purpose: 'rerun', selector });
+    const job = tests.request({ agent: a.id, requester: 'hauptling', sha: failed.report.sha || a.sha, purpose: 'rerun', selector });
     kvSet(db, `rerun-of:${failed.id}`, job.id);
     kvSet(db, `rerun:${job.id}`, failed.id);
     setStatus(a.id, `gate: rerunning ${selector ? 'the failing tests' : 'the suite'} once`.slice(0, STATUS_MAX));
@@ -6467,7 +5801,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** A rerun job ended: passing turns its original job into a pass (its failures recorded as flaky); either way the gate goes on. */
   async function rerunResult(t, report) {
     const origId = kvGet(db, `rerun:${t.id}`);
-    const orig = origId && db.prepare('SELECT * FROM tests WHERE id = ?').get(origId);
+    const orig = origId && tests.row(origId);
     if (!orig?.report) return;
     let r = JSON.parse(orig.report);
     try {
@@ -6484,8 +5818,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         if (recentHits(hits) >= FLAKY_HITS) known.push(id);
       }
       r = { ...r, status: 'pass', flaky: ids, notes: `failed, then passed when rerun (${t.id}): ${ids.length ? ids.slice(0, 5).join('; ') : 'whole suite'}`.slice(0, 300) };
-      db.prepare('UPDATE tests SET report = ? WHERE id = ?').run(JSON.stringify(r), orig.id);
-      testSynced(orig.id);
+      tests.amend(orig.id, r);
       const a = agentRow(orig.agent);
       if (a) emit(a.delegator, a.id, 'flaky', `${a.id}: ${ids.length || 'the'} test(s) failed, then passed when rerun: ${ids.slice(0, 5).join('; ') || 'whole suite'}${known.length ? ` (known flaky: ${known.slice(0, 5).join('; ')})` : ''}`, now(), { job: orig.id, rerun: t.id, tests: ids, known });
     }
@@ -6500,35 +5833,6 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const where = [repo && 'repo = ?', test && 'test_id = ?'].filter(Boolean);
     const r = db.prepare(`DELETE FROM flaky${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`).run(...[repo, test].filter(Boolean));
     return { cleared: Number(r.changes) };
-  }
-
-  /**
-   * Where test time goes, per repo and kind (PRD "Faster test loop"): medians over the last 20 jobs that ran to a
-   * pass or fail. [{ repo, kind: 'cpu'|'gpu'|'host', runs, queue_s, setup_s, install_s, test_s }], slowest first.
-   */
-  function testTimes() {
-    const out = [];
-    for (const g of db.prepare("SELECT DISTINCT repo, gpu, on_host FROM tests WHERE state = 'done'").all()) {
-      const runs = db.prepare("SELECT created_at, claimed_at, done_at, report FROM tests WHERE repo = ? AND gpu = ? AND on_host = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 60").all(g.repo, g.gpu, g.on_host)
-        .map(t => { try { const r = JSON.parse(t.report); return ['pass', 'fail'].includes(r.status) ? testTiming(t, r) : null; } catch { return null; } }).filter(Boolean).slice(0, 20);
-      if (!runs.length) continue;
-      const mid = (k) => median(runs.map(x => x[k]));
-      out.push({ repo: g.repo, kind: g.on_host ? 'host' : g.gpu ? 'gpu' : 'cpu', runs: runs.length, queue_s: mid('queue_s'), setup_s: mid('setup_s'), install_s: mid('install_s'), test_s: mid('test_s'), run_s: mid('run_s') });
-    }
-    return out.sort((a, b) => (b.queue_s + b.run_s) - (a.queue_s + a.run_s));
-  }
-
-  function testGet({ id }) {
-    const t = db.prepare('SELECT * FROM tests WHERE id = ?').get(id);
-    if (!t) throw new Error(`No test ${id}`);
-    return { ...t, artifacts: JSON.parse(t.artifacts), report: t.report ? JSON.parse(t.report) : null };
-  }
-
-  async function testWait({ id, timeout = 540 }) {
-    const done = () => db.prepare('SELECT state FROM tests WHERE id = ?').get(id)?.state === 'done';
-    if (!db.prepare('SELECT 1 FROM tests WHERE id = ?').get(id)) throw new Error(`No test ${id}`);
-    if (!done()) await new Promise(r => { const timer = setTimeout(r, timeout * 1000); bus.once(`test:${id}`, () => { clearTimeout(timer); r(); }); });
-    return done() ? testGet({ id }) : { id, state: 'pending', note: 'Still running; wait again.' };
   }
 
   // ---------- delegator ----------
@@ -6645,7 +5949,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   async function releaseHeldWork(id) {
     await landing.resume(id);
     bus.emit('tests');
-    pump().catch(e => log(`test pump: ${e.message}`));
+    tests.pump().catch(e => log(`test pump: ${e.message}`));
   }
 
   /** Pausing only freezes; a queued agent already waiting for the slot then has it parked (`giveWay`). */
@@ -6984,7 +6288,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
             continue;
           }
           // Waiting for its own test job, whose result arrives as mail (PRD "Faster test loop").
-          if (db.prepare("SELECT 1 FROM tests WHERE agent = ? AND purpose = 'agent' AND state IN ('queued', 'running')").get(a.id)) continue;
+          if (tests.open({ agent: a.id, purposes: ['agent'] }).length) continue;
           const nudged = kvGet(db, `nudged:${a.id}`);
           if (at - Math.max(lastActive(a), nudged ? Date.parse(nudged) : 0) < idleMinutes * 60e3) continue;
           if (kvGet(db, `stall:${a.id}`) === a.seen_at) continue; // already notified this idle period
@@ -7074,8 +6378,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     await reconcile().catch(e => log(`reconcile: ${e.message}`));
     await watch();
     try { reportMergeLabels(); } catch (e) { log(`report check labels: ${e.message}`); }
-    await watchTests().catch(e => log(`test watchdog: ${e.message}`));
-    syncTests();
+    await tests.watch().catch(e => log(`test watchdog: ${e.message}`));
+    tests.sync();
     goalTick();
     await reviewBudgets().catch(e => log(`review budgets: ${e.message}`));
     await localWatch().catch(e => log(`local workers: ${e.message}`));
@@ -7104,7 +6408,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         }
       } catch (e) { log(`poll ${a.id}: ${e.message}`); }
     }
-    pump().catch(e => log(`test pump: ${e.message}`)); // also rechecks a GPU job held for VRAM
+    tests.pump().catch(e => log(`test pump: ${e.message}`)); // also rechecks a GPU job held for VRAM
   }
 
   // ---------- delegator lifecycle ----------
@@ -7150,9 +6454,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (automerge != null) db.prepare('UPDATE delegators SET automerge = ? WHERE id = ?').run(automerge ? 1 : 0, d);
     if (nudge != null) db.prepare('UPDATE delegators SET nudge = ? WHERE id = ?').run(nudge ? 1 : 0, d);
     if (gate === false) {
-      const waiting = db.prepare(`SELECT DISTINCT a.id FROM agents a JOIN tests t ON t.agent = a.id WHERE a.delegator = ? AND a.host = 'hub' AND ${A.sql.reported('a')} AND t.purpose = 'gate' AND t.state IN ('queued', 'running') AND t.sha = a.sha`).all(d);
-      for (const { id } of waiting) {
-        cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')").all(id), 'merge gate turned off');
+      for (const id of tests.gating(d)) {
+        tests.cancelFor(id, 'merge gate turned off', { purposes: ['gate', 'rerun'] });
         if (agentRow(id).gate === 'tests') update(id, { gate: 'off' }); // pushToMain stays push: it pushes to base
         await landing.advance(id, 'gate-off').catch(e => emit(d, id, 'gate-error', `${id}: ${e.message}`));
       }
@@ -7301,15 +6604,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       return;
     }
     if (kind === 'test') {
-      const t = json();
-      if (typeof t.id !== 'string' || !/^t_[0-9a-f]{4,16}$/.test(t.id)) throw new Error('bad test id');
-      const mine = db.prepare('SELECT host FROM tests WHERE id = ?').get(t.id);
-      if (mine && mine.host !== name) throw new Error(`test ${t.id} belongs to ${mine.host}`);
-      const cols = TEST_FIELDS.filter(k => k !== 'id' && k in t);
-      const row = { ...t, agent: a.id };
-      db.prepare(`INSERT INTO tests (id, host, ${cols.join(', ')}) VALUES (?, ?, ${cols.map(() => '?').join(', ')})
-        ON CONFLICT (id) DO UPDATE SET ${cols.map(k => `${k} = excluded.${k}`).join(', ')}`).run(t.id, name, ...cols.map(k => row[k] ?? null));
-      if (t.state === 'done') bus.emit(`test:${t.id}`);
+      tests.mirror(name, a.id, json());
       return;
     }
     if (kind === 'ask') {
@@ -7362,7 +6657,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       case 'reply': return reply({ agent, text: c.text });
       case 'answer': return answer({ ask: c.ask, text: c.text });
       case 'mail': return { sent: await sendMail(c.from, agent, c.text, { worker: c.worker === true }) };
-      case 'test-run': return testRunNow({ id: c.test });
+      case 'test-run': return tests.runNow({ id: c.test });
       case 'delegator': copyDelegator(c.delegator); return delegatorSet({ delegator: c.delegator.id, gate: c.delegator.gate, automerge: c.delegator.automerge, nudge: c.delegator.nudge });
       default: throw new Error(`Unknown command ${c.type}`);
     }
@@ -7437,12 +6732,12 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'test.request': async (a, who) => {
       if (who.role === 'agent') return agentTestRequest(who, a);
       if (a.host) throw new Error('--host is for workers (the merge gate runs host tests itself)');
-      if (!a.gpu) return requestTest({ requester: 'user', ...a });
-      await checkGpu(null);
-      return gpuRequest({ requester: 'user', ...a }, null);
+      if (!a.gpu) return tests.request({ requester: 'user', ...a });
+      await tests.checkGpu(null);
+      return tests.gpuRequest({ requester: 'user', ...a }, null);
     },
-    'test.wait': testWait, 'test.get': testGet, 'test.run': testRunNow, 'test.times': testTimes,
-    'test.claim': claim, 'test.report': testReport, 'test.heartbeat': testHeartbeat,
+    'test.wait': tests.wait, 'test.get': tests.get, 'test.run': tests.runNow, 'test.times': tests.times,
+    'test.claim': tests.claim, 'test.report': tests.report, 'test.heartbeat': tests.heartbeat,
     'usage.report': (a, who) => usageReport(who, a),
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
     'flow.decide': (a, who) => decide(local, a, { agent: flowWorker(who).id }),
@@ -7491,7 +6786,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'signin.count': signinCount,
     'signin.end': ({ slot, vendor }) => { kvDel(db, `signin:${signinOf(slot, vendor)}:${vendor}`); return { ok: true }; },
     'dashboard.token': ({ rotate = false }) => ({ token: dashToken(db, { rotate }), url: publicUrl }),
-    'gpu.pause': gpuPause, 'gpu.resume': gpuResume, 'gpu.status': gpuStatus, 'test.scale': testScale,
+    'gpu.pause': tests.gpu.pause, 'gpu.resume': tests.gpu.resume, 'gpu.status': tests.gpu.status, 'test.scale': tests.scale,
     'models.prefer': ({ value }) => (value ? savePrefer(value) : preferOf(models())),
     'vendor.enable': vendorEnable,
     'slots.get': () => slots(),
@@ -7546,7 +6841,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
-  if (satellite) syncTests();
+  if (satellite) tests.sync();
 
-  return { call, authenticate, emit, clone, goalPanel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
+  return { call, tests, authenticate, emit, clone, goalPanel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
 }
