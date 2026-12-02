@@ -1110,3 +1110,7 @@ Decided by the user, 2026-12-02. A reported implementer woken for more work (rev
 - **Compact first:** when a reported worker is woken and its live context is over `fixContextK` (config, default 100k tokens), the broker has its CLI compact the session (Claude Code and Codex: `/compact`, with a focus line naming the coming work) before the findings or mail are delivered. Under the threshold it resumes as today.
 - **Fresh with a handoff note:** at report time every implementer writes a short "Decisions and why" note (≤ 15 lines) into the PR description. A CLI without compaction, a lost session, or a compaction that fails starts a fresh session on the same branch with the brief, that note, the findings and the diff.
 - Shown: the wake line says which it did (resumed, compacted from N k, fresh); measures record context before and after.
+
+## Proposal counts split at the fix (2026-12-02)
+
+Decided by the user, 2026-12-02. A watching proposal's count kept rising after its fix merged because the judge scores agents in batches after they end, and all the new evidence came from agents that started before the merge. Once a proposal's fix has merged, its count shows as "N before fix · M since fix" (by each evidence agent's start time against `merged_at`), in `improve list|show` and on the Improve tab; only "since fix" can reopen it (as today). Before a merge, one count as now.
