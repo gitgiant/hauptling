@@ -106,7 +106,7 @@ const CHECKS = [
  *   relaunch(a): the `restart` path for a worker whose container is gone (a promise; it fails the agent itself),
  *   fail(a, why, text): `failed` with the reason and `[failed]`,
  *   startQueued(delegator) → ids started, blocker(a): why a queued agent waits (null: nothing recorded),
- *   git(a, args) → stdout, heldMerge(id), delegatorRow(id), github(a): a GitHub repo,
+ *   clone: the Clone (src/clone.mjs), heldMerge(id), delegatorRow(id), github(a): a GitHub repo,
  *   watched(a): the minute watcher's open verdict on a blocked worker ({ cause, what, todo, since, minutes }) or null.
  * `reconcile(at)` runs one pass and returns what it did (for tests; `run` promises of relaunches included).
  */
@@ -157,11 +157,11 @@ export function createReconciler(ctx) {
       if (!fresh(a)) continue;
       const fill = {};
       const dir = a.dir || `${host.workRoot}/${a.id}`;
-      const tree = await ctx.git({ ...a, dir }, ['rev-parse', '--is-inside-work-tree']).then(() => true, () => false);
+      const tree = await ctx.clone.presence({ ...a, dir }) === 'clone';
       if (tree) {
         if (!a.dir) fill.dir = dir;
-        if (!a.branch) { const b = await ctx.git({ ...a, dir }, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => ''); if (b && b !== 'HEAD') fill.branch = b; }
-        if (!a.base) { const r = await ctx.git({ ...a, dir }, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => ''); if (r) fill.base = r.replace(/^origin\//, ''); }
+        if (!a.branch) { const b = await ctx.clone.branch({ ...a, dir }); if (b) fill.branch = b; }
+        if (!a.base) { const r = await ctx.clone.defaultBranch({ ...a, dir }); if (r) fill.base = r; }
       }
       if (Object.keys(fill).length && fresh(a)) {
         ctx.update(a.id, fill);

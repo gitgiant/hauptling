@@ -1,0 +1,166 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { changeRange } from '../src/clone.mjs';
+import { git, tempClones } from './clone-fixture.mjs';
+
+const agent = (id, extra = {}) => ({ id, slot: 'w1', dir: `/hl/work/${id}`, branch: `hl/${id}`, base: 'main', role: 'impl', ...extra });
+
+async function started(c, a, ref = 'main') {
+  const def = await c.clone.make(a);
+  await c.clone.checkout(a, ref, { fetch: false });
+  return def;
+}
+
+test('make and presence: a fresh clone of the default branch; missing and non-clone places told apart', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  assert.equal(await c.clone.presence(a), 'missing');
+  assert.equal(await started(c, a), 'main');
+  assert.equal(await c.clone.presence(a), 'clone');
+  assert.equal(await c.clone.defaultBranch(a), 'main');
+  const b = agent('w2');
+  mkdirSync(c.path(b), { recursive: true });
+  assert.equal(await c.clone.presence(b), 'other');
+});
+
+test('commitAll, ahead, push: a dirty clone is committed and its branch lands on origin', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  await started(c, a);
+  assert.equal(await c.clone.commitAll(a, 'nothing'), false);
+  assert.equal(await c.clone.ahead(a), 0);
+  c.dirty(a, 'src/x.mjs', 'export const x = 1;\n');
+  assert.equal(await c.clone.commitAll(a, 'leftovers'), true);
+  assert.equal(await c.clone.ahead(a), 1);
+  const sha = await c.clone.push(a);
+  assert.equal(sha, c.head(a));
+  assert.equal(c.tip('hl/w1'), sha);
+  assert.equal(await c.clone.pushed(a), true);
+  assert.deepEqual(await c.clone.files(a), ['src/x.mjs']);
+  assert.equal(await c.clone.size(a), 1);
+  assert.match(await c.clone.stat(a), /src\/x\.mjs/);
+  assert.match(await c.clone.diff(a, changeRange(a), { context: 0 }), /^\+export const x = 1;$/m);
+  assert.equal(await c.clone.forkPoint(a, sha), c.tip('main'));
+  assert.equal(await c.clone.has(a, sha), true);
+  assert.equal(await c.clone.has(a, 'f'.repeat(40)), false);
+  assert.equal(await c.clone.remoteHead(a, 'hl/w1'), sha);
+  assert.equal(await c.clone.remoteHead(a, 'nope'), null);
+});
+
+test('the fixture: a new impl branch carries one commit of work; checkout of the agent\'s own branch adds none', async () => {
+  const c = tempClones();
+  const a = agent('w1');
+  await started(c, a);
+  assert.equal(await c.clone.ahead(a), 1);
+  await c.clone.push(a);
+  await c.clone.make(a);
+  await c.clone.checkout(a, a.branch, { fetch: false });
+  assert.equal(await c.clone.ahead(a), 1);
+});
+
+test('pushToBase: rebased onto a moved base, pushed to it, its branch deleted', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  await started(c, a);
+  c.commit(a, { 'a.txt': 'a\n' });
+  await c.clone.push(a);
+  const other = c.land({ 'b.txt': 'b\n' });
+  await c.clone.pushToBase(a);
+  assert.equal(c.tip('hl/w1'), null);
+  assert.equal(git(c.origin, 'rev-parse', 'main~1'), other);
+  assert.deepEqual(git(c.origin, 'ls-tree', '--name-only', 'main').split('\n').sort(), ['README.md', 'a.txt', 'b.txt']);
+});
+
+test('pushToBase: a conflict rejects and leaves no rebase in progress', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  await started(c, a);
+  const mine = c.commit(a, { 'README.md': 'mine\n' });
+  c.land({ 'README.md': 'theirs\n' });
+  await assert.rejects(c.clone.pushToBase(a));
+  assert.equal(c.head(a), mine);
+  assert.equal(c.git(a, 'status', '--porcelain'), '');
+});
+
+test('rebase: clean onto base; a conflict is aborted; only commits after `from`', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  await started(c, a);
+  c.commit(a, { 'a.txt': 'a\n' });
+  c.land({ 'b.txt': 'b\n' });
+  await c.clone.fetch(a, 'main');
+  assert.equal(await c.clone.rebase(a), 'clean');
+  assert.equal(c.git(a, 'rev-parse', 'HEAD~1'), c.tip('main'));
+  const before = c.commit(a, { 'README.md': 'mine\n' });
+  c.land({ 'README.md': 'theirs\n' });
+  await c.clone.fetch(a, 'main');
+  assert.equal(await c.clone.rebase(a), 'conflict');
+  assert.equal(c.head(a), before);
+  // --onto: commits up to `from` (a dependency squashed into base) are dropped.
+  const b = agent('w2');
+  await started(c, b);
+  const dep = c.commit(b, { 'dep.txt': 'dep\n' });
+  c.commit(b, { 'own.txt': 'own\n' });
+  c.land({ 'dep.txt': 'dep\n' }, { message: 'dep squashed' });
+  await c.clone.fetch(b, 'main');
+  assert.equal(await c.clone.rebase(b, { from: dep }), 'clean');
+  assert.equal(c.git(b, 'rev-parse', 'HEAD~1'), c.tip('main'));
+  assert.deepEqual(await c.clone.files({ ...b, stack_base: null }), ['own.txt']);
+});
+
+test('rebase: conflicts only in generated files are written again and the rebase continues', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  await started(c, a);
+  c.commit(a, { 'lock.json': '{"v":1}\n', 'src.txt': 'mine\n' });
+  c.land({ 'lock.json': '{"v":2}\n' });
+  await c.clone.fetch(a, 'main');
+  const asked = [];
+  const regenerate = (f) => { asked.push(f); return f === 'lock.json' ? async () => writeFileSync(join(c.path(a), f), '{"v":3}\n') : null; };
+  assert.equal(await c.clone.rebase(a, { regenerate }), 'clean');
+  assert.deepEqual(asked, ['lock.json']);
+  assert.equal(c.git(a, 'show', 'HEAD:lock.json'), '{"v":3}');
+  // A conflict outside them: aborted.
+  const head = c.commit(a, { 'src.txt': 'again\n' });
+  c.land({ 'src.txt': 'other\n' });
+  await c.clone.fetch(a, 'main');
+  assert.equal(await c.clone.rebase(a, { regenerate }), 'conflict');
+  assert.equal(c.head(a), head);
+});
+
+test('stack: dependency heads merged in; a conflicting one aborts and names it', async () => {
+  const c = tempClones({ work: () => false });
+  const d1 = agent('d1'), d2 = agent('d2'), d3 = agent('d3');
+  for (const [d, f] of [[d1, { 'one.txt': '1\n' }], [d2, { 'two.txt': '2\n' }], [d3, { 'one.txt': 'clash\n' }]]) {
+    await started(c, d);
+    c.commit(d, f);
+    await c.clone.push(d);
+  }
+  const a = agent('w1');
+  await c.clone.make(a);
+  await c.clone.checkout(a, d1.branch, { fetch: false });
+  const { shas, start } = await c.clone.stack(a, [['api', d1.branch], ['ui', d2.branch]]);
+  assert.deepEqual(shas, { api: c.tip(d1.branch), ui: c.tip(d2.branch) });
+  assert.equal(start, c.head(a));
+  assert.deepEqual(await c.clone.files({ ...a, stack_base: null }), ['one.txt', 'two.txt']);
+  const b = agent('w2');
+  await c.clone.make(b);
+  await c.clone.checkout(b, d1.branch, { fetch: false });
+  await assert.rejects(c.clone.stack(b, [['api', d1.branch], ['db', d3.branch]]), e => e.conflict === 'db');
+  assert.equal(c.head(b), c.tip(d1.branch));
+});
+
+test('checkout with fetch: a clone moves to another branch\'s latest head; commits lists a range', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1'), r = agent('r1', { role: 'review' });
+  await started(c, a);
+  await started(c, r);
+  c.commit(a, { 'x.txt': 'x\n' });
+  const sha = await c.clone.push(a);
+  await c.clone.checkout(r, a.branch);
+  assert.equal(c.head(r), sha);
+  assert.equal(c.git(r, 'rev-parse', '--abbrev-ref', 'HEAD'), 'hl/r1');
+  assert.deepEqual(await c.clone.commits(r, 'origin/main..HEAD'), [sha]);
+});
