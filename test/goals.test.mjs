@@ -132,6 +132,13 @@ test('pure helpers: budgets, estimates, bisect, verdicts', () => {
   assert.equal(goals.checkVerdict({ requirements: [{ id: 'R1', met: true }, { id: 'R2', met: false, reason: 'no UI' }] }, reqs).length, 2);
   const est = goals.estimatePlan([{ name: 'a', model: 'm', difficulty: 'easy' }, { name: 'b', model: 'n' }], [{ model: 'm', difficulty: 'easy', usd: 1, tokens: 100 }, { model: 'm', difficulty: 'easy', usd: 3, tokens: 300 }]);
   assert.deepEqual(est, { usd: 1, tokens: 100, known: 1, unknown: ['b'] });
+  // Map tasks: a script map costs nothing; an item map one task per batch; itemsFrom (batch count unknown) has no estimate.
+  const hist = [{ model: 'm', difficulty: 'normal', usd: 2, tokens: 200 }];
+  const batches = (t) => (t.map.items ? Math.ceil(t.map.items.length / 10) : null);
+  assert.deepEqual(goals.estimatePlan([{ name: 's', model: 'm', map: { script: 'x' } }], hist, undefined, batches), { usd: 0, tokens: 0, known: 1, unknown: [] });
+  assert.deepEqual(goals.estimatePlan([{ name: 'i', model: 'm', map: { brief: 'b', items: Array(25).fill('x') } }, { name: 'a', model: 'm' }], hist, undefined, batches), { usd: 8, tokens: 800, known: 2, unknown: [] });
+  assert.deepEqual(goals.estimatePlan([{ name: 'f', model: 'm', map: { brief: 'b', itemsFrom: ['ls'] } }], hist, undefined, batches), { usd: 0, tokens: 0, known: 0, unknown: ['f'] });
+  assert.deepEqual(goals.estimatePlan([{ name: 'e', model: 'm', map: { brief: 'b', items: [] } }], hist, undefined, batches), { usd: 0, tokens: 0, known: 1, unknown: [] });
   assert.match(goals.renderBrief(plan().tasks[0], plan().requirements), /# api\n\n## Goal\n\nAdd the endpoint\n\n## Acceptance\n\nGET \/x answers 200\n\n## Requirements this task covers\n\n- R1: The API answers\n\n## Checks/);
   assert.equal(goals.checksProveNothing({ status: 'pass', passed: 2, failed: 0 }, { status: 'pass' }), 'they pass on the start point too');
   assert.equal(goals.checksProveNothing({ status: 'pass', passed: 0, failed: 0 }, { status: 'fail' }), 'they ran zero tests');
@@ -570,4 +577,32 @@ test('a script map in a goal: a sample that isn\'t clean wakes the planner, whic
   assert.equal(res.version, 2);
   assert.equal(t.row(ui.id).state, 'working');
   assert.equal(t.host.mapJobs.length, 2);
+});
+
+test('map leftovers in a goal: a partial batch gets a follow-up without waking the planner; it hears when that is lost twice', async () => {
+  const t = await setup();
+  const p = plan();
+  p.tasks[1] = { name: 'ui', paths: ['src/ui/**'], covers: ['R2'], vendor: 'claude', model: 'haiku-5-5', map: { brief: 'Show each.', items: ['x', 'y'], batch: 2 } };
+  const r = await planned(t, p);
+  await t.stop(r.planner);
+  const g = t.goal(r.goal);
+  const cur = () => t.db.prepare("SELECT * FROM agents WHERE plan = ? AND task = 'ui.1' AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(g.plan);
+  const b = cur().id;
+  const woken = () => t.mailTo(r.planner).length + t.host.typed.filter(x => x[0] === r.planner).length;
+  const before = woken();
+  await t.core.call('report', { text: 'did x', status: 'partial', followups: ['y: no idea'] }, t.as(b)); await settle();
+  const f1 = cur();
+  assert.notEqual(f1.id, b, 'a follow-up took the leftovers');
+  assert.match(f1.brief, /- y: no idea/);
+  assert.equal(woken(), before, 'the planner is not woken by the partial report');
+  await t.core.call('kill', { agent: f1.id }); await settle();
+  const f2 = cur();
+  assert.notEqual(f2.id, f1.id, 'spawned again by the rules');
+  assert.equal(t.events('goal-retry').length, 0, 'not the engine\'s retry');
+  assert.equal(woken(), before, 'still not woken');
+  await t.core.call('kill', { agent: f2.id }); await settle();
+  assert.equal(cur().id, f2.id);
+  assert.match(t.mailTo(r.planner).at(-1), /The follow-up for the leftovers of ui\.1 was lost twice/);
+  const again = await t.core.call('goal.retry', { task: 'ui.1' }, t.as(r.planner)); await settle();
+  assert.equal(t.row(again.id).brief, f1.brief, 'goal retry spawns the follow-up again');
 });

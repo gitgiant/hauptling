@@ -1,5 +1,6 @@
 // Goal panel (PRD "Software Factory", part 4): a goal's state, blocks, budget, planner and task graph, above its cards.
 // Pure DOM building from the board snapshot's `goals`; `h` is app.js's element helper, `act` posts /dash/do/<call>.
+import { mapLine, mapShort } from './maps.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const svgEl = (tag, attrs = {}, ...kids) => {
@@ -111,6 +112,7 @@ export function goalPanel(h, g, { act, select, selected }) {
     h('table', {}, h('tbody', {}, g.tasks.map(t => h('tr', {},
       h('td', { class: 'mono', text: t.task }),
       h('td', {}, t.agent ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); select(t.agent); } }, t.state || '—') : '—'),
+      h('td', { class: 'goal-map', title: t.map?.digest || '', text: mapLine(t.map) }),
       h('td', { text: t.spent ? (t.spent.usd ? `$${t.spent.usd.toFixed(2)}` : `${Math.round(t.spent.tokens / 1e3)}k tok`) : '' }),
       h('td', {}, t.pr ? h('a', { href: t.pr, target: '_blank', rel: 'noopener', text: 'PR' }) : null),
       h('td', {}, live ? taskActions(t).map(x => h('button', { type: 'button', class: 'minibtn', title: TASK_TITLES[x],
@@ -152,12 +154,12 @@ function taskGraph(h, g, { select, selected }) {
     svg.append(svgEl('path', { class: 'edge', d: `M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}` }));
   }
   for (const n of L.nodes) {
-    const label = `${n.task}: ${n.state || 'not started'}${n.status ? ` · ${n.status}` : ''}${n.retries ? ` · retried ${n.retries}×` : ''}`;
+    const label = `${n.task}: ${n.state || 'not started'}${n.map ? ` · ${mapLine(n.map)}` : ''}${n.status ? ` · ${n.status}` : ''}${n.retries ? ` · retried ${n.retries}×` : ''}`;
     const node = svgEl('g', { class: `node s-${n.state || 'none'}${selected && selected === n.agent ? ' selected' : ''}`, transform: `translate(${n.x} ${n.y})`, tabindex: n.agent ? '0' : null, role: n.agent ? 'button' : null, 'aria-label': label },
       svgEl('title', {}, label),
       svgEl('rect', { width: L.w, height: L.h, rx: 6 }),
       svgEl('text', { x: 8, y: 14 }, n.task.length > 18 ? `${n.task.slice(0, 17)}…` : n.task),
-      svgEl('text', { x: 8, y: 27, class: 'sub' }, `${n.state || '—'}${n.covers.length ? ` · ${n.covers.join(',')}` : ''}`.slice(0, 22)));
+      svgEl('text', { x: 8, y: 27, class: 'sub' }, `${n.state || '—'}${n.map ? ` · ${mapShort(n.map)}` : n.covers.length ? ` · ${n.covers.join(',')}` : ''}`.slice(0, 22)));
     if (n.agent) {
       node.addEventListener('click', () => select(n.agent));
       node.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(n.agent); } });

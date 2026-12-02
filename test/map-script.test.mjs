@@ -246,7 +246,7 @@ test('a full run with leftovers reports partial with them as followups; nothing 
   assert.equal(followups[0], 'needs a look: bad-0 (unsure)');
   assert.equal(followups[1], 'failed: bad-1 (exit 1)');
   assert.equal(followups.at(-1), `… and 3 more unfinished items: /hl/maps/${m}/ledger.jsonl`);
-  assert.equal(a.state, 'parked');
+  assert.equal(a.state, 'handed-off', 'its leftovers went to a follow-up (test/map-leftovers.test.mjs)');
   await settle();
   assert.ok(gh.log.some(x => x[0] === 'create'), 'partial: a PR is opened');
   assert.equal(row(next).state, 'waiting');

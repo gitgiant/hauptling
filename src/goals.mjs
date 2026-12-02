@@ -93,13 +93,19 @@ const median = (xs) => { const s = xs.filter(x => Number.isFinite(x)).sort((a, b
 /**
  * Cost estimate of a plan from past tasks: per task the median `spent` of past implementers with the same model
  * and difficulty, else the same model, else the same difficulty. `history`: [{model, difficulty, usd, tokens}].
- * `modelOf(task)`: the model it would start on (null: chosen later by the rotation). Returns
+ * `modelOf(task)`: the model it would start on (null: chosen later by the rotation). Map tasks (part 5): a script map
+ * costs nothing (no model runs it); an item map costs one task per batch, `batchesOf(task)` of them (null: not known
+ * before it starts, its items come from `itemsFrom`, so it counts as unknown). Returns
  * { usd, tokens, known: n, unknown: [task names] }.
  */
-export function estimatePlan(tasks, history, modelOf = (t) => t.model || null) {
+export function estimatePlan(tasks, history, modelOf = (t) => t.model || null, batchesOf = () => null) {
   let usd = 0, tokens = 0, known = 0;
   const unknown = [];
   for (const t of tasks) {
+    if (t.map?.script) { known++; continue; }
+    const n = t.map ? batchesOf(t) : 1;
+    if (n == null) { unknown.push(t.name); continue; }
+    if (n === 0) { known++; continue; }
     const model = modelOf(t);
     const diff = t.difficulty || 'normal';
     const pick = (f) => history.filter(f);
@@ -107,8 +113,8 @@ export function estimatePlan(tasks, history, modelOf = (t) => t.model || null) {
     const u = median(rows.map(h => h.usd)), k = median(rows.map(h => h.tokens));
     if (u == null && k == null) { unknown.push(t.name); continue; }
     known++;
-    usd += u || 0;
-    tokens += k || 0;
+    usd += (u || 0) * n;
+    tokens += (k || 0) * n;
   }
   return { usd: Math.round(usd * 100) / 100, tokens: Math.round(tokens), known, unknown };
 }

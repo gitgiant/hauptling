@@ -36,10 +36,14 @@ export const RULES = {
   unstick: { action: 'unstick', limit: 1 },
   merge: { action: 'merge', limit: 3 },
   'test-rounds': { action: 'keep-going', limit: 1 },
+  // Map tasks (part 5): a partial script map or batch hands its leftovers to one follow-up worker; a lost follow-up is
+  // spawned again once (its counts go along), so its delegator or planner hears only when it is lost twice.
+  leftovers: { action: 'followup', limit: 1 },
+  'leftovers-lost': { action: 'followup', limit: 1 },
 };
 
 /** Words for the event line: "[exited] … → restarted (rules)". */
-export const DONE_WORDS = { restart: 'restarting', respawn: 'respawning as a new agent', unstick: 'running unstick', merge: 'merging', 'keep-going': 'answered "Keep going"' };
+export const DONE_WORDS = { restart: 'restarting', respawn: 'respawning as a new agent', unstick: 'running unstick', merge: 'merging', 'keep-going': 'answered "Keep going"', followup: 'a follow-up takes the leftovers' };
 
 /**
  * The rule for an event, or null. `count(rule)` is how often that rule already fired for this agent.
@@ -52,13 +56,18 @@ export function ruleFor({ kind, data, count = () => 0 }) {
     if (!r || count(key) >= r.limit) return null;
     return { rule, action: r.action, delayMs: r.delayMs || 0, key };
   };
+  // A lost leftovers follow-up is spawned again once: the second one (`followupGen` 2) lost wakes. Its counts end
+  // with it (a killed agent's kv is cleared), so the generation, not the count, is what stops a third.
+  const followupLost = () => (data.leftovers && !(data.followupGen > 1) ? pick('leftovers-lost') : null);
   switch (kind) {
     case 'exited': return pick('exited');
     case 'failed': {
       if (data.cause === 'start-stuck' || data.cause === 'no-cli') return pick('start') || pick('respawn');
       const cls = data.class || classifyFailure(data.error);
-      return cls ? pick(cls) : null;
+      return (cls ? pick(cls) : null) || followupLost();
     }
+    case 'killed': case 'closed': return followupLost();
+    case 'report': return data.status === 'partial' && data.leftovers ? pick('leftovers') : null;
     case 'stuck': return UNSTICK_CAUSES.includes(data.cause) ? pick('unstick', `unstick:${data.cause}`) : null;
     case 'gate-passed': return data.local ? pick('merge') : null;
     case 'test-rounds': return pick('test-rounds');
