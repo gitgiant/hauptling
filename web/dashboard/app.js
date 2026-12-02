@@ -711,11 +711,13 @@ function toggleGroup(key) {
   [...document.querySelectorAll('#board .gtoggle')].find(b => b.closest('.group').dataset.key === key)?.focus();
 }
 const ORDER = { blocked: 0, exited: 1, failed: 1, working: 2, spawning: 3, waiting: 4, queued: 5, done: 6 };
-/** Group-heading icon toggles for a delegator's merge gate and auto-merge: original 16 px glyphs, a slash through them when off. */
+/** Group-heading icon toggles for a delegator's merge gate, review and auto-merge: original 16 px glyphs, a slash through them when off. */
 const ICONS = {
   gate: ['M8 1.5 2.8 3.4v4.2c0 3.2 2.2 5.6 5.2 6.9 3-1.3 5.2-3.7 5.2-6.9V3.4z', 'M5.6 8.1l1.7 1.7 3.2-3.4'],
+  review: ['M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z', 'M8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 1 0 0-3.6z'],
   automerge: ['M3.5 2.5 8 7v6.5', 'M12.5 2.5 8 7', 'M5.8 11.5 8 13.7l2.2-2.2'],
 };
+const SETTING_NAMES = { gate: 'Merge gate', review: 'Review', automerge: 'Auto-merge' };
 function mergeToggle(d, delegator, kind) {
   const gate = kind === 'gate', on = !!delegator?.[kind];
   const ns = 'http://www.w3.org/2000/svg';
@@ -726,11 +728,14 @@ function mergeToggle(d, delegator, kind) {
   if (!on) path('M2 14 14 2', 'slash');
   const title = gate
     ? (on ? 'Merge gate on: click to merge without tests' : 'Merge gate off: click to run tests before merging')
-    : (on ? 'Auto-merge on: click to stop at [ready] and merge yourself' : 'Auto-merge off: click to merge automatically');
-  return h('button', { type: 'button', class: `gset${on ? ' on' : ''}`, 'aria-pressed': String(on), 'aria-label': gate ? 'Merge gate' : 'Auto-merge', title,
+    : kind === 'review'
+      ? (on ? `Review on (${delegator.review_order}, ${delegator.fix_rounds} fix rounds): another vendor's worker reviews each PR before it merges; click to merge without review` : 'Review off: click to have another vendor\'s worker review each PR before it merges')
+      : (on ? 'Auto-merge on: click to stop at [ready] and merge yourself' : 'Auto-merge off: click to merge automatically');
+  return h('button', { type: 'button', class: `gset${on ? ' on' : ''}`, 'aria-pressed': String(on), 'aria-label': SETTING_NAMES[kind], title,
     onclick: () => {
       if (gate && on && !confirm(`Turn the merge gate off for ${d}? Reports will merge without a test job.`)) return;
-      act('delegator.set', { delegator: d, [kind]: !on }, `${gate ? 'Gate' : 'Auto-merge'} ${on ? 'off' : 'on'} for ${d}`);
+      if (kind === 'review' && on && !confirm(`Turn review off for ${d}? Reports waiting only on their review will merge.`)) return;
+      act('delegator.set', { delegator: d, [kind]: !on }, `${SETTING_NAMES[kind]} ${on ? 'off' : 'on'} for ${d}`);
     } }, svg);
 }
 function renderBoard(b) {
@@ -777,6 +782,7 @@ function renderBoard(b) {
       h('h2', {}, h('button', { class: 'gtoggle', type: 'button', 'aria-expanded': String(!shut), title: toggleTitle, onclick: () => toggleGroup(key) },
         h('span', { class: 'caret', 'aria-hidden': 'true', text: '▾' }), h('span', { class: 'mono', text: repo || 'No repo' }), ' · ', h('span', { class: 'mono', text: d }), shut && !idle ? h('span', { class: 'count', text: ` (${list.length})` }) : null),
       mergeToggle(d, delegator, 'gate'),
+      mergeToggle(d, delegator, 'review'),
       mergeToggle(d, delegator, 'automerge'),
       terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
       idle

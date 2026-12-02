@@ -1,0 +1,234 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { openDb } from '../src/db.mjs';
+import { createCore } from '../src/core.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels } from '../src/models.mjs';
+
+/** Adversarial review (PRD "Software Factory", part 1) on fakes like test/core.test.mjs's. */
+function fakeHost() {
+  const calls = [];
+  const typed = [];
+  const state = { dirty: '', ahead: '1', head: 'aaaa1111' };
+  return {
+    calls, typed, state, workRoot: '/hl/work',
+    async run(user, argv, opts = {}) {
+      calls.push([user, ...argv]);
+      const g = argv[0] === 'git' ? argv.slice(3) : null;
+      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
+      if (g?.[0] === 'rev-parse') return { stdout: `${state.head}\n` };
+      if (g?.[0] === 'status') return { stdout: state.dirty };
+      if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
+      if (argv[0] === 'cat') throw new Error('no file');
+      return { stdout: '' };
+    },
+    async startWorker({ slot, id, dir, argv, env }) { calls.push(['tmux', slot, id, dir, argv, env]); },
+    async tmuxType(user, session, text) { typed.push([session, text]); },
+    async stopWorker(user, session) { calls.push(['kill', session]); },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    attachArgv: () => [],
+    async hostGit() { return 'main'; },
+  };
+}
+
+function fakeGithub() {
+  const log = [];
+  const merged = new Set();
+  let next = 5;
+  return {
+    log,
+    gitAuthEnv: async () => ({}),
+    prFind: async () => null,
+    prCreate: async (slug) => { log.push(['create']); const n = next++; return { url: `https://github.com/${slug}/pull/${n}`, number: n }; },
+    requiredChecks: async () => [],
+    prAutoMerge: async (s, n) => log.push(['auto', n]),
+    prMerge: async (s, n) => { log.push(['merge', n]); merged.add(n); },
+    prView: async (s, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: 'x', statusCheckRollup: [] }),
+    prComment: async (s, n, body) => log.push(['comment', n, body]),
+  };
+}
+
+const settle = () => new Promise(r => setTimeout(r, 20));
+
+/** `overrides`: a models.json override of the test's own (never the user's ~/.hauptling/models.json). */
+async function setup(review = { review: true }, overrides = null) {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const gh = fakeGithub();
+  let file = join(tmpdir(), 'none.json');
+  if (overrides) { file = join(mkdtempSync(join(tmpdir(), 'hl-review-')), 'models.json'); writeFileSync(file, JSON.stringify(overrides)); }
+  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(file), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', ...review });
+  const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const as = (id) => core.authenticate(row(id).token, 'ADMIN');
+  const runner = core.authenticate('RUN', 'ADMIN');
+  const claim = async () => (await core.call('test.claim', { wait: 0 }, runner)).job;
+  const pass = (job) => core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
+  const kinds = () => db.prepare('SELECT kind FROM events ORDER BY id').all().map(e => e.kind);
+  const spawnImpl = async (extra = {}) => {
+    const { id } = await core.call('spawn', { brief: '# Add thing\nDo it.', vendor: 'claude', model: 'haiku-5-5', ...extra });
+    await settle();
+    return id;
+  };
+  return { db, host, gh, core, d, row, as, claim, pass, kinds, spawnImpl };
+}
+
+const findings = [{ file: 'src/x.mjs', line: 3, severity: 'high', text: 'Off by one in the loop bound' }];
+
+test('review after the gate: a codex reviewer is spawned once the gate passes; its approval merges and is posted on the PR', async () => {
+  const { db, host, gh, core, row, as, claim, pass, kinds, spawnImpl } = await setup();
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  assert.equal(row(id).reviewer, null, 'no review before the gate passes');
+  await pass(await claim()); await settle();
+  assert.equal(gh.log.filter(l => l[0] === 'merge').length, 0, 'held for the review');
+  const r = row(row(id).reviewer);
+  assert.equal(r.role, 'review');
+  assert.notEqual(r.vendor, 'claude', 'another vendor reviews');
+  assert.equal(r.start_from, `hl/${id}`, 'it starts at the implementer\'s head');
+  assert.equal(r.want_host, 'hub');
+  assert.equal(r.state, 'working');
+  const brief = host.calls.find(c => c[1] === 'sh' && String(c.at(-2)).includes(r.id));
+  assert.ok(brief);
+  assert.equal(row(id).review_state, 'reviewing');
+  await assert.rejects(core.call('report', { text: 'x' }, as(r.id)), /verdict instead of a report/);
+  await assert.rejects(core.call('review.submit', { verdict: 'approve' }, as(id)), /Only a reviewer/);
+  await core.call('review.submit', { verdict: 'approve', summary: 'Looks right; tests cover the edge.' }, as(r.id)); await settle();
+  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
+  assert.match(gh.log.find(l => l[0] === 'comment')[2], /round 1.*approved/s);
+  assert.equal(row(id).state, 'merged');
+  assert.equal(row(r.id).state, 'closed', 'the reviewer ends with its implementer');
+  assert.deepEqual(kinds().filter(k => k.startsWith('review')), ['review-requested', 'review-approved']);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM reviews').get().n, 1);
+});
+
+test('changes requested: the implementer is mailed and reworked; its next report is reviewed again by the same reviewer', async () => {
+  const { db, host, gh, core, row, as, claim, pass, spawnImpl } = await setup();
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const rid = row(id).reviewer;
+  await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: [] }, as(rid)), /at least one finding/);
+  await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: [{ text: 'x', severity: 'urgent' }] }, as(rid)), /severity/);
+  await core.call('review.submit', { verdict: 'changes', summary: 'Loop bound', findings }, as(rid)); await settle();
+  assert.equal(row(id).state, 'working', 'back at work');
+  assert.equal(row(id).review_state, 'changes');
+  const mail = db.prepare("SELECT text FROM mail WHERE recipient = ? AND sender = 'hauptling' ORDER BY id DESC").get(id).text;
+  assert.match(mail, /requested changes.*review show/s);
+  const shown = await core.call('review.show', {}, as(id));
+  assert.match(shown.text, /Off by one/);
+  await assert.rejects(core.call('review.submit', { verdict: 'approve' }, as(rid)), /No review of .* is waiting/);
+  host.state.head = 'bbbb2222';
+  await core.call('report', { text: 'fixed' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  assert.equal(row(id).reviewer, rid, 'the same reviewer');
+  assert.equal(row(rid).state, 'working');
+  assert.ok(host.calls.some(c => c.includes('checkout') && c.includes(`origin/hl/${id}`) && c.includes(row(rid).dir)), 'its clone moves to the new head');
+  assert.match(db.prepare('SELECT text FROM mail WHERE recipient = ? ORDER BY id DESC').get(rid).text, /Review round 2/);
+  await core.call('review.submit', { verdict: 'approve' }, as(rid)); await settle();
+  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
+  assert.deepEqual(db.prepare('SELECT round, sha, verdict FROM reviews ORDER BY id').all().map(x => [x.round, x.sha, x.verdict]), [[1, 'aaaa1111', 'changes'], [2, 'bbbb2222', 'approve']]);
+});
+
+test('fix rounds used up: the task is held with [review-stuck] for the delegator, not merged and not reworked', async () => {
+  const { host, gh, core, d, row, as, claim, pass, kinds, spawnImpl } = await setup({ review: true, fixRounds: 1 });
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const rid = row(id).reviewer;
+  await core.call('review.submit', { verdict: 'changes', findings }, as(rid)); await settle();
+  host.state.head = 'bbbb2222';
+  await core.call('report', { text: 'fixed' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  await core.call('review.submit', { verdict: 'changes', summary: 'still off', findings }, as(rid)); await settle();
+  assert.equal(row(id).state, 'done', 'not sent back again');
+  assert.equal(row(id).review_state, 'stuck');
+  assert.ok(kinds().includes('review-stuck'));
+  const ev = (await core.call('wait', { delegator: d, timeout: 1 })).events.find(e => e.kind === 'review-stuck');
+  assert.match(ev.text, /after 1 fix round/);
+  assert.equal(gh.log.filter(l => l[0] === 'merge').length, 0);
+  // The delegator's own merge still works.
+  await core.call('merge', { agent: id });
+  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
+});
+
+test('review before the gate: no gate job until the approval; then the gate runs and merges', async () => {
+  const { db, gh, core, row, as, claim, pass, spawnImpl } = await setup({ review: true, reviewOrder: 'before-gate' });
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ?").get(id).n, 0, 'the gate waits for the review');
+  assert.ok(gh.log.some(l => l[0] === 'create'), 'the PR exists for the review comment');
+  await core.call('review.submit', { verdict: 'approve' }, as(row(id).reviewer)); await settle();
+  await pass(await claim()); await settle();
+  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
+});
+
+test('review in parallel: gate and reviewer start together; the merge waits for both', async () => {
+  const { gh, core, row, as, claim, pass, spawnImpl } = await setup({ review: true, reviewOrder: 'parallel' });
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  const rid = row(id).reviewer;
+  assert.ok(rid, 'the reviewer starts at the report');
+  const job = await claim();
+  assert.ok(job, 'and the gate too');
+  await core.call('review.submit', { verdict: 'approve' }, as(rid)); await settle();
+  assert.equal(gh.log.filter(l => l[0] === 'merge').length, 0, 'the gate is still running');
+  await pass(job); await settle();
+  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
+});
+
+test('review off: no reviewer; spawn --review reviews one task; turning review off releases a held report', async () => {
+  const { host, gh, core, d, row, as, claim, pass, spawnImpl } = await setup({});
+  const plain = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(plain)); await settle();
+  await pass(await claim()); await settle();
+  assert.equal(row(plain).reviewer, null);
+  assert.equal(row(plain).state, 'merged');
+  const asked = await spawnImpl({ review: true, reviewVendor: 'agy' });
+  host.state.head = 'bbbb2222'; // a commit of its own: a pass on the same commit would be reused, with no job
+  await core.call('report', { text: 'done' }, as(asked)); await settle();
+  await pass(await claim()); await settle();
+  assert.equal(row(row(asked).reviewer).vendor, 'agy', '--review-vendor picks the reviewer');
+  await core.call('delegator.set', { delegator: d, review: true });
+  const held = await spawnImpl();
+  host.state.head = 'cccc3333';
+  await core.call('report', { text: 'done' }, as(held)); await settle();
+  await pass(await claim()); await settle();
+  assert.equal(row(held).state, 'done');
+  await core.call('delegator.set', { delegator: d, review: false }); await settle();
+  assert.equal(row(held).state, 'merged', 'released when review was turned off');
+  assert.equal(row(asked).state, 'done', 'a task that asked for its own review still waits');
+  assert.equal(gh.log.filter(l => l[0] === 'merge').length, 2);
+  await assert.rejects(core.call('delegator.set', { delegator: d, reviewOrder: 'sometimes' }), /Review order must be/);
+});
+
+test('a killed reviewer is replaced; killing the implementer closes its reviewer', async () => {
+  const { core, row, as, claim, pass, spawnImpl } = await setup();
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const first = row(id).reviewer;
+  await core.call('kill', { agent: first }); await settle();
+  const second = row(id).reviewer;
+  assert.ok(second && second !== first, 'a new reviewer takes the round');
+  assert.equal(row(id).review_state, 'reviewing');
+  await core.call('kill', { agent: id }); await settle();
+  assert.equal(row(second).state, 'closed');
+});
+
+test('same vendor when no other is enabled: a different model at the same or a higher tier, said in the event', async () => {
+  const { core, row, as, claim, pass, spawnImpl, db } = await setup({ review: true }, { vendors: { codex: { enabled: false }, agy: { enabled: false } } });
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const r = row(row(id).reviewer);
+  assert.equal(r.vendor, 'claude');
+  assert.notEqual(r.model, row(id).model);
+  const tiers = Object.fromEntries(loadModels(join(tmpdir(), 'none.json')).vendors.claude.models.map(m => [m.id, m.tier]));
+  assert.ok(tiers[r.model] >= tiers[row(id).model], 'same or higher tier');
+  assert.match(db.prepare("SELECT text FROM events WHERE kind = 'review-requested'").get().text, /same vendor: no other has headroom/);
+});

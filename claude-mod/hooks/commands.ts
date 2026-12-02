@@ -61,7 +61,7 @@ async function answerCommand($: $, c: Command): Promise<string> {
   if (typeof s === 'string') return s
   if (c.kind === 'status') return statusText(s.delegator, s.agents, s.names)
   if (c.kind === 'setting') {
-    const what = c.setting === 'gate' ? 'Merge gate' : 'Auto-merge'
+    const what = c.setting === 'gate' ? 'Merge gate' : c.setting === 'review' ? 'Review' : 'Auto-merge'
     return run($, 'delegator.set', { delegator: s.delegator.id, [c.setting]: c.on }, `${what} ${c.on ? 'on' : 'off'} for ${s.delegator.id}.`)
   }
 

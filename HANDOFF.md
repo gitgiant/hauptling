@@ -4,7 +4,7 @@
 - `main` pushed; image `b53ca09487dc` built, broker restarted after it; #70, #72 merged later (restart unconfirmed). Satellites not.
 - On `main`, not live (needs image + broker restart): Flows v1, test loop stage 1, Leaner long sessions A, C.
 - Pending: `hauptling setup --no-host --no-login` (egress, skill, mod; egress restarts stay 0), plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`.
-- Next: Software Factory part 1, review (PRD). Gemini's zip is on local `gemini-zip`: never merge.
+- Factory part 1 (review): branch `review-part1`, not live (image, restart, setup). Next: part 2. `gemini-zip`: never merge.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Header tidy-up, Start progress, favicon.
@@ -23,8 +23,8 @@
 - Codex prices in `models.json` are `null` (cost "unknown").
 
 ## This machine
-- Only `hl-w1` holds sign-ins (Claude set to 3; `hauptling signins claude 1` shares it). Console key spend includes another key's.
+- Only `hl-w1` holds sign-ins (Claude: 3; `signins claude 1` shares it). Console key spend includes another key's.
 - Stale tmux sessions `login-hl-w2-agy`, `login-hl-w3-agy` (`-L hauptling`).
-- `.wslconfig` `memory=10GB` waits for `wsl --shutdown` (stops workers and broker).
-- Tailscale serve: `https://old.tailff0f31.ts.net/`. GPU jobs wait for 6144 MiB free.
+- `.wslconfig` `memory=10GB` waits for `wsl --shutdown` (stops all).
+- Tailscale serve: `https://old.tailff0f31.ts.net/`. GPU jobs wait for 6144 MiB.
 - Host has `codegraph` (telemetry on unless `CODEGRAPH_TELEMETRY=0`), `uv`, `graphify`; hooks resync `.codegraph-wsl/`.

@@ -61,6 +61,10 @@ export type Delegator = {
   cli: string | null
   gate: boolean
   automerge: boolean
+  /** Adversarial review (PRD "Software Factory"): another vendor's worker reviews each PR before it merges. */
+  review?: boolean
+  review_order?: 'after-gate' | 'parallel' | 'before-gate'
+  fix_rounds?: number
   created_at: string
   handoff_waiting: boolean
 }

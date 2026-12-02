@@ -59,3 +59,5 @@ export const prMerge = (slug, n, sha) => gh(['pr', 'merge', String(n), '-R', slu
 export async function prView(slug, n) {
   return JSON.parse(await gh(['pr', 'view', String(n), '-R', slug, '--json', 'state,headRefOid,statusCheckRollup']));
 }
+/** One comment on a PR (the review's verdict and findings, PRD "Software Factory"); the body goes on stdin. */
+export const prComment = (slug, n, body) => gh(['pr', 'comment', String(n), '-R', slug, '--body-file', '-'], { input: body });

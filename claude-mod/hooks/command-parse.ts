@@ -18,6 +18,7 @@ export const HELP = [
   '/h answer <agent> <choice or text>   answer its open question (choice number or words)',
   '/h move <agent> up|down|top|bottom   reorder the queue',
   '/h gate on|off              this delegator’s merge gate',
+  '/h review on|off            this delegator’s adversarial review (another vendor reviews each PR)',
   '/h automerge on|off         this delegator’s auto-merge',
   '/h prefer cheap|balanced|best   highest model tier for new workers',
   '/h gpu pause|resume         the GPU test queue',
@@ -36,7 +37,7 @@ export type Command =
   | { kind: 'reply'; who: string; text: string }
   | { kind: 'answer'; who: string; text: string }
   | { kind: 'move'; who: string; to: MoveDirection }
-  | { kind: 'setting'; setting: 'gate' | 'automerge'; on: boolean }
+  | { kind: 'setting'; setting: 'gate' | 'review' | 'automerge'; on: boolean }
   | { kind: 'prefer'; value: Prefer }
   | { kind: 'gpu'; verb: 'pause' | 'resume' }
   /** What to answer instead of doing anything. */
@@ -69,7 +70,7 @@ export function parseCommand(args: string): Command {
       ? { kind: 'move', who: words[0]!, to }
       : usage('move <agent> up|down|top|bottom')
   }
-  if (verb === 'gate' || verb === 'automerge') {
+  if (verb === 'gate' || verb === 'review' || verb === 'automerge') {
     return only === 'on' || only === 'off' ? { kind: 'setting', setting: verb, on: only === 'on' } : usage(`${verb} on|off`)
   }
   if (verb === 'prefer') {
@@ -140,8 +141,8 @@ export function queueMove(agents: readonly Agent[], agent: Agent, to: MoveDirect
 }
 
 /** `/h status`: a heading, then a row per agent (the band's order, then finished ones), an open question under its agent. */
-export function statusText(d: { id: string; repo: string | null; gate: boolean; automerge: boolean }, agents: readonly Agent[], names: ReadonlyMap<string, Name>): string {
-  const head = `${d.id} · ${d.repo} · gate ${d.gate ? 'on' : 'off'} · automerge ${d.automerge ? 'on' : 'off'}`
+export function statusText(d: { id: string; repo: string | null; gate: boolean; automerge: boolean; review?: boolean }, agents: readonly Agent[], names: ReadonlyMap<string, Name>): string {
+  const head = `${d.id} · ${d.repo} · gate ${d.gate ? 'on' : 'off'}${d.review ? ' · review on' : ''} · automerge ${d.automerge ? 'on' : 'off'}`
   if (!agents.length) return `${head}\nNo agents.`
   const rows = agents.map((a, i) => {
     const c = circleOf(a)

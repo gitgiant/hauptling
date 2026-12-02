@@ -38,6 +38,7 @@ describe('parseCommand', () => {
     expect(parseCommand('move cv TOP')).toEqual({ kind: 'move', who: 'cv', to: 'top' })
     expect(parseCommand('gate off')).toEqual({ kind: 'setting', setting: 'gate', on: false })
     expect(parseCommand('automerge on')).toEqual({ kind: 'setting', setting: 'automerge', on: true })
+    expect(parseCommand('review on')).toEqual({ kind: 'setting', setting: 'review', on: true })
     expect(parseCommand('prefer best')).toEqual({ kind: 'prefer', value: 'best' })
     expect(parseCommand('gpu resume')).toEqual({ kind: 'gpu', verb: 'resume' })
     for (const bad of ['move cv', 'move cv left', 'gate', 'gate maybe', 'prefer fast', 'gpu', 'gpu pause now', 'help me']) {

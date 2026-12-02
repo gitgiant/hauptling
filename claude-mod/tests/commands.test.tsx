@@ -166,12 +166,14 @@ test('gate, automerge, prefer and gpu', async ($, on) => {
   await start($, on)
   expect(await h($, 'gate off')).toBe('Merge gate off for d_111111.')
   expect(await h($, 'automerge on')).toBe('Auto-merge on for d_111111.')
+  expect(await h($, 'review on')).toBe('Review on for d_111111.')
   expect(await h($, 'prefer cheap')).toBe('New workers: cheap.')
   expect(await h($, 'gpu pause')).toBe('GPU queue paused; a running job finishes.')
   expect(await h($, 'gpu resume')).toBe('GPU queue resumed.')
   expect(w.posts).toEqual([
     { path: '/dash/do/delegator.set', body: { delegator: 'd_111111', gate: false } },
     { path: '/dash/do/delegator.set', body: { delegator: 'd_111111', automerge: true } },
+    { path: '/dash/do/delegator.set', body: { delegator: 'd_111111', review: true } },
     { path: '/dash/do/models.prefer', body: { value: 'cheap' } },
     { path: '/dash/do/gpu.pause', body: {} },
     { path: '/dash/do/gpu.resume', body: {} },

@@ -72,6 +72,13 @@ export function headline(a, at = Date.now()) {
   if (a.host_state === 'lost') return `Host lost: ${a.host} (offline over 24 h)`;
   if (a.host_state === 'offline') return `Host offline: ${a.host}`;
   if (a.state === 'parked') return `${headline({ ...a, state: 'done' })} (parked)`;
+  if (a.role === 'review') {
+    // An adversarial reviewer (PRD "Software Factory"): its verdict is in its status line.
+    if (a.state === 'working') return `Reviewing ${a.depends_on}`;
+    if (a.state === 'done') return cap(why || `review of ${a.depends_on} in`);
+    if (a.state === 'closed') return `Review ended with ${a.depends_on}`;
+  }
+  const inReview = a.review_state && a.review_sha === a.sha;
   switch (a.state) {
     case 'paused': return isHeld(a) && a.paused_state !== 'queued' ? 'Paused by you (parked, slot freed)' : 'Paused by you';
     case 'restarting': return 'Restarting its session';
@@ -88,10 +95,13 @@ export function headline(a, at = Date.now()) {
       if (pending) return pending;
       if (flowLabel(a, at)) return flowLabel(a, at);
       if (a.ci_note) return `Fixing a CI failure on ${pr || 'its PR'}`;
+      if (a.review_state === 'changes') return 'Fixing review findings';
       if (t?.status && t.status !== 'pass') return `Working; last ${kind} ${t.status}${score}`;
       return a.role === 'tests' ? 'Writing the spec tests' : t?.status === 'pass' ? `Working; last ${kind} passed${score}` : 'Working on it';
     case 'done':
       if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
+      if (inReview && a.review_state === 'stuck') return 'Review still requests changes after its fix rounds; the delegator decides';
+      if (inReview && a.review_state === 'reviewing' && !pending) return `Being reviewed${a.reviewer ? ` by ${a.reviewer}` : ''}${a.status?.startsWith('gate passed') ? ' (gate passed)' : ''}`;
       if (a.gate === 'ci') return `${pr} open, waiting for CI to merge`;
       if (a.gate === 'tests' || a.gate === 'push') {
         if (pending) return pending;
@@ -378,9 +388,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
     const onTmux = sessions ? await sessions.list().catch(() => []) : [];
     const bySid = new Map(onTmux.map(x => [x.sid, x]));
     const delegators = db.prepare(`
-      SELECT id, repo, cli, gate, automerge, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
+      SELECT id, repo, cli, gate, automerge, review, review_order, fix_rounds, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
       FROM delegators WHERE active = 1 ORDER BY created_at
-    `).all().map(({ tmux, ...d }) => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
+    `).all().map(({ tmux, ...d }) => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), review: Boolean(d.review), handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
     const paired = new Set(delegators.map(d => d.session?.sid).filter(Boolean));
     const loose = onTmux.filter(x => !paired.has(x.sid));
     const { line: _l, ...tests } = tq;
@@ -454,6 +464,11 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         { at: q.at, kind: 'ask', text: q.question },
         ...(q.answered_at ? [{ at: q.answered_at, kind: 'answer', text: q.answer }] : []),
       ]),
+      // Review verdicts (PRD "Software Factory"), on the implementer's and the reviewer's timeline.
+      ...db.prepare('SELECT * FROM reviews WHERE agent = ? OR reviewer = ?').all(a.id, a.id).map(r => {
+        const found = JSON.parse(r.findings || '[]').map(f => `[${f.severity}] ${f.file ? `${f.file}${f.line ? `:${f.line}` : ''} ` : ''}${f.text}`);
+        return { at: r.at, kind: 'review', text: `round ${r.round} on ${r.sha.slice(0, 8)} by ${r.reviewer}: ${r.verdict === 'approve' ? 'approved' : 'changes requested'}${r.summary ? ` — ${r.summary}` : ''}${found.length ? `\n${found.join('\n')}` : ''}` };
+      }),
       ...db.prepare('SELECT id, gpu, on_host, purpose, state, report, created_at FROM tests WHERE agent = ?').all(a.id).map(t => {
         const r = t.report ? JSON.parse(t.report) : null;
         return { at: t.created_at, kind: t.gpu ? 'test:gpu' : 'test', text: `${t.id}${t.on_host ? ' host' : ''} ${t.purpose} ${r ? `${r.status}: ${r.passed} passed, ${r.failed} failed${r.notes ? ` — ${r.notes}` : ''}` : t.state}`, test: t.id };

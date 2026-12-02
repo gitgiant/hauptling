@@ -49,9 +49,9 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
-const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report']);
+const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
 const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
 /** Why a worker recorded as working has no CLI at all (`host.cliState`). */
@@ -60,6 +60,13 @@ const NO_CLI = { missing: 'no container', stopped: 'container not running', none
 const TOOL_EVENTS = new Set(['PreToolUse', 'PostToolUse']);
 const HEARTBEAT_MS = 10e3;
 const NUDGE_TEXT = 'You went idle without reporting. Run `hauptling report "<what you did>"`, or `hauptling ask "<question>" --choice …` if you are blocked.';
+const REVIEW_NUDGE_TEXT = 'You went idle without a verdict. Run `hauptling review approve --summary "<why>"` or `hauptling review changes --file <findings.json> --summary "<why>"`.';
+/** When an adversarial review runs, per delegator (PRD "Software Factory", part 1). */
+export const REVIEW_ORDERS = ['after-gate', 'parallel', 'before-gate'];
+const SEVERITIES = ['high', 'medium', 'low'];
+/** Findings per verdict, and characters per finding text. */
+const FINDINGS_MAX = 50;
+const FINDING_TEXT_MAX = 2000;
 const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
@@ -72,7 +79,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread']);
+const QUIET_KINDS = new Set(['parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -219,6 +226,24 @@ export function createCore({ db, host, github, notify = () => false, models = lo
 - When finished: run \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own (not chained with git or anything else); it commits and pushes for you.
 - The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
 - This clone has a CodeGraph index: find code with the codegraph_explore and codegraph_node tools (in a shell: \`codegraph explore "<what you look for>"\`, \`codegraph node <symbol or file>\`) before grep or reading whole files, and tell any subagent you start to use them too.` : ''}`;
+    if (a.role === 'review') {
+      const impl = agentRow(a.depends_on);
+      return `# Review: ${a.title.replace(/^Review: /, '')}
+
+You are the adversarial reviewer of another worker's change: ${a.depends_on} on branch ${impl?.branch || a.start_from}, base ${a.base}. Your clone is checked out at its head. Review it against the task brief below. Look for real problems: bugs and wrong behaviour, requirements of the brief it misses, edge cases it breaks, missing or weak tests, security problems, and anything against the repo's own conventions (its AGENTS.md or CLAUDE.md, if present). Don't fix anything: don't edit files, commit or push.
+- The change: \`git diff origin/${a.base}...HEAD\` and \`git log origin/${a.base}..HEAD\`. Run its tests if that helps you judge it.
+- Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
+- Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "high", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
+- Then end your turn and keep the session open. When the worker reports again you get a message and your clone is moved to its new head: review again, and check that your earlier findings were addressed (\`hauptling review show\` lists them).
+- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn.
+
+## Task brief
+
+${a.brief.trim()}
+
+---
+Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
+    }
     if (a.role === 'tests') {
       return `# Spec tests: ${a.title.replace(/^Spec tests: /, '')}
 
@@ -251,7 +276,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 ${common} Keep the session open afterwards: CI failures and review notes arrive as messages.`;
   }
 
-  async function spawn({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false }) {
+  async function spawn({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null }) {
     const d = delegatorId(delegator);
     const drow = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     repo ||= drow.repo;
@@ -262,6 +287,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (vendor && !isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
     refuseDisabled(cfg, vendor, model);
     if (testWriter) refuseDisabled(cfg, testWriter.vendor, testWriter.model);
+    if (reviewVendor && !isFamily(reviewVendor)) throw new Error(`Review vendor must be claude, codex or agy, got "${reviewVendor}"`);
+    if (reviewVendor || reviewModel) {
+      refuseDisabled(cfg, reviewVendor, reviewModel);
+      const rv = reviewVendor || impliedVendor(cfg, reviewModel);
+      if (!rv) throw new Error(`No vendor has model ${reviewModel}`);
+      if (reviewModel) findModel(cfg, rv, reviewModel);
+    }
+    const reviewWith = reviewVendor || reviewModel ? JSON.stringify({ vendor: reviewVendor || null, model: reviewModel || null }) : null;
     vendor ||= model && impliedVendor(cfg, model);
     // What the rotation needs to move a queued agent to another vendor; null when the caller chose the vendor.
     const auto = vendor || model ? null : JSON.stringify({ mode, difficulty, allowTier: Boolean(allowTier), effort: effort ?? null });
@@ -293,6 +326,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       tw = { id: `${twVendor}_${sanitizeModel(twEntry.id)}_${hex(3).slice(0, 5)}`, vendor: twVendor, model: twEntry.id, effort: effortFor(cfg, twVendor, twEntry), auto: twAuto };
     }
     insert({ id, vendor, model: entry.id, effort: eff, title, state: tw ? 'waiting' : 'queued', role: 'impl', depends_on: tw?.id, gpu, auto });
+    if (review || reviewWith) update(id, { review: review || reviewWith ? 1 : null, review_with: reviewWith });
     if (tw) insert({ ...tw, title: `Spec tests: ${title}`.slice(0, 72), state: 'queued', role: 'tests' });
     const started = await startQueued(d);
     // The rows as they are now: a queued agent may have moved to another vendor.
@@ -667,7 +701,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const branch = a.branch === `hl/${old}` ? `hl/${id}` : a.branch;
     db.prepare('UPDATE agents SET id = ?, branch = ?, updated_at = ? WHERE id = ?').run(id, branch, now(), old);
     db.prepare('UPDATE identities SET identity = ?, family = ?, model = ? WHERE identity = ?').run(id, a.vendor, sanitizeModel(a.model), old);
-    for (const [table, column] of [['agents', 'depends_on'], ['status', 'identity'], ['mail', 'recipient'], ['mail', 'sender'], ['events', 'agent'], ['asks', 'agent'], ['tests', 'agent'], ['tests', 'requester'], ['aliases', 'new']]) {
+    for (const [table, column] of [['agents', 'depends_on'], ['agents', 'reviewer'], ['reviews', 'agent'], ['reviews', 'reviewer'], ['status', 'identity'], ['mail', 'recipient'], ['mail', 'sender'], ['events', 'agent'], ['asks', 'agent'], ['tests', 'agent'], ['tests', 'requester'], ['aliases', 'new']]) {
       db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`).run(id, old);
     }
     // start_from names a branch.
@@ -1422,6 +1456,13 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     screens.delete(a.id);
     update(a.id, { state, idle: 0, paused_state: null, parked: 0 });
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
+    // Review (PRD "Software Factory"): an implementer's reviewer ends with it; a reviewer gone mid-round is replaced.
+    const row = agentRow(a.id);
+    if (row?.reviewer) {
+      const r = agentRow(row.reviewer);
+      if (r && !ENDED.includes(r.state)) await cleanup(r, 'closed').catch(e => log(`close reviewer ${r.id}: ${e.message}`));
+    }
+    if (row?.role === 'review') reviewerGone(row);
     await startQueued(a.delegator);
   }
 
@@ -1482,6 +1523,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       a = await cloneWorker(a, { restart: true });
       newClone = true;
     }
+    // A reviewer back for a new round reviews its implementer's new head (a new clone already starts there).
+    if (a.role === 'review' && !newClone) await syncReviewer(a);
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
     const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: Boolean(a.parked) } });
     if (!restored.length) options.resumeArgv = undefined; // nothing to resume: a fresh launch with the parked preamble
@@ -1688,6 +1731,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const a = agentRow(who.agent);
     const body = bounded(text, MAIL_MAX, 'Report');
     if (!['working', 'blocked', 'done'].includes(a.state)) throw new Error(`Agent is ${a.state}`);
+    if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
     const committed = await commitFor(a, a.title);
     const ahead = Number(await git(a, ['rev-list', '--count', `origin/${a.base}..HEAD`]));
     const sha = ahead ? await pushBranch(a) : await git(a, ['rev-parse', 'HEAD']);
@@ -1730,6 +1774,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (pushToMain) {
       // Per-repo opt-in: no PR; a passing gate test pushes straight to the base branch.
       update(id, { gate: 'push' });
+      if (await reviewFirst(agentRow(id))) return;
       if (!d.gate) return land(agentRow(id));
       await requestGate(agentRow(id));
       return;
@@ -1738,15 +1783,18 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       let pr = a.pr_number ? { url: a.pr_url, number: a.pr_number } : await github.prFind(slug, a.branch);
       if (!pr) pr = await github.prCreate(slug, a.branch, a.base, a.title, `${a.report}\n\nWorker: ${a.id} (hauptling)`);
       update(id, { pr_url: pr.url, pr_number: pr.number });
+      if (await reviewFirst(agentRow(id))) return;
       const checks = await github.requiredChecks(slug, a.base);
       if (heldMerge(id)) return;
       if (checks.length) {
         update(id, { gate: 'ci' });
+        // GitHub runs the checks; a review runs beside them and arms the auto-merge once it approves.
+        if (await awaitReview(agentRow(id))) return;
         if (d.automerge) await mergeNow(agentRow(id));
         else emitReady(agentRow(id));
         return;
       }
-    }
+    } else if (await reviewFirst(agentRow(id))) return;
     a = agentRow(id);
     if (a.gate === 'push') return;
     if (!delegatorRow(a.delegator).gate) { update(id, { gate: 'off' }); return land(agentRow(id)); }
@@ -1821,6 +1869,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       kvSet(db, `held-land:${a.id}`, a.sha);
       return;
     }
+    if (await awaitReview(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a);
     if (await mergeNow(a)) return;
     if (githubSlug(a.repo)) await poll();
@@ -1904,6 +1953,204 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       await sendMail('hauptling', a.id, `Merge failed: ${message.slice(0, 120)}. Rebase onto origin/${a.base}, resolve conflicts, test, then report again.`.slice(0, MAIL_MAX));
     }
     return message;
+  }
+
+  // ---------- adversarial review (PRD "Software Factory", part 1) ----------
+  /** The review rules for a reported implementer, or null when it isn't reviewed (off, not an implementer, on a satellite). */
+  function reviewOf(a) {
+    if (!a || a.role !== 'impl' || a.host !== 'hub') return null;
+    const d = delegatorRow(a.delegator);
+    if (!d || !(a.review || d.review)) return null;
+    return { order: REVIEW_ORDERS.includes(d.review_order) ? d.review_order : 'after-gate', rounds: Math.max(0, Number(d.fix_rounds ?? 3)) };
+  }
+  const approved = (a) => a.review_state === 'approved' && a.review_sha === a.sha;
+
+  /** At the start of the gate: 'before-gate' reviews first (true: the gate waits); 'parallel' starts the review beside it. */
+  async function reviewFirst(a) {
+    const rv = reviewOf(a);
+    if (!rv || approved(a) || rv.order === 'after-gate') return false;
+    await requestReview(a);
+    if (rv.order === 'before-gate') { setStatus(a.id, 'review: waiting for it before the gate'); return true; }
+    return false;
+  }
+
+  /** Before a merge: true while the reported head still needs an approval (its review is requested if it isn't running). */
+  async function awaitReview(a) {
+    const rv = reviewOf(a);
+    if (!rv || approved(a)) return false;
+    if (a.review_state === 'stuck' && a.review_sha === a.sha) return true;
+    await requestReview(a);
+    return true;
+  }
+
+  /**
+   * Reviews the implementer's reported head: its reviewer (spawned on the first round, kept for later ones) is given
+   * the round. A review already running on this head is left alone.
+   */
+  async function requestReview(a) {
+    a = agentRow(a.id);
+    if (['reviewing', 'stuck'].includes(a.review_state) && a.review_sha === a.sha) return;
+    const round = (a.review_round || 0) + 1;
+    update(a.id, { review_state: 'reviewing', review_sha: a.sha, review_round: round });
+    let r = a.reviewer ? agentRow(a.reviewer) : null;
+    if (r && [...ENDED, 'failed', 'exited'].includes(r.state)) r = null;
+    if (!r) {
+      r = spawnReviewer(a);
+      emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: reviewer ${r.id} (${r.vendor} ${r.model})${r.note ? `; ${r.note}` : ''}`);
+      later(`review ${a.id}`, () => startQueued(a.delegator));
+      return;
+    }
+    emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: ${r.id}`);
+    const live = ['working', 'blocked', 'done'].includes(r.state) && r.slot;
+    // A reviewer that gave its verdict is back at work (unparked if parked); a queued or starting one starts at the new head anyway.
+    if (['done', 'parked', 'paused'].includes(r.state)) reworkAgent(r.id, `review round ${round}`);
+    if (live) await syncReviewer(agentRow(r.id)).catch(e => log(`review ${r.id}: moving to the new head failed: ${e.message}`));
+    await sendMail('hauptling', r.id, `Review round ${round}: ${a.id} reported again (head ${a.sha.slice(0, 8)}); your clone is now at that head. Review the change again and check your earlier findings were addressed (\`hauptling review show\`), then give your verdict.`);
+  }
+
+  /**
+   * The reviewer's vendor and model: another enabled vendor with headroom at its "hard" rule tier; with none, the
+   * implementer's vendor with a different model at the same or a higher tier. `review_with` overrides both.
+   */
+  function reviewerChoice(cfg, a) {
+    const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
+    const hard = (v) => { try { return pick(cfg, v, 'rule', 'hard'); } catch { return null; } };
+    if (want.vendor || want.model) {
+      const vendor = want.vendor || impliedVendor(cfg, want.model);
+      if (!vendor) throw new Error(`No vendor has model ${want.model}`);
+      return { vendor, entry: want.model ? findModel(cfg, vendor, want.model) : hard(vendor) };
+    }
+    const other = vendorsAfter(cfg, a.vendor).filter(v => v !== a.vendor).find(v => hard(v) && roomy(v, hard(v).id));
+    if (other) return { vendor: other, entry: hard(other) };
+    const models = cfg.vendors[a.vendor]?.models || [];
+    const tier = models.find(m => m.id === a.model)?.tier ?? 0;
+    const entry = models.filter(m => m.id !== a.model && m.tier >= tier).sort((x, y) => x.tier - y.tier)[0]
+      || models.filter(m => m.id !== a.model).sort((x, y) => y.tier - x.tier)[0]
+      || models.find(m => m.id === a.model);
+    return { vendor: a.vendor, entry, note: 'same vendor: no other has headroom' };
+  }
+
+  /** A reviewer row for the implementer, queued ahead of its delegator's new tasks (behind unparking agents), on the hub. */
+  function spawnReviewer(a) {
+    const cfg = models();
+    const { vendor, entry, note } = reviewerChoice(cfg, a);
+    const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
+    const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(a.delegator).n;
+    db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, depends_on, start_from, effort, want_host, priority)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, 'review', ?, ?, ?, 'hub', ?)`).run(
+      id, a.delegator, vendor, entry.id, a.repo, a.base, `hl/${id}`, a.brief, `Review: ${a.title}`.slice(0, 72), token(), now(), now(), a.id, a.branch, effortFor(cfg, vendor, entry), front);
+    mail.addIdentity(db, id, vendor, sanitizeModel(entry.id), a.repo);
+    update(a.id, { reviewer: id });
+    return { id, vendor, model: entry.id, note };
+  }
+
+  /** Moves a reviewer's clone to its implementer's pushed head (the broker fetches: workers hold no GitHub credentials). */
+  async function syncReviewer(r) {
+    const a = agentRow(r.depends_on);
+    if (!a) return;
+    await git(r, ['fetch', '--quiet', 'origin']);
+    await git(r, ['checkout', '--quiet', '--force', '-B', r.branch, `origin/${a.branch}`]);
+  }
+
+  /** Approved: the merge goes on where the review held it (the gate first for 'before-gate'). */
+  async function reviewPassed(a) {
+    if (reviewOf(a)?.order === 'before-gate') return gate(a.id);
+    if (a.gate === 'ci') return delegatorRow(a.delegator).automerge ? mergeNow(a) : emitReady(a, ' (review approved)');
+    if (a.gate === 'off') return land(a);
+    if (a.gate === 'push' && !delegatorRow(a.delegator).gate) return land(a);
+    const round = gateRound(a.id, a.sha);
+    if (round.length && round.every(x => x.report?.status === 'pass')) return gatePassed(a);
+    // The gate is still running: its result merges.
+  }
+
+  /** `findings` as the reviewer gave them → checked [{file, line, severity, text}]. */
+  function checkFindings(findings) {
+    if (findings == null) return [];
+    if (!Array.isArray(findings)) throw new Error('Findings must be a JSON array of {file, line?, severity, text}');
+    if (findings.length > FINDINGS_MAX) throw new Error(`At most ${FINDINGS_MAX} findings; keep the ones worth a fix round`);
+    return findings.map((f, i) => {
+      const at = `Finding ${i + 1}`;
+      if (!f || typeof f !== 'object') throw new Error(`${at} is not an object`);
+      if (typeof f.text !== 'string' || !f.text.trim()) throw new Error(`${at} has no "text"`);
+      if (f.text.length > FINDING_TEXT_MAX) throw new Error(`${at}: "text" is over ${FINDING_TEXT_MAX} characters`);
+      const severity = String(f.severity || 'medium').toLowerCase();
+      if (!SEVERITIES.includes(severity)) throw new Error(`${at}: severity must be high, medium or low`);
+      if (f.file != null && typeof f.file !== 'string') throw new Error(`${at}: "file" must be a path`);
+      const line = f.line == null ? null : Number(f.line);
+      if (line != null && !(Number.isInteger(line) && line > 0)) throw new Error(`${at}: "line" must be a positive whole number`);
+      return { file: f.file ? String(f.file).slice(0, 300) : null, line, severity, text: f.text.trim() };
+    });
+  }
+
+  /** The PR comment for one verdict (also the text `review show` prints). */
+  function reviewText(rev, findings) {
+    const head = `**Hauptling review, round ${rev.round}** (${rev.reviewer}, ${rev.sha.slice(0, 8)}): ${rev.verdict === 'approve' ? 'approved' : 'changes requested'}${rev.summary ? `\n\n${rev.summary}` : ''}`;
+    const lines = findings.map(f => `- **${f.severity}**${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}`);
+    return [head, ...(lines.length ? ['', ...lines] : [])].join('\n');
+  }
+
+  /** `hauptling review approve|changes` from a reviewer: recorded, posted on the PR, and the implementer merges or fixes. */
+  async function reviewSubmit(who, { verdict, summary = '', findings = [] }) {
+    const r = agentRow(who.agent);
+    if (r.role !== 'review') throw new Error('Only a reviewer gives a verdict; run `hauptling report` when your task is done');
+    if (!['approve', 'changes'].includes(verdict)) throw new Error('Verdict must be approve or changes');
+    const text = String(summary || '').trim() ? bounded(String(summary).trim(), MAIL_MAX, 'Summary') : '';
+    const list = checkFindings(findings);
+    if (verdict === 'changes' && !list.length) throw new Error('Requesting changes needs at least one finding (--file findings.json)');
+    const a = agentRow(r.depends_on);
+    if (!a || ENDED.includes(a.state)) throw new Error(`${r.depends_on} has ended: there is nothing left to review. End your turn.`);
+    if (a.review_state !== 'reviewing') throw new Error(`No review of ${a.id} is waiting on you now (it is being fixed, or your verdict is in). End your turn; a new round comes as a message.`);
+    const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: a.review_sha, verdict, summary: text };
+    db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(rev.agent, rev.reviewer, rev.round, rev.sha, verdict, text, JSON.stringify(list), now());
+    update(r.id, { state: 'done', report: text || verdict, idle: 0, gate: 'none' });
+    setStatus(r.id, `done: reviewed ${a.id} (${verdict === 'approve' ? 'approved' : 'changes requested'})`.slice(0, STATUS_MAX));
+    const slug = githubSlug(a.repo);
+    if (slug && a.pr_number && github.prComment) {
+      Promise.resolve(github.prComment(slug, a.pr_number, reviewText(rev, list))).catch(e => log(`review comment ${a.id}: ${e.message}`));
+    }
+    const rv = reviewOf(a);
+    if (verdict === 'approve') {
+      update(a.id, { review_state: 'approved', review_fixes: 0 });
+      emit(a.delegator, a.id, 'review-approved', `${a.id} approved by ${r.id} (round ${rev.round})${text ? `: ${text}` : ''}`);
+      const cur = agentRow(a.id);
+      if (cur.sha === rev.sha && awaitingMerge(cur) && !heldMerge(a.id)) await reviewPassed(cur);
+      return { recorded: 'approve', note: 'Approved. End your turn; keep the session open in case the worker reports again.' };
+    }
+    const fixes = (a.review_fixes || 0) + 1;
+    const gist = text || `${list.length} finding(s)`;
+    if (rv && fixes > rv.rounds) {
+      update(a.id, { review_state: 'stuck', review_fixes: 0 });
+      setStatus(a.id, `blocked: review still requests changes after ${rv.rounds} fix round(s)`.slice(0, STATUS_MAX));
+      emit(a.delegator, a.id, 'review-stuck', `${a.id} stuck: review: ${r.id} still requests changes after ${rv.rounds} fix round(s): ${gist}. Not merging. Reply to ${a.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${a.id}\` to merge it as it is, or kill it.`);
+      return { recorded: 'changes', note: 'Recorded. The fix rounds are used up, so the delegator decides now. End your turn.' };
+    }
+    update(a.id, { review_state: 'changes', review_fixes: fixes });
+    emit(a.delegator, a.id, 'review-changes', `${a.id} changes requested by ${r.id} (round ${rev.round}, fix ${fixes}/${rv?.rounds ?? '?'}): ${gist}`);
+    if (awaitingMerge(a) && !heldMerge(a.id)) {
+      reworkAgent(a.id, 'review requested changes');
+      await sendMail('hauptling', a.id, `Review round ${rev.round} requested changes (${list.length} finding(s)): ${gist}`.slice(0, MAIL_MAX - 90) + ` \`hauptling review show\` lists them. Fix, commit, then report again.`);
+    }
+    return { recorded: 'changes', note: 'Recorded; the worker fixes and reports again, and you get the next round as a message. End your turn.' };
+  }
+
+  /** The verdicts on a task, newest first: a reviewer's or implementer's own (workers), or any agent's (admin). */
+  function reviewShow({ agent } = {}, who = { role: 'admin' }) {
+    let id;
+    if (who.role === 'agent') {
+      const me = agentRow(who.agent);
+      id = me.role === 'review' ? me.depends_on : me.id;
+    } else id = mustAgent(agent).id;
+    const rows = db.prepare('SELECT * FROM reviews WHERE agent = ? ORDER BY id DESC').all(id).map(x => ({ ...x, findings: JSON.parse(x.findings || '[]') }));
+    return { agent: id, reviews: rows, text: rows.map(x => reviewText(x, x.findings)).join('\n\n') || `No review of ${id} yet` };
+  }
+
+  /** A reviewer ended (killed, failed) while its implementer waits on it: a new reviewer takes the round. */
+  function reviewerGone(r) {
+    const a = agentRow(r.depends_on);
+    if (!a || a.reviewer !== r.id || ENDED.includes(a.state)) return;
+    update(a.id, { reviewer: null, ...(a.review_state === 'reviewing' ? { review_state: null } : {}) });
+    if (a.review_state === 'reviewing' && awaitingMerge(a) && !heldMerge(a.id)) later(`review ${a.id}`, () => awaitReview(agentRow(a.id)));
   }
 
   /** Stores a question and notifies you; the answer page is keyed by a random nonce, not a token. */
@@ -2744,6 +2991,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       setStatus(a.id, `gate: waiting for ${[...new Set(pending.map(x => (x.on_host ? 'host tests' : x.gpu ? 'GPU' : 'tests')))].join(' and ')}`);
       return;
     }
+    if (await awaitReview(a)) { setStatus(a.id, 'gate passed: waiting for the review'); return; }
+    return gatePassed(a);
+  }
+
+  /** Every gate job of the report passed (and its review approved, when on): merge, or stop at [ready]. */
+  async function gatePassed(a) {
     if (!delegatorRow(a.delegator).automerge) return emitReady(a, ' (gate tests passed)');
     if (a.gate === 'push') return mergeNow(a);
     if (githubSlug(a.repo)) {
@@ -3241,7 +3494,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
           if (!nudged && delegatorRow(a.delegator)?.nudge !== 0 && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) {
             // One canned mail per idle episode (the episode ends with a report, an ask, a restart or rework).
             kvSet(db, `nudged:${a.id}`, new Date(at).toISOString());
-            await sendMail('hauptling', a.id, NUDGE_TEXT);
+            await sendMail('hauptling', a.id, a.role === 'review' ? REVIEW_NUDGE_TEXT : NUDGE_TEXT);
             log(`nudged ${a.id}: idle without report for ${min(quiet)} min`);
             continue;
           }
@@ -3305,10 +3558,17 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   // ---------- delegator lifecycle ----------
   /** `host`: bind its agents to a host (`hub` or a satellite); unset or `auto` places each agent automatically. */
-  function delegatorStart({ cli, repo, max = 3, gate = true, automerge = true, host: bind, tmux }) {
+  /** A review order and fix-round cap as given (CLI, dashboard, /h), checked. */
+  function checkReview({ reviewOrder, fixRounds }) {
+    if (reviewOrder != null && !REVIEW_ORDERS.includes(reviewOrder)) throw new Error(`Review order must be ${REVIEW_ORDERS.join(', ')}`);
+    if (fixRounds != null && !(Number.isInteger(Number(fixRounds)) && Number(fixRounds) >= 0 && Number(fixRounds) <= 20)) throw new Error('Fix rounds must be a whole number from 0 to 20');
+  }
+
+  function delegatorStart({ cli, repo, max = 3, gate = true, automerge = true, review = false, reviewOrder = 'after-gate', fixRounds = 3, host: bind, tmux }) {
     const h = checkHost(bind, repo);
+    checkReview({ reviewOrder, fixRounds });
     const id = `d_${hex(3)}`;
-    db.prepare('INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, cli || null, repo || null, Number(max), gate ? 1 : 0, automerge ? 1 : 0, now(), h);
+    db.prepare('INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, cli || null, repo || null, Number(max), gate ? 1 : 0, automerge ? 1 : 0, now(), h, review ? 1 : 0, reviewOrder, Number(fixRounds));
     pairSession(id, tmux);
     return { id, ...(h ? { host: h } : {}) };
   }
@@ -3327,8 +3587,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * Changes a delegator's merge settings. Turning the gate off lands its reported agents whose gate job is
    * still queued or running (the job is cancelled); turning it on affects later reports only.
    */
-  async function delegatorSet({ delegator, gate, automerge, nudge, host: bind }) {
+  async function delegatorSet({ delegator, gate, automerge, nudge, review, reviewOrder, fixRounds, host: bind }) {
     const d = delegatorId(delegator);
+    checkReview({ reviewOrder, fixRounds });
+    if (review != null) db.prepare('UPDATE delegators SET review = ? WHERE id = ?').run(review ? 1 : 0, d);
+    if (reviewOrder != null) db.prepare('UPDATE delegators SET review_order = ? WHERE id = ?').run(reviewOrder, d);
+    if (fixRounds != null) db.prepare('UPDATE delegators SET fix_rounds = ? WHERE id = ?').run(Number(fixRounds), d);
     if (bind != null) db.prepare('UPDATE delegators SET host = ? WHERE id = ?').run(checkHost(bind, delegatorRow(d).repo), d);
     if (gate != null) db.prepare('UPDATE delegators SET gate = ? WHERE id = ?').run(gate ? 1 : 0, d);
     if (automerge != null) db.prepare('UPDATE delegators SET automerge = ? WHERE id = ?').run(automerge ? 1 : 0, d);
@@ -3349,7 +3613,15 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       }
     }
     if (bind != null) placeSoon();
-    return { delegator: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), nudge: Boolean(row.nudge), ...(row.host ? { host: row.host } : {}) };
+    if (review === false) {
+      // Turned off: reports held only by their review go on to merge.
+      for (const a of db.prepare("SELECT * FROM agents WHERE delegator = ? AND host = 'hub' AND state IN ('done', 'parked') AND review IS NULL AND review_state IN ('reviewing', 'changes', 'stuck') AND review_sha = sha").all(d)) {
+        if (!awaitingMerge(a) || heldMerge(a.id)) continue;
+        update(a.id, { review_state: null });
+        await reviewPassed(agentRow(a.id)).catch(e => emit(d, a.id, 'gate-error', `${a.id}: ${e.message}`));
+      }
+    }
+    return { delegator: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), nudge: Boolean(row.nudge), review: Boolean(row.review), reviewOrder: row.review_order, fixRounds: row.fix_rounds, ...(row.host ? { host: row.host } : {}) };
   }
 
   /** Marks a delegator ended, so commands without --delegator stop considering it. Refused while it has live agents. */
@@ -3593,6 +3865,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'test.claim': claim, 'test.report': testReport, 'test.heartbeat': testHeartbeat,
     'usage.report': (a, who) => usageReport(who, a),
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
+    'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
+    'review.show': (a, who) => reviewShow(a, who),
     'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
       const u = recordHostUsage(vendor, normalizeUsage(vendor, scrub(payload)));
@@ -3636,7 +3910,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (who.role === 'agent' && !AGENT_CALLS.has(name)) throw new Error(`${name} is not allowed for workers`);
     if (who.role === 'runner' && !RUNNER_CALLS.has(name)) throw new Error(`${name} is not allowed for the test runner`);
     if (who.role === 'agent' && PROOF_CALLS.has(name)) await proofOfLife(who.agent);
-    if (who.role === 'agent' && ['report', 'ask', 'test.request'].includes(name)) {
+    if (who.role === 'agent' && ['report', 'ask', 'test.request', 'review.submit'].includes(name)) {
       try {
         const r = await lifecycle(who.agent, a => {
           if (!PAUSABLE.includes(a.state)) throw new Error(`Agent is ${a.state}`);

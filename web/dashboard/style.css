@@ -395,3 +395,4 @@ table.hosts td, table.hosts th { white-space: nowrap; }
 .addhost > button { justify-self: start; }
 .joincmd { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
 .joincmd code { padding: .25rem .4rem; border: 1px solid var(--line); border-radius: 4px; word-break: break-all; }
+ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywhere; }

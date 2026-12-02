@@ -10,8 +10,10 @@ const USAGE = `hauptling — delegate coding tasks to Claude, Codex and agy work
 
 Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   (optional when only one delegator is active; required when several are)
-  delegator start [--repo R] [--cli claude|codex|agy] [--max 3] [--no-gate] [--no-automerge] [--host H]   new delegator session
-  delegator set [--delegator ID] [--gate on|off] [--automerge on|off] [--nudge on|off] [--host H|auto]   gate off: reports merge with no test job
+  delegator start [--repo R] [--cli claude|codex|agy] [--max 3] [--no-gate] [--no-automerge] [--review [--review-order O] [--fix-rounds 3]] [--host H]
+                                           new delegator session; --review: another vendor's worker reviews each PR before it merges
+  delegator set [--delegator ID] [--gate on|off] [--automerge on|off] [--review on|off] [--review-order after-gate|parallel|before-gate]
+        [--fix-rounds N] [--nudge on|off] [--host H|auto]   gate off: reports merge with no test job
                                            (cancels a queued gate and merges); automerge off: stop at [ready]
                                            --host: run its agents on H (hub = this machine, or a satellite); auto: place each
                                            --nudge off: no reminder mail before an idle worker is marked blocked
@@ -25,7 +27,9 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   handoff <text|--file F>                  store a handoff note
   spawn --brief FILE [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard]
         [--repo R] [--base B] [--title T] [--allow-tier] [--effort low|medium|high|…] [--test-writer [--test-writer-vendor V] [--test-writer-model M]]
-        [--host H] [--gpu]   --host: run it on H (overrides the delegator's); --gpu: only on a host with a GPU
+        [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
+        --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
+  review show AGENT                        a task's review verdicts and findings
   wait [--timeout 270] [--until-event]     block until the next event (max 280 s; run again on timeout); --until-event never times out
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
@@ -50,6 +54,7 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
   test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
+  review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show   (reviewers)
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
   mail peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]
@@ -80,7 +85,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready'] });
+  const args = parseArgs(rest, { repeat: ['choice', 'artifacts'], bool: ['test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready'] });
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -149,8 +154,10 @@ async function main() {
       if (args._[0] === 'end') { const r = await call('delegator.end', { delegator: args.delegator }); return out(`Delegator ${r.delegator} ended.`); }
       if (args._[0] === 'set') {
         const onoff = (k) => { if (args[k] == null) return undefined; if (!['on', 'off'].includes(args[k])) throw new Error(`--${k} takes on or off`); return args[k] === 'on'; };
-        const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), host: args.host });
-        return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, nudge ${r.nudge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
+        // --review is also spawn's flag (no value), so its on|off arrives as the next word.
+        if (args.review === true) { if (!['on', 'off'].includes(args._[1])) throw new Error('--review takes on or off'); args.review = args._[1]; }
+        const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), review: onoff('review'), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), host: args.host });
+        return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, review ${r.review ? `on (${r.reviewOrder}, ${r.fixRounds} fix rounds)` : 'off'}, nudge ${r.nudge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
       }
       if (args._[0] === 'stats') {
         const r = await call('delegator.stats', { delegator: args.delegator });
@@ -167,7 +174,7 @@ async function main() {
         return attachSession(s.sid);
       }
       if (args._[0] !== 'start') { const list = await call('delegator.list'); return out(list.map(d => `${d.id} ${d.active ? 'active' : 'ended'} ${d.cli || ''} ${d.repo || ''} max ${d.max_agents}${d.host ? ` host ${d.host}` : ''}`).join('\n') || 'none'); }
-      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args.noGate, automerge: !args.noAutomerge, host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
+      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args.noGate, automerge: !args.noAutomerge, review: Boolean(args.review), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
       return out(`Delegator ${r.id} started${r.host ? ` on ${r.host}` : ''}. Pass --delegator ${r.id} on every spawn, wait, status, handoff and resume.`);
     }
     case 'resume': {
@@ -192,6 +199,7 @@ async function main() {
         repo: args.repo && normalizeRepo(args.repo), base: args.base, title: args.title, allowTier: args.allowTier, effort: args.effort,
         testWriter: args.testWriter || args.testWriterModel ? { vendor: args.testWriterVendor, model: args.testWriterModel } : false,
         brief: readFileSync(args.brief, 'utf8'), host: args.host, gpu: Boolean(args.gpu),
+        review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel,
       });
       out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}`);
       if (r.testWriter) out(`${r.testWriter.id} (${r.testWriter.vendor} ${r.testWriter.model}${bill(r.testWriter)}) ${r.testWriter.state} — writes spec tests first`);
@@ -277,6 +285,18 @@ async function main() {
       const r = await call('report', { text: text() });
       if (r.note) return out(r.note);
       return out(r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. Stay available for follow-up messages.` : 'Reported (no commits ahead of base, nothing pushed).');
+    }
+    case 'review': {
+      const [sub, agent] = args._;
+      if (sub === 'show') return out((await call('review.show', { agent: agent && await target(agent) })).text);
+      if (sub === 'approve') return out((await call('review.submit', { verdict: 'approve', summary: args.summary || '' })).note);
+      if (sub === 'changes') {
+        if (!args.file) throw new Error('review changes --file FINDINGS.json [--summary S]');
+        let findings;
+        try { findings = JSON.parse(readFileSync(args.file, 'utf8')); } catch (e) { throw new Error(`${args.file}: not readable JSON (${e.message})`); }
+        return out((await call('review.submit', { verdict: 'changes', summary: args.summary || '', findings })).note);
+      }
+      throw new Error('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show [AGENT]');
     }
     case 'flow': {
       const flow = await import('../src/flow.mjs');

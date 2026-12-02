@@ -74,6 +74,13 @@ CREATE TABLE IF NOT EXISTS commands (
   created_at TEXT NOT NULL, acked_at TEXT, result TEXT
 );
 CREATE INDEX IF NOT EXISTS commands_pending ON commands (host, acked_at);
+-- Adversarial review (PRD "Software Factory"): one row per verdict. agent: the implementer; findings: JSON
+-- [{file, line, severity, text}].
+CREATE TABLE IF NOT EXISTS reviews (
+  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, reviewer TEXT NOT NULL, round INTEGER NOT NULL, sha TEXT NOT NULL,
+  verdict TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', findings TEXT NOT NULL DEFAULT '[]', at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reviews_agent ON reviews (agent, id);
 `;
 
 /**
@@ -117,6 +124,13 @@ const ADDED_COLUMNS = [
   ['agents', ['flow TEXT']],
   // Leaner long sessions: quiet = waits for the next waking event; woke = this event ended a delegator's `wait`.
   ['events', ['quiet INTEGER NOT NULL DEFAULT 0', 'woke INTEGER NOT NULL DEFAULT 0']],
+  // Software Factory part 1, adversarial review (PRD "Software Factory"): per delegator, review on/off, when it runs
+  // ('after-gate' | 'parallel' | 'before-gate') and how many fix rounds before the task blocks.
+  ['delegators', ['review INTEGER NOT NULL DEFAULT 0', "review_order TEXT NOT NULL DEFAULT 'after-gate'", 'fix_rounds INTEGER NOT NULL DEFAULT 3']],
+  // On an implementer: review = 1 when its spawn asked for one (else the delegator's setting); review_with = JSON
+  // {vendor, model} for its reviewer; reviewer = its reviewer's id; review_state 'reviewing' | 'approved' | 'changes' |
+  // 'stuck' for review_sha; review_round numbers the rounds; review_fixes counts changes requested since the last block.
+  ['agents', ['review INTEGER', 'review_with TEXT', 'reviewer TEXT', 'review_state TEXT', 'review_sha TEXT', 'review_round INTEGER NOT NULL DEFAULT 0', 'review_fixes INTEGER NOT NULL DEFAULT 0']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

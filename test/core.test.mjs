@@ -894,7 +894,7 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
   const { id: d2 } = await ctx.core.call('delegator.start', { repo: 'gitgiant/demo' });
   const a2 = await spawnReport(ctx, d2, 'aaaa111');
   assert.deepEqual(gateJobs(ctx.db), ['queued']);
-  assert.deepEqual(await ctx.core.call('delegator.set', { delegator: d2, gate: false }), { delegator: d2, gate: false, automerge: true, nudge: true });
+  assert.deepEqual(await ctx.core.call('delegator.set', { delegator: d2, gate: false }), { delegator: d2, gate: false, automerge: true, nudge: true, review: false, reviewOrder: 'after-gate', fixRounds: 3 });
   assert.deepEqual(gateJobs(ctx.db), ['done']);
   assert.equal(JSON.parse(ctx.db.prepare("SELECT report FROM tests WHERE purpose = 'gate'").get().report).status, 'cancelled');
   assert.deepEqual(ctx.gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
