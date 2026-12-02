@@ -2,8 +2,9 @@
  * Real git for tests (PRD "Deepen core": Clone): a bare origin with `main`, and the agents' clones under a temp root,
  * made by core through `localAdapter`. Pass `clones.clone` to `createCore({ clone })`.
  *
- * The fake worker has done its work by the time its clone is ready: an implementer's or test writer's new branch gets
- * one commit (`work/<id>.txt`), so it reports ahead of base. `work: () => false` turns that off.
+ * The fake worker has done its work by the time core next looks at its clone: an implementer's or test writer's new
+ * branch gets one commit (`work/<id>-<n>.txt`) once started, so it reports ahead of base. `work: () => false` turns
+ * that off; `clones.started(id)` does it now (before reading the clone directly).
  */
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,6 +15,15 @@ import { createClone, localAdapter } from '../src/clone.mjs';
 Object.assign(process.env, { GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@localhost', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@localhost', GIT_CONFIG_NOSYSTEM: '1' });
 
 const roots = [];
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+let inflight = 0;
+/**
+ * The tests' wait for core's background work: `n` rounds of 25 ms, each also waiting out any git still running in a
+ * clone (real git is slower than the fakes it replaced).
+ */
+export async function settle(n = 3) {
+  for (let i = 0; i < n; i++) { await sleep(25); while (inflight) await sleep(2); }
+}
 process.on('exit', () => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
 /** Synchronous git in `cwd`; trimmed stdout. */
@@ -47,6 +57,7 @@ export function tempClones({ work = (a) => a.role === 'impl' || a.role === 'test
   const io = localAdapter({ root, origin });
   const inner = createClone(io);
   const log = [];
+  const pending = new Set();
   /** The clone of `who`: an agent row, its id, or its dir. */
   const path = (who) => io.path(typeof who === 'object' ? who : { dir: String(who).startsWith('/') ? who : `${workRoot}/${who}` });
   const commit = (who, files = null, message = 'work') => {
@@ -63,13 +74,19 @@ export function tempClones({ work = (a) => a.role === 'impl' || a.role === 'test
   // Intents are logged by name (with the agent's id) so tests can see what core asked for.
   const clone = Object.fromEntries(Object.entries(inner).map(([k, f]) => [k, async (a, ...rest) => {
     log.push([k, a.id ?? a.dir, ...rest.filter(x => typeof x === 'string')]);
-    const r = await f(a, ...rest);
-    if (k === 'checkout' && rest[1]?.fetch === false && rest[0] !== a.branch && work(a)) commit(a);
-    return r;
+    inflight++;
+    try {
+      // The worker's work comes after its start (checkout, then any stack merges): committed before core's next look.
+      if (a.dir && pending.has(path(a)) && k !== 'stack') { pending.delete(path(a)); commit(a); }
+      const r = await f(a, ...rest);
+      if (k === 'checkout' && rest[1]?.fetch === false && rest[0] !== a.branch && work(a)) pending.add(path(a));
+      return r;
+    } finally { inflight--; }
   }]));
   const seedDir = join(root, 'seed');
   return {
     clone, origin, root, log, path, commit,
+    started: (who) => { if (pending.delete(path(who))) commit(who); },
     /** git in `who`'s clone. */
     git: (who, ...args) => git(path(who), ...args),
     head: (who) => git(path(who), 'rev-parse', 'HEAD'),
