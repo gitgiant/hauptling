@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { githubSlug, home, parseArgs, testTiming, timingText, withUserBin } from '../src/util.mjs';
+import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/util.mjs';
+import { cliArgs } from '../src/cliargs.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -66,7 +67,9 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
                                            3+ times in 14 days; still rerun, never skipped)
   test scale                               what the host has free and what each repo's test jobs are counted as
   test times                               where test time goes per repo: queue, setup, install, tests (medians)
-  dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link; --host: link via H, e.g. your Tailscale name)
+  dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link). The link uses your
+                                           \`tailscale serve\` URL when one proxies to the broker (--print adds the loopback
+                                           link), else 127.0.0.1; --host: link via H instead (a name or URL)
   usage refresh                            read every vendor's current 5h/week usage now (no model tokens; once per 30 s)
   gpu status | gpu pause [--now] | gpu resume   hold the GPU test queue (--now kills and requeues the running job)
   runner [--gpu] [--once] [--dir D] | runner token   run test jobs on this machine, no container (GPU: set "gpuRunner": "host"
@@ -113,7 +116,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = parseArgs(rest, { repeat: ['choice', 'artifacts', 'followup', 'question'], bool: ['approve-plan', 'test-writer', 'allow-tier', 'until-event', 'host', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'] });
+  const args = cliArgs(cmd, rest);
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -446,10 +449,10 @@ async function main() {
     case 'dashboard': {
       // Printing the link starts no broker (the mod runs it whenever a poll fails); opening or rotating does.
       const { token: t, url } = await call('dashboard.token', { rotate: Boolean(args.newToken) }, { autoStart: !args.print || Boolean(args.newToken) });
-      const base = args.host ? (/^https?:\/\//.test(args.host) ? args.host : `https://${args.host}`).replace(/\/+$/, '') : url;
-      const link = `${base}/?k=${t}`;
       if (args.newToken) console.error('New dashboard token: browsers signed in with the old one must open this link again.');
-      if (args.print) return out(link);
+      const { dashboardLinks } = await import('../src/dashboard-link.mjs');
+      const { base, link, local } = await dashboardLinks({ token: t, url, host: args.host });
+      if (args.print) return out(local ? `${link}\non this machine: ${local}` : link);
       const { platform } = await import('../src/platform/index.mjs');
       (await platform()).openUrl(link);
       return out(`Opening ${base}/ (sign-in link: hauptling dashboard --print)`);

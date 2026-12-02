@@ -343,8 +343,12 @@ export function sseParser(): (piece: string) => SseEvent[] {
   }
 }
 
-/** The token from `hauptling dashboard --print`'s sign-in link (`…/?k=<token>`) and the link's origin. */
+/**
+ * The token from `hauptling dashboard --print`'s sign-in link (`…/?k=<token>`) and the link's origin. Of several
+ * links (a tailnet one, then "on this machine: …"), the loopback one.
+ */
 export function parseSignIn(text: string): { token: string; origin: string } | null {
-  const m = /(https?:\/\/[^\s/?#]+)\/?\?k=([\w-]+)/.exec(String(text ?? ''))
+  const links = [...String(text ?? '').matchAll(/(https?:\/\/[^\s/?#]+)\/?\?k=([\w-]+)/g)]
+  const m = links.find(l => /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(l[1]!)) ?? links[0]
   return m ? { origin: m[1]!, token: m[2]! } : null
 }
