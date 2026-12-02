@@ -20,6 +20,7 @@ import { DONE_WORDS, ruleFor } from './rules.mjs';
 import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
 import * as judge from './judge.mjs';
+import { trends } from './trends.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -6866,6 +6867,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'improve.stats': (a) => improve.stats(db, { repo: a.repo, role: a.role, since: a.since }),
     'improve.show': ({ agent }) => { let id = String(agent); if (!agentRow(id)) { try { id = mail.resolve(db, id) || id; } catch {} } const r = improve.show(db, id); if (!r) throw new Error(`Nothing measured for ${agent} (it hasn't ended, or ended before this was built: \`hauptling improve backfill\`)`); return { ...r, scores: judge.scoresOf(db, id), queue: db.prepare('SELECT reason, outcome, judge FROM judge_queue WHERE agent = ?').get(id) || null }; },
     'improve.backfill': () => improveBackfill(),
+    'improve.trends': (a) => trends(db, { role: a.role, model: a.model, repo: a.repo, judge: a.judge, days: a.days, hauptlingRepo: judge.settings(db).repo }),
     // Part B: proposals, the judge's settings and its submissions.
     'improve.list': (a) => judge.listProposals(db, { state: a.state }),
     'improve.proposal': ({ proposal }) => judge.showProposal(db, String(proposal)),

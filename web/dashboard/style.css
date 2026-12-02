@@ -459,3 +459,35 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .goal-spec-form { display: grid; gap: .3rem; justify-items: start; }
 .goal-spec-edit { width: 100%; box-sizing: border-box; font: inherit; font-size: .85rem; }
 .goals-ended .goal-panel { margin-top: .5rem; }
+/* Improve tab (PRD "Self-improvement loop") */
+.improve { display: grid; gap: 1rem; padding: 0 1rem 1rem; max-width: 80rem; margin-inline: auto; grid-template-columns: minmax(0, 1fr); }
+.improve[hidden] { display: none; }
+.improve h3 { font-size: .9rem; margin: .8rem 0 .4rem; }
+.imp-list { list-style: none; margin: .4rem 0 0; padding: 0; }
+.imp-list > li { padding: .3rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.imp-worker.needs { border-left: 3px solid var(--warn); padding-left: .5rem; }
+.imp-sub { color: var(--muted); font-size: .85rem; }
+.imp-link { all: unset; cursor: pointer; color: var(--accent); }
+.imp-link:focus-visible { outline: 2px solid var(--accent); }
+.imp-chips, .imp-filters, .imp-actions { display: flex; flex-wrap: wrap; gap: .4rem .8rem; align-items: center; }
+.imp-chip[aria-pressed=true] { border-color: var(--accent); font-weight: 600; }
+.imp-row { display: flex; gap: .6rem; align-items: baseline; width: 100%; text-align: left; background: none; border: 0; padding: .1rem 0; }
+.imp-state.s-open, .imp-state.s-reopened { color: var(--warn); border-color: currentColor; }
+.imp-state.s-approved, .imp-state.s-watching { color: var(--accent); border-color: currentColor; }
+.imp-state.s-verified { color: var(--ok); border-color: currentColor; }
+.imp-state.s-rejected { color: var(--muted); }
+.imp-detail { padding: .2rem 0 .4rem 1rem; }
+.imp-detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .2rem .8rem; margin: .3rem 0; }
+.imp-detail dt { color: var(--muted); } .imp-detail dd { margin: 0; white-space: pre-wrap; }
+.imp-detail h4 { margin: .5rem 0 .2rem; font-size: .85rem; }
+.imp-evidence { margin: 0 0 .5rem; padding-left: 1rem; font-size: .85rem; }
+.imp-charts { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); }
+.imp-chart { margin: 0; min-width: 0; }
+.imp-chart figcaption { display: flex; justify-content: space-between; font-size: .85rem; }
+.imp-chart svg { display: block; width: 100%; height: auto; }
+.imp-chart .axis { stroke: var(--line); }
+.imp-chart .line { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linejoin: round; }
+.imp-chart circle { fill: var(--accent); }
+.imp-chart .fix line { stroke: var(--ok); stroke-width: 1; stroke-dasharray: 3 3; }
+.imp-chart .fix .hit { stroke: transparent; stroke-width: 8; }
+.imp-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }

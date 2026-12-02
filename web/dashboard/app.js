@@ -14,6 +14,7 @@ import { dotState, byDelegator, stripGroup } from './strip.js';
 import { goalPanel, endedGoals } from './goals.js';
 import { mapBlock } from './maps.js';
 import { planPanel } from './plans.js';
+import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, trendsView } from './improve.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
@@ -322,11 +323,12 @@ function show(view) {
   state.view = view;
   for (const b of document.querySelectorAll('#home, .pop button[data-view]')) markCurrent(b);
   $('#usagebar').setAttribute('aria-pressed', String(view === 'usage'));
-  for (const v of ['board', 'usage', 'history', 'db']) $(`#view-${v}`).hidden = v !== view;
+  for (const v of ['board', 'usage', 'history', 'db', 'improve']) $(`#view-${v}`).hidden = v !== view;
   if (view !== 'board') closeTerm();
   if (view === 'history') loadHistory();
   if (view === 'usage') loadUsage();
   if (view === 'db') loadTables();
+  if (view === 'improve') { renderImproveWorkers(); loadImprove(); }
   location.hash = view === 'board' ? (state.selected ? `agent=${state.selected}` : '') : view;
 }
 
@@ -397,6 +399,7 @@ function render() {
   renderGpu(b.gpu, b.tests);
   renderSys();
   renderBoard(b);
+  if (state.view === 'improve') renderImproveWorkers();
   if (isDelegatorSel(state.selected)) renderDelegator();
   else if (state.selected && renamedTo(state.selected)) select(state.selected);
   else if (state.selected) {
@@ -565,10 +568,11 @@ function moreMenu(open, title, ...status) {
   };
   const label = 'Views, tests and GPU, theme and report';
   const news = state.board?.update;
-  const note = news ? `${news.behind} new commit${news.behind === 1 ? '' : 's'} on main` : null;
-  return [h('button', { class: `more-btn${news ? ' has-update' : ''}`, type: 'button', title: note ? `${title}\n${note}` : title, 'aria-label': note ? `${label} (${note})` : label, 'aria-expanded': String(open) }, '⋯'),
+  const waiting = waitingCount(state.board);
+  const note = [news ? `${news.behind} new commit${news.behind === 1 ? '' : 's'} on main` : null, waiting ? `${waiting} Improve worker${waiting === 1 ? ' needs' : 's need'} you` : null].filter(Boolean).join(', ') || null;
+  return [h('button', { class: `more-btn${note ? ' has-update' : ''}`, type: 'button', title: note ? `${title}\n${note}` : title, 'aria-label': note ? `${label} (${note})` : label, 'aria-expanded': String(open) }, '⋯'),
     h('div', { class: 'pop', role: 'group', 'aria-label': label },
-      h('div', { class: 'views' }, link('board', 'Board'), link('history', 'History'), link('db', 'Database')),
+      h('div', { class: 'views' }, link('board', 'Board'), link('history', 'History'), link('db', 'Database'), link('improve', waiting ? `Improve (${waiting})` : 'Improve')),
       h('div', { class: 'status' }, status),
       h('div', { class: 'actions' }, themeButton, reportButton),
       updateBox)];
@@ -1443,7 +1447,68 @@ async function loadHistory() {
       };
       return el;
     }) : [h('p', { class: 'empty', text: 'No ended agents match.' })]));
+    const wanted = state.openHistory;
+    if (wanted) { state.openHistory = null; $(`#history .card[data-id="${CSS.escape(wanted)}"]`)?.click(); }
   } catch (e) { toast(e.message, true); }
+}
+
+// ---------- improve (PRD "Self-improvement loop", part C) ----------
+const imp = { data: null, filter: 'active', open: null, detail: null, trends: null, filters: {}, timer: null, drawn: {} };
+/** Redraws a part only when its data changed: a poll mustn't close an open select or move the focus. */
+function drawIf(key, data, draw) {
+  const sig = JSON.stringify(data);
+  if (imp.drawn[key] === sig) return;
+  imp.drawn[key] = sig;
+  draw();
+}
+/** An agent named by a proposal or a worker row: on the board while it is there, else in the history. */
+function openAgent(id) {
+  const a = state.board?.agents.find(x => x.id === id);
+  if (a && !a.plan_only) { show('board'); select(id); return; }
+  state.openHistory = id;
+  $('#history-q').value = id;
+  show('history');
+}
+function renderImproveWorkers() {
+  const workers = improveWorkers(state.board);
+  const events = imp.data?.events || [];
+  $('#imp-workers-panel').hidden = !workers.length && !events.length;
+  drawIf('workers', workers.map(a => [a.id, a.state, a.headline, a.ask, a.report_status, a.stuck]), () => {
+    const inputs = [...document.querySelectorAll('#imp-workers input')];
+    const drafts = new Map(inputs.map(i => [i.dataset.agent, i.value]));
+    const focused = inputs.find(i => i === document.activeElement)?.dataset.agent;
+    put($('#imp-workers'), workers.length ? workers.map(a => workerRow(h, a, { act, open: openAgent, draft: drafts.get(a.id) })) : h('li', { class: 'empty', text: 'None running.' }));
+    if (focused) $(`#imp-workers input[data-agent="${CSS.escape(focused)}"]`)?.focus();
+  });
+}
+function renderProposals() {
+  const list = imp.data.proposals;
+  drawIf('proposals', [list, imp.filter, imp.open, imp.detail], () => {
+    put($('#imp-chips'), stateCounts(list).map(c => h('button', { type: 'button', class: `imp-chip s-${c.key}`, 'aria-pressed': String(imp.filter === c.key), onclick: () => { imp.filter = c.key; renderProposals(); } }, `${c.key} ${c.n}`)));
+    const shown = inbox(list, imp.filter);
+    put($('#imp-proposals'), shown.length ? shown.map(p => h('li', { class: 'imp-proposal' },
+      h('button', { type: 'button', class: 'imp-row', 'aria-expanded': String(imp.open === p.id), onclick: () => { imp.open = imp.open === p.id ? null : p.id; imp.detail = null; renderProposals(); loadImprove(); } },
+        h('b', { title: 'Times seen', text: `${p.count}×` }), h('span', { class: `chip imp-state s-${p.state}`, text: p.state }), h('span', { class: 'imp-title', text: p.title })),
+      imp.open === p.id && imp.detail?.id === p.id ? proposalDetail(h, imp.detail, { act: async (...x) => { await act(...x); loadImprove(); }, open: openAgent }) : null))
+      : h('li', { class: 'empty', text: list.length ? 'No proposals in this state.' : 'No proposals yet: they come from judged transcripts.' }));
+  });
+}
+async function loadImprove() {
+  clearTimeout(imp.timer);
+  try {
+    const q = new URLSearchParams(Object.entries(imp.filters).filter(([, v]) => v));
+    const [data, trends] = await Promise.all([api.get('/dash/improve'), api.get(`/dash/improve/trends?${q}`)]);
+    const open = imp.open;
+    const detail = open ? await api.get(`/dash/improve/proposal/${encodeURIComponent(open)}`) : null;
+    imp.data = data;
+    if (imp.open === open) imp.detail = detail;
+    renderProposals();
+    renderImproveWorkers();
+    drawIf('events', data.events, () => put($('#imp-events'), data.events.map(e => h('li', {}, h('span', { class: 'imp-sub', text: `${clock(e.at)} ` }), h('b', { text: `[${e.kind}] ` }), e.text))));
+    drawIf('trends', trends, () => put($('#imp-trends'), trendsView(h, trends, imp.filters, (key, value) => { imp.filters[key] = value; loadImprove(); })));
+  } catch (e) { if (state.view === 'improve') toast(e.message, true); }
+  clearTimeout(imp.timer);
+  if (state.view === 'improve') imp.timer = setTimeout(loadImprove, 15e3);
 }
 
 // ---------- database ----------
@@ -1501,7 +1566,7 @@ setInterval(() => tickWheels(document), 1000); // seconds in a start step
 const hash = location.hash.slice(1);
 connect();
 loadUsage();
-if (['usage', 'history', 'db'].includes(hash)) show(hash);
+if (['usage', 'history', 'db', 'improve'].includes(hash)) show(hash);
 else if (hash.startsWith('agent=')) {
   const [id, sub] = decodeURIComponent(hash.slice(6)).split('/');
   state.pending = id;

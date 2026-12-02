@@ -46,6 +46,24 @@
   <section id="login-term" class="panel" hidden></section>
 </main>
 
+<main id="view-improve" class="improve" hidden>
+  <section class="panel" id="imp-workers-panel" hidden>
+    <h2>Score and Improve workers</h2>
+    <p class="empty">No delegator session listens to these: their questions and failures show up here.</p>
+    <ul id="imp-workers" class="imp-list"></ul>
+    <details id="imp-events-box"><summary>Loop events</summary><ul id="imp-events" class="imp-list"></ul></details>
+  </section>
+  <section class="panel">
+    <h2>Proposals</h2>
+    <div id="imp-chips" class="imp-chips" role="group" aria-label="Proposal state"></div>
+    <ul id="imp-proposals" class="imp-list"></ul>
+  </section>
+  <section class="panel">
+    <h2>Trends</h2>
+    <div id="imp-trends"></div>
+  </section>
+</main>
+
 <main id="view-history" class="split" hidden>
   <section id="history-list" class="board">
     <button id="history-expand" class="minibtn mini-search" type="button" title="Search history" aria-label="Expand the history list and search"><svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4 14 14"/></svg></button>
