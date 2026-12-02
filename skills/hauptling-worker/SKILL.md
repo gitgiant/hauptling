@@ -35,6 +35,10 @@ It returns at once; the result arrives later as a message. Keep working or stop;
 
 More than about 10 files, records or calls: write a script and run it with `hauptling flow run` (`hauptling flow help` shows how). Only a short digest comes back.
 
+## Typed questions over many items
+
+`hauptling decide` asks a local decision model a typed question about a text, in milliseconds and with no tokens: a yes/no (`--noul "QUESTION" [--criteria "what yes means"]`), a pick (`--choice "QUESTION" --option NAME=DEFINITION …`) or a level (`--score "QUESTION" --level NAME …`). The state is text, `--file FILE` or stdin; `--each FILE.jsonl` asks once per line. It prints one JSON line per state. Exit 3 or "needs a look" on stderr: no sure answer, so judge that item yourself.
+
 ## Mail
 
     hauptling mail send <you> <to> "<≤300 chars>"

@@ -1,0 +1,11 @@
+{
+  "id": "task-difficulty",
+  "type": "choice",
+  "version": 1,
+  "instructions": "The state is a brief for a coding worker. How hard is the task for a coding agent?",
+  "criteria": {
+    "easy": "A small, mechanical change with a clear recipe: a rename, a config value, a one-file fix, docs or a test with an obvious expectation.",
+    "normal": "An ordinary feature or bug fix over a few files that needs reading the code and some judgment.",
+    "hard": "Design work, many files or modules, subtle concurrency, data migration, performance, or an unclear cause to diagnose."
+  }
+}
