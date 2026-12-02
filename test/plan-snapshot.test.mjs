@@ -86,6 +86,14 @@ async function setup(t) {
   return { db, core, dash, host, clones, d, submit, mergeTask, goalPlan, post };
 }
 
+async function get(dash, db, path) {
+  const req = { method: 'GET', headers: { cookie: `hl_dash=${dashToken(db)}` }, socket: { localAddress: '127.0.0.1' } };
+  const res = { writeHead(code) { this.code = code; }, end(data) { this.json = JSON.parse(data); } };
+  assert.equal(await dash.handle(req, res, new URL(`http://localhost${path}`)), true);
+  assert.equal(res.code, 200);
+  return res.json;
+}
+
 test('the board shows interactive plan tasks and map batches and keeps their older agents selectable', async (t) => {
   const { db, core, dash, d, submit, mergeTask, goalPlan } = await setup(t);
   const { plan, tasks } = await submit([
@@ -102,9 +110,23 @@ test('the board shows interactive plan tasks and map batches and keeps their old
   await mergeTask(firstBatch.agent);
   db.prepare('UPDATE agents SET updated_at = ? WHERE id IN (?, ?)').run(ago(25), api, firstBatch.agent);
   const { goal, plan: goalId } = await goalPlan();
+  await settle();
 
   const board = await dash.snapshot();
-  assert.deepEqual(board.plans, [{ ...await show(), ended_at: null, merged: 1 }]);
+  const unflagged = ({ is: _, map, ...row }) => ({ ...row, ...(map ? { map: { ...map, batches: map.batches.map(unflagged) } } : {}) });
+  assert.deepEqual(board.plans.map(p => ({ ...p, tasks: p.tasks.map(unflagged) })), [{ ...await show(), ended_at: null, merged: 1 }]);
+  assert.ok((await show()).tasks.every(row => !('is' in row)), 'plan show stays without flags');
+  const flagsOf = (row) => ['merged', 'unstarted', 'lost', 'lostOrExited', 'working'].filter(k => row.is[k]);
+  const rows = Object.fromEntries(board.plans[0].tasks.map(row => [row.task, row]));
+  assert.deepEqual([flagsOf(rows.api), flagsOf(rows.ui)], [['merged'], ['unstarted']]);
+  assert.deepEqual(rows.files.map.batches.map(flagsOf), [['merged'], ['working']]);
+  const goalRows = board.goals.find(row => row.id === goal).tasks;
+  assert.deepEqual(goalRows.map(flagsOf), [['working'], ['unstarted']]);
+  // A killed task is lost, an exited one only lost-or-exited; a paused queued one is not unstarted.
+  db.prepare("UPDATE agents SET state = 'killed' WHERE id = ?").run(goalRows[0].agent);
+  db.prepare("UPDATE agents SET state = 'exited' WHERE id = ?").run(goalRows[1].agent);
+  const after = (await dash.snapshot()).goals.find(row => row.id === goal).tasks;
+  assert.deepEqual(after.map(flagsOf), [['lost', 'lostOrExited'], ['lostOrExited']]);
   assert.ok(board.goals.some(row => row.id === goal));
   assert.ok(board.plans.every(row => row.plan !== goalId));
   const [shown] = board.plans;
@@ -280,3 +302,20 @@ test('dashboard plan actions refuse a goal delegator plan before goals.plan is l
     await submitting;
   }
 });
+
+test('the diff view shows a clone\'s change since base, committed and not, through Clone', async (t) => {
+  const { dash, db, clones, submit } = await setup(t);
+  const { tasks: [{ id }] } = await submit([task('api')]);
+  clones.started(id);
+  clones.land({ 'other.txt': 'someone else\n' });
+  clones.commit(id, { 'a.js': 'one\n' });
+  clones.dirty(id, 'README.md', '# changed\n');
+  clones.dirty(id, 'new.txt', 'new\n');
+  const d = await get(dash, db, `/dash/agent/${id}/diff`);
+  assert.match(d.base, /^[0-9a-f]{12}$/);
+  assert.match(d.stat, /^ README\.md /, 'git\'s stat as printed');
+  assert.deepEqual(d.files.map(f => f.path).filter(p => !p.startsWith('work/')), ['README.md', 'a.js']);
+  assert.match(d.files.find(f => f.path === 'a.js').patch, /\+one\n$/);
+  assert.deepEqual(d.untracked, ['new.txt']);
+});
+

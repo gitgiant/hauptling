@@ -4,7 +4,6 @@
 import { batchButtons, mapLine } from './maps.js';
 import { taskGraph } from './taskgraph.js';
 
-const LOST = ['killed', 'failed', 'closed', 'exited'];
 /** Panels a person opened or closed, by plan id: the board is rebuilt on every snapshot. */
 const toggled = new Map();
 
@@ -22,7 +21,7 @@ export function endedPlans(plans) {
 export function planPanel(h, p, { act, select, selected = null, svg, confirm = (text) => globalThis.confirm(text) }) {
   const live = p.state === 'active';
   const button = (text, title, onclick) => h('button', { type: 'button', class: 'minibtn', title, onclick }, text);
-  const retry = (t) => { if (confirm(`Retry task ${t.task}?${t.state === 'exited' ? ' Its exited worker is killed first: uncommitted work is lost.' : ''}`)) act('plan.retry', { plan: p.plan, task: t.task }, `${t.task}: retry`); };
+  const retry = (t) => { if (confirm(`Retry task ${t.task}?${t.is?.exited ? ' Its exited worker is killed first: uncommitted work is lost.' : ''}`)) act('plan.retry', { plan: p.plan, task: t.task }, `${t.task}: retry`); };
   const detach = (t) => { if (confirm(`Detach task ${t.task}? It stops waiting for ${t.dependsOn.join(', ')}.`)) act('plan.detach', { plan: p.plan, task: t.task }, `${t.task}: detach`); };
   const row = (t) => h('li', {},
     h('div', { class: 'plan-row' },
@@ -32,8 +31,8 @@ export function planPanel(h, p, { act, select, selected = null, svg, confirm = (
       h('span', { text: t.state || 'not started' }),
       t.pr ? h('a', { href: t.pr, target: '_blank', rel: 'noopener', text: 'PR' }) : null,
       t.status ? h('span', { class: 'plan-status', text: t.status }) : null,
-      live && LOST.includes(t.state) ? button('Retry', 'Spawn it again', () => retry(t)) : null,
-      live && t.dependsOn?.length && t.state !== 'merged' ? button('Detach', 'Let it go on from base without waiting for its dependencies', () => detach(t)) : null),
+      live && t.is?.lostOrExited ? button('Retry', 'Spawn it again', () => retry(t)) : null,
+      live && t.dependsOn?.length && !t.is?.merged ? button('Detach', 'Let it go on from base without waiting for its dependencies', () => detach(t)) : null),
     t.map ? h('div', { class: 'plan-map' }, h('p', { title: t.map.digest || null, text: mapLine(t.map) }), batchButtons(h, t.map.batches, { select, selected })) : null);
   return h('details', {
     class: `plan-panel p-${p.state}`, 'data-plan': p.plan, open: toggled.get(p.plan) ?? live,

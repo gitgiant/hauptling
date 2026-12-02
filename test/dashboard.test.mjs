@@ -14,9 +14,6 @@ function fakeHost() {
     calls: [],
     async run(_slot, argv) {
       this.calls.push(argv);
-      if (argv.includes('merge-base')) return { stdout: 'abc123\n' };
-      if (argv.includes('--stat=120')) return { stdout: ' a.js | 2 +-\n' };
-      if (argv.includes('--no-color')) return { stdout: 'diff --git a/a.js b/a.js\n@@ -1 +1 @@\n-old\n+new\n' };
       return { stdout: '' };
     },
     workRoot: '/hl/work',
@@ -124,9 +121,6 @@ test('dashboard board, detail and actions', async () => {
   const a = b.agents.find(x => x.id === s.id);
   assert.equal(a.ask.question, 'Which DB?');
   assert.equal(a.token, undefined, 'no worker token on the board');
-  const d = (await s.req(`/dash/agent/${s.id}/diff`)).json;
-  assert.equal(d.files[0].path, 'a.js');
-  assert.match(d.stat, /a\.js/);
   assert.ok((await s.req(`/dash/agent/${s.id}/events`)).json.items.some(i => i.kind === 'ask'));
   // Actions need POST + X-Hauptling; cross-origin is refused.
   assert.equal((await s.req('/dash/do/answer', { method: 'POST', body: { ask: a.ask.id, choice: 0 } })).code, 403);
