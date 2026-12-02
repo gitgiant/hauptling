@@ -36,6 +36,7 @@ import { failureDigest, failureText } from './digest.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
 import { staticSettings } from './settings.mjs';
+import { DECISIONS_NOTE, FIX_FRESH_PREAMBLE, chooseWakeMode, compactFocus, compactInTmux, fixBrief, normalizeDecisions, prBody, wakeData, wakeText } from './fixround.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -104,7 +105,7 @@ const PLACE_FIELDS = ['state', 'container', 'paused_at'];
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest', 'escalated']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'woken', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest', 'escalated']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind === 'escalated' && String(text).includes(ESCALATE_FAILED))) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -154,10 +155,12 @@ export function createEmitter() {
   return run;
 }
 
-export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random }) {
   const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
   const later = (what, fn) => Promise.resolve().then(fn).catch(e => log(`${what}: ${e.message}`));
   const changing = new Set();
+  /** Workers currently compacting before fix-round delivery: id → { sentAt, stoppedAt, sessionStartedAt }. */
+  const compacting = new Map();
   /** Validated config.json values (src/settings.mjs): read as they are, never checked here. */
   const cfg = () => settings.get();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
@@ -596,7 +599,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (a.role === 'verify') return goalEngine.verifierBrief(a);
     if (a.role === 'score') return `${a.brief.trim()}\n\n---\nHauptling worker notes: you are ${a.id}. Work only in this clone. Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn.`;
     const common = `- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn; the answer arrives as your next message.
-- When finished: run \`hauptling report "<what you did, ≤300 chars>"\` (a hard limit: a longer report, followup, question or mail is refused) as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
+- When finished: first write a short "Decisions and why" note (≤ 15 lines) to \`.hauptling/decisions.md\` (or pass \`--decisions\`), then run \`hauptling report "<what you did, ≤300 chars>"\` (a hard limit: a longer report, followup, question or mail is refused) as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
 - The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
 - This clone has a CodeGraph index: find code with the codegraph_explore and codegraph_node tools (in a shell: \`codegraph explore "<what you look for>"\`, \`codegraph node <symbol or file>\`) before grep or reading whole files, and tell any subagent you start to use them too.` : ''}`;
     if (a.role === 'review') {
@@ -1785,7 +1788,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const rotateKey = (id) => `rotate-worker:${id}`;
   async function workerContext(a, pct) {
     // pi (local) compacts its own context early (its settings), so it isn't rotated either.
-    if (pct == null || a.vendor === 'agy' || a.vendor === 'local' || a.host !== 'hub') return;
+    if (pct == null || a.vendor === 'agy' || a.vendor === 'local' || a.host !== 'hub' || compacting.has(a.id)) return;
     const key = rotateKey(a.id);
     if (kvGet(db, key)) {
       if (pct < contextPct() / 2) kvDel(db, key); // a fresh session already
@@ -2235,7 +2238,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return { ...a, base };
   }
 
-  async function workerOptions(a, { restart = false, newClone = !restart, unpark = null, fresh = false } = {}) {
+  async function workerOptions(a, { restart = false, newClone = !restart, unpark = null, fresh = false, fixBrief: fixText = null, interactiveResume = false } = {}) {
     const preamble = unpark?.quota ? `Your worker was parked after a usage-limit notice (${unpark.quota}). Check the working tree for unfinished work and continue the task.`
       : fresh ? ROTATE_PREAMBLE : unpark ? (unpark.paused ? UNPAUSE_PREAMBLE : UNPARK_PREAMBLE) : RESTART_PREAMBLE;
     const cfg = models();
@@ -2261,7 +2264,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // because the clone is a different mount from the worker's home.
     const exclude = `printf '%s\\n' ${CLONE_EXCLUDES.join(' ')} >> "$1/.git/info/exclude"`;
     await host.run(a.slot, ['sh', '-c', `mkdir -p "$(dirname "$0")" && cat > "$0"${newClone ? ` && ${exclude}` : ''}`, briefPath, a.dir],
-      { input: head(brief) });
+      { input: fixText ?? head(brief) });
     // The facts run in the new container before the CLI starts (`beforeLaunch`), then the brief is written again with them.
     const beforeLaunch = ctx && !ctx.facts ? async () => {
       step(a.id, 'computing review facts');
@@ -2276,10 +2279,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const args = argv.filter(arg => arg !== prompt);
     let resumeArgv;
     if (restart && a.session_id && !fresh) {
-      const again = unpark?.quota ? preamble : unpark?.paused ? UNPAUSE_PREAMBLE : unpark?.mail ? UNPARK_PROMPT : RESUME_PROMPT;
-      if (a.vendor === 'claude') resumeArgv = [...args, '--resume', a.session_id, again];
-      if (a.vendor === 'codex') resumeArgv = [args[0], 'resume', ...args.slice(1), a.session_id, again];
-      if (a.vendor === 'local') resumeArgv = [...args, '--session', a.session_id, again];
+      const again = interactiveResume ? null : unpark?.quota ? preamble : unpark?.paused ? UNPAUSE_PREAMBLE : unpark?.mail ? UNPARK_PROMPT : RESUME_PROMPT;
+      const tail = again ? [again] : [];
+      if (a.vendor === 'claude') resumeArgv = [...args, '--resume', a.session_id, ...tail];
+      if (a.vendor === 'codex') resumeArgv = [args[0], 'resume', ...args.slice(1), a.session_id, ...tail];
+      if (a.vendor === 'local') resumeArgv = [...args, '--session', a.session_id, ...tail];
     }
     return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text), beforeLaunch,
       mcp, codegraphCache: cg ? codegraph.cacheDir(a.repo) : null,
@@ -2358,8 +2362,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Proof of life: a worker call from an agent still recorded as starting moves it to `working` first. */
   async function proofOfLife(id) {
     const a = agentRow(id);
-    // A restart in flight here: the old CLI may still be talking; the restart decides.
-    if (!a || !A.starting(a) || changing.has(id)) return;
+    // A restart or compaction in flight here: the old CLI may still be talking; that flow decides.
+    if (!a || !A.starting(a) || changing.has(id) || compacting.has(id)) return;
     const state = await promote(a);
     log(`${id} was ${A.shown(a)} (${a.step || 'no step'}) but its worker called in: now ${state}`);
     if (A.restarting(a)) await releaseHeldWork(id);
@@ -2628,9 +2632,68 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     later(`unpark ${a.id}`, () => startQueued(a.delegator));
   }
 
-  /** Starts an unparked agent on its new slot: the kept clone, its saved session copied in and resumed (else a fresh launch). */
+  // ---------- lean fix rounds (PRD "Lean fix rounds") ----------
+  const fixContextK = () => cfg().fixContextK;
+  /** The implementer's stored "Decisions and why" handoff note (kv, else .hauptling/decisions.md in its clone). */
+  async function readDecisions(a) {
+    const stored = kvGet(db, `decisions:${a.id}`);
+    if (stored) return stored;
+    if (!a.dir) return '';
+    const raw = await host.run(a.slot, ['cat', `${a.dir}/${DECISIONS_NOTE}`]).then(r => r.stdout, () => '');
+    return normalizeDecisions(raw);
+  }
+  const prBodyFor = (a, { partial = false } = {}) => prBody(a, { stackedNote: stackedNote(a), decisions: kvGet(db, `decisions:${a.id}`) || '', partial });
+  const peekMail = (id) => db.prepare('SELECT sender, text FROM mail WHERE recipient = ? AND seen_at IS NULL ORDER BY id').all(id).map(m => `[${m.sender}] ${m.text}`);
+  const latestChangesReview = (id) => db.prepare("SELECT * FROM reviews WHERE agent = ? AND verdict = 'changes' ORDER BY id DESC LIMIT 1").get(id) || null;
+  async function diffStatOf(a) {
+    const live = await clone.stat(a).catch(() => '');
+    if (live) return live;
+    try { return JSON.parse(kvGet(db, `report-stat:${a.id}`) || 'null')?.stat || ''; } catch { return ''; }
+  }
+  async function buildFixBrief(a, { preamble, why, mailLines }) {
+    const cg = codegraph.enabled(await repoConfig(a));
+    const [decisions, diffStat] = await Promise.all([readDecisions(a), diffStatOf(a)]);
+    return fixBrief({ preamble, baseBrief: briefText({ ...a, codegraph: cg }), why, decisions, review: latestChangesReview(a.id), mailLines, diffStat, base: a.base });
+  }
+  function resetLiveContext(id) {
+    const cur = agentRow(id);
+    const usage = goalJson(cur?.usage, null);
+    update(id, { session_id: null, ...(usage ? { usage: JSON.stringify({ ...usage, context_pct: null, context_tokens: null }) } : {}) });
+  }
+  async function deliverAfterCompact(a) {
+    const lines = mail.take(db, a.id);
+    update(a.id, { idle: 0 });
+    const msg = lines.length ? `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}` : RESUME_PROMPT;
+    await host.tmuxType(a.slot, a.id, msg);
+  }
+  async function runCompaction(a, { command, before, readyMs, state }) {
+    return compactInTmux({
+      slot: a.slot, id: a.id, command, before, limit: fixContextK() * 1000, host, state,
+      readContext: () => liveContext(agentRow(a.id)),
+      isActive: () => { const cur = agentRow(a.id); return Boolean(cur && !A.finished(cur)); },
+      refreshCodex: () => (a.vendor === 'codex' && host.codexUsage ? host.codexUsage(a.slot, a.created_at, a.session_id).then(p => { if (p) recordUsage(agentRow(a.id), p); }) : Promise.resolve()),
+      timeoutMs: compactTimeoutMs, pollMs: compactPollMs, readyMs,
+    });
+  }
+  async function launchFreshFix(a, { preamble, why, newClone = false, unpark = null, inPlace = false }) {
+    keepTranscript(a);
+    await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));
+    const mailLines = peekMail(a.id);
+    const text = await buildFixBrief(a, { preamble, why, mailLines });
+    resetLiveContext(a.id);
+    const options = await workerOptions(agentRow(a.id), { restart: true, newClone, unpark, fixBrief: text });
+    options.resumeArgv = undefined;
+    if (inPlace) {
+      update(a.id, { idle: 0 });
+      const reused = await Promise.resolve(host.restartWorker?.(options)).catch(() => false);
+      if (!reused) { await host.stopWorker(a.slot, a.id).catch(() => {}); await host.startWorker(options); }
+    } else await host.startWorker(options);
+  }
+
+  /** Starts an unparked agent on its new slot: the kept clone, its saved session copied in and resumed (or compacted / fresh). */
   async function unparkLaunch(a) {
     await dropOldQuotaSession(a.id);
+    kvDel(db, `fix-wake:${a.id}`);
     let newClone = false;
     const there = await clone.presence(a);
     if (there === 'other') throw new Error(`${a.dir} is not a git work tree`);
@@ -2644,18 +2707,67 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'plan' && !newClone) await clone.checkout(a, a.base).catch(e => log(`unpark ${a.id}: moving to the latest base failed: ${e.message}`));
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
     const quota = a.unpark?.startsWith(QUOTA_PARK) ? a.unpark.slice(QUOTA_PARK.length) : null;
+    const why = agentRow(a.id).unpark || 'needed again';
+    const leanFix = a.role === 'impl' && a.unpark !== A.UNPAUSED && !quota;
+    const promoteUnparked = async () => {
+      if (await stillStarting(a)) {
+        // One paused while it waited for your answer still does; one a peer woke is still reported.
+        const to = asking(a.id) || (a.unpark === A.UNPAUSED && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) ? agents.block : peerWoken(a.id) ? agents.report : agents.work;
+        to(a.id, { ...STARTED, unpark: null, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+        const { state } = agentRow(a.id);
+        setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
+        return true;
+      }
+      return !A.finished(agentRow(a.id)); // else its worker called in first (proof of life): still unparked
+    };
+    if (leanFix) {
+      const before = liveContext(a);
+      const mailLines = peekMail(a.id);
+      const focus = compactFocus({ why, base: a.base, mailLines });
+      const decision = chooseWakeMode({ vendor: a.vendor, hasSession: restored.length > 0, contextTokens: before, limitK: fixContextK(), parked: true, focus });
+      if (await ended(a.id)) return;
+      if (decision.mode === 'fresh') {
+        await launchFreshFix(a, { preamble: UNPARK_PREAMBLE, why, newClone, unpark: { mail: Boolean(mailLines.length), paused: false } });
+        if (!(await promoteUnparked())) return;
+        const after = before != null ? 0 : null;
+        emit(a.delegator, a.id, 'unparked', wakeText({ id: a.id, slot: a.slot, unpark: true, mode: 'fresh', reason: decision.reason, before, after, why }), now(), wakeData({ mode: 'fresh', reason: decision.reason, before, after }));
+        return;
+      }
+      if (decision.mode === 'compact') {
+        const fallbackBrief = await buildFixBrief(a, { preamble: UNPARK_PREAMBLE, why, mailLines });
+        const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mailLines.length), paused: false }, fixBrief: fallbackBrief, interactiveResume: true });
+        const st = { sentAt: null, stoppedAt: null, sessionStartedAt: null };
+        compacting.set(a.id, st);
+        let comp;
+        try {
+          await host.startWorker(options);
+          if (await ended(a.id)) return;
+          comp = await runCompaction(a, { command: decision.command, before, readyMs: compactReadyMs, state: st });
+        } finally { compacting.delete(a.id); }
+        if (await ended(a.id)) return;
+        if (comp.ok) {
+          if (!(await promoteUnparked())) return;
+          await deliverAfterCompact(agentRow(a.id));
+          emit(a.delegator, a.id, 'unparked', wakeText({ id: a.id, slot: a.slot, unpark: true, mode: 'compacted', before: comp.before, after: comp.after, why }), now(), wakeData({ mode: 'compacted', before: comp.before, after: comp.after }));
+          return;
+        }
+        await launchFreshFix(agentRow(a.id), { preamble: UNPARK_PREAMBLE, why, newClone: false, unpark: { mail: Boolean(mailLines.length), paused: false }, inPlace: true });
+        if (!(await promoteUnparked())) return;
+        emit(a.delegator, a.id, 'unparked', wakeText({ id: a.id, slot: a.slot, unpark: true, mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0 }));
+        return;
+      }
+      // Under threshold: resume as before, recording before/after context when known.
+      const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mailLines.length), paused: false } });
+      await host.startWorker(options);
+      if (!(await promoteUnparked())) return;
+      emit(a.delegator, a.id, 'unparked', wakeText({ id: a.id, slot: a.slot, unpark: true, mode: 'resumed', before, after: before, why }), now(), wakeData({ mode: 'resumed', before, after: before }));
+      return;
+    }
     const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: a.unpark === A.UNPAUSED, quota } });
     if (!restored.length) options.resumeArgv = undefined; // nothing to resume: a fresh launch with the parked preamble
     if (await ended(a.id)) return;
-    const why = agentRow(a.id).unpark || 'needed again';
     await host.startWorker(options);
-    if (await stillStarting(a)) {
-      // One paused while it waited for your answer still does; one a peer woke is still reported.
-      const to = asking(a.id) || (a.unpark === A.UNPAUSED && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) ? agents.block : peerWoken(a.id) ? agents.report : agents.work;
-      to(a.id, { ...STARTED, unpark: null, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
-      const { state } = agentRow(a.id);
-      setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
-    } else if (A.finished(agentRow(a.id))) return; // else its worker called in first (proof of life): still unparked
+    if (!(await promoteUnparked())) return;
     emit(a.delegator, a.id, 'unparked', `${a.id} unparked on ${a.slot} (${options.resumeArgv ? 'session resumed' : 'fresh launch: no saved session'}): ${why}`);
   }
 
@@ -2668,6 +2780,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvDel(db, `nudged:${id}`);
     kvDel(db, `watch:${id}`);
     kvDel(db, `peer-woken:${id}`);
+    if (cur?.role === 'impl' && (A.reportedRunning(cur) || A.pausedReported(cur))) kvSet(db, `fix-wake:${id}`, JSON.stringify({ why }));
     if (A.parked(cur)) { if (Object.keys(fields).length) update(id, fields); unpark(cur, why); return; }
     if (A.unparking(cur)) { if (Object.keys(fields).length) update(id, fields); return; } // already coming back
     if (A.restarting(cur) || A.pausedQueued(cur)) { if (Object.keys(fields).length) update(id, fields); return; }
@@ -2734,11 +2847,55 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const emitUnread = (a, note) => { if (note) emit(a.delegator, a.id, 'merged-unread', note); };
 
   // ---------- mail wake ----------
-  /** Idle worker with unread mail: type the mail into its TUI (it can't be pushed any other way). */
+  /** Idle worker with unread mail: type the mail into its TUI (compacting or starting fresh first for over-threshold fix rounds). */
   async function wake(id) {
     const a = agentRow(id);
     if (A.parked(a) && mail.unread(db, id)) { unpark(a, 'mail arrived'); return false; }
-    if (!a || !a.idle || !A.atWork(a) || !mail.unread(db, id)) return false;
+    if (!a || !a.idle || !A.atWork(a) || !mail.unread(db, id) || compacting.has(id) || changing.has(id)) return false;
+    const rawFix = a.role === 'impl' ? kvGet(db, `fix-wake:${id}`) : null;
+    if (rawFix) {
+      kvDel(db, `fix-wake:${id}`);
+      let why = 'mail arrived';
+      try { why = JSON.parse(rawFix).why || why; } catch {}
+      const before = liveContext(a);
+      const mailLines = peekMail(id);
+      const focus = compactFocus({ why, base: a.base, mailLines });
+      const decision = chooseWakeMode({ vendor: a.vendor, hasSession: true, contextTokens: before, limitK: fixContextK(), parked: false, focus });
+      if (decision.mode === 'compact') {
+        const st = { sentAt: null, stoppedAt: null, sessionStartedAt: null };
+        changing.add(id);
+        compacting.set(id, st);
+        let comp;
+        try {
+          update(id, { idle: 0 });
+          comp = await runCompaction(a, { command: decision.command, before, readyMs: 0, state: st });
+        } finally { compacting.delete(id); changing.delete(id); }
+        const cur = agentRow(id);
+        if (!cur || A.finished(cur)) return false;
+        if (comp.ok) {
+          await deliverAfterCompact(cur);
+          emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'compacted', before: comp.before, after: comp.after, why }), now(), wakeData({ mode: 'compacted', before: comp.before, after: comp.after }));
+          return true;
+        }
+        changing.add(id);
+        try { await launchFreshFix(cur, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true }); }
+        finally { changing.delete(id); }
+        emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0 }));
+        return true;
+      }
+      if (decision.mode === 'fresh') {
+        changing.add(id);
+        try { await launchFreshFix(a, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true }); }
+        finally { changing.delete(id); }
+        emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: decision.reason, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: decision.reason, before, after: 0 }));
+        return true;
+      }
+      const lines = mail.take(db, id);
+      update(id, { idle: 0 });
+      await host.tmuxType(a.slot, a.id, `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}`);
+      emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'resumed', before, after: before, why }), now(), wakeData({ mode: 'resumed', before, after: before }));
+      return true;
+    }
     const lines = mail.take(db, id);
     update(id, { idle: 0 });
     await host.tmuxType(a.slot, a.id, `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}`);
@@ -2779,6 +2936,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       } else {
         if (a) {
           if (from === 'user' || from === a.delegator) questionAnswered(r);
+          if (a.role === 'impl' && A.reportedRunning(a) && !kvGet(db, `fix-wake:${r}`)) kvSet(db, `fix-wake:${r}`, JSON.stringify({ why: 'mail arrived' }));
           const why = `mail from ${from}: "${String(text).slice(0, 120)}"`;
           // Another worker has no say over a merge: its mail only wakes (PRD "Brought back after its report").
           if (!worker && hold) await holdMerge(r, why);
@@ -2797,10 +2955,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       identity = who.agent;
       const a = agentRow(identity);
       if (A.paused(a)) return {};
+      const comp = compacting.get(identity);
+      if (comp && event === 'SessionStart') comp.sessionStartedAt = Date.now();
       // Heartbeat (PRD "No stuck agents, part 2"): a tool call from a busy agent within 10 s of the last write writes nothing.
       if (TOOL_EVENTS.has(event) && A.working(a) && !a.idle && (!sessionId || a.session_id === sessionId)
         && Date.now() - Date.parse(a.last_activity_at || 0) < HEARTBEAT_MS) {
-        return canInject(vendor, event) && mail.unread(db, identity) ? { context: mail.take(db, identity).join('\n') } : {};
+        return !comp && canInject(vendor, event) && mail.unread(db, identity) ? { context: mail.take(db, identity).join('\n') } : {};
       }
       if (sessionId && a.session_id !== sessionId) update(identity, { session_id: sessionId });
       if (['review', 'verify'].includes(a.role) && event === 'SessionStart') later(`review facts ${a.depends_on || a.id}`, () => reviewFacts(agentRow(identity)));
@@ -2814,6 +2974,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         setStatus(identity, `working: ${a.title}`.slice(0, STATUS_MAX));
       }
       if (event === 'Stop') {
+        if (comp) {
+          if (comp.sentAt) comp.stoppedAt = Date.now();
+          update(identity, { idle: 1 });
+          return {};
+        }
+        if (mail.unread(db, identity) && a.role === 'impl' && kvGet(db, `fix-wake:${identity}`) && (liveContext(a) ?? 0) > fixContextK() * 1000) {
+          // Over fixContextK: let this turn end so wake() can compact or start fresh before delivering the mail.
+          update(identity, { idle: 1 });
+          later(`fix-wake ${identity}`, () => wake(identity));
+          return {};
+        }
         if (!mail.unread(db, identity)) {
           update(identity, { idle: 1 });
           // A goal's planner whose turn ended with its plan in (or waiting for approval) parks until it is needed (part 4).
@@ -2855,7 +3026,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (event === 'Stop') return mail.unread(db, identity) ? { block: `Mail arrived: ${mail.take(db, identity).join(' | ')}` } : {};
     }
     const lines = event === 'SessionStart' ? [`Hauptling mailbox identity: ${identity}. Mail: \`hauptling mail send ${identity} <to> "<≤300 chars>"\`.`] : [];
-    if (canInject(vendor, event)) lines.push(...mail.take(db, identity));
+    if (!(who.agent && compacting.has(identity)) && canInject(vendor, event)) lines.push(...mail.take(db, identity));
     return lines.length ? { context: lines.join('\n') } : {};
   }
 
@@ -2905,7 +3076,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return (await commitFor(a, 'hauptling: auto-fix')) ? 'auto-fix committed changes' : null;
   }
 
-  async function report(who, { text, status = 'done', followups = [], questions = [] }) {
+  async function report(who, { text, status = 'done', followups = [], questions = [], decisions = null }) {
     const a = agentRow(who.agent);
     const body = bounded(text, MAIL_MAX, 'Report');
     const fields = reportFields({ status, followups, questions });
@@ -2917,6 +3088,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (fields.status === 'question') return reportQuestion(a, body, fields);
     const committed = await commitFor(a, a.title);
     const fixNote = a.role === 'impl' ? await autoFix(a) : null;
+    // Handoff note ("Decisions and why", ≤ 15 lines; PRD "Lean fix rounds"): from the report call or .hauptling/decisions.md.
+    let note = normalizeDecisions(decisions);
+    if (!note && a.role === 'impl' && a.dir) {
+      note = normalizeDecisions(await host.run(a.slot, ['cat', `${a.dir}/${DECISIONS_NOTE}`]).then(r => r.stdout, () => ''));
+    }
+    if (note) kvSet(db, `decisions:${a.id}`, note);
+    kvDel(db, `fix-wake:${a.id}`);
     // A plan task whose dependencies have all merged moves onto base first (PRD "Software Factory" part 2).
     if (a.role === 'impl' && a.stack_base && !openDeps(a).length) {
       const from = a.stack_base;
@@ -2960,6 +3138,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (guarded) lines.push(`  needs your OK to merge: ${protectWhy(guarded)}`);
     if (untestedSrc.length) lines.push(`  warning: changed ${formatFiles(untestedSrc)} with no new test cases`);
     emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}), ...(untestedSrc.length ? { untestedSrc: untestedSrc.slice(0, 50) } : {}) });
+    if (ahead && a.pr_number && note && github.prEdit) {
+      const slug = githubSlug(a.repo);
+      if (slug) Promise.resolve(github.prEdit(slug, a.pr_number, prBodyFor(agentRow(a.id), { partial }))).catch(e => log(`pr edit ${a.id}: ${e.message}`));
+    }
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else if (ahead) landing.advance(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
@@ -2986,7 +3168,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const slug = githubSlug(a.repo);
     if (!slug || a.gate === 'push') return null;
     const pr = (a.pr_number ? { url: a.pr_url, number: a.pr_number } : await github.prFind(slug, a.branch))
-      || await github.prCreate(slug, a.branch, a.base, a.title, `${a.report}${stackedNote(a)}\n\nPartial: the worker says this is not finished; it is not merged from this report.\n\nWorker: ${a.id} (hauptling)`);
+      || await github.prCreate(slug, a.branch, a.base, a.title, prBodyFor(a, { partial: true }));
     update(a.id, { pr_url: pr.url, pr_number: pr.number });
     return pr;
   }
@@ -3005,7 +3187,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     mailMax: MAIL_MAX, statusMax: STATUS_MAX,
     toast: (id, o) => toast(id, o), setStatus: (id, text) => setStatus(id, text), sendMail: (...x) => sendMail(...x),
     delegatorRow: (id) => delegatorRow(id), awaitingMerge: (a) => awaitingMerge(a), reportStands: (a) => reportStands(a),
-    slug: (a) => githubSlug(a.repo), repoConfig: (a) => repoConfig(a), stackedNote: (a) => stackedNote(a),
+    slug: (a) => githubSlug(a.repo), repoConfig: (a) => repoConfig(a), stackedNote: (a) => stackedNote(a), prBody: (a) => prBodyFor(a),
     reviewOf: (a) => reviewOf(a), approved: (a) => approved(a), requestReview: (a) => requestReview(a),
     gateRound: (id, sha) => tests.gateRound(id, sha), requestGate: (a) => requestGate(a), openDeps: (a) => openDeps(a),
     protectOf: (a) => protectOf(a), protectWhy: (p) => protectWhy(p), releasePlan: (plan) => releasePlan(plan),

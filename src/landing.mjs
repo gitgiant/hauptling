@@ -284,7 +284,8 @@ export function createLanding(ctx) {
       case 'mode-push': update(a.id, { gate: 'push' }); return true; // Per-repo opt-in: no PR; the gate pushes to base.
       case 'open-pr': {
         const slug = ctx.slug(a);
-        const pr = await ctx.github.prFind(slug, a.branch) || await ctx.github.prCreate(slug, a.branch, a.base, a.title, `${a.report}${ctx.stackedNote(a)}\n\nWorker: ${a.id} (hauptling)`);
+        const body = ctx.prBody ? ctx.prBody(a) : `${a.report}${ctx.stackedNote(a)}\n\nWorker: ${a.id} (hauptling)`;
+        const pr = await ctx.github.prFind(slug, a.branch) || await ctx.github.prCreate(slug, a.branch, a.base, a.title, body);
         update(a.id, { pr_url: pr.url, pr_number: pr.number });
         return true;
       }

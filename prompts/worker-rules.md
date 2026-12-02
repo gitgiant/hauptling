@@ -12,3 +12,4 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Claude: hand broad exploration to a subagent; its reading stays out of your context.
 - A choice that changes no behaviour users see is not a question: go on with your pick and record it in PRD.md under "Decided while building".
 - Ask only about what users would see or the brief leaves open. Questions for your delegator: `hauptling report --status question --question "<what to decide>"`.
+- Before `hauptling report`, write a short "Decisions and why" note (≤ 15 lines: deliberate choices, invariants, tests that matter) to `.hauptling/decisions.md` (or pass `--decisions`); it goes into the PR description and any fresh fix session.

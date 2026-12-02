@@ -293,6 +293,8 @@ const ADDED_COLUMNS = [
   ['agents', ['escalated TEXT']],
   // Pause model (PRD "Deepen core"): running | frozen | none; agents.mjs `migrate` fills it from paused_state and parked.
   ['agents', ['container TEXT']],
+  // Lean fix rounds (PRD "Lean fix rounds"): fix-round wakes recorded on ended agents, JSON [{at, mode, reason?, context_before?, context_after?}].
+  ['agent_metrics', ["fix_wakes TEXT NOT NULL DEFAULT '[]'"]],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
@@ -358,7 +360,7 @@ export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
 
 /** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends (its landing row too). */
-export const AGENT_KV_PREFIXES = ['screen', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'stuck-rule', 'quota-session', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'dep-lost', 'rules', 'rerun-of', 'review-facts', 'planner-digest', 'local-worker', 'report-check', 'report-holds', 'report-stat', 'screen-ask', 'question', 'question-told'];
+export const AGENT_KV_PREFIXES = ['screen', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'stuck-rule', 'quota-session', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'dep-lost', 'rules', 'rerun-of', 'review-facts', 'planner-digest', 'local-worker', 'report-check', 'report-holds', 'report-stat', 'screen-ask', 'question', 'question-told', 'decisions', 'fix-wake'];
 export function kvCleanAgent(db, id) {
   const del = db.prepare('DELETE FROM kv WHERE key = ?');
   // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.

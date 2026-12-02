@@ -537,6 +537,11 @@ export function agentFacts(db, a, identities = [a.id]) {
   const one = (sql, ...args) => db.prepare(sql).get(...args)?.n ?? 0;
   const ids = identities.filter(Boolean);
   const inList = ids.map(() => '?').join(',') || "''";
+  let fixWakes = [];
+  try {
+    fixWakes = db.prepare("SELECT at, data FROM events WHERE agent = ? AND kind IN ('unparked', 'woken') AND data IS NOT NULL ORDER BY id").all(a.id)
+      .map(r => { const d = parse(r.data, null); return d?.mode ? { at: r.at, ...d } : null; }).filter(Boolean);
+  } catch {}
   return {
     test_rounds: one("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'agent'", a.id),
     gate_failures: one("SELECT COUNT(*) n FROM events WHERE agent = ? AND kind = 'gate-failed'", a.id),
@@ -544,6 +549,7 @@ export function agentFacts(db, a, identities = [a.id]) {
     review_rounds: n(a.review_round) ?? 0,
     mail_in: one(`SELECT COUNT(*) n FROM mail WHERE recipient IN (${inList})`, ...ids),
     mail_out: one(`SELECT COUNT(*) n FROM mail WHERE sender IN (${inList})`, ...ids),
+    fix_wakes: JSON.stringify(fixWakes),
   };
 }
 
@@ -683,7 +689,7 @@ export function measure(db, a, t, { lints = [], facts = null, at = new Date().to
     for (const h of hits) ins.run(a.id, h.lint, h.at, h.note, at);
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
-  return { ...row, tools: tm.tools || {}, outliers: out, hits };
+  return { ...row, tools: tm.tools || {}, outliers: out, fix_wakes: parse(row.fix_wakes, []), hits };
 }
 
 /**
@@ -706,7 +712,7 @@ export function backfillTurns(db, load) {
 
 export const lintHits = (db, agent) => db.prepare('SELECT lint, at, note FROM lint_hits WHERE agent = ? ORDER BY id').all(agent);
 
-const readRow = (r) => (r ? { ...r, tools: parse(r.tools, {}), outliers: parse(r.outliers, []) } : null);
+const readRow = (r) => (r ? { ...r, tools: parse(r.tools, {}), outliers: parse(r.outliers, []), fix_wakes: parse(r.fix_wakes, []) } : null);
 
 /** `improve show`: an agent's metrics, lint hits and kept transcript (null when it was never measured). */
 export function show(db, agent) {

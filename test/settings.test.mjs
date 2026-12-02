@@ -36,7 +36,7 @@ test('every key has a default its own check accepts; no file means the defaults'
 
 test('ranges and types: good values pass, bad ones take the default with a reason', () => {
   const good = { maxWorkers: 2, reserve: { claude: 15, codex: 25, agy: 35 }, hard: ['claude', 'codex'], headroomPct: 100, contextPct: 40.5, testConcurrency: 1, gpuConcurrency: null, testScaling: 'fixed', gpuRunner: 'host', testRetries: 0,
-    memory: '6g', gpuMemory: '4096m', cpus: 1.5, smallFixUsd: 0, flakyRerun: false, gpu: false, hostTests: ['a/b'], signins: { claude: 3 }, issueRepo: 'me/repo', reviewTurns: '4' };
+    memory: '6g', gpuMemory: '4096m', cpus: 1.5, smallFixUsd: 0, flakyRerun: false, gpu: false, hostTests: ['a/b'], signins: { claude: 3 }, issueRepo: 'me/repo', reviewTurns: '4', fixContextK: 150 };
   const r = validate(good);
   assert.deepEqual(r.problems, []);
   assert.equal(r.values.reviewTurns, 4, 'a numeric string counts, as Number() did');
@@ -44,7 +44,7 @@ test('ranges and types: good values pass, bad ones take the default with a reaso
   // Deprecated headroomPct alias fills reserve when reserve is omitted.
   assert.deepEqual(validate({ headroomPct: 90 }).values.reserve, { claude: 10, codex: 10, agy: 10 });
   const bad = { maxWorkers: 0, reserve: 'lots', hard: ['bogus'], headroomPct: 150, contextPct: 0, testConcurrency: 0, testScaling: 'Fixed', gpuRunner: 'gpu', testRetries: -1, testRoundAsk: 2.5,
-    memory: 'lots', gpuMemory: [1000], cpus: 0, smallFixUsd: -1, flakyRerun: 'no', gpu: 1, testShards: 'nope', reviewTurns: true, issueRepo: '' };
+    memory: 'lots', gpuMemory: [1000], cpus: 0, smallFixUsd: -1, flakyRerun: 'no', gpu: 1, testShards: 'nope', reviewTurns: true, issueRepo: '', fixContextK: 0 };
   const b = validate(bad);
   for (const k of Object.keys(bad)) assert.deepEqual(b.values[k], SCHEMA[k].default, k);
   assert.deepEqual(b.problems.map(p => p.key).sort(), Object.keys(bad).sort());
