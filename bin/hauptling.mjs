@@ -2,7 +2,7 @@
 import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/util.mjs';
-import { cliArgs } from '../src/cliargs.mjs';
+import { cliArgs, raiseBudget } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
 import { spawnSync } from 'node:child_process';
 
@@ -41,14 +41,15 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
 Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
   goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--budget B] [--planner-model M]
-                                           B: $20 or 5M tokens (API keys), or usage-window points per vendor:
+                                           B: $20 or 5M / 500k tokens (API keys; a bare number is refused), or usage-window points per vendor:
                                            claude:30pt/5h,codex:20pt/week,claude:200pt/total (a vendor at a cap
                                            gets no new tasks: they go to another; all capped: pause or block)
   goal list | goal status [ID] [--spec]    state, tasks, budget, planner, blocks
   goal approve ID | goal revise ID <text>  the plan (or amendment) waiting with --approve-plan
   goal ask ID <text>                       a note to the planner (wakes it)
-  goal raise ID [--budget B] [--max N] [--amendments N] [--retries N]   more room (point caps given replace those
-                                           of the same vendor and period); with no option: clear its blocks
+  goal raise ID [BUDGET | --budget B] [--max N] [--amendments N] [--retries N]   more room (a budget needs a unit
+                                           and must be above what is used; point caps given replace those of the
+                                           same vendor and period); with no option: clear its blocks
   goal spec ID --file F                    edit the spec (counts as an amendment); the planner replans
   goal task ID TASK retry|detach|cancel    the planner's task verbs, yourself (a retry may pass the limit)
   goal again ID                            a new goal with an ended one's spec, repo, limits and budget
@@ -63,7 +64,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   pause AGENT | unpause AGENT | restart AGENT   (a queued agent too: it is skipped until unpaused)
   queue [--delegator ID]                   queued agents in the order they start
   queue move AGENT --before OTHER | --after OTHER | --top | --bottom
-  attach AGENT | reply AGENT <text> | kill AGENT | merge AGENT   (merge: local repos, or when automerge is off)
+  attach AGENT | reply AGENT <≤300 chars> | kill AGENT | merge AGENT   (merge: local repos, or when automerge is off)
   allow AGENT                              merge a report held for protected paths or its size ([protected]; this head only)
   unstick AGENT                            check one agent (start, fields, CLI, screen), repair what it can, say what it did
   test request --sha S [--selector X] [--gpu|--host] [--timeout S] | test wait ID | test get ID | test report ID FILE
@@ -82,7 +83,8 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
 Worker (inside a slot; HAUPTLING_AGENT is set):
   report <≤300 chars> [--status done|partial|question] [--followup F…] [--question Q…] | report --file R.json
                                            finish: hauptling pushes, opens the PR, gates the merge; partial: PR only, no
-                                           merge; question: nothing pushed, your delegator answers by mail
+                                           merge; question: nothing pushed, your delegator answers by mail. The report
+                                           and each followup and question: at most 300 characters, longer is refused
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
   test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
@@ -870,7 +872,7 @@ async function goalCmd(call, args) {
     case 'ask': { const r = await call('goal.ask', { goal: id, text: rest() }); return out(`Goal ${r.goal}: told the planner ${r.planner}.`); }
     case 'raise': {
       const n = (k) => (args[k] == null ? undefined : Number(args[k]));
-      const r = await call('goal.raise', { goal: id, budget: args.budget, max: n('max'), amendments: n('amendments'), retries: n('retries') });
+      const r = await call('goal.raise', { goal: id, budget: raiseBudget(more.slice(1), args.budget), max: n('max'), amendments: n('amendments'), retries: n('retries') });
       return out(`Goal ${r.goal}: ${r.blocks.length ? `still blocked: ${r.blocks.map(b => b.kind).join(', ')}` : 'no blocks'}${r.budget ? `; budget ${money(r.budget)}` : ''}.`);
     }
     case 'spec': { if (!args.file) throw new Error('goal spec ID --file F'); const r = await call('goal.spec', { goal: id, spec: readFileSync(args.file, 'utf8') }); return out(`Goal ${r.goal}: spec changed; the planner ${r.planner} replans.`); }
