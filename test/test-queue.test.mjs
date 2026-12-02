@@ -152,6 +152,14 @@ test('gpu: held while VRAM is short; error after the wait limit; gpuMemMB overri
   assert.equal(s.state(t2).state, 'running', '2000 MiB needed, 2500 free');
 });
 
+test('gpu: the repo\'s gpuMemMB counts from the first check, so a job that fits starts at once', async () => {
+  const s = setup({ gpu: { free: 3000 } });
+  const t = s.gpuJob({}, { gpuMemMB: 2000 });
+  await settle();
+  assert.equal(s.state(t).state, 'running', '2000 MiB needed, 3000 free (the default 6144 would hold it)');
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM kv WHERE key LIKE 'gpu:wait:%'").get().n, 0, 'no wait clock started');
+});
+
 test('gpuRunner host: no GPU container; a runner claims one job at a time, behind pause and the VRAM wait', async () => {
   const s = setup({ gpu: { free: 1000 }, settings: { gpuRunner: 'host' } });
   const a = s.gpuJob({}, { gpuMemMB: 2000 }), b = s.gpuJob({}, { gpuMemMB: 2000 });

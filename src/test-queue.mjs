@@ -101,9 +101,10 @@ export function createTestQueue(ctx) {
   /**
    * `reuse`: a full-suite job that already passed on this commit (`passedOn`). The new job is then done at once
    * with that result and never runs (PRD "Faster test loop"). `checks`: a gate job's plan-task checks
-   * ({ checks, from }), run by the container job.
+   * ({ checks, from }), run by the container job. `gpuMemMB`: the repo's own VRAM need for a GPU job. Both are
+   * stored before the queue moves, since a job may start within this call.
    */
-  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false, reuse = null, checks = null }) {
+  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false, reuse = null, checks = null, gpuMemMB = null }) {
     const a = agent ? agentRow(agent) : null;
     const round = a && purpose === 'agent' ? rounds(a.id) + 1 : 1;
     if (a && purpose === 'gate') supersedeGates(a.id, sha);
@@ -111,6 +112,7 @@ export function createTestQueue(ctx) {
     db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at, on_host)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(id, a?.id ?? null, requester, repo || a.repo, sha, branch || a?.branch || null, selector, gpu ? 1 : 0, JSON.stringify(artifacts), Number(timeout_s), round, purpose, now(), onHost ? 1 : 0);
     if (checks) kvSet(db, `checks:${id}`, JSON.stringify(checks));
+    if (gpu && Number(gpuMemMB) > 0) kvSet(db, `gpu:need:${id}`, Number(gpuMemMB));
     if (reuse) {
       const report = { ...reuse.report, id, reused: reuse.id, duration_s: 0, resources: undefined, notes: `not run again: ${reuse.id} already passed on this commit` };
       db.prepare("UPDATE tests SET state = 'done', report = ?, claimed_at = ?, done_at = ? WHERE id = ?").run(JSON.stringify(report), now(), now(), id);
@@ -575,9 +577,7 @@ export function createTestQueue(ctx) {
     if (cfg && !Array.isArray(cfg.gpu)) throw new Error('--gpu needs a "gpu": [argv] command in hauptling.json (same {selector} and {junit} placeholders as "test")');
   }
   function gpuRequest(args, cfg) {
-    const r = requestTest({ ...args, gpu: true });
-    if (cfg?.gpuMemMB) kvSet(db, `gpu:need:${r.id}`, Number(cfg.gpuMemMB));
-    return r;
+    return requestTest({ ...args, gpu: true, gpuMemMB: cfg?.gpuMemMB ?? null });
   }
   /** The oldest queued CPU job whose repo runs fewer CPU jobs than its limit. */
   function nextCpuJob() {
