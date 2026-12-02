@@ -102,6 +102,11 @@ const HANDOFF_PCT = 85;
 const HEADROOM_PCT = 80;
 /** A `delegator run` delegator is rotated once its context window reaches this % (`contextPct` in config.json). */
 const CONTEXT_PCT = 60;
+/**
+ * A goal's amendment answering a final review is a small fix under this estimate (PRD part 4, "Faster goal endings"):
+ * its tasks skip review and the next final review is incremental. `smallFixPoints` waits for point estimates.
+ */
+const SMALL_FIX_USD = 0.2;
 /** The pane must stay unchanged this long after the handoff before the CLI is restarted. */
 export const ROTATE_QUIET_MS = 20e3;
 const ROTATE_CHECK_MS = 5e3;
@@ -639,6 +644,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   // ---------- headroom (PRD "Token economy", stage 3; this host's readings only) ----------
   const headroomPct = () => Math.min(100, Number(host.headroomPct?.() ?? HEADROOM_PCT) || HEADROOM_PCT);
+  /** An amendment answering a final review estimated under this many $ is a small fix (`smallFixUsd` in config.json). */
+  const smallFixUsd = () => { const n = Number(host.smallFixUsd?.() ?? SMALL_FIX_USD); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_USD; };
   const headroom = (vendor, model) => !over(vendor, model, headroomPct()).length;
   /** May the rotation give this vendor a worker (running `model`) now? API billing ignores the windows. */
   const roomy = (vendor, model) => !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model)));
@@ -3568,7 +3575,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   function goalHolds(d) {
     const g = goalOf(d);
     if (!g) return false;
-    if (['killed', 'done'].includes(g.state)) return true;
+    if (g.state === 'done') return !goalJson(g.review, null)?.followup?.budget; // its follow-up task may run
+    if (g.state === 'killed') return true;
     if (g.state === 'adopted') return false;
     return Boolean(g.paused) || blocksOf(g).some(b => HOLDING.includes(b.kind));
   }
@@ -3671,18 +3679,52 @@ ${g.spec.trim()}${digest ? `\n\n---\n\n${digest}` : ''}
 Hauptling worker notes: you are ${a.id}, the planner of goal ${g.id}. Work only in this clone; write only under .hauptling/.`;
   }
 
-  /** The final reviewer's brief: the requirements, and the goal's own squash commits on base. */
+  /** The final reviewer's brief: the requirements, and the goal's own squash commits on base (incremental: the previous gaps and the diff since). */
   function verifierBrief(a) {
     const g = goalRow(a.delegator);
     const reqs = goalJson(g.requirements, []);
-    const commits = goalJson(g.final, {}).commits || [];
+    const fin = goalJson(g.final, {});
+    const commits = fin.commits || [];
+    const inc = fin.incremental;
+    const severity = `Give each gap a "severity":
+- "blocking": a requirement not met, a regression, data loss, a security problem. E.g. the endpoint the spec asks for is missing; an existing command now crashes; a migration drops rows; a token is logged.
+- "minor": an edge case unlikely in practice, polish, a legacy-data corner case, a missing extra test. E.g. a message is worded oddly; a record written by a version two releases old isn't migrated; a branch has no test of its own.
+Only blocking gaps send the goal back for another round; minor ones go to one follow-up task after the goal is done.`;
+    const ending = `then run \`hauptling goal verdict --file .hauptling/verdict.json\` and end your turn. A gap needs a reason the planner can act on.`;
+    const footer = `---
+Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Work only in this clone.`;
+    if (inc) {
+      const from = inc.from.slice(0, 12), to = (inc.to || 'HEAD').slice(0, 12);
+      const byId = new Map(reqs.map(r => [r.id, r.text]));
+      return `# Final review of goal ${g.id}: ${g.title} (incremental)
+
+The previous final review of this goal found the gaps below, and a small amendment answered them. Its tasks have merged and the full test suite passes on ${g.base}. Your clone is at the latest ${g.base}. Don't edit, commit or push.
+
+Check only two things: that each gap below is closed, and that the change since that review breaks nothing. The change: \`git diff ${from}..${to}\` (commits: \`git log --oneline ${from}..${to}\`). Don't re-check the other requirements: the previous review found them met.
+
+## Gaps of the previous review
+
+${inc.gaps.map(x => `- ${x.id}${byId.has(x.id) ? ` (${byId.get(x.id)})` : ''}: ${x.reason}`).join('\n')}
+
+Write your verdict as JSON to .hauptling/verdict.json: one entry per gap above, [{"id": "${inc.gaps[0]?.id || 'R1'}", "met": true, "reason": "…"}] or [{"id": "…", "met": false, "severity": "blocking", "reason": "what is still missing or wrong"}]. Add an entry for another requirement only if the change breaks it. ${ending}
+
+${severity}
+
+## All requirements, for reference
+
+${reqs.map(r => `- ${r.id}: ${r.text}`).join('\n')}
+
+${footer}`;
+    }
     const range = commits.length ? `The goal's commits on ${g.base}, oldest first: ${commits.map(c => c.slice(0, 12)).join(', ')}. If \`git log --oneline ${commits[0].slice(0, 12)}^..HEAD\` shows only them, read them as one diff (\`git diff ${commits[0].slice(0, 12)}^..${commits.at(-1).slice(0, 12)}\`); otherwise read each with \`git show\`.` : 'The goal\'s commits are on the base branch; `git log` shows them.';
     return `# Final review of goal ${g.id}: ${g.title}
 
 Every task of this goal has merged and the full test suite passes on ${g.base}. Your clone is at the latest ${g.base}. Judge, for each requirement below, whether the code now meets it. Don't edit, commit or push.
 ${range}
 
-Write your verdict as JSON to .hauptling/verdict.json: [{"id": "R1", "met": true, "reason": "…"}, {"id": "R2", "met": false, "reason": "what is missing or wrong"}], one entry per requirement, then run \`hauptling goal verdict --file .hauptling/verdict.json\` and end your turn. A gap needs a reason the planner can act on.
+Write your verdict as JSON to .hauptling/verdict.json: [{"id": "R1", "met": true, "reason": "…"}, {"id": "R2", "met": false, "severity": "blocking", "reason": "what is missing or wrong"}], one entry per requirement, ${ending}
+
+${severity}
 
 ## Requirements
 
@@ -3692,8 +3734,7 @@ ${reqs.map(r => `- ${r.id}: ${r.text}`).join('\n')}
 
 ${g.spec.trim()}
 
----
-Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Work only in this clone.`;
+${footer}`;
   }
 
   /** A planner's or final reviewer's clone moved to the latest base (the broker fetches: workers hold no credentials). */
@@ -3787,18 +3828,18 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     const overlap = goalOverlaps(g, order);
     const warn = overlap.length ? `; may overlap other goals' unmerged tasks: ${overlap.join(', ')}` : '';
     if (g.approve_plan) {
-      goalSet(g.id, { pending: JSON.stringify({ ...input, amend }), state: 'approval', prior_state: amend ? 'running' : 'planning' });
+      goalSet(g.id, { pending: JSON.stringify({ ...input, amend, estimate: est }), state: 'approval', prior_state: amend ? 'running' : 'planning' });
       emit(g.id, r.id, 'plan-ready', `goal ${g.id}: ${amend ? 'amended plan' : 'plan'} with ${order.length} tasks waits for your approval (${estNote}${warn}). \`hauptling goal approve ${g.id}\` or \`hauptling goal revise ${g.id} "what to change"\`.`, now(), { goal: g.id, tasks: order.length, amend, estimate: est });
       goalBlock(goalRow(g.id), 'approval', `${amend ? 'an amended plan' : 'the plan'} (${order.length} tasks, ${estNote}) waits for your approval`);
       return { status: 'approval', note: 'The plan waits for the user\'s approval. Write .hauptling/notes.md, then end your turn; a revision request would come as mail.' };
     }
-    const res = await applyGoalPlan(goalRow(g.id), input, { amend, note: `${estNote}${warn}` });
+    const res = await applyGoalPlan(goalRow(g.id), input, { amend, note: `${estNote}${warn}`, estimate: est });
     return { status: amend ? 'amended' : 'started', ...res, note: `${amend ? 'Amendment applied' : 'Plan started'} (${estNote}). Write .hauptling/notes.md, then end your turn; you are woken when the goal needs you.` };
   }
 
   /** A checked goal plan goes live: the first one through `planSubmit`, an amendment through `planAmend`. */
-  async function applyGoalPlan(g, input, { amend, note = '' }) {
-    const { amend: _a, ...plan } = input;
+  async function applyGoalPlan(g, input, { amend, note = '', estimate = null }) {
+    const { amend: _a, estimate: _e, ...plan } = input;
     if (!amend) {
       const r = await planSubmit({ delegator: g.id, plan: plan, requireRequirements: true });
       goalSet(g.id, { plan: r.plan, requirements: JSON.stringify(checkPlan(plan, { requireRequirements: true }).requirements), state: 'running', pending: null, prior_state: null });
@@ -3808,8 +3849,20 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     const r = await planAmend(g.plan, plan, { requireRequirements: true });
     const free = kvGet(db, `goal-free-amend:${g.id}`);
     kvDel(db, `goal-free-amend:${g.id}`);
-    goalSet(g.id, { requirements: JSON.stringify(r.requirements), amendments: g.amendments + (free ? 0 : 1), state: 'running', pending: null, prior_state: null, final: null });
-    emit(g.id, null, 'goal-amended', `goal ${g.id}: amendment ${goalRow(g.id).amendments}/${g.amend_limit}: ${r.added.length} new, ${r.replaced.length} replaced, ${r.dropped.length} dropped${note ? ` (${note})` : ''}`, now(), { goal: g.id, ...r, requirements: undefined });
+    // Answering a final review's blocking gaps (PRD part 4, "Faster goal endings"): a small fix skips its tasks'
+    // review; the next final review is incremental while every such amendment was small and only added tasks.
+    const rv = goalJson(g.review, null);
+    const answers = Boolean(rv?.gaps?.length);
+    const small = answers && Boolean(estimate) && goals.smallFix(estimate, smallFixUsd());
+    let review = {};
+    if (answers) {
+      const sameReqs = JSON.stringify(r.requirements) === JSON.stringify(goalJson(g.requirements, []));
+      review = { review: JSON.stringify({ ...rv, small: rv.small !== false && small && !r.replaced.length && !r.dropped.length && sameReqs }) };
+      if (small) for (const name of [...r.added, ...r.replaced]) { const a = taskAgent(g.plan, name); if (a && !ENDED.includes(a.state)) update(a.id, { review: 0 }); }
+    }
+    goalSet(g.id, { requirements: JSON.stringify(r.requirements), amendments: g.amendments + (free ? 0 : 1), state: 'running', pending: null, prior_state: null, final: null, ...review });
+    const fix = !answers ? '' : small ? `; small fix (estimate $${estimate.usd.toFixed(2)}, under $${smallFixUsd().toFixed(2)}): no task review` : '';
+    emit(g.id, null, 'goal-amended', `goal ${g.id}: amendment ${goalRow(g.id).amendments}/${g.amend_limit}: ${r.added.length} new, ${r.replaced.length} replaced, ${r.dropped.length} dropped${note ? ` (${note})` : ''}${fix}`, now(), { goal: g.id, ...r, requirements: undefined, small });
     if (r.allMerged) later(`goal ${g.id}: final gate`, () => goalFinalGate(goalRow(g.id)));
     return { plan: g.plan, added: r.added, replaced: r.replaced, dropped: r.dropped };
   }
@@ -3942,7 +3995,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     if (g.state !== 'approval' || !g.pending) throw new Error(`Goal ${g.id} has no plan waiting for approval`);
     const input = JSON.parse(g.pending);
     goalUnblock(g, 'approval');
-    const res = await applyGoalPlan(g, input, { amend: Boolean(input.amend), note: 'approved' });
+    const res = await applyGoalPlan(g, input, { amend: Boolean(input.amend), note: 'approved', estimate: input.estimate || null });
     return { goal: g.id, approved: true, ...res };
   }
   /** `hauptling goal revise "text"`: back to the planner, which submits again (not an amendment). */
@@ -4186,8 +4239,11 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, effort, want_host, priority)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', ?, ?, ?, 'verify', ?, 'hub', ?)`).run(id, g.id, vendor, entry.id, g.repo, g.base || '', `hl/${id}`, g.spec, `Final review: ${g.title}`.slice(0, 72), token(), now(), now(), effortFor(cfg, vendor, entry), front);
     mail.addIdentity(db, id, vendor, sanitizeModel(entry.id), g.repo);
-    goalSet(g.id, { state: 'verifying', final: { ...fin, stage: 'verify', commits, verifier: id } });
-    emit(g.id, id, 'goal-final', `goal ${g.id}: final gate passed; final reviewer ${id} (${vendor} ${entry.id}) checks ${goalJson(g.requirements, []).length} requirement(s)`, now(), { goal: g.id, verifier: id });
+    // Incremental after small fixes only (PRD part 4, "Faster goal endings"): the previous gaps and the diff since.
+    const rv = goalJson(g.review, null);
+    const incremental = rv?.gaps?.length && rv.small === true && rv.sha && fin.sha ? { from: rv.sha, to: fin.sha, gaps: rv.gaps } : null;
+    goalSet(g.id, { state: 'verifying', final: { ...fin, stage: 'verify', commits, verifier: id, incremental } });
+    emit(g.id, id, 'goal-final', `goal ${g.id}: final gate passed; final reviewer ${id} (${vendor} ${entry.id}) checks ${incremental ? `the previous gap(s) ${incremental.gaps.map(x => x.id).join(', ')} and the diff since ${incremental.from.slice(0, 8)} (incremental)` : `${goalJson(g.requirements, []).length} requirement(s)`}`, now(), { goal: g.id, verifier: id, incremental: Boolean(incremental) });
     await startQueued(g.id);
   }
   /** `hauptling goal verdict --file v.json` from the final reviewer. */
@@ -4198,32 +4254,62 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const fin = goalJson(g?.final, {});
     if (!g || g.state !== 'verifying' || fin.verifier !== v.id) throw new Error('No final review is waiting on you. End your turn.');
     if (typeof verdict === 'string') { try { verdict = JSON.parse(verdict); } catch (e) { throw new Error(`The verdict is not JSON: ${e.message}`); } }
-    const list = goals.checkVerdict(verdict, goalJson(g.requirements, []));
-    goalSet(g.id, { verdict: JSON.stringify(list) });
-    update(v.id, { state: 'done', report: `${list.filter(x => x.met).length}/${list.length} requirements met`, gate: 'none' });
+    const reqs = goalJson(g.requirements, []);
+    const inc = fin.incremental;
+    const given = goals.checkVerdict(verdict, reqs, inc ? inc.gaps.map(x => x.id) : null);
+    const list = inc ? goals.mergeVerdict(goalJson(g.verdict, []), given, reqs) : given;
+    const rv = goalJson(g.review, null) || {};
+    const minor = goals.carryMinor(rv.minor, given);
+    const blocking = list.filter(x => goals.severityOf(x) === 'blocking');
+    goalSet(g.id, { verdict: JSON.stringify(list), review: JSON.stringify({ ...rv, sha: fin.sha || rv.sha || null, gaps: blocking.map(x => ({ id: x.id, reason: x.reason })), minor, small: null }) });
+    update(v.id, { state: 'done', report: `${list.filter(x => x.met).length}/${list.length} requirements met${minor.length ? `, ${minor.length} minor gap(s)` : ''}${inc ? ' (incremental)' : ''}`, gate: 'none' });
     later(`goal ${g.id}: close verifier`, () => cleanup(agentRow(v.id), 'closed'));
-    const gaps = list.filter(x => !x.met);
-    if (!gaps.length) { await goalDone(goalRow(g.id)); return { recorded: true, note: 'All requirements met: the goal is done. End your turn.' }; }
+    if (!blocking.length) {
+      await goalDone(goalRow(g.id));
+      return { recorded: true, note: `${minor.length ? 'No blocking gap: the goal is done, the minor ones go to a follow-up task' : 'All requirements met: the goal is done'}. End your turn.` };
+    }
     goalSet(g.id, { state: 'running', final: { ...fin, stage: null } });
-    emit(g.id, v.id, 'goal-final', `goal ${g.id}: final review found ${gaps.length} gap(s): ${gaps.map(x => `${x.id}: ${x.reason}`).join(' | ').slice(0, 400)}`, now(), { goal: g.id, gaps: gaps.map(x => x.id) });
+    const said = (xs) => xs.map(x => `${x.id}: ${x.reason}`).join(' | ');
+    emit(g.id, v.id, 'goal-final', `goal ${g.id}: final review found ${blocking.length} blocking gap(s): ${said(blocking)}${minor.length ? `; ${minor.length} minor, kept for the end: ${said(minor)}` : ''}`.slice(0, 600), now(), { goal: g.id, gaps: blocking.map(x => x.id), minor: minor.map(x => x.id) });
     const cur = goalRow(g.id);
-    if (cur.amendments >= cur.amend_limit) goalBlock(cur, 'amendments', `the final review found gaps (${gaps.map(x => x.id).join(', ')}) but the amendments are used up. Raise them, adopt the goal, or kill it.`);
-    else await wakePlanner(cur, `The final review found gaps: ${gaps.map(x => `${x.id}: ${x.reason}`).join(' | ')}`.slice(0, 220) + ' Amend the plan to close them.');
-    return { recorded: true, note: 'Gaps go to the planner. End your turn.' };
+    if (cur.amendments >= cur.amend_limit) goalBlock(cur, 'amendments', `the final review found blocking gaps (${blocking.map(x => x.id).join(', ')}) but the amendments are used up. Raise them, adopt the goal, or kill it.`);
+    else await wakePlanner(cur, `The final review found blocking gaps: ${said(blocking)}`.slice(0, 200) + `${minor.length ? ` (minor ones, ${minor.map(x => x.id).join(', ')}, go to a follow-up after the goal; leave them)` : ''} Amend the plan to close them.`);
+    return { recorded: true, note: 'Blocking gaps go to the planner. End your turn.' };
   }
+  /**
+   * The goal is done: planner closed, `[goal-done]`, the issue commented and closed. Minor gaps left by the final
+   * review go to one follow-up task under the goal, if its budget has room; else they are only listed.
+   */
   async function goalDone(g) {
+    const rv = goalJson(g.review, null) || {};
+    const minor = rv.minor || [];
+    const b = minor.length ? goalBudget(g) : null;
+    const room = !minor.length ? false : !b ? true : b.unit === 'points' ? goals.pointsRoom(b.caps, enabledVendors(models())).room.length > 0 : !b.over;
+    const setFollow = (f) => goalSet(g.id, { review: JSON.stringify({ ...rv, followup: { gaps: minor, agent: null, budget: room, ...f } }) });
+    // Recorded before it spawns: a done goal holds its queue, except for its follow-up.
+    if (minor.length) setFollow({});
     goalSet(g.id, { state: 'done', done_at: now(), blocks: [] });
     const p = g.planner && agentRow(g.planner);
     if (p && !ENDED.includes(p.state)) await cleanup(p, 'closed').catch(e => log(`goal ${g.id}: planner: ${e.message}`));
     db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(g.id);
+    let follow = null;
+    if (room) {
+      try {
+        follow = await spawn({ delegator: g.id, repo: g.repo, base: g.base || undefined, brief: goals.followupBrief(g, minor), title: `Follow-ups: ${g.title}`.slice(0, 72), mode: 'rule', difficulty: 'normal', host: 'hub', allowTier: true });
+        setFollow({ agent: follow.id });
+      } catch (e) { log(`goal ${g.id}: follow-up: ${e.message}`); setFollow({ error: e.message.slice(0, 300) }); }
+    }
     const merged = goalAgents(g).filter(a => a.state === 'merged' && a.role === 'impl');
     const spent = goalSpend(g);
-    const text = `goal ${g.id} (${g.title}) done: ${merged.length} PR(s) merged, every requirement met; spent ${spent.usd ? `$${spent.usd.toFixed(2)}, ` : ''}${goals.kfmt(spent.tokens)} tokens`;
-    emit(g.id, null, 'goal-done', text, now(), { goal: g.id, merged: merged.length });
+    const why = follow ? `follow-up task ${follow.id}` : room ? 'the follow-up task could not start: listed only' : 'no budget left for a follow-up: listed only';
+    const left = minor.length ? `; ${minor.length} minor gap(s) left (${why}): ${minor.map(x => `${x.id}: ${x.reason}`).join('; ').slice(0, 300)}` : '';
+    const text = `goal ${g.id} (${g.title}) done: ${merged.length} PR(s) merged, every requirement met${minor.length ? ' but for minor gaps' : ''}; spent ${spent.usd ? `$${spent.usd.toFixed(2)}, ` : ''}${goals.kfmt(spent.tokens)} tokens${left}`;
+    emit(g.id, null, 'goal-done', text, now(), { goal: g.id, merged: merged.length, minor: minor.map(x => x.id), followup: follow?.id || null });
     toast(null, { title: `Goal ${g.id} done`, body: text, choices: [], links: null, dashboard: `${publicUrl}/` });
     const slug = githubSlug(g.repo);
     if (g.issue && slug) {
-      goalIssueComment(g, `**Hauptling: goal done.** ${merged.length} PR(s) merged:\n${merged.map(a => `- ${a.pr_url || a.title}`).join('\n')}`);
+      const gaps = minor.length ? `\n\nMinor gaps left by the final review (${why}):\n${minor.map(x => `- ${x.id}: ${x.reason}`).join('\n')}` : '';
+      goalIssueComment(g, `**Hauptling: goal done.** ${merged.length} PR(s) merged:\n${merged.map(a => `- ${a.pr_url || a.title}`).join('\n')}${gaps}`);
       Promise.resolve(github.issueClose?.(slug, g.issue)).catch(e => log(`goal ${g.id}: closing issue: ${e.message}`));
     }
   }
@@ -4249,8 +4335,13 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const x = goals.agentSpend(goalJson(a.usage, null));
       byRole[k] = { usd: Math.round(((byRole[k]?.usd || 0) + x.usd) * 100) / 100, tokens: (byRole[k]?.tokens || 0) + x.tokens, n: (byRole[k]?.n || 0) + 1 };
     }
+    // Minor gaps and the done goal's follow-up task (PRD part 4, "Faster goal endings").
+    const rv = goalJson(g.review, null);
+    const fa = rv?.followup?.agent ? agentRow(rv.followup.agent) : null;
+    const followup = rv?.followup ? { ...rv.followup, state: fa?.state ?? null, pr: fa?.pr_url ?? null } : null;
     return {
       ...row, spec, byRole, max_agents: db.prepare('SELECT max_agents FROM delegators WHERE id = ?').get(g.id)?.max_agents ?? null, requirements: goalJson(g.requirements, []), blocks: blocksOf(g), final: goalJson(g.final, null), verdict: goalJson(g.verdict, null), retries,
+      review: rv, minor: rv?.minor || [], followup,
       pending: g.pending ? JSON.parse(g.pending) : null, budget: goalBudget(g), spent: goalSpend(g), tasks,
       merged: tasks.filter(t => t.state === 'merged').length,
       planner: planner ? { id: planner.id, state: planner.state, model: planner.model, warmMinutes: warmLeft } : null,
@@ -4342,7 +4433,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (!goals.engineDrives(g)) throw new Error(`Goal ${g.id} is ${g.state}`);
     if (!String(spec || '').trim()) throw new Error('The spec is empty');
     if (g.plan && g.amendments >= g.amend_limit) throw new Error(`Amendments are used up (${g.amend_limit}); \`hauptling goal raise ${g.id} --amendments N\` first`);
-    goalSet(g.id, { spec: String(spec).slice(0, 60000), amendments: g.plan ? g.amendments + 1 : g.amendments });
+    const rv = goalJson(g.review, null);
+    goalSet(g.id, { spec: String(spec).slice(0, 60000), amendments: g.plan ? g.amendments + 1 : g.amendments, ...(rv ? { review: JSON.stringify({ ...rv, small: false }) } : {}) });
     if (g.plan) kvSet(db, `goal-free-amend:${g.id}`, '1');
     const planner = await wakePlanner(goalRow(g.id), 'The user edited the spec: `hauptling goal status --spec` prints the new one (your brief has the old). Submit the plan again for it.');
     return { goal: g.id, planner };
@@ -4365,7 +4457,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   function reviewOf(a) {
     if (!a || a.role !== 'impl' || a.host !== 'hub') return null;
     const d = delegatorRow(a.delegator);
-    if (!d || !(a.review || d.review)) return null;
+    if (!d || a.review === 0 || !(a.review || d.review)) return null;
     return { order: REVIEW_ORDERS.includes(d.review_order) ? d.review_order : 'after-gate', rounds: Math.max(0, Number(d.fix_rounds ?? 3)) };
   }
   const approved = (a) => a.review_state === 'approved' && a.review_sha === a.sha;

@@ -1123,6 +1123,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       return { memMB: mb(gpu ? c.gpuMemory : c.memory), cpus: Number(gpu ? c.gpuCpus : c.cpus) || null };
     },
     maxWorkers: () => config().maxWorkers,
+    /** A goal's amendment answering a final review is a small fix under this estimate (default $0.20; PRD part 4). */
+    smallFixUsd: () => config().smallFixUsd,
     testRoundAsk: () => config().testRoundAsk,
     flakyRerun: () => config().flakyRerun,
 

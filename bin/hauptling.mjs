@@ -92,7 +92,7 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
                                            facts: what Hauptling checked for this head before you, no model)
   goal submit PLAN.json | goal status | goal mail TASK <text> | goal retry TASK [--model M] [--brief F]
         goal detach TASK | goal cancel-task TASK | goal map-script TASK FILE   (a goal's planner)
-  goal verdict --file VERDICT.json         (a goal's final reviewer: [{"id": "R1", "met": true|false, "reason": "…"}])
+  goal verdict --file VERDICT.json         (a goal's final reviewer: [{"id": "R1", "met": true|false, "severity": "blocking"|"minor", "reason": "…"}])
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
   mail peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]
@@ -818,14 +818,19 @@ async function goalCmd(call, args) {
   const worker = Boolean(process.env.HAUPTLING_AGENT);
   const json = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${file}: not readable JSON (${e.message})`); } };
   const money = (b) => (!b ? '' : budgetLine(b));
-  const verdictOf = (s, id) => { const v = s.verdict?.find(x => x.id === id); return v ? (v.met ? ' [met]' : ` [gap: ${v.reason}]`) : ''; };
+  const verdictOf = (s, id) => { const v = s.verdict?.find(x => x.id === id); return v ? (v.met ? ' [met]' : ` [${v.severity === 'minor' ? 'minor gap' : 'gap'}: ${v.reason}]`) : ''; };
+  const followLines = (s) => (!s.minor?.length ? [] : [
+    `  minor gaps${s.state === 'done' ? '' : ' (carried to the end)'}: ${s.minor.map(x => `${x.id}: ${x.reason}`).join('; ')}`,
+    ...(s.followup ? [`  follow-up: ${s.followup.agent ? `${s.followup.agent} (${s.followup.state || '-'})${s.followup.pr ? `  ${s.followup.pr}` : ''}` : s.followup.budget ? `not started${s.followup.error ? ` (${s.followup.error})` : ''}` : 'listed only (no budget left)'}`] : []),
+  ]);
   const status = (s) => [
     `Goal ${s.id} (${s.title}) on ${s.repo}: ${s.state}${s.paused ? ' (paused)' : ''}; ${s.merged}/${s.tasks.length} tasks merged; amendments ${s.amendments}/${s.amend_limit}${s.budget ? `; budget ${money(s.budget)}` : ''}`,
     ...(s.planner ? [`  planner ${s.planner.id} (${s.planner.model}): ${s.planner.state}${s.planner.warmMinutes != null ? `, warm ${s.planner.warmMinutes} min more` : ''}`] : []),
     ...s.blocks.map(b => `  BLOCKED (${b.kind}): ${b.text}`),
     ...(s.requirements.length ? ['  requirements:', ...s.requirements.map(r => `    ${r.id}: ${r.text}${verdictOf(s, r.id)}`)] : []),
     ...s.tasks.flatMap(t => [`  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.covers.length ? ` covers ${t.covers.join(',')}` : ''}${t.retries ? ` retried ${t.retries}x` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`, ...mapLines(t.map)]),
-    ...(s.final ? [`  end: ${s.final.stage || '-'}${s.final.culprit ? `, culprit ${s.final.culprit.slice(0, 8)}` : ''}${s.final.fix ? `, fix ${s.final.fix}` : ''}${s.final.verifier ? `, final reviewer ${s.final.verifier}` : ''}`] : []),
+    ...(s.final ? [`  end: ${s.final.stage || '-'}${s.final.culprit ? `, culprit ${s.final.culprit.slice(0, 8)}` : ''}${s.final.fix ? `, fix ${s.final.fix}` : ''}${s.final.verifier ? `, final reviewer ${s.final.verifier}${s.final.incremental ? ' (incremental)' : ''}` : ''}`] : []),
+    ...followLines(s),
   ].join('\n');
   if (worker) {
     if (sub === 'submit') {
