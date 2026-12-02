@@ -980,3 +980,11 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
 - **Divergences:** where copies of the same rule disagree today, the worker asks (`[question]`, with its pick) before unifying them. The delegator answers, and brings it to the user when what users see changes.
 - **Tests:** replace, don't layer. The existing suite passes unchanged first. Each module then gets tests at its interface (Agents transitions, Clone on a temp repo, Settings schema, the Landing decision table), and broker-level tests that only re-check those rules move there or are deleted. A few end-to-end paths through `createCore` stay.
 - **Workers:** claude opus-5-5, with another vendor reviewing each PR before merge.
+
+## Questions never sit unseen (2026-12-02)
+
+Decided by the user, 2026-12-02, after a plan worker stood blocked for hours: it asked with `hauptling ask` (choices), which reaches only the user's desktop notification, and its delegator never heard.
+
+- **Ask reaches the delegator:** a worker's `ask` under a delegator also emits `[question]` to that delegator (choices and the answer page in the line), so its wait wakes. Answering by `hauptling reply` or on the page both settle it; the other is then marked answered.
+- **Unanswered escalation:** a worker blocked on a question (`ask` or report `--status question`) for 20 minutes with no answer gets a `[stuck]` event ("waiting on a question for N min"), whoever it went to; once per question.
+- **Non-blocking choices:** worker rules: a choice that changes no behaviour users see is not a question; go on with your pick and record it under "Decided while building". Ask only for what users would see or what the brief leaves open.
