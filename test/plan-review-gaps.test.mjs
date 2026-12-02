@@ -19,13 +19,17 @@ for (const alreadyMigrated of [false, true]) {
 
     const original = openDb(path);
     try {
-      original.prepare('INSERT INTO delegators (id, created_at) VALUES (?, ?), (?, ?)').run('d', ago(60), 'other', ago(60));
+      original.prepare('INSERT INTO delegators (id, created_at) VALUES (?, ?), (?, ?)').run('d', ago(120), 'other', ago(120));
       const plan = original.prepare("INSERT INTO plans (id, delegator, tasks, state, created_at) VALUES (?, 'd', '[]', ?, ?)");
+      plan.run('p_demo', 'done', ago(90));
+      plan.run('p_demo2', 'done', ago(80));
       plan.run('p_done', 'done', ago(50));
       plan.run('p_cancelled', 'cancelled', ago(40));
       plan.run('p_no_event', 'done', ago(30));
       plan.run('p_active', 'active', ago(20));
       const event = original.prepare('INSERT INTO events (delegator, kind, text, at, data) VALUES (?, ?, ?, ?, ?)');
+      event.run('d', 'plan-done', 'plan p_demo: every task merged', ago(60), null);
+      event.run('d', 'plan-done', 'plan p_demo_other: every task merged', ago(15), null);
       event.run('d', 'plan-done', 'plan p_done: every task merged', ago(10), '{"plan":"p_done"}');
       event.run('d', 'plan-done', 'plan p_done (Title): every task merged', ago(5), '{"plan":"p_done"}');
       event.run('d', 'plan-cancelled', 'plan p_cancelled cancelled: 1 killed', ago(4), null);
@@ -43,10 +47,10 @@ for (const alreadyMigrated of [false, true]) {
       try {
         const plans = db.prepare('SELECT id, ended_at FROM plans ORDER BY created_at').all();
         assert.deepEqual(plans.map(({ id, ended_at }) => [id, ended_at]), [
-          ['p_done', ago(5)], ['p_cancelled', ago(4)], ['p_no_event', null], ['p_active', null],
+          ['p_demo', ago(60)], ['p_demo2', null], ['p_done', ago(5)], ['p_cancelled', ago(4)], ['p_no_event', null], ['p_active', null],
         ]);
         assert.deepEqual(createCore({ db }).planPanel().map(({ plan, state }) => [plan, state]), [
-          ['p_active', 'active'], ['p_cancelled', 'cancelled'], ['p_done', 'done'],
+          ['p_active', 'active'], ['p_cancelled', 'cancelled'], ['p_done', 'done'], ['p_demo', 'done'],
         ]);
         if (i === 0) {
           db.prepare("INSERT INTO events (delegator, kind, text, at) VALUES ('d', 'plan-cancelled', 'plan p_cancelled cancelled: 2 killed', ?)").run(ago(1));
