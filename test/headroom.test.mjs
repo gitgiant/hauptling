@@ -54,9 +54,11 @@ test('a passed reset counts as free; the newest reading from any slot wins', asy
   assert.deepEqual([r.vendor, r.state], ['codex', 'spawning']);
 });
 
-test('headroomPct in the config moves the threshold', async () => {
+test('headroomPct alias in the config moves the reserve threshold', async () => {
   const { reading, spawn } = await setup({ pct: 90 });
   reading('claude', 85);
+  reading('codex', 95);
+  reading('agy', 95);
   assert.equal((await spawn()).vendor, 'claude');
 });
 
@@ -94,21 +96,33 @@ test('all vendors full: spawns queue with one event and notification, then start
   assert.equal(toasts.filter(t => t.title === 'Spawns are waiting for headroom').length, 2);
 });
 
-test('an api-billed vendor is never skipped', async () => {
+test('an api-billed vendor is used when pinned or when all plan vendors are in reserve', async () => {
   const { reading, spawn } = await setup({ keys: { getKey: v => (v === 'claude' ? 'sk-test' : null) } });
   reading('claude', 100);
-  const r = await spawn();
-  assert.deepEqual([r.vendor, r.state, r.billing, r.warning], ['claude', 'spawning', 'api', undefined]);
+  // Unpinned prefers plan vendors while they have headroom.
+  assert.notEqual((await spawn()).vendor, 'claude');
+  // Pinned API vendor starts immediately regardless of plan windows.
+  const pinned = await spawn({ vendor: 'claude' });
+  assert.deepEqual([pinned.vendor, pinned.state, pinned.billing, pinned.warning], ['claude', 'spawning', 'api', undefined]);
+  // Every plan vendor in reserve: unpinned falls back to the API vendor.
+  reading('codex', 85);
+  reading('agy', 85);
+  const fb = await spawn();
+  assert.deepEqual([fb.vendor, fb.state, fb.billing, fb.warning], ['claude', 'spawning', 'api', undefined]);
 });
 
-test('an explicit vendor, or a model implying one, starts at 85% with a warning', async () => {
+test('a pinned vendor in its reserve moves to the best allowed vendor with a reason; --force-vendor keeps it', async () => {
   const { reading, spawn } = await setup();
   reading('codex', 85);
-  const r = await spawn({ vendor: 'codex' });
-  assert.equal(r.state, 'spawning');
-  assert.match(r.warning, /codex is at 85% of its 5h window/);
+  const moved = await spawn({ vendor: 'codex' });
+  assert.notEqual(moved.vendor, 'codex');
+  assert.equal(moved.state, 'spawning');
+  assert.match(moved.moved, /moved from codex.*reserve.*--force-vendor/);
+  const kept = await spawn({ vendor: 'codex', forceVendor: true });
+  assert.deepEqual([kept.vendor, kept.state], ['codex', 'spawning']);
+  assert.match(kept.warning, /codex is at 85% of its 5h window.*--force-vendor/);
   const model = loadModels(join(tmpdir(), 'none.json')).vendors.codex.models[0].id;
-  const m = await spawn({ model, mode: 'suggest', allowTier: true });
+  const m = await spawn({ model, mode: 'suggest', allowTier: true, forceVendor: true });
   assert.deepEqual([m.vendor, m.state], ['codex', 'spawning']);
   assert.match(m.warning, /85%/);
 });
@@ -192,10 +206,10 @@ test('agy: Claude models draw from their own windows, and are named agy_<claude 
   const c = await spawn({ vendor: 'agy', model: 'claude-sonnet-5-5-medium' });
   assert.match(c.id, /^agy_sonnet-5-5-medium_[0-9a-f]{5}$/);
   assert.deepEqual([c.state, c.warning ?? null], ['spawning', null], 'a full Gemini pool does not hold a Claude model back');
-  const g = await spawn({ vendor: 'agy', model: 'gemini-4-neon-medium' });
+  const g = await spawn({ vendor: 'agy', model: 'gemini-4-neon-medium', forceVendor: true });
   assert.equal(row(g.id).state, 'queued');
   reading('agy', 100, { window: '3p-5h' });
-  const c2 = await spawn({ vendor: 'agy', model: 'claude-opus-5-5-high' });
+  const c2 = await spawn({ vendor: 'agy', model: 'claude-opus-5-5-high', forceVendor: true });
   assert.equal(row(c2.id).state, 'queued');
   assert.match(c2.warning, /agy is at 100% of its Claude\/GPT 5h window/);
   reading('agy', 0);

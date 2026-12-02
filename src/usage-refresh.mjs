@@ -7,6 +7,7 @@
  *   agy     `agy --output-format json --print /usage` (print-mode slash commands, agy ≥ 1.1.11)
  */
 import { normalizeUsage } from './usage.mjs';
+import { detectAgyPlan } from './balance.mjs';
 
 export const PROBE = {
   claude: ['claude', '-p', '/usage', '--output-format', 'json', '--no-session-persistence'],
@@ -78,7 +79,10 @@ function agy(stdout) {
     Object.values(v).forEach(walk);
   };
   walk(j);
-  return normalizeUsage('agy', { quota }).limits;
+  const limits = normalizeUsage('agy', { quota }).limits;
+  const plan = detectAgyPlan(j);
+  if (plan) limits.plan = plan;
+  return limits;
 }
 
 /** A probe's output (stdout text; for codex the RPC result) → limit windows. Throws when there are none. */

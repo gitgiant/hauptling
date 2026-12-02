@@ -210,7 +210,7 @@ test('session roots: a pi session is parked and restored like the others', () =>
   assert.equal(existsSync(join(other, 'pi', 'auth.json')), false);
 });
 
-test('the local vendor: endpoint models as a vendor entry, tier 0 and free; its env for prepare', () => {
+test('the local vendor: endpoint models as a vendor entry, Qwen tier 1 / others tier 0 and free; its env for prepare', () => {
   const cfg = {
     vendors: { claude: { models: [] } }, order: ['claude'],
     local: { endpoints: [
@@ -222,7 +222,7 @@ test('the local vendor: endpoint models as a vendor entry, tier 0 and free; its 
   const v = localVendor(cfg, found);
   assert.deepEqual(v.launch, PI_LAUNCH);
   assert.deepEqual(v.models.map(m => [m.id, m.endpoint, m.tier, m.ctx, m.reasoning]), [
-    ['gemma4-12b', 'desktop', 0, 32768, false], ['Qwen3.6-35B-A3B', 'desktop', 0, 65536, true], ['small', 'desktop', 1, null, true], ['tiny', 'laptop', 0, null, false],
+    ['gemma4-12b', 'desktop', 0, 32768, false], ['Qwen3.6-35B-A3B', 'desktop', 1, 65536, true], ['small', 'desktop', 1, null, true], ['tiny', 'laptop', 0, null, false],
   ], 'jobs.worker limits the desktop\'s; a model on two endpoints is the first one\'s');
   assert.equal(v.models[0].usd_in, 0);
   const all = withLocalVendor(cfg, found);

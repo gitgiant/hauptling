@@ -32,10 +32,10 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   delegator list                           all delegators
   resume [--repo R | --delegator ID] [--cli C]  state + handoff for a new CLI (--repo: only that repo's delegator)
   handoff <text|--file F>                  store a handoff note
-  spawn --brief FILE [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard]
+  spawn --brief FILE [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard] [--force-vendor]
         [--repo R] [--base B] [--title T] [--allow-tier] [--effort low|medium|high|…] [--test-writer [--test-writer-vendor V] [--test-writer-model M]]
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
-        --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
+        --force-vendor: keep a pinned vendor even in its reserve; --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
   review show AGENT                        a task's review verdicts and findings
   plan submit PLAN.json [--delegator ID]   a task graph: {"title", "tasks": [{"name", "brief" | "briefFile", "dependsOn": [..],
                                            "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
@@ -99,6 +99,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link). The link uses your
                                            \`tailscale serve\` URL when one proxies to the broker (--print adds the loopback
                                            link), else 127.0.0.1; --host: link via H instead (a name or URL)
+  usage [--json]                           each vendor's plan type, windows, pace and reserve (used for balancing)
   usage refresh                            read every vendor's current 5h/week usage now (no model tokens; once per 30 s)
   gpu status | gpu pause [--now] | gpu resume   hold the GPU test queue (--now kills and requeues the running job)
   runner [--gpu] [--once] [--dir D] | runner token   run test jobs on this machine, no container (GPU: set "gpuRunner": "host"
@@ -308,13 +309,14 @@ async function main() {
       const r = await call('spawn', {
         delegator: args.delegator, vendor: args.vendor, model: args.model, mode: args.mode, difficulty: args.difficulty,
         repo: args.repo && normalizeRepo(args.repo), base: args.base, title: args.title, allowTier: args.allowTier, effort: args.effort,
+        forceVendor: Boolean(args.forceVendor),
         testWriter: args.testWriter || args.testWriterModel ? { vendor: args.testWriterVendor, model: args.testWriterModel } : false,
         brief: readFileSync(args.brief, 'utf8'), host: args.host, gpu: Boolean(args.gpu),
         review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel,
       });
-      out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}${r.difficultyBy ? ` — difficulty ${r.difficulty} (decision model)` : ''}`);
-      if (r.testWriter) out(`${r.testWriter.id} (${r.testWriter.vendor} ${r.testWriter.model}${bill(r.testWriter)}) ${r.testWriter.state} — writes spec tests first`);
-      for (const note of new Set([r.warning, r.testWriter?.warning, r.waiting, r.testWriter?.waiting].filter(Boolean))) out(note);
+      out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}${r.scores ? ` [${r.scores}]` : ''}${r.difficultyBy ? ` — difficulty ${r.difficulty} (decision model)` : ''}`);
+      if (r.testWriter) out(`${r.testWriter.id} (${r.testWriter.vendor} ${r.testWriter.model}${bill(r.testWriter)}) ${r.testWriter.state}${r.testWriter.scores ? ` [${r.testWriter.scores}]` : ''} — writes spec tests first`);
+      for (const note of new Set([r.moved, r.testWriter?.moved, r.warning, r.testWriter?.warning, r.waiting, r.testWriter?.waiting].filter(Boolean))) out(note);
       return;
     }
     case 'wait': {
@@ -394,7 +396,7 @@ async function main() {
       const { localConfig, listText } = await import('../src/local.mjs');
       if (!localConfig(cfg).endpoints.length) return;
       const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
-      return out(`local (pi workers: tier 0, $0, no usage windows; easy tasks go here first while an endpoint is up, one worker per endpoint):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
+      return out(`local (pi workers: Qwen tier 1, others tier 0, $0, no usage windows; tier ≤ 1 tasks go here first while an endpoint is free, one worker per endpoint):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
     }
     case 'local': {
       const [sub, a, b] = args._;
@@ -520,10 +522,16 @@ async function main() {
       return;
     }
     case 'usage': {
+      if (!args._[0]) {
+        const s = await call('usage.summary');
+        const { formatUsageSummary } = await import('../src/balance.mjs');
+        return out(args.json ? s : formatUsageSummary(s));
+      }
       if (args._[0] === 'refresh') {
         const { vendors } = await call('usage.refresh');
         const { noReset, windowLabel } = await import('../src/usage.mjs');
-        return out(vendors.map(v => `${v.vendor.padEnd(7)}${v.status === 'ok' ? `${v.limits.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%${l.resets_at ? ` (resets ${new Date(l.resets_at).toLocaleString()})` : ` (${noReset(l.used_pct)})`}`).join(' · ')}  [${v.slot}]` : `${v.status}: ${v.note}`}`).join('\n'));
+        const { formatPace, scoreWindow } = await import('../src/balance.mjs');
+        return out(vendors.map(v => `${v.vendor.padEnd(7)}${v.plan ? `[${v.plan}] ` : ''}${v.status === 'ok' ? `${v.limits.map(l => { const sw = scoreWindow(l, { reserve: v.reserve ?? 20 }); return `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}% (${sw.inReserve ? 'in reserve' : `pace ${formatPace(sw.pace)}`}${l.resets_at ? `, resets ${new Date(l.resets_at).toLocaleString()}` : `, ${noReset(l.used_pct)}`})`; }).join(' · ')}  [${v.slot}]` : `${v.status}: ${v.note}`}`).join('\n'));
       }
       // A worker's status line command: forward the vendor's JSON, print a short line. Never blocks the TUI for long.
       let raw = '';

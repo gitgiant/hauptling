@@ -42,10 +42,13 @@ export const WORKER_MIN_CTX = 48 * 1024;
 /** Context assumed for a model whose real context isn't known (not loaded, no `ctx` in models.json). */
 export const DEFAULT_WORKER_CTX = WORKER_MIN_CTX;
 
+/** Default tier of a local worker model when models.json doesn't set one: Qwen counts as tier 1 (PRD "Balancing by headroom"), others 0. */
+export const defaultLocalTier = (id) => (/qwen/i.test(String(id || '')) ? 1 : 0);
+
 /**
  * The `local` worker vendor as a models.json vendor entry (it isn't one: `local` is a top-level key): every endpoint's
  * models its `jobs.worker` allows (default: all but decision models), discovered (`discovered`, from `createLocal().discovered()`) or
- * configured, tier 0 unless set, price 0. A model on several endpoints belongs to the first.
+ * configured, tier 1 for Qwen / 0 otherwise unless set, price 0. A model on several endpoints belongs to the first.
  */
 export function localVendor(cfg, discovered = null) {
   const models = [], seen = new Set();
@@ -55,7 +58,7 @@ export function localVendor(cfg, discovered = null) {
       if (seen.has(id) || !jobAllows(ep, 'worker', id)) continue;
       seen.add(id);
       const m = found.find(x => x.id === id) || {}, c = ep.models[id] || {};
-      models.push({ id, model: id, tier: Number.isInteger(c.tier) ? c.tier : 0, endpoint: ep.name, ctx: m.ctx ?? c.ctx ?? null, loaded: m.loaded ?? null,
+      models.push({ id, model: id, tier: Number.isInteger(c.tier) ? c.tier : defaultLocalTier(id), endpoint: ep.name, ctx: m.ctx ?? c.ctx ?? null, loaded: m.loaded ?? null,
         reasoning: typeof c.reasoning === 'boolean' ? c.reasoning : /qwen/i.test(id), usd_in: 0, usd_out: 0, usd_cache: 0, notes: `local, endpoint ${ep.name}` });
     }
   }
@@ -534,7 +537,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
         return {
           name: ep.name, url: ep.url, up: st.up, paused: paused(ep.name), checked_at: st.checkedAt ? new Date(st.checkedAt).toISOString() : null,
           error: st.error, busy: st.busy, queued: st.waiters.length, worker: workersOf()[ep.name] ?? null,
-          models: st.models.map(m => ({ ...m, tier: Number.isInteger(ep.models[m.id]?.tier) ? ep.models[m.id].tier : 0, load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => jobAllows(ep, j, m.id)) })),
+          models: st.models.map(m => ({ ...m, tier: Number.isInteger(ep.models[m.id]?.tier) ? ep.models[m.id].tier : defaultLocalTier(m.id), load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => jobAllows(ep, j, m.id)) })),
         };
       }),
       off: JOBS.filter(j => !jobOn(j)),
