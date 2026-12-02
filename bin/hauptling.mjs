@@ -45,6 +45,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   queue [--delegator ID]                   queued agents in the order they start
   queue move AGENT --before OTHER | --after OTHER | --top | --bottom
   attach AGENT | reply AGENT <text> | kill AGENT | merge AGENT   (merge: local repos, or when automerge is off)
+  allow AGENT                              merge a report held for protected paths or its size ([protected]; this head only)
   unstick AGENT                            check one agent (start, fields, CLI, screen), repair what it can, say what it did
   test request --sha S [--selector X] [--gpu|--host] [--timeout S] | test wait ID | test get ID | test report ID FILE
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
@@ -224,6 +225,10 @@ async function main() {
       // --json: one JSON object per line ({kind, agent, text, at, data}), for scripts that read the typed fields.
       if (args.json) return out(r.events.map(e => JSON.stringify(e)).join('\n'));
       return out(r.events.length ? r.events.map(e => `[${e.kind}] ${e.text}`).join('\n') : 'No events yet (timed out). Run `hauptling wait` again.');
+    }
+    case 'allow': {
+      const r = await call('allow', { agent: await target(args._[0]) });
+      return out(`${r.allowed}: allowed at ${String(r.sha).slice(0, 8)}; its merge goes on.`);
     }
     case 'flaky': {
       const sub = args._[0] || 'list';

@@ -77,12 +77,12 @@ const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
-const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions'];
+const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions', 'protected'];
 /** Test job columns mirrored to the hub (`test` events). */
 const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
 /** What a satellite's spawn command carries of the hub's agent row. */
 const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'branch', 'brief', 'title', 'test_writer', 'role', 'depends_on', 'start_from', 'effort', 'gpu'];
-const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick' };
+const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
 const QUIET_KINDS = new Set(['test-rounds', 'flaky', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
@@ -1871,6 +1871,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
     const outside = ahead ? await outsidePaths(agentRow(a.id)).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
+    const guarded = ahead && a.role === 'impl' ? await checkProtected({ ...agentRow(a.id), sha }).catch(e => { log(`protect ${a.id}: ${e.message}`); return null; }) : null;
+    if (!guarded) update(a.id, { protected: null });
     const partial = fields.status === 'partial';
     update(a.id, { state: 'done', report: body, sha, idle: 0, gate: !ahead ? 'none' : partial ? 'partial' : null, report_status: fields.status, followups: fields.followups.length ? JSON.stringify(fields.followups) : null, questions: null });
     setStatus(a.id, `${partial ? 'partial' : 'done'}: ${a.title}`.slice(0, STATUS_MAX));
@@ -1878,6 +1880,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (fixNote) lines.push(`  ${fixNote}`);
     if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);
+    if (guarded) lines.push(`  needs your OK to merge: ${protectWhy(guarded)}`);
     emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
@@ -1941,7 +1944,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         update(id, { gate: 'ci' });
         // GitHub runs the checks; a review runs beside them and arms the auto-merge once it approves.
         if (await awaitReview(agentRow(id))) return;
-        if (awaitDeps(agentRow(id))) return; // stacked: the auto-merge is armed after its dependencies merge and it moves onto base
+        if (awaitHolds(agentRow(id))) return; // stacked or protected: the auto-merge is armed after its dependencies merge and it moves onto base
         if (d.automerge) await mergeNow(agentRow(id));
         else emitReady(agentRow(id));
         return;
@@ -2023,7 +2026,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     if (await awaitReview(a)) return;
     markCleared(a);
-    if (awaitDeps(a)) return;
+    if (awaitHolds(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a);
     if (await mergeNow(a)) return;
     if (githubSlug(a.repo)) await poll();
@@ -2366,6 +2369,66 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (!open.length) return false;
     setStatus(a.id, `stacked: merges after ${open.join(', ')}`.slice(0, STATUS_MAX));
     return true;
+  }
+  /** Before any merge: its plan dependencies, then protected paths. */
+  const awaitHolds = (a) => awaitDeps(a) || awaitProtect(a);
+
+  // ---------- protected paths (PRD "Software Factory" part 3) ----------
+  const PROTECT_DEFAULT = ['.github/**', '**/.env*'];
+  /**
+   * At report: the files of its change that match the repo's `protect` globs (default PROTECT_DEFAULT; a plan task's
+   * own `paths` pre-allow theirs), and its size against `maxDiffLines`. Saved on the agent (null when nothing breaks them).
+   */
+  async function checkProtected(a) {
+    const cfg = await repoConfig(a);
+    const globs = Array.isArray(cfg.protect) ? cfg.protect.filter(g => typeof g === 'string') : PROTECT_DEFAULT;
+    const max = Number.isFinite(cfg.maxDiffLines) && cfg.maxDiffLines > 0 ? cfg.maxDiffLines : null;
+    const range = a.stack_base ? `${a.stack_base}..HEAD` : `origin/${a.base}...HEAD`;
+    const files = (await git(a, ['diff', '--name-only', range])).split('\n').filter(Boolean);
+    const p = a.plan && planRow(a.plan);
+    const own = (p ? planTasks(p).find(t => t.name === a.task)?.paths : null) || [];
+    const ownRes = own.map(globRegex);
+    const res = globs.map(globRegex);
+    const hit = files.filter(f => res.some(r => r.test(f)) && !ownRes.some(r => r.test(f)));
+    let lines = null;
+    if (max) {
+      const stat = await git(a, ['diff', '--shortstat', range]);
+      lines = [/(\d+) insertion/, /(\d+) deletion/].reduce((n, re) => n + Number(re.exec(stat)?.[1] || 0), 0);
+    }
+    const over = max && lines > max;
+    const found = hit.length || over ? { sha: a.sha, files: hit.slice(0, 50), lines, max } : null;
+    update(a.id, { protected: found ? JSON.stringify(found) : null });
+    return found;
+  }
+  const protectOf = (a) => { try { return a.protected ? JSON.parse(a.protected) : null; } catch { return null; } };
+  const protectWhy = (p) => [p.files.length && `touches protected ${p.files.slice(0, 5).join(', ')}${p.files.length > 5 ? ` and ${p.files.length - 5} more` : ''}`, p.max && p.lines > p.max && `changes ${p.lines} lines (max ${p.max})`].filter(Boolean).join('; ');
+  /** True (and it waits, `[protected]` once per head) while its change breaks a protect rule nobody allowed. */
+  function awaitProtect(a) {
+    const p = protectOf(a);
+    if (!p || p.sha !== a.sha || kvGet(db, `allowed:${a.id}`) === a.sha) return false;
+    setStatus(a.id, `held: ${protectWhy(p)}`.slice(0, STATUS_MAX));
+    if (kvGet(db, `protected-told:${a.id}`) !== a.sha) {
+      kvSet(db, `protected-told:${a.id}`, a.sha);
+      emit(a.delegator, a.id, 'protected', `${a.id} passed, but its change ${protectWhy(p)}: not merging. \`hauptling allow ${a.id}\` (or the dashboard's Allow) merges it; or reply to it with what to change.`, now(), { sha: a.sha, files: p.files, lines: p.lines, max: p.max });
+      toast(a.id, { title: `${a.id} needs your OK to merge`, body: protectWhy(p), choices: [], links: null, dashboard: `${publicUrl}/` });
+    }
+    return true;
+  }
+  /** `hauptling allow`: the held merge goes on (for this reported head only). */
+  async function allow({ agent }) {
+    const a = mustAgent(agent);
+    const p = protectOf(a);
+    if (!p || p.sha !== a.sha) throw new Error(`${a.id} is not held for protected paths`);
+    kvSet(db, `allowed:${a.id}`, a.sha);
+    if (awaitingMerge(a) && !heldMerge(a.id)) await resumeMerge(agentRow(a.id));
+    return { allowed: a.id, sha: a.sha };
+  }
+  /** A held merge goes on from where it waited: the CI path, a gate that is off, or a passed gate (else the gate's result merges). */
+  async function resumeMerge(a) {
+    if (a.gate === 'ci') return awaitHolds(a) ? null : delegatorRow(a.delegator).automerge ? mergeNow(a) : emitReady(a);
+    if (a.gate === 'off' || (a.gate === 'push' && !delegatorRow(a.delegator).gate)) return land(a);
+    const round = gateRound(a.id, a.sha);
+    if (round.length && round.every(x => x.report?.status === 'pass')) return gatePassed(a);
   }
 
   /**
@@ -3621,7 +3684,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   /** Every gate job of the report passed (and its review approved, when on): merge, or stop at [ready]. */
   async function gatePassed(a) {
     markCleared(a);
-    if (awaitDeps(a)) return;
+    if (awaitHolds(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a, ' (gate tests passed)');
     if (a.gate === 'push') return mergeNow(a);
     if (githubSlug(a.repo)) {
@@ -4406,6 +4469,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       case 'restart': return restart({ agent });
       case 'unstick': return unstick({ agent });
       case 'merge': return merge({ agent });
+      case 'allow': return allow({ agent });
       case 'reply': return reply({ agent, text: c.text });
       case 'answer': return answer({ ask: c.ask, text: c.text });
       case 'mail': return { sent: await sendMail(c.from, agent, c.text, { worker: c.worker === true }) };
@@ -4496,7 +4560,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
     'review.show': (a, who) => reviewShow(a, who),
-    'flaky.list': flakyList, 'flaky.clear': flakyClear,
+    'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
     'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel,
     'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
