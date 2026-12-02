@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { kvGet, kvSet } from './db.mjs';
 import * as A from './agents.mjs';
 import { readOnlyQuery } from './dbquery.mjs';
+import { views as testViews } from './test-queue.mjs';
 import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
 import { trends } from './trends.mjs';
@@ -300,7 +301,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       probe('egress', () => host.egressState?.()),
       probe('dockerDisk', () => host.dockerDisk?.()),
       probe('wsl', () => host.wslMemory?.()),
-      probe('waits', () => core.testWaits?.()),
+      probe('waits', () => core.tests?.waits()),
       probe('log', () => host.logTail?.(20)),
     ]);
     const img = deferredImageTag();
@@ -311,7 +312,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       name: hostname(), ...sys, cpu: lastLoad?.cpu ?? null, gpu,
       broker: { pid: process.pid, uptime_s: Math.round((Date.now() - startedAt) / 1000), node: process.versions.node, version, image: img.value },
       ...(core.hostCounts?.() || { workers: { running: 0, max: 0, slots: 0, queued: 0 }, tests: { running: 0, queued: 0 } }),
-      scale: core.testScale?.() ?? null, repos: core.repoCosts?.() ?? [],
+      scale: core.tests?.scale() ?? null, repos: core.repoCosts?.() ?? [],
     };
   }
   let sampler = null;
@@ -330,30 +331,24 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     sample().catch(() => {});
   }
 
-  /** Typical run time in seconds for a repo's CPU or GPU jobs with this selector: the median of the last 5 finished, or null. */
-  function expectedSecs(repo, gpu, selector, onHost = 0) {
-    const d = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = ? AND COALESCE(selector, '') = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 5").all(repo, gpu ? 1 : 0, onHost ? 1 : 0, selector || '')
-      .map(r => { try { const j = JSON.parse(r.report); return ['pass', 'fail'].includes(j.status) ? Number(j.duration_s) : NaN; } catch { return NaN; } })
-      .filter(n => n > 0).sort((a, b) => a - b);
-    return d.length ? Math.round(d[Math.floor(d.length / 2)]) : null;
-  }
+  /** The test queue's read-only views over `tests` (src/test-queue.mjs). */
+  const queue = testViews(db);
   /** Live fields for a running job: progress (step, latest line, results so far) and the typical run time. */
-  const live = (t) => ({ claimed_at: t.claimed_at, progress: core.testProgress?.(t.id, t.claimed_at) ?? null, expect_s: expectedSecs(t.repo, t.gpu, t.selector, t.on_host) });
+  const live = (t) => ({ claimed_at: t.claimed_at, progress: core.tests?.progress(t.id, t.claimed_at) ?? null, expect_s: queue.expectedSecs(t.repo, t.gpu, t.selector, t.on_host) });
 
   /** CPU test queue for the header: running jobs and queued ids in line order (GPU jobs are in gpu.status; host jobs apart). */
   function testQueue() {
-    const running = db.prepare("SELECT t.id, t.agent, t.repo, t.selector, t.purpose, t.claimed_at, t.attempt, t.retry_note FROM tests t WHERE state = 'running' AND gpu = 0 AND on_host = 0 ORDER BY claimed_at").all()
-      .map(({ attempt, retry_note, ...r }) => ({ ...r, ...live({ ...r, gpu: 0 }), retry: retryLabel({ state: 'running', attempt, retry_note }) }));
-    const queuedRows = db.prepare("SELECT id, agent, repo, purpose, attempt, retry_note FROM tests WHERE state = 'queued' AND gpu = 0 AND on_host = 0 ORDER BY created_at, rowid").all();
+    const cpu = queue.cpu();
+    const running = cpu.running.map(({ attempt, retry_note, ...r }) => ({ ...r, ...live({ ...r, gpu: 0 }), retry: retryLabel({ state: 'running', attempt, retry_note }) }));
+    const queuedRows = cpu.queued;
     const retrying = queuedRows.filter(r => r.attempt > 1).map(({ attempt, retry_note, ...r }) => ({ ...r, retry: retryLabel({ state: 'queued', attempt, retry_note }) }));
-    return { running, queued: queuedRows.length, retrying, limit: core.testScale?.().cpuLimit ?? 3, auto: Boolean(core.testScale?.().scaling), line: queuedRows.map(r => r.id) };
+    const scale = core.tests?.scale() ?? { cpuLimit: 3, scaling: false };
+    return { running, queued: queuedRows.length, retrying, limit: scale.cpuLimit, auto: scale.scaling, line: queuedRows.map(r => r.id) };
   }
 
   async function snapshot() {
     const tq = testQueue();
-    const gpuLine = db.prepare("SELECT id FROM tests WHERE state = 'queued' AND gpu = 1 ORDER BY created_at, rowid").all().map(r => r.id);
-    const hostLine = db.prepare("SELECT id FROM tests WHERE state = 'queued' AND on_host = 1 ORDER BY created_at, rowid").all().map(r => r.id);
-    const COLS = 'id, sha, state, gpu, on_host, purpose, repo, selector, report, created_at, claimed_at, done_at, attempt, retry_note';
+    const { gpu: gpuLine, host: hostLine } = queue.lines();
     /** A test row as the card shows it (`host` marks a host job). */
     const testOf = (t) => {
       if (!t) return null;
@@ -387,8 +382,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     }
     const agents = rows.map(a => {
       // The latest container job, and the agent's latest host job beside it when it is newer or for the same sha.
-      const t = db.prepare(`SELECT ${COLS}, rowid FROM tests WHERE agent = ? AND on_host = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(a.id);
-      const ht = db.prepare(`SELECT ${COLS}, rowid FROM tests WHERE agent = ? AND on_host = 1 ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(a.id);
+      const { container: t, host: ht } = queue.latest(a.id);
       const hostTest = ht && (!t || ht.rowid > t.rowid || ht.sha === t.sha) ? ht : null;
       const ask = db.prepare('SELECT id, question, choices, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1').get(a.id);
       return {
@@ -429,7 +423,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const { line: _l, ...tests } = tq;
     const g = await gpu();
     // GPU status is cached for 10 s; the running job's progress is read fresh.
-    const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = db.prepare('SELECT repo, selector FROM tests WHERE id = ?').get(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
+    const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = queue.row(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
     const update = updater?.available();
     // Goals (PRD "Software Factory" part 4): live ones, and those that ended in the last 24 h (the board's Recent).
     const goals = core.goalPanel ? core.goalPanel() : [];
@@ -499,7 +493,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         const found = JSON.parse(r.findings || '[]').map(f => `[${f.severity}] ${f.file ? `${f.file}${f.line ? `:${f.line}` : ''} ` : ''}${f.text}`);
         return { at: r.at, kind: 'review', text: `round ${r.round} on ${r.sha.slice(0, 8)} by ${r.reviewer}: ${r.verdict === 'approve' ? 'approved' : 'changes requested'}${r.summary ? ` — ${r.summary}` : ''}${found.length ? `\n${found.join('\n')}` : ''}` };
       }),
-      ...db.prepare('SELECT id, gpu, on_host, purpose, state, report, created_at FROM tests WHERE agent = ?').all(a.id).map(t => {
+      ...queue.ofAgent(a.id).map(t => {
         const r = t.report ? JSON.parse(t.report) : null;
         return { at: t.created_at, kind: t.gpu ? 'test:gpu' : 'test', text: `${t.id}${t.on_host ? ' host' : ''} ${t.purpose} ${r ? `${r.status}: ${r.passed} passed, ${r.failed} failed${r.notes ? ` — ${r.notes}` : ''}` : t.state}`, test: t.id };
       }),

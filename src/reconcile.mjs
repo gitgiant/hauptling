@@ -175,7 +175,6 @@ export function createReconciler(ctx) {
 
   /** Per-pass helpers the budget checks use. */
   function helpers(rows) {
-    const gateOf = db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? ORDER BY created_at DESC, rowid DESC LIMIT 1");
     const starting = new Set(rows.filter(a => A.starting(a)).map(a => a.delegator));
     const delegator = (id) => ctx.delegatorRow(id) || {};
     const askOf = db.prepare('SELECT question, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1');
@@ -191,7 +190,7 @@ export function createReconciler(ctx) {
         return { text: list.join(' | '), since: Date.parse(at) };
       },
       gateFor(a) {
-        const t = a.sha ? gateOf.get(a.id, a.sha) : null;
+        const t = a.sha ? ctx.gateOf(a.id, a.sha) : null;
         if (!t) return null;
         let status = null;
         try { status = t.report ? JSON.parse(t.report).status : null; } catch {}
@@ -199,7 +198,7 @@ export function createReconciler(ctx) {
       },
       reported: (a) => A.reported(a) && !ctx.heldMerge(a.id),
       /** Something is still under way for a reported agent: a gate job, a merge, or work held for a pause/restart. */
-      pending: (a) => busy(a.id) || ['queued', 'running'].includes(gateOf.get(a.id, a.sha ?? '')?.state) || Boolean(ctx.deferred?.(a.id)),
+      pending: (a) => busy(a.id) || ['queued', 'running'].includes(ctx.gateOf(a.id, a.sha ?? '')?.state) || Boolean(ctx.deferred?.(a.id)),
       gateOn: (a) => Boolean(delegator(a.delegator).gate),
       automerge: (a) => Boolean(delegator(a.delegator).automerge),
       github: (a) => ctx.github(a),

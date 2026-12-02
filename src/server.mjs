@@ -185,7 +185,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   await recovery;
   setInterval(() => core.poll().catch(e => log(`poll: ${e.message}`)), 60e3).unref();
   setInterval(() => { try { hub.tick(); } catch (e) { log(`hub tick: ${e.message}`); } }, 30e3).unref();
-  core.pump().catch(e => log(`test pump: ${e.message}`));
+  core.tests.pump().catch(e => log(`test pump: ${e.message}`));
   local?.start();
   // Is main ahead? Quietly, for the dot on the dashboard's ⋯ button (PRD "Update from the dashboard").
   const lookForUpdate = () => updater.check().catch(e => log(`update check: ${e.message}`));
