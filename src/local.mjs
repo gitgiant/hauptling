@@ -1,6 +1,7 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { kvDel, kvGet, kvSet } from './db.mjs';
+import * as triage from './triage.mjs';
 
 /**
  * Local model endpoints (PRD "Local models"): llama.cpp servers or routers on the tailnet, OpenAI-compatible.
@@ -341,7 +342,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   function setJob(job, on) {
     if (!JOBS.includes(job)) throw new Error(`Unknown job "${job}" (jobs: ${JOBS.join(', ')})`);
     if (on) kvDel(db, `local:off:${job}`); else kvSet(db, `local:off:${job}`, '1');
-    return { job, on: Boolean(on) };
+    const resumed = job === 'triage' && on ? triage.resume(db, new Date(now()).toISOString()) : false;
+    return { job, on: Boolean(on), ...(resumed ? { resumed } : {}) };
   }
 
   /** Tokens and GPU seconds since `since` (ISO), per job and per agent. */
@@ -362,6 +364,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
         };
       }),
       off: JOBS.filter(j => !jobOn(j)),
+      triage_stopped: triage.stopped(db),
     };
   }
 
@@ -407,6 +410,7 @@ export function listText(r) {
     if (e.up && !e.models.length) lines.push('  (no models listed)');
   }
   if (r.off?.length) lines.push(`Off (take their fallback): ${r.off.join(', ')}. On again: hauptling local set JOB on`);
+  if (r.triage_stopped) lines.push(`Triage doesn't escalate (missed ${r.triage_stopped.missed}/${r.triage_stopped.fine} on the sample). Again: hauptling local set triage on`);
   const jobs = r.usage?.jobs || [];
   if (jobs.length) lines.push(`Last 24 h: ${jobs.map(j => `${j.key} ${j.ok}/${j.calls} ok, ${j.tokens_in + j.tokens_out} tok, ${j.gpu_s} GPU s`).join('; ')}`);
   return lines.join('\n');

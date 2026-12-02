@@ -6,6 +6,7 @@ import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/ut
 import { cliArgs, raiseBudget, onOff } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
 import { trendsText } from '../src/trends.mjs';
+import { qualityText } from '../src/triage.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -176,6 +177,7 @@ function improveShowText(r) {
   lines.push(r.hits.length ? 'Lint hits:' : 'No lint hits.');
   for (const h of r.hits) lines.push(`  ${h.lint}${h.at ? ` @ ${h.at}` : ''}: ${h.note}`);
   if (r.queue && r.queue.outcome !== 'unpicked') lines.push(`Judging: ${r.queue.reason}${r.queue.outcome ? `, ${r.queue.outcome}` : r.queue.judge ? `, with ${r.queue.judge}` : ', waiting for a batch'}.`);
+  for (const x of r.triage || []) lines.push(`  triage ${x.rubric.padEnd(10)} likely ${x.failed ? 'failed' : 'fine'}: ${x.note} (${x.model || '?'})`);
   for (const x of r.scores || []) lines.push(`  ${x.rubric.padEnd(10)} ${x.label == null ? 'n/a' : x.label}  ${x.reason} (${x.judge_model || x.judge})`);
   const t = r.transcript;
   lines.push(!t ? 'No transcript kept.' : t.pruned_at ? `Transcript pruned ${t.pruned_at}.` : `Transcript: ${t.files.length} file(s), ${num(t.bytes)} bytes, kept ${t.saved_at}${t.pinned ? ' (pinned)' : ''}.`);
@@ -355,7 +357,7 @@ async function main() {
       if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
       const r = await call('improve.stats', { repo: args.repo && normalizeRepo(args.repo), role: args.role, since: args.since ? new Date(args.since).toISOString() : undefined });
       const t = await call('improve.trends', { repo: args.repo && normalizeRepo(args.repo), role: args.role, model: args.model, judge: args.judge, days: args.since ? Math.max(1, Math.ceil((Date.now() - Date.parse(args.since)) / 86400e3)) : args.days });
-      return out(args.json ? { ...r, trends: t } : `${improveStatsText(r)}\n${trendsText(t)}`);
+      return out(args.json ? { ...r, trends: t } : [improveStatsText(r), qualityText(r.triage), trendsText(t)].filter(Boolean).join('\n'));
     }
     case 'flaky': {
       const sub = args._[0] || 'list';
@@ -404,7 +406,7 @@ async function main() {
       if (sub === 'set') {
         if (!['on', 'off'].includes(b)) throw new Error(`local set JOB on|off (jobs: ${L.JOBS.join(', ')})`);
         const r = await call('local.set', { job: a, on: b === 'on' });
-        return out(`${r.job}: ${r.on ? 'on (asks a local model)' : 'off (takes its fallback)'}`);
+        return out(`${r.job}: ${r.on ? 'on (asks a local model)' : 'off (takes its fallback)'}${r.resumed ? '; it escalates to the judge again' : ''}`);
       }
       throw new Error('local add NAME URL | local rm NAME | local list | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off');
     }

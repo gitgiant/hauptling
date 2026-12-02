@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { kvGet, kvSet, QUEUE_ORDER, IN_QUEUE, HELD, isHeld } from './db.mjs';
 import { readOnlyQuery } from './dbquery.mjs';
 import * as judge from './judge.mjs';
+import * as triage from './triage.mjs';
 import { trends } from './trends.mjs';
 import { createTerminals, HISTORY_MAX, SCREEN_MAX } from './terminal.mjs';
 import { token as newToken, testTiming, timingText } from './util.mjs';
@@ -561,7 +562,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   function improvePanel() {
     const mask = masker(db);
     const events = db.prepare('SELECT agent, kind, text, at FROM events WHERE delegator = ? ORDER BY id DESC LIMIT 50').all(judge.DELEGATOR);
-    return { proposals: judge.listProposals(db, { state: 'all' }), events: events.map(e => ({ ...e, text: mask(e.text) })) };
+    return { proposals: judge.listProposals(db, { state: 'all' }), triage: triage.quality(db), events: events.map(e => ({ ...e, text: mask(e.text) })) };
   }
   /** A proposal with its evidence; `known`: the agent has a row to open (delegators and hosts' agents don't). */
   function improveProposal(id) {

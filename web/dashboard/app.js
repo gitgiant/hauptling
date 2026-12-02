@@ -14,7 +14,7 @@ import { dotState, byDelegator, stripGroup } from './strip.js';
 import { goalPanel, endedGoals } from './goals.js';
 import { mapBlock } from './maps.js';
 import { planPanel } from './plans.js';
-import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, trendsView } from './improve.js';
+import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, trendsView, triageView } from './improve.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
@@ -1512,6 +1512,7 @@ async function loadImprove() {
     renderProposals();
     renderImproveWorkers();
     drawIf('events', data.events, () => put($('#imp-events'), data.events.map(e => h('li', {}, h('span', { class: 'imp-sub', text: `${clock(e.at)} ` }), h('b', { text: `[${e.kind}] ` }), e.text))));
+    drawIf('triage', data.triage, () => put($('#imp-triage'), triageView(h, data.triage)));
     drawIf('trends', trends, () => put($('#imp-trends'), trendsView(h, trends, imp.filters, (key, value) => { imp.filters[key] = value; loadImprove(); })));
   } catch (e) { if (state.view === 'improve') toast(e.message, true); }
   clearTimeout(imp.timer);

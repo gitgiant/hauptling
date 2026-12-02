@@ -77,6 +77,22 @@ function chart(h, title, points, fixes, t, max = null) {
   return h('figure', { class: 'imp-chart' }, head, el, h('div', { class: 'imp-axis' }, h('span', { text: date(t.from) }), h('span', { text: `top ${shortValue(L.max)}` }), h('span', { text: date(t.to) })));
 }
 
+/** Local triage's quality rows on the random sample: [{model, agents, misses, alarms}] as text. */
+export function triageRows(q) {
+  const rate = (v, a, b) => (v == null ? '–' : `${Math.round(v * 100)}% (${a}/${b})`);
+  return (q?.models || []).map(m => ({ model: m.model, agents: m.agents, misses: rate(m.miss_rate, m.missed, m.fine), alarms: rate(m.false_alarm_rate, m.false_alarms, m.alarms) }));
+}
+
+/** The triage panel's body. */
+export function triageView(h, q) {
+  const rows = triageRows(q);
+  return [
+    q.stopped ? h('p', { text: `Escalation is off since ${q.stopped.at.slice(0, 10)}: missed ${q.stopped.missed} of ${q.stopped.fine} called fine. Re-enable: hauptling local set triage on` }) : null,
+    rows.length ? h('ul', { class: 'imp-list' }, rows.map(r => h('li', {}, h('b', { text: r.model }), ` ${r.agents} sampled agent(s): misses ${r.misses}, false alarms ${r.alarms}`)))
+      : h('p', { class: 'empty', text: 'No sampled agent has been both triaged and judged yet.' }),
+  ];
+}
+
 /** The trends panel's body: filters (one judge model at a time) and the charts. */
 export function trendsView(h, t, filters, onFilter) {
   const pick = (key, label, options, any, current = filters[key] || '') => h('label', {}, `${label} `,
