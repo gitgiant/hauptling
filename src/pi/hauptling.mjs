@@ -1,7 +1,12 @@
-// Hauptling extension for pi workers (PRD "Local models" phase 2): pi's events call `hauptling hook local <event>`,
-// the same hook flow as Claude's (heartbeat, session id, mail), and usage goes to the broker like a status line.
+// Hauptling extension for pi workers (PRD "Local models" phase 2, "Richer pi harness for local workers"):
+// pi's events call `hauptling hook local <event>`, usage goes to the broker like a status line, repeat reads of
+// unchanged path+range are de-duplicated, `read_many` batches file/range reads, and serial single-read streaks nudge.
 import { spawn } from 'node:child_process';
-import { HOOK_EVENT, hookRaw, parseHookOutput, usagePayload, wrap } from './worker.mjs';
+import { readFileSync, statSync } from 'node:fs';
+import {
+  HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, createReadTracker, createSerialReadTracker,
+  formatReadMany, hookRaw, normalizePath, normalizeRange, parseHookOutput, unchangedMessage, usagePayload, wrap,
+} from './worker.mjs';
 
 const BIN = process.env.HAUPTLING_BIN || 'hauptling';
 /** Usage is sent at most this often while a run goes on (and always when it settles). */
@@ -23,13 +28,22 @@ export function runCli(args, input, timeoutMs = 10e3) {
   });
 }
 
+function fileSig(file) {
+  try { const st = statSync(file); return `${st.mtimeMs}:${st.size}`; } catch { return null; }
+}
+
 /**
- * The extension. `run` replaces the CLI call in tests: (args, stdin) → stdout.
+ * The extension. `run`, `readFile`, `stat` are injectable for tests.
  * @param {object} pi   pi's ExtensionAPI
  */
-export function hauptlingExtension(pi, { run = runCli, now = Date.now } = {}) {
+export function hauptlingExtension(pi, { run = runCli, now = Date.now, readFile = (p) => readFileSync(p, 'utf8'), stat = fileSig, readManyMax = READ_MANY_MAX } = {}) {
   let pending = []; // SessionStart context, given with the first prompt
   let lastUsage = 0;
+  let turn = 0;
+  let turnCalls = [];
+  const reads = createReadTracker();
+  const serialReads = createSerialReadTracker();
+
   const raw = (event, ctx, tool = null) => hookRaw({
     event, tool, cwd: ctx?.cwd ?? null, model: ctx?.model?.id ?? null,
     sessionId: ctx?.sessionManager?.getSessionId?.() ?? null, sessionFile: ctx?.sessionManager?.getSessionFile?.() ?? null,
@@ -49,10 +63,33 @@ export function hauptlingExtension(pi, { run = runCli, now = Date.now } = {}) {
     if (line && ctx.hasUI !== false) { try { ctx.ui?.setStatus?.('hauptling', line); } catch { /* no footer */ } }
   };
 
+  if (typeof pi.registerTool === 'function') {
+    pi.registerTool({
+      name: 'read_many',
+      label: 'Read Many',
+      description: 'Read several files or line ranges in one call (line-numbered, bounded total output). Use instead of multiple sequential read calls.',
+      promptSnippet: 'Read several files or line ranges in one call',
+      promptGuidelines: ['Use read_many instead of calling read on one file per turn when you know 2+ files or line ranges to inspect.'],
+      parameters: READ_MANY_SCHEMA,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const text = formatReadMany(params?.reads, {
+          cwd: ctx?.cwd || '/', maxChars: readManyMax, readFile, stat, tracker: reads, turn: Math.max(1, turn),
+        });
+        return { content: [{ type: 'text', text }], details: undefined };
+      },
+    });
+  }
+
   pi.on('session_start', async (_e, ctx) => {
     const r = await hook('session_start', ctx);
     if (r?.context) pending.push(r.context);
     report(ctx, true);
+  });
+  pi.on('session_compact', () => { reads.clear(); });
+  pi.on('turn_start', () => {
+    turn += 1;
+    turnCalls = [];
   });
   pi.on('before_agent_start', async (_e, ctx) => {
     const r = await hook('before_agent_start', ctx);
@@ -61,14 +98,44 @@ export function hauptlingExtension(pi, { run = runCli, now = Date.now } = {}) {
     return text.length ? { message: { customType: 'hauptling', content: wrap(text.join('\n')), display: true } } : undefined;
   });
   pi.on('tool_call', async (e, ctx) => {
+    turnCalls.push({ toolName: e?.toolName, input: e?.input });
     const r = await hook('tool_call', ctx, e?.toolName);
     return r?.block ? { block: true, reason: String(r.block) } : undefined;
   });
   pi.on('tool_result', async (e, ctx) => {
-    const r = await hook('tool_result', ctx, e?.toolName);
-    return r?.context ? { content: [...(e.content || []), { type: 'text', text: `\n${wrap(r.context)}` }] } : undefined;
+    const name = e?.toolName;
+    const cwd = ctx?.cwd || '/';
+    let deduped = null;
+    if (!e?.isError && e?.input?.path) {
+      const file = normalizePath(e.input.path, cwd);
+      if (name === 'edit' || name === 'write') {
+        reads.invalidate(file);
+      } else if (name === 'read') {
+        const { key, label } = normalizeRange(e.input.offset, e.input.limit);
+        const sig = stat(file);
+        const prev = reads.check(file, key, sig);
+        if (prev) deduped = [{ type: 'text', text: unchangedMessage(e.input.path, label, prev.turn) }];
+        else reads.record(file, key, Math.max(1, turn), sig);
+      }
+    }
+    const r = await hook('tool_result', ctx, name);
+    const base = deduped ?? e?.content ?? [];
+    if (r?.context) return { content: [...base, { type: 'text', text: `\n${wrap(r.context)}` }] };
+    return deduped ? { content: deduped } : undefined;
   });
-  pi.on('turn_end', (_e, ctx) => { report(ctx); });
+  pi.on('turn_end', (e, ctx) => {
+    report(ctx);
+    const calls = turnCalls.length ? turnCalls : (e?.toolResults || []).map(r => ({ toolName: r?.toolName }));
+    turnCalls = [];
+    const nudge = serialReads.onTurnEnd(calls);
+    if (!nudge) return undefined;
+    return {
+      entries: [
+        ...(e?.entries || []),
+        { type: 'custom_message', customType: 'hauptling', content: wrap(nudge), display: true },
+      ],
+    };
+  });
   pi.on('agent_settled', async (_e, ctx) => {
     await report(ctx, true);
     const r = await hook('agent_settled', ctx);

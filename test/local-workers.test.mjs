@@ -345,3 +345,53 @@ test('a goal task with difficulty easy runs locally; escalated, it stays the goa
   assert.equal(JSON.parse(t.goal(r.goal).retries || '{}').api, undefined, 'not a lost task: no retry spent');
   assert.equal(t.mailTo(r.planner).length, woken, 'the planner hears nothing');
 });
+
+test('local worker spawn: beforeLaunch computes codegraph "Likely relevant" context (<= 400 lines) and appends it to brief.md', async () => {
+  const db = openDb(':memory:');
+  const briefs = [];
+  const execs = [];
+  let beforeLaunchFn = null;
+  const host = {
+    slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    workRoot: '/hl/work',
+    async run(_user, argv, opts) {
+      if (opts?.input && argv.some(x => String(x).endsWith('brief.md'))) briefs.push(opts.input);
+      return { stdout: '' };
+    },
+    async workerExec(id, argv) {
+      execs.push([id, argv]);
+      const lines = Array.from({ length: 450 }, (_, i) => `${i + 1}\tconst line${i + 1} = true;`).join('\n');
+      return { stdout: `**\`src/pi/worker.mjs\`**\n\`\`\`js\n${lines}\n\`\`\`` };
+    },
+    async startWorker({ beforeLaunch }) { beforeLaunchFn = beforeLaunch; if (beforeLaunch) await beforeLaunch(); },
+    async tmuxType() {},
+    async stopWorker() {},
+    async pauseWorker() {},
+    async unpauseWorker() {},
+    async restartWorker() { return true; },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+  };
+  const ep = { models: [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const local = createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) });
+  await local.refresh();
+  const models = () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings: staticSettings({ flakyRerun: false }), clone: clones.clone, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 4 });
+  const a = await core.call('spawn', { delegator: d, brief: '# Fix `piFiles`\nUpdate `src/pi/worker.mjs`.', mode: 'rule', difficulty: 'easy' });
+  assert.equal(a.vendor, 'local');
+  await settle();
+  assert.equal(typeof beforeLaunchFn, 'function', 'local spawn supplies beforeLaunch for codegraph context');
+  assert.equal(execs.length, 1);
+  assert.equal(execs[0][1][0], 'codegraph');
+  assert.equal(execs[0][1][1], 'explore');
+  const finalBrief = briefs.at(-1);
+  assert.match(finalBrief, /## Likely relevant/);
+  assert.match(finalBrief, /mcp__codegraph__codegraph_explore/);
+  const section = finalBrief.split('## Likely relevant\n\n')[1].split('\n\n---\n')[0];
+  assert.ok(section.split('\n').length <= 400, `Likely relevant bounded to <= 400 lines (got ${section.split('\n').length})`);
+  assert.match(section, /truncated at 400 lines/);
+});
