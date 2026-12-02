@@ -3293,7 +3293,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { task: name, ...(name !== a.task ? { batchTask: a.task } : {}), ...(followupOf(a.id) ? { isFollowup: true } : {}), ...mapShow(p, t) };
   }
 
-  /** `hauptling plan retry P TASK`: a killed, failed, closed or exited task is spawned again; its dependents follow the task name. */
+  /** `hauptling plan retry P TASK`: respawn a lost task, or an exited task of an interactive plan. Dependents follow the task name. */
   async function planRetry(args) {
     const a = taskAgent(mustPlan(args.plan).id, args.task);
     if (a?.state !== 'exited') return retryLost(args);
@@ -3302,7 +3302,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     await giveUpExited(a);
     return retryLost(args);
   }
-  /** `dry`: every check, the replacement's spawn included, then rolled back; an exited worker passes. */
+  /** `dry`: validate an interactive plan's exited worker and roll back the replacement spawn. */
   async function retryLost({ plan, task, vendor, model, brief }, dry = false) {
     const p = mustPlan(plan);
     if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
@@ -3310,7 +3310,13 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const t = taskSpecOf(p, task);
     if (!t) throw new Error(`Plan ${p.id} has no task ${task} (has: ${tasks.map(x => x.name).join(', ')})`);
     const cur = taskAgent(p.id, task);
-    if (cur && !(dry && cur.state === 'exited') && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed, closed or exited task`);
+    if (cur && !TASK_LOST.includes(cur.state)) {
+      const goal = delegatorRow(p.delegator)?.kind === 'goal' || db.prepare('SELECT 1 FROM goals WHERE plan = ?').get(p.id);
+      if (goal || !dry || cur.state !== 'exited') {
+        const states = goal ? 'killed, failed or closed' : 'killed, failed, closed or exited';
+        throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a ${states} task`);
+      }
+    }
     if (cur && followupOf(cur.id)) { // a lost leftovers follow-up: spawned again, its brief and start kept
       if (brief != null && !String(brief).trim()) throw new Error('Brief is empty');
       const r = await spawnFollowup(cur, 'leftovers-lost', { retry: true, dry, vendor, model, brief });
@@ -3369,7 +3375,6 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       await onItsHost('kill', kill)({ agent: a.id });
       if (!ENDED.includes(agentRow(a.id).state)) update(a.id, { state: 'killed', idle: 0 }); // its state isn't mirrored yet
     } else {
-      // No `[killed]` event: on a goal's plan it would retry the task a second time.
       await lifecycle(a.id, async x => {
         if (x.state !== 'exited') throw new Error(`${x.task} is ${x.state} (${x.id}) now: not retried`);
         await cleanup(x, 'killed', { resumeQueue: false });
