@@ -741,6 +741,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     }
     const shards = Array.isArray(cfg.shard) && !job.selector && !job.host && job.shards > 1 ? Math.floor(job.shards) : 1;
     if (shards > 1) exec.push('--shards', String(shards));
+    // A plan task's checks (PRD "Software Factory" part 4): run after the suite, on the head and on its start point.
+    if (Array.isArray(job.checks) && job.checks.length && job.checkFrom) exec.push('--checks', JSON.stringify(job.checks), '--check-from', job.checkFrom);
     return { docker, exec, shards };
   }
 

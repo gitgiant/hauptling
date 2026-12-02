@@ -24,6 +24,7 @@ function fakeHost() {
       const dir = argv[0] === 'git' ? argv[2] : null;
       const g = dir ? argv.slice(3).filter((x, i, all) => x !== '-c' && all[i - 1] !== '-c') : null;
       if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
+      if (g?.[0] === 'merge-base') return { stdout: `${'f'.repeat(40)}\n` };
       if (g?.[0] === 'rev-parse') return { stdout: `${headOf(dir)}\n` };
       if (g?.[0] === 'status') return { stdout: '' };
       if (g?.[0] === 'rev-list') return { stdout: '1\n' };
@@ -412,4 +413,55 @@ test('final review gaps go to the planner as an amendment; adopt and release; ki
   assert.equal(t.goal(r.goal).state, 'killed');
   assert.equal(t.row(api).state, 'merged', 'merged work is never touched');
   assert.ok(k.killed.includes(t.goal(r.goal).planner));
+});
+
+test('honest checks in the runner: pass on the head, fail on the start point with the head\'s tests; weak ones are noted', async () => {
+  const { mkdtempSync, writeFileSync, mkdirSync } = await import('node:fs');
+  const { execFileSync } = await import('node:child_process');
+  const { runChecks, applyChecks } = await import('../src/runner.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'hl-checks-'));
+  const out = mkdtempSync(join(tmpdir(), 'hl-checks-out-'));
+  const git = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  mkdirSync(join(dir, 'src'));
+  mkdirSync(join(dir, 'test'));
+  writeFileSync(join(dir, 'src', 'x.mjs'), 'export const x = 1;\n');
+  writeFileSync(join(dir, 'test', 'old.test.mjs'), "import assert from 'node:assert'; assert.ok(true);\n");
+  git('add', '-A'); git('commit', '-qm', 'start');
+  const from = git('rev-parse', 'HEAD');
+  writeFileSync(join(dir, 'src', 'x.mjs'), 'export const x = 2;\n');
+  writeFileSync(join(dir, 'src', 'y.mjs'), 'export const y = 3;\n');
+  writeFileSync(join(dir, 'test', 'x.test.mjs'), "import assert from 'node:assert'; import { x } from '../src/x.mjs'; assert.equal(x, 2);\n");
+  writeFileSync(join(dir, 'test', 'old.test.mjs'), "import assert from 'node:assert'; assert.ok(1);\n");
+  git('add', '-A'); git('commit', '-qm', 'task');
+  const node = process.execPath;
+  const c = await runChecks(dir, { checks: [[node, 'test/x.test.mjs'], [node, 'test/old.test.mjs'], [node, '-e', 'process.exit(1)']], from, timeout_s: 30 }, out);
+  assert.deepEqual(c.checks.map(x => [x.head, x.start]), [['pass', 'fail'], ['pass', 'pass'], ['fail', 'fail']]);
+  assert.deepEqual(c.checks_changed, ['test/old.test.mjs']);
+  assert.equal(git('status', '--porcelain'), '', 'the tree is back at the head');
+  const r = applyChecks({ status: 'pass', passed: 5, failed: 0, failures: [] }, c);
+  assert.equal(r.status, 'fail', 'a check failing on the head fails the gate');
+  assert.match(r.failures.at(-1).test_id, /^check: .* -e process\.exit\(1\)$/);
+  assert.deepEqual(r.checks_weak, [`${node} test/old.test.mjs: passes on the start point too`]);
+});
+
+test('the gate sends a plan task\'s checks with its start point; weak checks reach the reviewer\'s facts and the planner', async () => {
+  const t = await setup();
+  const r = await planned(t);
+  await t.stop(r.planner);
+  const g = t.goal(r.goal);
+  const api = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(g.plan).id;
+  await t.core.call('report', { text: 'done' }, t.as(api)); await settle();
+  const runner = t.core.authenticate('RUN', 'ADMIN');
+  const { job } = await t.core.call('test.claim', { wait: 0 }, runner);
+  assert.deepEqual(job.checks, [['npm', 'test', '--', 'test/api.test.mjs']]);
+  assert.match(job.checkFrom, /^[0-9a-f]+$/);
+  await t.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 3, failed: 0, skipped: 0, failures: [], duration_s: 1, checks: [{ argv: ['npm', 'test', '--', 'test/api.test.mjs'], head: 'pass', start: 'pass', zero: false }], checks_weak: ['npm test -- test/api.test.mjs: passes on the start point too'] } }, runner);
+  await settle();
+  assert.match(t.events('checks-weak')[0], /its checks prove nothing: npm test -- test\/api\.test\.mjs: passes on the start point too/);
+  assert.match(t.mailTo(r.planner).at(-1), /task api.*passes on the start point too/);
+  const rv = t.row(api).reviewer;
+  assert.ok(rv, 'the review was requested after the gate');
+  const facts = await t.core.call('review.facts', { timeout: 5 }, t.as(rv));
+  assert.match(facts.text, /## The task's checks \(the planner's tests for it\)\n- `npm test -- test\/api\.test\.mjs`: passes on the start point too: proves nothing/);
 });

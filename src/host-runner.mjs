@@ -28,7 +28,7 @@ export async function runClaimed(job, { root, exec = execTests, checkout = defau
   mkdirSync(out, { recursive: true });
   try { checkout(job, dir); } catch (e) { return errorReport(job, `checkout failed: ${e.message}`); }
   try {
-    const report = await exec(dir, { selector: job.selector || '', timeout_s: job.timeout_s || 1800, artifacts: job.artifacts || [], gpu: job.gpu, host: job.host }, out, { onProgress });
+    const report = await exec(dir, { selector: job.selector || '', timeout_s: job.timeout_s || 1800, artifacts: job.artifacts || [], gpu: job.gpu, host: job.host, checks: job.checks || null, checkFrom: job.checkFrom || null }, out, { onProgress });
     return { ...report, id: job.id, sha: job.sha };
   } catch (e) {
     return errorReport(job, `runner: ${e.message}`);

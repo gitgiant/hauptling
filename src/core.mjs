@@ -88,7 +88,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -1999,10 +1999,16 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     // Per-repo opt-in ("gateGpu": true): the GPU command must pass too. It starts with the container job, not after it.
     const cfg = await repoConfig(a).catch(() => ({}));
     const gpu = Boolean(cfg.gateGpu && Array.isArray(cfg.gpu) && await host.gpuAvailable?.());
+    // A plan task's checks (PRD "Software Factory" part 4) run in the container job, on its head and its start point.
+    const checks = taskChecks(a);
+    const checkFrom = checks.length ? (a.stack_base || await git(a, ['merge-base', `origin/${a.base}`, a.sha]).catch(e => { log(`checks ${a.id}: no start point: ${e.message}`); return null; })) : null;
     if (heldMerge(a.id) || agentRow(a.id).sha !== a.sha) return;
     const job = ({ gpu: g = false, onHost = false }) => {
-      const req = { agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', gpu: g, onHost, reuse: passedOn(a.repo, a.sha, g, onHost) };
-      return g && !req.reuse ? gpuRequest(req, cfg) : requestTest(req);
+      const withChecks = !g && !onHost && checkFrom;
+      const req = { agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', gpu: g, onHost, reuse: withChecks ? null : passedOn(a.repo, a.sha, g, onHost) };
+      const r = g && !req.reuse ? gpuRequest(req, cfg) : requestTest(req);
+      if (withChecks) kvSet(db, `checks:${r.id}`, JSON.stringify({ checks, from: checkFrom }));
+      return r;
     };
     const jobs = [job({})];
     if (gpu) jobs.push(job({ gpu: true }));
@@ -2398,6 +2404,13 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return open.length ? `\n\nStacked on ${open.join(', ')}: merges after ${open.length > 1 ? 'them' : 'it'}. Its own change: \`git diff ${a.stack_base.slice(0, 12)}..${a.branch}\`.` : '';
   }
 
+  /** A plan task's `checks` ([argv]); [] for anything else. */
+  function taskChecks(a) {
+    if (!a?.plan || !a.task || a.role !== 'impl') return [];
+    const p = planRow(a.plan);
+    const c = p ? planTasks(p).find(t => t.name === a.task)?.checks : null;
+    return Array.isArray(c) ? c : [];
+  }
   /** For the dashboard: what a plan task still waits on (waiting: to pass gate and review; afterwards: to merge). */
   function planWaits(a) {
     if (!a?.plan || ENDED.includes(a.state)) return null;
@@ -3163,6 +3176,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
       'review-stuck': () => `${agent} (task ${a?.task || '?'}): its review still requests changes after the fix rounds. Mail it what to do, or amend.`,
       report: () => (data.status === 'partial' ? `${agent} (task ${a?.task || '?'}) reported partial work: ${String(a?.report || text).slice(0, 160)}. Mail it what to finish, or amend.` : null),
       'gate-error': () => `${agent}: ${String(text).slice(0, 180)}`,
+      'checks-weak': () => `${agent} (task ${a?.task || '?'}): ${String(text).replace(/^\S+: /, '').slice(0, 170)}. Mail it stronger tests, or amend the task's checks.`,
     }[kind]?.();
     if (why) await wakePlanner(g, why);
   }
@@ -3557,6 +3571,12 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (line.startsWith('+++ ')) { file = line.replace(/^\+\+\+ (b\/)?/, ''); continue; }
       if (!line.startsWith('+') || line.startsWith('+++')) continue;
       for (const [re, what] of LEFTOVERS) if (re.test(line)) { hits.push(`${file}: ${what}: ${line.slice(1).trim().slice(0, 120)}`); break; }
+    }
+    const gateJob = db.prepare("SELECT report FROM tests WHERE agent = ? AND sha = ? AND purpose = 'gate' AND gpu = 0 AND on_host = 0 AND report IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(a.id, a.sha);
+    const cr = goalJson(gateJob?.report, null);
+    if (cr?.checks?.length) {
+      const how = (c) => (c.head !== 'pass' ? 'fails on the head' : c.zero ? 'ran zero tests: proves nothing' : c.start === 'pass' ? 'passes on the start point too: proves nothing' : c.start === 'fail' ? 'fails on the start point, passes on the head: proves the change' : 'not run on the start point');
+      parts.push(`## The task's checks (the planner's tests for it)\n${cr.checks.map(c => `- \`${c.argv.join(' ')}\`: ${how(c)}`).join('\n')}${cr.checks_changed?.length ? `\nCheck files the implementer changed (were they weakened?): ${cr.checks_changed.join(', ')}` : ''}${cr.checks_error ? `\n(${cr.checks_error})` : ''}`);
     }
     parts.push(`## Debug leftovers added by the diff\n${hits.length ? hits.slice(0, 20).join('\n') + (hits.length > 20 ? `\n… and ${hits.length - 20} more` : '') : 'none'}`);
     const files = (await host.run(r.slot, ['git', '-C', r.dir, 'diff', '--name-only', range]).then(x => x.stdout, () => '')).split('\n').filter(Boolean);
@@ -4453,7 +4473,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     // A worker's own CPU request without a selector runs the tests for what it changed (stage 3).
     const select = a && t.requester === t.agent && t.purpose !== 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base } : null;
     const shards = shardsFor(t);
-    return { id: t.id, repo: t.repo, url: cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), ...(select ? { select } : {}), ...(shards > 1 ? { shards } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
+    const checks = t.purpose === 'gate' ? goalJson(kvGet(db, `checks:${t.id}`), null) : null;
+    return { id: t.id, repo: t.repo, url: cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), ...(select ? { select } : {}), ...(shards > 1 ? { shards } : {}), ...(checks ? { checks: checks.checks, checkFrom: checks.from } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
   }
 
   /** A full suite slower than this (median, a sharded run counted as its time × shards) is split into shards. */
@@ -4507,6 +4528,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     kvDel(db, `gpu:need:${id}`);
     kvDel(db, `gpu:wait:${id}`);
     kvDel(db, `test:progress:${id}`);
+    kvDel(db, `checks:${id}`);
     bus.emit(`test:${id}`);
     if (t.purpose === 'goal') await goalJobResult(id, report).catch(e => log(`goal job ${id}: ${e.stack || e.message}`));
     if (t.purpose === 'rerun' && t.agent) {
@@ -4567,6 +4589,10 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       return;
     }
     const cpu = round.find(x => !x.gpu && !x.on_host);
+    if (cpu?.report?.checks_weak?.length && kvGet(db, `checks-told:${a.id}`) !== t.sha) {
+      kvSet(db, `checks-told:${a.id}`, t.sha);
+      emit(a.delegator, a.id, 'checks-weak', `${a.id}: its checks prove nothing: ${cpu.report.checks_weak.join('; ')}`.slice(0, 600), now(), { sha: t.sha, job: cpu.id, weak: cpu.report.checks_weak, ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
+    }
     if (cpu?.report?.status === 'pass' && !round.some(x => x.gpu)) {
       // Per-repo opt-in ("gateGpu": true): the GPU command must pass too before merging.
       const cfg = await repoConfig(a);
