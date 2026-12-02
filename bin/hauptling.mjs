@@ -825,6 +825,7 @@ async function goalCmd(call, args) {
   ]);
   const status = (s) => [
     `Goal ${s.id} (${s.title}) on ${s.repo}: ${s.state}${s.paused ? ' (paused)' : ''}; ${s.merged}/${s.tasks.length} tasks merged; amendments ${s.amendments}/${s.amend_limit}${s.budget ? `; budget ${money(s.budget)}` : ''}`,
+    ...(s.estimate ? [`  last plan ${s.estimate}`] : []),
     ...(s.planner ? [`  planner ${s.planner.id} (${s.planner.model}): ${s.planner.state}${s.planner.warmMinutes != null ? `, warm ${s.planner.warmMinutes} min more` : ''}`] : []),
     ...s.blocks.map(b => `  BLOCKED (${b.kind}): ${b.text}`),
     ...(s.requirements.length ? ['  requirements:', ...s.requirements.map(r => `    ${r.id}: ${r.text}${verdictOf(s, r.id)}`)] : []),

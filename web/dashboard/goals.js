@@ -69,6 +69,7 @@ export function goalPanel(h, g, { act, select, selected }) {
     ? g.budget.caps.map(u => meter(u, `${u.vendor} ${u.per === 'total' ? 'total' : `/${u.per}`}: ${Math.round(u.used * 10) / 10} / ${u.pt} pt · ${u.pct}%${u.resets_at ? ` · resets in ${until(u.resets_at)}` : ''}`,
       `Points of ${u.vendor}'s ${u.per === 'total' ? 'windows charged to this goal overall' : `${u.per} window charged to this goal in the current period`}`))
     : meter(g.budget, `${money(g.budget)} · ${g.budget.pct}%`, `Budget: ${money(g.budget)} (${g.budget.pct}%)`);
+  const estimate = g.estimate && live ? h('p', { class: 'goal-facts', title: 'The last submitted plan or amendment, estimated from past tasks', text: `Last plan ${g.estimate}` }) : null;
   const retries = Object.values(g.retries || {}).reduce((n, x) => n + x, 0);
   const p = g.planner;
   const factParts = [
@@ -115,7 +116,7 @@ export function goalPanel(h, g, { act, select, selected }) {
   const followBox = follow ? h('p', { class: 'goal-followup' }, follow, g.followup?.agent ? [' ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); select(g.followup.agent); }, text: g.followup.agent })] : null, g.followup?.pr ? [' ', h('a', { href: g.followup.pr, target: '_blank', rel: 'noopener', text: 'PR' })] : null) : null;
   return h('div', { class: `goal-panel g-${g.state}`, 'data-goal': g.id },
     h('p', { class: 'goal-line' }, h('strong', { text: g.title }), ' · ', h('span', { text: goalLine(g) })),
-    blocks, bar, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, followBox, controls, specBox);
+    blocks, bar, estimate, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, followBox, controls, specBox);
 }
 
 /** Swaps in a textarea with Save/Cancel under the spec (the board re-renders on the next snapshot anyway). */

@@ -164,6 +164,111 @@ export function estimatePlan(tasks, history, modelOf = (t) => t.model || null, b
   return { usd: Math.round(usd * 100) / 100, tokens: Math.round(tokens), known, unknown };
 }
 
+/** The periods a worker's points are kept and estimated for. */
+export const ESTIMATE_PERIODS = ['5h', 'week'];
+const round2 = (n) => Math.round(n * 100) / 100;
+
+/**
+ * Points per $ of each vendor, from agents with both: {vendor: {'5h': rate, week: rate}} (a period is missing while
+ * the vendor's summed points or $ are 0). `rows`: [{vendor, usd, p5, pw}] (null: not measured).
+ */
+export function pointRates(rows) {
+  const sums = {};
+  for (const r of rows) {
+    if (!(r.usd > 0)) continue;
+    for (const [per, pts] of [['5h', r.p5], ['week', r.pw]]) {
+      if (pts == null) continue;
+      const s = ((sums[r.vendor] ||= {})[per] ||= { pts: 0, usd: 0 });
+      s.pts += pts; s.usd += r.usd;
+    }
+  }
+  return Object.fromEntries(Object.entries(sums).map(([v, per]) => [v, Object.fromEntries(Object.entries(per).filter(([, s]) => s.pts > 0).map(([k, s]) => [k, s.pts / s.usd]))]));
+}
+
+/**
+ * Estimate of a plan in usage-window points: per task the median points of past implementers with the same model and
+ * difficulty, else the same model; without either, its $ estimate (estimatePlan) × the vendor's `rates`. `history`:
+ * [{model, difficulty, usd, tokens, p5, pw}]; `targetOf(task)`: { vendor, model } it would start on (null: unknown).
+ * Map tasks as in estimatePlan. Returns { vendors: {vendor: {'5h'?, week?}}, known, unknown: [tasks with no estimate],
+ * missing: {'5h': [tasks without that one], week: […]} }.
+ */
+export function estimatePoints(tasks, history, rates, targetOf, batchesOf = () => null) {
+  const vendors = {}, unknown = [], missing = { '5h': [], week: [] };
+  let known = 0;
+  const none = (name) => { unknown.push(name); for (const per of ESTIMATE_PERIODS) missing[per].push(name); };
+  for (const t of tasks) {
+    if (t.map?.script) { known++; continue; }
+    const n = t.map ? batchesOf(t) : 1;
+    if (n == null) { none(t.name); continue; }
+    if (n === 0) { known++; continue; }
+    const target = targetOf(t);
+    if (!target?.vendor) { none(t.name); continue; }
+    const diff = t.difficulty || 'normal';
+    const usd = estimatePlan([{ ...t, map: undefined }], history, () => target.model).usd || null;
+    const per1 = {};
+    for (const [per, key] of [['5h', 'p5'], ['week', 'pw']]) {
+      const mine = history.filter(h => target.model && h.model === target.model && h[key] != null);
+      const same = mine.filter(h => (h.difficulty || 'normal') === diff);
+      const rate = rates[target.vendor]?.[per];
+      const v = median((same.length ? same : mine).map(h => h[key])) ?? (usd != null && rate ? usd * rate : null);
+      if (v != null) per1[per] = v * n;
+    }
+    if (!Object.keys(per1).length) { none(t.name); continue; }
+    known++;
+    const sum = (vendors[target.vendor] ||= {});
+    for (const per of ESTIMATE_PERIODS) {
+      if (per1[per] == null) missing[per].push(t.name);
+      else sum[per] = round2((sum[per] || 0) + per1[per]);
+    }
+  }
+  return { vendors, known, unknown, missing };
+}
+
+/** `/total` caps the 5h estimate doesn't fit in (`use` from pointsUse): [{vendor, est, left, cap}]. */
+export function overTotal(points, use) {
+  return use.filter(u => u.per === 'total').map(u => ({ vendor: u.vendor, est: points.vendors[u.vendor]?.['5h'] ?? 0, left: Math.max(0, round2(u.cap - u.used)), cap: u.cap })).filter(x => x.est > x.left);
+}
+
+const pts = (n) => String(n >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
+const hasPoints = (p) => Boolean(p) && Object.keys(p.vendors).length > 0;
+
+/** "≈ 45 claude 5h points (~2 windows at 30pt/5h)", one per vendor and period; `caps`: the goal's point caps. */
+function pointsText(points, caps) {
+  const parts = [];
+  for (const [vendor, by] of Object.entries(points.vendors)) {
+    for (const per of ESTIMATE_PERIODS) {
+      if (by[per] == null) continue;
+      // Without a week cap, a points budget shows the week estimate only when there is nothing else.
+      if (per === 'week' && caps && by['5h'] != null && !caps.some(c => c.vendor === vendor && c.per === 'week')) continue;
+      const of = (caps || []).filter(c => c.vendor === vendor && (c.per === per || (per === '5h' && c.per === 'total'))).map(c => {
+        if (c.per === 'total') return `${c.pt}pt total`;
+        const w = Math.max(1, Math.ceil(by[per] / c.pt - 1e-9));
+        return `~${w} window${w === 1 ? '' : 's'} at ${c.pt}pt/${c.per}`;
+      });
+      parts.push(`≈ ${pts(by[per])} ${vendor} ${per} points${of.length ? ` (${of.join(', ')})` : ''}`);
+    }
+  }
+  return parts.join(', ');
+}
+
+/**
+ * A plan estimate in one line, in the budget's unit (`g`: the goal; no budget: points when known, else $). `est`:
+ * estimatePlan's result with `points` (estimatePoints) beside it.
+ */
+export function estimateText(est, g) {
+  const caps = pointCaps(g);
+  const inPoints = Boolean(caps) || (g.budget_usd == null && g.budget_tokens == null && hasPoints(est.points));
+  const none = (list) => (list.length ? ` (no history for ${list.length} task(s))` : '');
+  if (inPoints) {
+    const p = est.points;
+    if (!p?.known) return 'no points history yet: no estimate';
+    return `estimate ${hasPoints(p) ? pointsText(p, caps) : '0 points'}${none(p.unknown)}`;
+  }
+  if (!est.known) return 'no cost history yet: no estimate';
+  const tokens = g.budget_tokens != null && est.tokens;
+  return `estimate ${tokens ? kfmt(est.tokens) : `$${est.usd.toFixed(2)}`}${none(est.unknown)}`;
+}
+
 /** An agent's spend for a goal's budget: { usd, tokens, priced } from its stored usage. */
 export function agentSpend(usage) {
   if (!usage) return { usd: 0, tokens: 0, priced: true };
@@ -210,24 +315,26 @@ export const windowPeriod = (window) => { const w = String(window).replace(/^[a-
  * workers on the sign-in. Each worker's share of the rise is its cost since the mark over all of theirs (a worker
  * missing from the mark started since). A reset (resets_at changed) or a fall starts fresh; an unchanged reading
  * keeps the mark, so the tokens behind the next rise all count. Returns { charges: {agent: points}, mark,
- * period: the expires_at the charges belong to }; `mark` is the same object when nothing changed.
+ * period: the expires_at the charges belong to, seen: the workers that spent tokens since the mark in this window
+ * period (their share may be 0: no rise) }; `mark` is the same object when nothing changed.
  */
 export function attribute(mark, reading, costs) {
   const resets = reading.resets_at ?? null;
   const at = reading.at || new Date().toISOString();
   const fresh = () => ({ used_pct: reading.used_pct, resets_at: resets, at, expires_at: resets || new Date(Date.parse(at) + windowMs(reading.window)).toISOString(), tokens: { ...costs } });
-  if (!mark || (mark.resets_at ?? null) !== resets) return { charges: {}, mark: fresh(), period: null };
+  if (!mark || (mark.resets_at ?? null) !== resets) return { charges: {}, mark: fresh(), period: null, seen: [] };
   // A mark with no reset time stands for one window's length from when it was made.
-  if (!resets && Date.parse(mark.expires_at) <= Date.parse(at)) return { charges: {}, mark: fresh(), period: null };
+  if (!resets && Date.parse(mark.expires_at) <= Date.parse(at)) return { charges: {}, mark: fresh(), period: null, seen: [] };
   const rise = reading.used_pct - mark.used_pct;
-  if (rise === 0) return { charges: {}, mark, period: null };
-  const next = { ...fresh(), expires_at: mark.expires_at };
-  if (rise < 0) return { charges: {}, mark: next, period: null };
   const deltas = Object.entries(costs).map(([id, c]) => [id, Math.max(0, (Number(c) || 0) - (Number(mark.tokens?.[id]) || 0))]).filter(([, d]) => d > 0);
+  const seen = deltas.map(([id]) => id);
+  if (rise === 0) return { charges: {}, mark, period: null, seen };
+  const next = { ...fresh(), expires_at: mark.expires_at };
+  if (rise < 0) return { charges: {}, mark: next, period: null, seen: [] };
   const sum = deltas.reduce((n, [, d]) => n + d, 0);
   const charges = {};
   if (sum > 0) for (const [id, d] of deltas) charges[id] = Math.round((rise * d / sum) * 10000) / 10000;
-  return { charges, mark: next, period: mark.expires_at };
+  return { charges, mark: next, period: mark.expires_at, seen };
 }
 
 /**
@@ -329,6 +436,10 @@ export function carryMinor(carried, list) {
  * (`est` from estimatePlan) and the total is under `maxUsd`. No new task (a retry, a detach) is small too.
  */
 export const smallFix = (est, maxUsd) => !est.unknown.length && est.usd < maxUsd;
+/** The estimated 5h points of every vendor together. */
+export const fiveHourPoints = (points) => round2(Object.values(points.vendors).reduce((n, v) => n + (v['5h'] || 0), 0));
+/** smallFix for a goal with a points budget: every task has a 5h estimate and their sum is under `maxPoints`. */
+export const smallFixPoints = (points, maxPoints) => Boolean(points) && !points.missing['5h'].length && fiveHourPoints(points) < maxPoints;
 
 /** The brief of a done goal's follow-up task: its minor gaps. */
 export function followupBrief(goal, gaps) {
@@ -364,8 +475,8 @@ export function budgetLine(b) {
  * What a fresh planner starts from when the old one's prompt cache has gone cold: the spec, requirements, the plan
  * with each task's state and PR, amendments, its own notes and what woke it. Markdown, capped.
  */
-export function plannerDigest({ goal, requirements = [], tasks = [], notes = '', event = '', budget = null }) {
-  const lines = [`# Goal ${goal.id}: state of play (written by Hauptling)`, '', `State: ${goal.state}${goal.reason ? ` (${goal.reason})` : ''}. Amendments used: ${goal.amendments}/${goal.amend_limit}.${budget ? ` Budget: ${budgetLine(budget)}.` : ''}`];
+export function plannerDigest({ goal, requirements = [], tasks = [], notes = '', event = '', budget = null, estimate = '' }) {
+  const lines = [`# Goal ${goal.id}: state of play (written by Hauptling)`, '', `State: ${goal.state}${goal.reason ? ` (${goal.reason})` : ''}. Amendments used: ${goal.amendments}/${goal.amend_limit}.${budget ? ` Budget: ${budgetLine(budget)}.` : ''}${estimate ? ` Last plan ${estimate}.` : ''}`];
   if (requirements.length) lines.push('', '## Requirements', ...requirements.map(r => `- ${r.id}: ${r.text}`));
   if (tasks.length) {
     lines.push('', '## Tasks');

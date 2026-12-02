@@ -189,6 +189,10 @@ const ADDED_COLUMNS = [
   ['goals', ['budget_points TEXT']],
   // Faster goal endings: goals.review = JSON {sha, gaps, minor, small, followup} (PRD part 4, "Faster goal endings").
   ['goals', ['review TEXT']],
+  // Estimates in points: the 5h and week window points charged to an agent (NULL: never measured); goals.estimate =
+  // JSON, the last submitted plan's estimate (goals.estimatePlan + points) with `amend`.
+  ['agents', ['points_5h REAL', 'points_week REAL']],
+  ['goals', ['estimate TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
