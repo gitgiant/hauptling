@@ -229,6 +229,7 @@ describe('wire formats', () => {
 
   test('the sign-in link', async () => {
     expect(parseSignIn('http://127.0.0.1:47800/?k=abc123_-x\n')).toEqual({ origin: 'http://127.0.0.1:47800', token: 'abc123_-x' })
+    expect(parseSignIn('https://box.tail1.ts.net/?k=abc\non this machine: http://127.0.0.1:47801/?k=abc\n')).toEqual({ origin: 'http://127.0.0.1:47801', token: 'abc' })
     expect(parseSignIn('Error: broker not running')).toBe(null)
   })
 })
