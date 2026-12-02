@@ -409,6 +409,27 @@ function turnMetrics(t) {
 }
 
 /**
+ * A live session's main transcript among `sources` (as a host's `transcriptSources` gives them): the newest file of
+ * `sessionId`, subagent transcripts left out. null when there is none.
+ * @param {{sources: {dir: string}[], vendor: string, sessionId: string}} opts
+ */
+export function liveTranscriptFile({ sources, vendor, sessionId }) {
+  let best = null;
+  for (const s of sources || []) {
+    if (!s?.dir || !existsSync(s.dir)) continue;
+    for (const rel of sessionFilesIn(s.dir, vendor, sessionId)) {
+      if (vendor === 'claude' && !rel.endsWith(`${sessionId}.jsonl`)) continue;
+      if (vendor === 'claude' && rel.split(/[\\/]/).length !== 2) continue;
+      const p = join(s.dir, rel);
+      let m;
+      try { m = statSync(p).mtimeMs; } catch { continue; }
+      if (!best || m > best.m) best = { p, m };
+    }
+  }
+  return best?.p ?? null;
+}
+
+/**
  * The assistant turns (model requests) of a session so far; works on a transcript still being written (a partial last
  * line is skipped). Claude: distinct assistant messages, subagents' left out. Codex: requests closed by a token_count
  * event, so one in progress isn't counted yet.

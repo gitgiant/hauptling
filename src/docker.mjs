@@ -783,7 +783,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     run,
     /** Runs argv inside a worker's container, in its clone (/work): the repo's own tools (auto-fix, PRD part 3). */
     workerExec: (id, argv, { timeout = 300e3 } = {}) => docker(['exec', '-w', '/work', container(id), ...argv], { timeout }),
-    async startWorker({ slot, id, dir, vendor, argv, resumeArgv, env, apiKey = false, mcp = { mcpServers: {} }, codegraphCache = null, onStep = () => {} }) {
+    async startWorker({ slot, id, dir, vendor, argv, resumeArgv, env, apiKey = false, mcp = { mcpServers: {} }, codegraphCache = null, onStep = () => {}, beforeLaunch = null }) {
       const onBuild = () => onStep('building worker image');
       await ensureBaseImage({ log, onBuild }); // before the network, which would build it unannounced
       await ensureNetwork({ log });
@@ -809,6 +809,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
         try { await exec(id, codegraph.SETUP, { timeout: 1800e3 }); await codegraph.save(dir, codegraphCache); log(`codegraph ${id}: index ready in ${Math.round((Date.now() - t0) / 1000)} s`); }
         catch (e) { log(`codegraph ${id}: ${e.message}`); }
       }
+      // In the running container, before the CLI reads its brief (a reviewer's facts). A failure only costs that.
+      if (beforeLaunch) { try { await beforeLaunch(); } catch (e) { log(`before launch ${id}: ${e.message}`); } }
       onStep(`launching ${vendor} CLI`);
       await startTui(id, { argv, resumeArgv });
       onStep(resumeArgv ? 'resuming session' : 'sending brief');
@@ -1140,6 +1142,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     smallFixUsd: () => config().smallFixUsd,
     /** The same threshold in estimated 5h window points, for a goal with a points budget (default 2). */
     smallFixPoints: () => config().smallFixPoints,
+    /** A PR or final reviewer is mailed to give its verdict after this many turns of a round (default 15). */
+    reviewTurns: () => config().reviewTurns,
     testRoundAsk: () => config().testRoundAsk,
     flakyRerun: () => config().flakyRerun,
 

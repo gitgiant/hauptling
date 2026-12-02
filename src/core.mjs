@@ -21,6 +21,7 @@ import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
 import * as judge from './judge.mjs';
 import { trends } from './trends.mjs';
+import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -98,7 +99,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -113,6 +114,10 @@ const CONTEXT_PCT = 60;
  * its tasks skip review and the next final review is incremental. $, or 5h window points with a points budget.
  */
 const SMALL_FIX_USD = 0.2;
+/** A PR or final reviewer is mailed once per round to give its verdict after this many turns (`reviewTurns` in config.json). */
+export const REVIEW_TURNS = 15;
+/** How long a reviewer's start or round mail waits for its review facts before going without them. */
+export const FACTS_WAIT_MS = 120e3;
 const SMALL_FIX_POINTS = 2;
 /** The pane must stay unchanged this long after the handoff before the CLI is restarted. */
 export const ROTATE_QUIET_MS = 20e3;
@@ -340,6 +345,8 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   }
 
   // ---------- spawning ----------
+  /** A reviewer's facts as its brief or round file shows them (PRD "Fewer, smaller turns" item 1). */
+  const factsSection = (ctx) => (ctx?.facts ? ctx.facts.replace(/^# /, '') : `Not ready when this was written (${ctx?.factsLate ? 'still running' : 'they run as your session starts'}): \`hauptling review facts\` waits for them. Read the diff meanwhile.`);
   function briefText(a) {
     if (a.role === 'plan') return plannerBrief(a);
     if (a.role === 'verify') return verifierBrief(a);
@@ -350,19 +357,31 @@ export function createCore({ db, host, github, notify = () => false, models = lo
 - This clone has a CodeGraph index: find code with the codegraph_explore and codegraph_node tools (in a shell: \`codegraph explore "<what you look for>"\`, \`codegraph node <symbol or file>\`) before grep or reading whole files, and tell any subagent you start to use them too.` : ''}`;
     if (a.role === 'review') {
       const impl = agentRow(a.depends_on);
+      const range = impl?.stack_base ? `${impl.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`;
+      const ctx = a.ctx;
       return `# Review: ${a.title.replace(/^Review: /, '')}
 
 You are the adversarial reviewer of another worker's change: ${a.depends_on} on branch ${impl?.branch || a.start_from}, base ${a.base}. Your clone is checked out at its head. Review it against the task brief below. Look for real problems: bugs and wrong behaviour, requirements of the brief it misses, edge cases it breaks, missing or weak tests, security problems, and anything against the repo's own conventions (its AGENTS.md or CLAUDE.md, if present). Don't fix anything: don't edit files, commit or push.
-- First run \`hauptling review facts\`: what Hauptling already checked for this head (the repo's lint, typecheck and coverage commands when it has them, debug leftovers the diff adds, where changed files are used). Don't repeat those checks; judge design and behaviour.
-- The change: ${impl?.stack_base ? `\`git diff ${impl.stack_base.slice(0, 12)}..HEAD\` and \`git log ${impl.stack_base.slice(0, 12)}..HEAD\` (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)` : `\`git diff origin/${a.base}...HEAD\` and \`git log origin/${a.base}..HEAD\``}. Run its tests if that helps you judge it.
+- This brief carries what you need to start: the task brief, the review facts (what Hauptling already checked for this head: the repo's lint, typecheck and coverage commands when it has them, debug leftovers the diff adds, where changed files are used) and the diff. Don't repeat those checks; judge design and behaviour. \`hauptling review facts\` refreshes the facts.
+- The change: \`git diff ${range}\` and \`git log ${range.replace('...', '..')}\`${impl?.stack_base ? ' (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)' : ''}${ctx ? ', below' : ''}. Run its tests if that helps you judge it.
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
 - Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "high", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
 - Then end your turn and keep the session open. When the worker reports again you get a message and your clone is moved to its new head: review again, and check that your earlier findings were addressed (\`hauptling review show\` lists them).
 - Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn.
 
+${BATCH_RULES}
+
 ## Task brief
 
 ${a.brief.trim()}
+
+## Review facts
+
+${factsSection(ctx)}
+
+## The change (\`git diff ${range}\`)
+
+${ctx?.diff || `Not included: run \`git diff --stat ${range}\`, then the hunks you need.`}
 
 ---
 Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
@@ -1415,12 +1434,26 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     const { config: mcp, missing } = codegraph.mcpConfig({ codegraph: cg, repoCfg, repoMcp });
     if (missing.length) emit(a.delegator, a.id, 'mcp-missing', `hauptling.json "mcp" names servers not in .mcp.json: ${missing.join(', ')}`);
-    const brief = briefText({ ...a, codegraph: cg });
+    // A PR or final reviewer's brief carries the diff and the review facts (PRD "Fewer, smaller turns" item 1).
+    const ctx = ['review', 'verify'].includes(a.role) ? await reviewContext(a).catch(e => { log(`review brief ${a.id}: ${e.message}`); return null; }) : null;
+    const brief = briefText({ ...a, codegraph: cg, ctx });
     // Kept out of git (and so out of commitFor's `add -A`): the brief, and pnpm's store, which pnpm puts in /work
     // because the clone is a different mount from the worker's home.
     const exclude = `printf '%s\\n' ${CLONE_EXCLUDES.join(' ')} >> "$1/.git/info/exclude"`;
     await host.run(a.slot, ['sh', '-c', `mkdir -p "$(dirname "$0")" && cat > "$0"${newClone ? ` && ${exclude}` : ''}`, briefPath, a.dir],
       { input: restart ? `${preamble}\n\n${brief}` : brief });
+    // A reviewer back for a round it hasn't judged yet: that round's file (diff since its last verdict), facts to follow.
+    const impl = a.role === 'review' ? agentRow(a.depends_on) : null;
+    const roundDue = impl && impl.review_state === 'reviewing' && impl.reviewer === a.id && db.prepare('SELECT 1 FROM reviews WHERE agent = ?').get(impl.id);
+    if (roundDue) await writeRound(a, impl, factsNow(a)).catch(e => log(`review round ${a.id}: ${e.message}`));
+    // The facts run in the new container before the CLI starts (`beforeLaunch`), then the brief is written again with them.
+    const beforeLaunch = ctx && !ctx.facts ? async () => {
+      step(a.id, 'computing review facts');
+      const facts = await factsWithin(a);
+      const again = briefText({ ...a, codegraph: cg, ctx: { ...ctx, facts, factsLate: !facts } });
+      await host.run(a.slot, ['sh', '-c', 'cat > "$0"', briefPath], { input: restart ? `${preamble}\n\n${again}` : again });
+      if (roundDue && facts) await writeRound(a, impl, facts);
+    } : undefined;
     if (a.role === 'score') await writeScoreFiles(a);
     await writeMapFiles(a).catch(e => log(`map files ${a.id}: ${e.message}`));
     const prompt = restart ? `${preamble}\n${START_PROMPT}` : START_PROMPT;
@@ -1432,7 +1465,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (a.vendor === 'claude') resumeArgv = [...args, '--resume', a.session_id, again];
       if (a.vendor === 'codex') resumeArgv = [args[0], 'resume', ...args.slice(1), a.session_id, again];
     }
-    return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text),
+    return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text), beforeLaunch,
       mcp, codegraphCache: cg ? codegraph.cacheDir(a.repo) : null,
       env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl,
         ...(process.env.HAUPTLING_MACHINE ? { HAUPTLING_MACHINE: process.env.HAUPTLING_MACHINE } : {}), // its status line's first field
@@ -1893,7 +1926,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         return canInject(vendor, event) && mail.unread(db, identity) ? { context: mail.take(db, identity).join('\n') } : {};
       }
       if (sessionId && a.session_id !== sessionId) update(identity, { session_id: sessionId });
-      if (a.role === 'review' && event === 'SessionStart') later(`review facts ${a.depends_on}`, () => reviewFacts(agentRow(identity)));
+      if (['review', 'verify'].includes(a.role) && event === 'SessionStart') later(`review facts ${a.depends_on || a.id}`, () => reviewFacts(agentRow(identity)));
       mail.touch(db, identity);
       update(identity, { last_activity_at: now() });
       if (a.state === 'restarting') return {};
@@ -3707,6 +3740,67 @@ ${g.spec.trim()}${digest ? `\n\n---\n\n${digest}` : ''}
 Hauptling worker notes: you are ${a.id}, the planner of goal ${g.id}. Work only in this clone; write only under .hauptling/.`;
   }
 
+  /** A diff from a reviewer's clone as a brief shows it, or how to read it when git can't give it. */
+  async function diffFor(r, range) {
+    try { return diffBlock(await git(r, ['diff', range]), { more: `\`git diff ${range} -- <file>\`` }); }
+    catch (e) { return `Not included (${shortError(e.message)}): run \`git diff --stat ${range}\`, then the hunks you need.`; }
+  }
+  /**
+   * What a reviewer's brief carries up front: the diff of what it reviews and the facts already computed for it.
+   * A final reviewer's `mixed`: commits of others between the goal's first and last commit on base.
+   */
+  async function reviewContext(a) {
+    if (a.role === 'review') {
+      const impl = agentRow(a.depends_on);
+      if (!impl) return null;
+      const range = impl.stack_base ? `${impl.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`;
+      return { diff: await diffFor(a, range), facts: factsNow(a) };
+    }
+    const v = verifyRange(goalRow(a.delegator));
+    if (!v) return null;
+    let mixed = null;
+    if (v.commits) {
+      const all = await git(a, ['rev-list', v.range]).then(x => x.split('\n').filter(Boolean), () => []);
+      const others = all.filter(c => !v.commits.some(g => g.startsWith(c) || c.startsWith(g)));
+      if (others.length) mixed = `${others.length} commit${others.length === 1 ? '' : 's'}`;
+    }
+    return { diff: await diffFor(a, v.range), facts: factsNow(a), mixed };
+  }
+  /**
+   * A PR reviewer's round file, `.hauptling/round-<n>.md` in its clone: the diff since its last verdict and the facts
+   * (PRD "Fewer, smaller turns" item 1). Mail is typed into the CLI, so the round mail points here instead.
+   */
+  async function writeRound(r, a, facts) {
+    const round = a.review_round || 1;
+    const prev = db.prepare('SELECT sha FROM reviews WHERE agent = ? ORDER BY id DESC LIMIT 1').get(a.id)?.sha;
+    const full = a.stack_base ? `${a.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`;
+    const since = prev && prev !== a.sha ? `${prev.slice(0, 12)}..HEAD` : null;
+    const ok = since ? await git(r, ['cat-file', '-e', `${prev}^{commit}`]).then(() => true, () => false) : false;
+    const range = ok ? since : full;
+    const text = `# Review round ${round} of ${a.id} (head ${String(a.sha).slice(0, 8)})
+
+${ok ? `The change since your last verdict (on ${prev.slice(0, 8)}) is below; the whole change: \`git diff ${full}\`.` : `${prev ? `Your last verdict's head (${prev.slice(0, 8)}) is gone (rebased): the` : 'The'} whole change is below.`} Check your earlier findings were addressed (\`hauptling review show\`), then give your verdict.
+
+## Review facts
+
+${factsSection({ facts, factsLate: !facts })}
+
+## The change (\`git diff ${range}\`)
+
+${await diffFor(r, range)}
+`;
+    const path = `${r.dir}/.hauptling/round-${round}.md`;
+    await host.run(r.slot, ['sh', '-c', 'mkdir -p "$(dirname "$0")" && cat > "$0"', path], { input: text });
+    return `.hauptling/round-${round}.md`;
+  }
+  /** The final reviewer's range (short shas): the previous final review's head..this one's (incremental), else the goal's commits. */
+  function verifyRange(g) {
+    const fin = goalJson(g?.final, {});
+    const inc = fin.incremental;
+    if (inc?.from) { const to = inc.to || fin.sha; return to ? { range: `${inc.from.slice(0, 12)}..${to.slice(0, 12)}`, sha: to } : null; }
+    const c = fin.commits || [];
+    return c.length ? { range: `${c[0].slice(0, 12)}^..${c.at(-1).slice(0, 12)}`, sha: c.at(-1), commits: c } : null;
+  }
   /** The final reviewer's brief: the requirements, and the goal's own squash commits on base (incremental: the previous gaps and the diff since). */
   function verifierBrief(a) {
     const g = goalRow(a.delegator);
@@ -3721,6 +3815,16 @@ Only blocking gaps send the goal back for another round; minor ones go to one fo
     const ending = `then run \`hauptling goal verdict --file .hauptling/verdict.json\` and end your turn. A gap needs a reason the planner can act on.`;
     const footer = `---
 Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Work only in this clone.`;
+    // The review facts and the diff, up front (PRD "Fewer, smaller turns" item 1); without them, the commands.
+    const extra = (cmd) => (a.ctx ? `
+## Review facts
+
+${factsSection(a.ctx)}
+
+## The change (\`${cmd}\`)
+
+${a.ctx.diff || `Not included: run \`${cmd.replace(/^git diff /, 'git diff --stat ')}\`, then the hunks you need.`}
+` : '');
     if (inc) {
       const from = inc.from.slice(0, 12), to = (inc.to || 'HEAD').slice(0, 12);
       const byId = new Map(reqs.map(r => [r.id, r.text]));
@@ -3738,17 +3842,20 @@ Write your verdict as JSON to .hauptling/verdict.json: one entry per gap above, 
 
 ${severity}
 
+${BATCH_RULES}
+
 ## All requirements, for reference
 
 ${reqs.map(r => `- ${r.id}: ${r.text}`).join('\n')}
-
+${extra(`git diff ${from}..${to}`)}
 ${footer}`;
     }
-    const range = commits.length ? `The goal's commits on ${g.base}, oldest first: ${commits.map(c => c.slice(0, 12)).join(', ')}. If \`git log --oneline ${commits[0].slice(0, 12)}^..HEAD\` shows only them, read them as one diff (\`git diff ${commits[0].slice(0, 12)}^..${commits.at(-1).slice(0, 12)}\`); otherwise read each with \`git show\`.` : 'The goal\'s commits are on the base branch; `git log` shows them.';
+    const range = verifyRange(g);
+    const rangeText = commits.length ? `The goal's commits on ${g.base}, oldest first: ${commits.map(c => c.slice(0, 12)).join(', ')}. ${a.ctx?.mixed ? `Other commits sit between them on ${g.base} (${a.ctx.mixed}), so the diff below holds those too: \`git show\` each goal commit to tell them apart.` : a.ctx ? 'The diff below is all of them.' : `If \`git log --oneline ${commits[0].slice(0, 12)}^..HEAD\` shows only them, read them as one diff (\`git diff ${commits[0].slice(0, 12)}^..${commits.at(-1).slice(0, 12)}\`); otherwise read each with \`git show\`.`}` : 'The goal\'s commits are on the base branch; `git log` shows them.';
     return `# Final review of goal ${g.id}: ${g.title}
 
 Every task of this goal has merged and the full test suite passes on ${g.base}. Your clone is at the latest ${g.base}. Judge, for each requirement below, whether the code now meets it. Don't edit, commit or push.
-${range}
+${rangeText}
 
 Write your verdict as JSON to .hauptling/verdict.json: [{"id": "R1", "met": true, "reason": "…"}, {"id": "R2", "met": false, "severity": "blocking", "reason": "what is missing or wrong"}], one entry per requirement, ${ending}
 
@@ -3762,6 +3869,8 @@ ${reqs.map(r => `- ${r.id}: ${r.text}`).join('\n')}
 
 ${g.spec.trim()}
 
+${BATCH_RULES}
+${extra(range ? `git diff ${range.range}` : 'git log')}
 ${footer}`;
   }
 
@@ -4603,17 +4712,30 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (r && [...ENDED, 'failed', 'exited'].includes(r.state)) r = null;
     if (!r) {
       r = spawnReviewer(a);
+      kvSet(db, `review-turns:${r.id}`, JSON.stringify({ round, since: null })); // a new reviewer: its whole session counts
       emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: reviewer ${r.id} (${r.vendor} ${r.model})${r.note ? `; ${r.note}` : ''}`);
       later(`review ${a.id}`, () => startQueued(a.delegator));
       return;
     }
     emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: ${r.id}`);
+    // A new round starts a fresh turn count (PRD "Fewer, smaller turns" item 3).
+    kvSet(db, `review-turns:${r.id}`, JSON.stringify({ round, since: now() }));
     const live = ['working', 'blocked', 'done'].includes(r.state) && r.slot;
     // A reviewer that gave its verdict is back at work (unparked if parked); a queued or starting one starts at the new head anyway.
     if (['done', 'parked', 'paused'].includes(r.state)) reworkAgent(r.id, `review round ${round}`);
-    if (live) await syncReviewer(agentRow(r.id)).catch(e => log(`review ${r.id}: moving to the new head failed: ${e.message}`));
-    if (live) later(`review facts ${a.id}`, () => reviewFacts(agentRow(r.id)));
-    await sendMail('hauptling', r.id, `Review round ${round}: ${a.id} reported again (head ${a.sha.slice(0, 8)}); your clone is now at that head. Run \`hauptling review facts\`, review the change again and check your earlier findings were addressed (\`hauptling review show\`), then give your verdict.`);
+    const text = `Review round ${round}: ${a.id} reported again (head ${a.sha.slice(0, 8)}); your clone is now at that head. Read .hauptling/round-${round}.md first: the diff since your last verdict and fresh review facts, in one file. Check your earlier findings were addressed (\`hauptling review show\`), then give your verdict.`;
+    if (!live) { // its round file is written again, with facts, when it starts (workerOptions)
+      await sendMail('hauptling', r.id, text);
+      return;
+    }
+    await syncReviewer(agentRow(r.id)).catch(e => log(`review ${r.id}: moving to the new head failed: ${e.message}`));
+    // The round's diff and facts go in a file before the mail, so the reviewer starts with all of it.
+    later(`review round ${a.id}`, async () => {
+      const facts = await factsWithin(agentRow(r.id));
+      if (agentRow(a.id).review_round !== round) return; // a newer round took over meanwhile
+      await writeRound(agentRow(r.id), agentRow(a.id), facts).catch(e => log(`review round ${r.id}: ${e.message}`));
+      await sendMail('hauptling', r.id, text);
+    });
   }
 
   // ---------- review pre-pass (PRD "Software Factory" part 3) ----------
@@ -4626,12 +4748,50 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    * (its clone is at that head): the repo's `lint`/`typecheck`/`coverage` argv (hauptling.json), debug leftovers the
    * diff adds, and CodeGraph's view of the changed files. Stored in kv `review-facts:<implementer>`; also a PR comment.
    */
-  async function reviewFacts(r) {
-    const a = r && agentRow(r.depends_on);
-    if (!a?.sha || !r.slot || !r.dir) return null;
-    const key = `review-facts:${a.id}`;
-    try { if (JSON.parse(kvGet(db, key) || '{}').sha === a.sha) return null; } catch {}
-    const range = a.stack_base ? `${a.stack_base}..${a.sha}` : `origin/${a.base}...${a.sha}`;
+  /**
+   * What a reviewer's facts are about: a PR reviewer's implementer at its head, or a final reviewer's goal range.
+   * `key` is where they are kept (kv), `sha` the head they hold for, `impl` the implementer (PR reviewers only).
+   */
+  function factsSubject(r) {
+    if (r?.role === 'review') {
+      const a = agentRow(r.depends_on);
+      return a?.sha ? { key: `review-facts:${a.id}`, sha: a.sha, range: a.stack_base ? `${a.stack_base}..${a.sha}` : `origin/${a.base}...${a.sha}`, label: a.id, impl: a } : null;
+    }
+    if (r?.role === 'verify') {
+      const v = verifyRange(goalRow(r.delegator));
+      return v ? { key: `review-facts:${r.id}`, sha: v.sha, range: v.range, label: `goal ${r.delegator}`, impl: null } : null;
+    }
+    return null;
+  }
+  /** The facts already computed for the reviewer's current subject, or null. */
+  function factsNow(r) {
+    const s = factsSubject(r);
+    if (!s) return null;
+    try { const f = JSON.parse(kvGet(db, s.key) || '{}'); return f.sha === s.sha ? f.text : null; } catch { return null; }
+  }
+  /** One run per subject head at a time: the SessionStart hook, a brief and a round mail may all ask at once. */
+  const factsRuns = new Map();
+  function reviewFacts(r) {
+    const s = factsSubject(r);
+    if (!s || !r.slot || !r.dir) return Promise.resolve(null);
+    const k = `${s.key}@${s.sha}`;
+    if (!factsRuns.has(k)) factsRuns.set(k, computeFacts(r, s).finally(() => factsRuns.delete(k)));
+    return factsRuns.get(k);
+  }
+  /** The reviewer's facts, computed if need be, waiting at most `ms`; null when not ready by then (they go on). */
+  async function factsWithin(r, ms = FACTS_WAIT_MS) {
+    const have = factsNow(r);
+    if (have) return have;
+    let t;
+    await Promise.race([reviewFacts(r).catch(e => log(`review facts ${r.id}: ${e.message}`)), new Promise(res => { t = setTimeout(res, ms); t.unref?.(); })]);
+    clearTimeout(t);
+    return factsNow(r);
+  }
+  async function computeFacts(r, s) {
+    const a = s.impl;
+    const key = s.key;
+    try { if (JSON.parse(kvGet(db, key) || '{}').sha === s.sha) return null; } catch {}
+    const range = s.range;
     const cfg = await repoConfig(r);
     const parts = [];
     for (const name of FACT_CMDS) {
@@ -4652,7 +4812,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (!line.startsWith('+') || line.startsWith('+++')) continue;
       for (const [re, what] of LEFTOVERS) if (re.test(line)) { hits.push(`${file}: ${what}: ${line.slice(1).trim().slice(0, 120)}`); break; }
     }
-    const gateJob = db.prepare("SELECT report FROM tests WHERE agent = ? AND sha = ? AND purpose = 'gate' AND gpu = 0 AND on_host = 0 AND report IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(a.id, a.sha);
+    const gateJob = a && db.prepare("SELECT report FROM tests WHERE agent = ? AND sha = ? AND purpose = 'gate' AND gpu = 0 AND on_host = 0 AND report IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(a.id, a.sha);
     const cr = goalJson(gateJob?.report, null);
     if (cr?.checks?.length) {
       const how = (c) => (c.head !== 'pass' ? 'fails on the head' : c.zero ? 'ran zero tests: proves nothing' : c.start === 'pass' ? 'passes on the start point too: proves nothing' : c.start === 'fail' ? 'fails on the start point, passes on the head: proves the change' : 'not run on the start point');
@@ -4668,25 +4828,26 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       }
       if (seen.length) parts.push(`## Where the changed files are used (CodeGraph)\n${seen.join('\n')}`);
     }
-    const text = `# Facts for ${a.id} at ${a.sha.slice(0, 8)} (computed by Hauptling, no model)\n\n${parts.join('\n\n')}`.slice(0, 12000);
-    kvSet(db, key, JSON.stringify({ sha: a.sha, text }));
-    bus.emit(`facts:${a.id}`);
-    const slug = githubSlug(a.repo);
+    const text = `# Facts for ${s.label} at ${s.sha.slice(0, 8)} (computed by Hauptling, no model)\n\n${parts.join('\n\n')}`.slice(0, 12000);
+    kvSet(db, key, JSON.stringify({ sha: s.sha, text }));
+    bus.emit(`facts:${key}`);
+    const slug = a && githubSlug(a.repo);
     if (slug && a.pr_number && github.prComment) Promise.resolve(github.prComment(slug, a.pr_number, `### Pre-review facts (${a.sha.slice(0, 8)})\n\n${text.replace(/^# .*\n\n/, '')}`.slice(0, 60000))).catch(e => log(`facts comment ${a.id}: ${e.message}`));
     return text;
   }
   /** `hauptling review facts` (a reviewer): the facts for its implementer's head, waiting up to `timeout` s for them. */
   async function reviewFactsGet(who, { timeout = 240 } = {}) {
     const r = agentRow(who.agent);
-    if (r?.role !== 'review') throw new Error('Only reviewers have review facts');
-    const a = agentRow(r.depends_on);
-    const read = () => { try { const f = JSON.parse(kvGet(db, `review-facts:${a.id}`) || '{}'); return f.sha === a.sha ? f.text : null; } catch { return null; } };
+    if (!['review', 'verify'].includes(r?.role)) throw new Error('Only reviewers have review facts');
+    const s = factsSubject(r);
+    if (!s) return { text: 'No change to give facts about yet.' };
+    const read = () => factsNow(r);
     let text = read();
     if (!text) {
-      later(`review facts ${a.id}`, () => reviewFacts(r));
+      later(`review facts ${s.label}`, () => reviewFacts(r));
       const end = Date.now() + Math.min(Number(timeout) || 240, 540) * 1000;
       while (!text && Date.now() < end) {
-        await new Promise(res => { const t = setTimeout(res, Math.min(5000, end - Date.now())); bus.once(`facts:${a.id}`, () => { clearTimeout(t); res(); }); });
+        await new Promise(res => { const t = setTimeout(res, Math.min(5000, end - Date.now())); bus.once(`facts:${s.key}`, () => { clearTimeout(t); res(); }); });
         text = read();
       }
     }
@@ -6523,6 +6684,32 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   /** Every minute: PR state for done agents (merged → free the slot; CI failure → wake the worker). */
+  const reviewTurns = () => { const n = Number(host.reviewTurns?.() ?? REVIEW_TURNS); return Number.isInteger(n) && n > 0 ? n : REVIEW_TURNS; };
+  /**
+   * Turn budget (PRD "Fewer, smaller turns" item 3): a PR or final reviewer whose verdict is due and that has used
+   * `reviewTurns` turns of this round (its live transcript) is mailed once to give its verdict now. kv
+   * `review-turns:<reviewer>` = {round, since, mailed}; requestReview starts each round's count.
+   */
+  async function reviewTurnBudget() {
+    if (!host.transcriptSources) return;
+    const budget = reviewTurns();
+    for (const r of db.prepare("SELECT * FROM agents WHERE role IN ('review', 'verify') AND state = 'working' AND host = 'hub' AND session_id IS NOT NULL").all()) {
+      let round = 1, due;
+      if (r.role === 'review') { const a = agentRow(r.depends_on); due = a?.reviewer === r.id && a.review_state === 'reviewing'; round = a?.review_round || 1; }
+      else { const g = goalRow(r.delegator); due = g?.state === 'verifying' && goalJson(g.final, {}).verifier === r.id; }
+      if (!due) continue;
+      let st = goalJson(kvGet(db, `review-turns:${r.id}`), {});
+      if (st.round !== round) { st = { round, since: round === 1 ? null : now() }; kvSet(db, `review-turns:${r.id}`, JSON.stringify(st)); }
+      if (st.mailed) continue;
+      const file = improve.liveTranscriptFile({ sources: host.transcriptSources({ slot: r.slot, vendor: r.vendor, id: r.id }), vendor: r.vendor, sessionId: r.session_id });
+      const turns = file ? improve.turnCount(file, { since: st.since }) : null;
+      if (turns == null || turns < budget) continue;
+      kvSet(db, `review-turns:${r.id}`, JSON.stringify({ ...st, mailed: true, turns }));
+      const how = r.role === 'review' ? '`hauptling review approve --summary "…"` or `hauptling review changes --file .hauptling/findings.json --summary "…"`' : '`hauptling goal verdict --file .hauptling/verdict.json`';
+      await sendMail('hauptling', r.id, `Turn budget: ${turns} turns on this ${r.role === 'review' ? `review round` : 'final review'} (budget ${budget}). Give your verdict now with what you have: ${how}.`);
+      emit(r.delegator, r.depends_on || r.id, 'review-turns', `${r.id} used ${turns} turns on ${r.role === 'review' ? `review round ${round} of ${r.depends_on}` : `the final review of ${r.delegator}`} (budget ${budget}): told to give its verdict now`, now(), { reviewer: r.id, round, turns, budget });
+    }
+  }
   async function poll() {
     await refreshUsage({ force: true }).catch(e => log(`usage: ${e.message}`));
     // A usage window may have reset: queued spawns that were waiting for it can start.
@@ -6536,6 +6723,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     await watchTests().catch(e => log(`test watchdog: ${e.message}`));
     syncTests();
     goalTick();
+    await reviewTurnBudget().catch(e => log(`review turns: ${e.message}`));
     for (const a of db.prepare("SELECT * FROM agents WHERE state IN ('done','parked','working','queued','spawning','blocked') AND pr_number IS NOT NULL AND host = 'hub'").all()) {
       if (!['done', 'parked', 'working'].includes(a.state) && !peerWoken(a.id)) continue;
       try {
