@@ -809,6 +809,9 @@ test('blocking + minor: the planner amends for the blocking gap; a small fix ski
   assert.match(brief, /\(incremental\)/);
   assert.match(brief, /- R1 \(The API answers\): answers 500 on empty input/);
   assert.ok(brief.includes(`git diff ${gateSha.slice(0, 12)}..${'d'.repeat(12)}`), 'the diff range since the previous final review');
+  assert.ok(brief.includes(`## The change (\`git diff ${gateSha.slice(0, 12)}..${'d'.repeat(12)}\`)`), 'the diff since, up front');
+  assert.match(brief, /## Review facts\n\n/);
+  assert.match(brief, /## How to work: few turns, small outputs/);
   assert.doesNotMatch(brief, /## Spec/);
   const v = verifierOf(t, r.goal);
   await assert.rejects(t.core.call('goal.verdict', { verdict: [{ id: 'R2', met: true }] }, t.as(v)), /misses R1: give one for each gap of the previous review/);
