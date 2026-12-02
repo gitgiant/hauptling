@@ -4,7 +4,7 @@ import * as A from './agents.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
-import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, isDisabled, launchArgv, loadModels, nextVendor, pick, preferOf, setPrefer, setVendorEnabled, shortModel, tierName, vendorsAfter } from './models.mjs';
+import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, nextVendor, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
@@ -5182,16 +5182,18 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (['reviewing', 'stuck'].includes(a.review_state) && a.review_sha === a.sha) return;
     const round = (a.review_round || 0) + 1;
     update(a.id, { review_state: 'reviewing', review_sha: a.sha, review_round: round });
+    a = agentRow(a.id);
     let r = a.reviewer ? agentRow(a.reviewer) : null;
     if (r && A.settled(r)) r = null;
     if (!r) {
       r = spawnReviewer(a);
       kvSet(db, `review-turns:${r.id}`, JSON.stringify({ round, since: null })); // a new reviewer: its whole session counts
-      emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: reviewer ${r.id} (${r.vendor} ${r.model})${r.note ? `; ${r.note}` : ''}`);
+      emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: reviewer ${r.id} (${r.vendor} ${r.model}${effortNote(r.model, r.effort)})${r.note ? `; ${r.note}` : ''}`);
       later(`review ${a.id}`, () => startQueued(a.delegator));
       return;
     }
-    emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: ${r.id}`);
+    const next = roundEffort(models(), a, r);
+    emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: ${r.id}${effortNote(next.model, next.effort, ' (', ')')}`);
     // A new round starts a fresh turn count (PRD "Fewer, smaller turns" item 3).
     kvSet(db, `review-turns:${r.id}`, JSON.stringify({ round, since: now() }));
     kvSet(db, `review-fresh:${r.id}`, String(round));
@@ -5219,7 +5221,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (A.ended(cur)) return kvDel(db, key);
       await Promise.resolve(host.dropSession?.(id)).catch(e => log(`drop session ${id}: ${e.message}`));
       const usage = goalJson(cur.usage, null);
-      update(id, { session_id: null, ...(usage ? { usage: JSON.stringify({ ...usage, context_pct: null, context_tokens: null }) } : {}) });
+      const impl = agentRow(cur.depends_on);
+      update(id, { ...(impl ? roundEffort(models(), impl, cur) : {}), session_id: null, ...(usage ? { usage: JSON.stringify({ ...usage, context_pct: null, context_tokens: null }) } : {}) });
       for (const k of [key, `question:${id}`, `screen:${id}`, `nudged:${id}`, `watch:${id}`]) kvDel(db, k);
       if (contained && A.frozen(cur)) agents.giveWay(id, { idle: 0 });
       else if (contained && A.reported(cur)) agents.park(id, { idle: 0 });
@@ -5229,6 +5232,13 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       else if (contained) unpark(next, why);
     } finally { changing.delete(id); }
   }
+
+  /** A reviewer's model and effort for the round `impl` is in: lighter once there is a verdict to follow up. */
+  function roundEffort(cfg, impl, r) {
+    const { model, effort } = r;
+    return previousReview(impl) ? followUpEffort(cfg, r.vendor, model, effort) : { model, effort };
+  }
+  const effortNote = (model, effort, open = ', ', close = '') => { const e = shownEffort(model, effort); return e ? `${open}effort ${e}${close}` : ''; };
 
   // ---------- review pre-pass (PRD "Software Factory" part 3) ----------
   /** Lines a diff adds that are usually left over from debugging. */
@@ -5387,11 +5397,13 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   function spawnReviewer(a) {
     const cfg = models();
     const { vendor, entry, note } = reviewerChoice(cfg, a);
-    const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
+    // A successor taking over after a verdict is a follow-up round too.
+    const { model, effort } = roundEffort(cfg, a, { vendor, model: entry.id, effort: effortFor(cfg, vendor, entry) });
+    const id = `${vendor}_${sanitizeModel(model)}_${hex(3).slice(0, 5)}`;
     const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(a.delegator).n;
-    agents.create({ id, delegator: a.delegator, vendor, model: entry.id, repo: a.repo, base: a.base, brief: a.brief, title: `Review: ${a.title}`.slice(0, 72), role: 'review', depends_on: a.id, start_from: a.branch, effort: effortFor(cfg, vendor, entry), want_host: 'hub', priority: front });
+    agents.create({ id, delegator: a.delegator, vendor, model, repo: a.repo, base: a.base, brief: a.brief, title: `Review: ${a.title}`.slice(0, 72), role: 'review', depends_on: a.id, start_from: a.branch, effort, want_host: 'hub', priority: front });
     update(a.id, { reviewer: id });
-    return { id, vendor, model: entry.id, note };
+    return { id, vendor, model, effort, note };
   }
 
   /** Moves a reviewer's clone to its implementer's pushed head (the broker fetches: workers hold no GitHub credentials). */

@@ -150,6 +150,28 @@ test('round 2: the reviewer starts with no resume; its brief has the last sha, t
   assert.equal(db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ?').get(rid).n, 0, 'the brief says it all');
 });
 
+for (const [name, from, to, line] of [
+  ['a high round 1 drops to medium', { vendor: 'claude', model: 'opus-5-5', effort: 'high' }, { model: 'opus-5-5', effort: 'medium' }, /\(effort medium\)/],
+  ['an agy -high reviewer moves to -medium', { vendor: 'agy', model: 'claude-opus-5-5-high', effort: null }, { model: 'claude-opus-5-5-medium', effort: null }, /\(effort medium\)/],
+  ['a medium round 1 stays', { vendor: 'claude', model: 'sonnet-5-5', effort: 'medium' }, { model: 'sonnet-5-5', effort: 'medium' }, /\(effort medium\)/],
+]) {
+  test(`round 2 effort: ${name}`, async () => {
+    const { db, host, core, row, as, id, rid, passGate } = await reviewed();
+    db.prepare('UPDATE agents SET vendor = ?, model = ?, effort = ? WHERE id = ?').run(from.vendor, from.model, from.effort, rid);
+    const starts = [];
+    const start = host.startWorker;
+    host.startWorker = async (o) => { starts.push(o); return start(o); };
+    await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid)); await settle();
+    host.state.head = 'bbbb2222';
+    await core.call('report', { text: 'fixed' }, as(id)); await settle();
+    await passGate(); await settle();
+    const r = row(rid);
+    assert.deepEqual({ model: r.model, effort: r.effort }, to);
+    assert.equal(starts.filter(s => s.id === rid).length, 1, 'started again');
+    assert.match(db.prepare("SELECT text FROM events WHERE kind = 'review-requested' ORDER BY id DESC").get().text, line);
+  });
+}
+
 test('context budget: a reviewer past reviewContextK is mailed once per round', async () => {
   const { db, host, core, row, as, rid } = await reviewed();
   db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run('claude', rid);

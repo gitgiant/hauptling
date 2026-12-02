@@ -161,6 +161,23 @@ export function effortFor(cfg, vendor, entry, override) {
   return v.effortArgs ? override || entry.effort || cfg.effort?.[entry.tier] || null : null;
 }
 
+const HEAVY_EFFORTS = ['high', 'xhigh', 'max', 'ultra'];
+const ID_EFFORT = /-(minimal|low|medium|high|xhigh|max|ultra)$/;
+
+/**
+ * The model and effort of a follow-up review round (PRD "Lean review rounds"): medium when it was high or above. A
+ * vendor without effortArgs carries the effort in its model ids: its -medium variant, if models.json has one.
+ */
+export function followUpEffort(cfg, vendor, model, effort) {
+  if (cfg.vendors[vendor]?.effortArgs) return { model, effort: HEAVY_EFFORTS.includes(effort) ? 'medium' : effort };
+  const m = ID_EFFORT.exec(model);
+  const medium = m && HEAVY_EFFORTS.includes(m[1]) ? cfg.vendors[vendor]?.models.find(x => x.id === model.replace(ID_EFFORT, '-medium')) : null;
+  return { model: medium ? medium.id : model, effort };
+}
+
+/** The effort a worker runs at, for messages: its own, else the one its model id ends in; null = vendor default. */
+export const shownEffort = (model, effort) => effort || ID_EFFORT.exec(model)?.[1] || null;
+
 /** argv for a vendor's TUI with a model entry, initial prompt and optional effort. */
 export function launchArgv(cfg, vendor, entry, prompt, effort = null) {
   const v = cfg.vendors[vendor];
