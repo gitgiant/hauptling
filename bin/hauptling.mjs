@@ -167,7 +167,7 @@ async function main() {
         return attachSession(s.sid);
       }
       if (args._[0] !== 'start') { const list = await call('delegator.list'); return out(list.map(d => `${d.id} ${d.active ? 'active' : 'ended'} ${d.cli || ''} ${d.repo || ''} max ${d.max_agents}${d.host ? ` host ${d.host}` : ''}`).join('\n') || 'none'); }
-      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args['no-gate'], automerge: !args['no-automerge'], host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
+      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args.noGate, automerge: !args.noAutomerge, host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
       return out(`Delegator ${r.id} started${r.host ? ` on ${r.host}` : ''}. Pass --delegator ${r.id} on every spawn, wait, status, handoff and resume.`);
     }
     case 'resume': {
@@ -541,8 +541,7 @@ function bill(r) {
  * each step as it comes; then this terminal attaches.
  */
 async function delegatorRun(call, args) {
-  const raw = args.repo || '.';
-  const repo = /^[\w.-]+\/[\w.-]+$/.test(raw) && !existsSync(raw) ? raw : resolve(raw);
+  const repo = normalizeRepo(args.repo || '.');
   const { launch } = await call('delegator.launch', { repo, cli: args.cli || 'claude', strict: false });
   let shown = 0, p;
   for (;;) {

@@ -14,6 +14,7 @@ process.stdin.on('data', d => { input += d; }).on('end', () => {
   let out;
   try {
     const db = new DatabaseSync(path, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout = 3000;'); } catch {}
     const stmt = db.prepare(sql);
     const columns = stmt.columns().map(c => c.name);
     const rows = [];

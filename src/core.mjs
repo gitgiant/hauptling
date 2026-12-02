@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { kvDel, kvGet, kvSet, tx, QUEUE_ORDER, IN_QUEUE, HELD, isHeld } from './db.mjs';
+import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx, QUEUE_ORDER, IN_QUEUE, HELD, isHeld } from './db.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
 import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, isDisabled, launchArgv, loadModels, nextVendor, pick, preferOf, setPrefer, setVendorEnabled, shortModel, tierName, vendorsAfter } from './models.mjs';
@@ -672,7 +672,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     // start_from names a branch.
     if (branch !== a.branch) db.prepare('UPDATE agents SET start_from = ? WHERE start_from = ? AND id != ?').run(branch, a.branch, id);
-    for (const key of ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'stall']) db.prepare('UPDATE kv SET key = ? WHERE key = ?').run(`${key}:${id}`, `${key}:${old}`);
+    kvRenameAgent(db, old, id);
     db.prepare('INSERT INTO aliases (old, new) VALUES (?, ?)').run(old, id);
     return { id, branch };
   }
@@ -1418,14 +1418,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
     }
     await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));
-    kvDel(db, `screen:${a.id}`);
-    kvDel(db, `held-gate:${a.id}`);
-    kvDel(db, `held-land:${a.id}`);
-    kvDel(db, `held-merge:${a.id}`);
-    kvDel(db, `peer-woken:${a.id}`);
-    kvDel(db, `nudged:${a.id}`);
+    kvCleanAgent(db, a.id);
     screens.delete(a.id);
-    kvDel(db, `watch:${a.id}`);
     update(a.id, { state, idle: 0, paused_state: null, parked: 0 });
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
     await startQueued(a.delegator);
@@ -2447,7 +2441,6 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * count; see runner.mjs progressTracker) is kept for the dashboard while the job runs.
    */
   function testHeartbeat({ id, progress } = {}) {
-    kvSet(db, 'runner_seen', Date.now());
     if (!id || !progress || typeof progress !== 'object') return { ok: true };
     if (!db.prepare("SELECT 1 FROM tests WHERE id = ? AND state = 'running'").get(id)) return { ok: true };
     const { step, line, results } = progress;
@@ -2649,7 +2642,6 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   async function claim({ wait = 25, gpu = false } = {}) {
-    kvSet(db, gpu ? 'gpu_runner_seen' : 'runner_seen', Date.now());
     const next = async () => {
       const loading = !gpu && loadLimits();
       if (loading) await loading;

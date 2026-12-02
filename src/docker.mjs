@@ -1107,4 +1107,3 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
 }
 
 export const dockerReady = () => docker(['info', '--format', '{{.ServerVersion}}'], { timeout: 20e3 }).then(r => r.stdout.trim(), () => null);
-export { dirname };

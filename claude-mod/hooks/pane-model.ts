@@ -211,8 +211,8 @@ export function hostChoices(board: Board | null): string[] {
  * swap with the neighbour (`before`/`after` it), top and bottom go to the ends.
  */
 export function moveOf(board: Board | null, a: Agent, key: 'up' | 'down' | 'top' | 'bottom'): { to: MoveTo } | { error: string } {
-  if (a.queue == null) return { error: 'not in the queue' }
-  const q = (board?.agents ?? []).filter(x => x.delegator === a.delegator && x.queue != null).sort((x, y) => x.queue! - y.queue!)
+  if (a.queue == null || a.ended) return { error: 'not in the queue' }
+  const q = (board?.agents ?? []).filter(x => x.delegator === a.delegator && x.queue != null && !x.ended && Boolean(x.unpark) === Boolean(a.unpark)).sort((x, y) => x.queue! - y.queue!)
   const i = q.findIndex(x => x.id === a.id)
   const first = i <= 0, last = i >= q.length - 1
   if ((key === 'up' || key === 'top') && first) return { error: 'already first in the queue' }

@@ -72,6 +72,15 @@ describe('queue moves', () => {
     expect(moveOf(b, q3, 'bottom')).toEqual({ error: 'already last in the queue' })
     expect(moveOf(b, run, 'up')).toEqual({ error: 'not in the queue' })
   })
+  test('unparking agents are a group of their own at the front; ended ones do not move', async () => {
+    const u = agent({ id: 'u', title: 'Back', state: 'queued', queue: 0, unpark: 'mail' })
+    const gone = agent({ id: 'g', title: 'Gone', state: 'merged', queue: 4, ended: true })
+    const mixed = board([u, q1, q2, gone])
+    expect(moveOf(mixed, q1, 'up')).toEqual({ error: 'already first in the queue' })
+    expect(moveOf(mixed, u, 'down')).toEqual({ error: 'already last in the queue' })
+    expect(moveOf(mixed, q2, 'down')).toEqual({ error: 'already last in the queue' })
+    expect(moveOf(mixed, gone, 'up')).toEqual({ error: 'not in the queue' })
+  })
 })
 
 describe('header line', () => {

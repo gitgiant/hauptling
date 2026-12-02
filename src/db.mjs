@@ -76,65 +76,72 @@ CREATE TABLE IF NOT EXISTS commands (
 CREATE INDEX IF NOT EXISTS commands_pending ON commands (host, acked_at);
 `;
 
+/**
+ * Columns added after phase 1 shipped, per table, in the order they were added. A fresh store gets them from the
+ * ALTERs below too (SCHEMA keeps the phase-1 tables); an existing one gets the ones it lacks.
+ */
+const ADDED_COLUMNS = [
+  // usage: latest normalized usage JSON (src/usage.mjs); kept as the final total once the agent ends.
+  // billing: 'api' (the vendor's API key) or 'plan' (the slot's sign-in), fixed when the agent starts.
+  // usage_start: the vendor's window readings at launch (src/usage.mjs windowSnapshot), for per-task deltas.
+  // auto: pick options (JSON) of a spawn whose vendor the rotation chose; while queued it may move to a vendor with headroom.
+  // parked: paused, then its container removed to free the slot (PRD "Paused workers give way"). paused_at: when it was paused.
+  ['agents', ["role TEXT NOT NULL DEFAULT 'impl'", 'depends_on TEXT', 'start_from TEXT', 'usage TEXT', 'billing TEXT', 'usage_start TEXT', 'effort TEXT', 'paused_state TEXT', 'unpark TEXT', 'auto TEXT', 'parked INTEGER NOT NULL DEFAULT 0', 'paused_at TEXT']],
+  // Start progress (PRD "Start progress"): the step a starting agent is at, since when, and why a start failed there.
+  ['agents', ['step TEXT', 'step_at TEXT', 'step_error TEXT']],
+  // Standing checks (PRD "Starts never stay stuck" → "Standing checks"): the agent's open [stuck] causes, JSON [{cause, text, since}].
+  ['agents', ['stuck TEXT']],
+  ['asks', ['nonce TEXT']],
+  // Test watchdog: attempt counts reruns after a lost runner; retry_note says why ("retrying (2/3): …").
+  ['tests', ['attempt INTEGER NOT NULL DEFAULT 1', 'retry_note TEXT']],
+  // Host jobs (PRD "Host tests in the gate"): on_host = 1 runs the repo's "host" command on the host, not in a container.
+  ['tests', ['on_host INTEGER NOT NULL DEFAULT 0']],
+  // Per-delegator merge settings: gate (hauptling test job before merging), automerge (broker merges rather than stopping at [ready]).
+  ['delegators', ['gate INTEGER NOT NULL DEFAULT 1', 'automerge INTEGER NOT NULL DEFAULT 1']],
+  // Delegators on the dashboard: the host tmux session its CLI runs in (src/delegators.mjs), when it runs under Hauptling.
+  ['delegators', ['tmux TEXT']],
+  // Several hosts: where an agent or test job runs ('hub' = this machine).
+  ['agents', ["host TEXT NOT NULL DEFAULT 'hub'"]],
+  ['tests', ["host TEXT NOT NULL DEFAULT 'hub'"]],
+  // Queue order (lower starts first), per delegator; rows from before the column are numbered by creation (backfilled below).
+  ['agents', ['priority INTEGER NOT NULL DEFAULT 0']],
+  // Part 2: placement (delegators.host NULL = auto; agents.want_host = a `spawn --host` pin; agents.gpu = `spawn --gpu`),
+  // and asks.remote_id = the satellite's own id for a question mirrored to the hub.
+  ['delegators', ['host TEXT']],
+  ['agents', ['want_host TEXT', 'gpu INTEGER NOT NULL DEFAULT 0']],
+  ['asks', ['remote_id INTEGER']],
+  // No stuck agents, part 2: the hook heartbeat and the idle nudge setting.
+  ['agents', ['last_activity_at TEXT']],
+  ['delegators', ['nudge INTEGER NOT NULL DEFAULT 1']],
+  // Flows: the running flow's progress as JSON { id, done, total, failed, at } (PRD "Flows").
+  ['agents', ['flow TEXT']],
+  // Leaner long sessions: quiet = waits for the next waking event; woke = this event ended a delegator's `wait`.
+  ['events', ['quiet INTEGER NOT NULL DEFAULT 0', 'woke INTEGER NOT NULL DEFAULT 0']],
+];
+
+/** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
+function ensureColumns(db) {
+  for (const [table, defs] of ADDED_COLUMNS) {
+    const have = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
+    for (const def of defs) {
+      const name = def.split(' ')[0];
+      if (have.has(name)) continue;
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${def}`);
+      if (table === 'agents' && name === 'priority') {
+        db.exec(`UPDATE agents SET priority = (SELECT COUNT(*) FROM agents b WHERE b.delegator = agents.delegator
+          AND (b.created_at < agents.created_at OR (b.created_at = agents.created_at AND b.rowid <= agents.rowid)))`);
+      }
+    }
+  }
+}
+
 /** Opens (and migrates) the store. Only the broker process calls this. */
 export function openDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
-  // Columns added after phase 1 shipped; ALTER fails harmlessly when they exist.
-  // usage: latest normalized usage JSON (src/usage.mjs); kept as the final total once the agent ends.
-  // parked: paused, then its container removed to free the slot (PRD "Paused workers give way"). paused_at: when it was paused.
-  // billing: 'api' (the vendor's API key) or 'plan' (the slot's sign-in), fixed when the agent starts.
-  // auto: pick options (JSON) of a spawn whose vendor the rotation chose; while queued it may move to a vendor with headroom.
-  // usage_start: the vendor's window readings at launch (src/usage.mjs windowSnapshot), for per-task deltas.
-  for (const col of ["role TEXT NOT NULL DEFAULT 'impl'", 'depends_on TEXT', 'start_from TEXT', 'usage TEXT', 'billing TEXT', 'usage_start TEXT', 'effort TEXT', 'paused_state TEXT', 'unpark TEXT', 'auto TEXT', 'parked INTEGER NOT NULL DEFAULT 0', 'paused_at TEXT']) {
-    try { db.exec(`ALTER TABLE agents ADD COLUMN ${col}`); } catch {}
-  }
-  // Start progress (PRD "Start progress"): the step a starting agent is at, since when, and why a start failed there.
-  for (const col of ['step TEXT', 'step_at TEXT', 'step_error TEXT']) {
-    try { db.exec(`ALTER TABLE agents ADD COLUMN ${col}`); } catch {}
-  }
-  // Standing checks (PRD "Starts never stay stuck" → "Standing checks"): the agent's open [stuck] causes, JSON [{cause, text, since}].
-  try { db.exec('ALTER TABLE agents ADD COLUMN stuck TEXT'); } catch {}
-  try { db.exec('ALTER TABLE asks ADD COLUMN nonce TEXT'); } catch {}
-  // Test watchdog: attempt counts reruns after a lost runner; retry_note says why ("retrying (2/3): …").
-  for (const col of ['attempt INTEGER NOT NULL DEFAULT 1', 'retry_note TEXT']) {
-    try { db.exec(`ALTER TABLE tests ADD COLUMN ${col}`); } catch {}
-  }
-  // Host jobs (PRD "Host tests in the gate"): on_host = 1 runs the repo's "host" command on the host, not in a container.
-  try { db.exec('ALTER TABLE tests ADD COLUMN on_host INTEGER NOT NULL DEFAULT 0'); } catch {}
-  // Per-delegator merge settings: gate (hauptling test job before merging), automerge (broker merges rather than stopping at [ready]).
-  for (const col of ['gate INTEGER NOT NULL DEFAULT 1', 'automerge INTEGER NOT NULL DEFAULT 1']) {
-    try { db.exec(`ALTER TABLE delegators ADD COLUMN ${col}`); } catch {}
-  }
-  // Delegators on the dashboard: the host tmux session its CLI runs in (src/delegators.mjs), when it runs under Hauptling.
-  try { db.exec('ALTER TABLE delegators ADD COLUMN tmux TEXT'); } catch {}
-  // Several hosts: where an agent or test job runs ('hub' = this machine).
-  for (const t of ['agents', 'tests']) {
-    try { db.exec(`ALTER TABLE ${t} ADD COLUMN host TEXT NOT NULL DEFAULT 'hub'`); } catch {}
-  }
-  // Queue order (lower starts first), per delegator; rows from before the column are numbered by creation.
-  try {
-    db.exec('ALTER TABLE agents ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
-    db.exec(`UPDATE agents SET priority = (SELECT COUNT(*) FROM agents b WHERE b.delegator = agents.delegator
-      AND (b.created_at < agents.created_at OR (b.created_at = agents.created_at AND b.rowid <= agents.rowid)))`);
-  } catch {}
-  // Part 2: placement (delegators.host NULL = auto; agents.want_host = a `spawn --host` pin; agents.gpu = `spawn --gpu`),
-  // and asks.remote_id = the satellite's own id for a question mirrored to the hub.
-  for (const [t, col] of [['delegators', 'host TEXT'], ['agents', 'want_host TEXT'], ['agents', 'gpu INTEGER NOT NULL DEFAULT 0'], ['asks', 'remote_id INTEGER']]) {
-    try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${col}`); } catch {}
-  }
-  // No stuck agents, part 2: the hook heartbeat and the idle nudge setting.
-  for (const [t, col] of [['agents', 'last_activity_at TEXT'], ['delegators', 'nudge INTEGER NOT NULL DEFAULT 1']]) {
-    try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${col}`); } catch {}
-  }
-  // Flows: the running flow's progress as JSON { id, done, total, failed, at } (PRD "Flows").
-  try { db.exec('ALTER TABLE agents ADD COLUMN flow TEXT'); } catch {}
-  // Leaner long sessions: quiet = waits for the next waking event; woke = this event ended a delegator's `wait`.
-  for (const col of ['quiet INTEGER NOT NULL DEFAULT 0', 'woke INTEGER NOT NULL DEFAULT 0']) {
-    try { db.exec(`ALTER TABLE events ADD COLUMN ${col}`); } catch {}
-  }
+  ensureColumns(db);
   return db;
 }
 
@@ -148,6 +155,18 @@ export const isHeld = (a) => a?.state === 'paused' && (Boolean(a.parked) || ['qu
 export const kvGet = (db, key) => db.prepare('SELECT value FROM kv WHERE key = ?').get(key)?.value ?? null;
 export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run(key);
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
+
+/** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends. */
+export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost'];
+export function kvCleanAgent(db, id) {
+  const del = db.prepare('DELETE FROM kv WHERE key = ?');
+  // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.
+  for (const k of AGENT_KV_PREFIXES) if (k !== 'stuck') del.run(`${k}:${id}`);
+}
+export function kvRenameAgent(db, oldId, newId) {
+  const up = db.prepare('UPDATE kv SET key = ? WHERE key = ?');
+  for (const k of AGENT_KV_PREFIXES) up.run(`${k}:${newId}`, `${k}:${oldId}`);
+}
 
 export function tx(db, fn) {
   db.exec('BEGIN IMMEDIATE');
