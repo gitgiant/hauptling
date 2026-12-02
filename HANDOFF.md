@@ -2,9 +2,9 @@
 
 ## State
 - `main` pushed; image `b53ca09487dc` built, broker restarted after it; #70, #72 merged later (restart unconfirmed). Satellites not.
-- Not live (image + broker restart + `setup --no-host --no-login`): Flows v1, test loop 1, Leaner sessions A, C, Factory 1–3.
+- Not live (image + broker restart + `setup --no-host --no-login`): Flows v1, test loop 1, Leaner sessions A, C, Factory 1–4.
 - Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
-- Factory part 3 (deterministic core) on `main`; parts 4 (goals), 5 decided in `PRD.md`. Next: build 4.
+- Factory part 4 (goals) built on branch `factory-goals`, not merged; `npm test` green. Part 5 (map tasks) decided in `PRD.md`, next.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Header tidy-up, Start progress, favicon.
@@ -20,7 +20,6 @@
 - Placement ignores satellite usage.
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`. Discard main's `.mcp.json`, `.codex/hooks.json` edits, then sync (restarts the game).
 - Unknown: can Codex/agy drop a repo's MCP servers; agy's bare config, `context_pct`, API key vs OAuth.
-- Codex prices in `models.json` are `null` (cost "unknown").
 
 ## This machine
 - Only `hl-w1` holds sign-ins (Claude: 3; `signins claude 1` shares it). Console key spend includes another key's.
