@@ -376,7 +376,7 @@ async function main() {
       if (sub === 'show') {
         const r = await call('plan.show', { delegator: args.delegator, plan });
         if (!plan) return out(r.plans.length ? r.plans.map(p => `${p.id}  ${p.state.padEnd(9)} ${p.tasks} tasks  ${p.title}`).join('\n') : 'No plans.');
-        return out([`Plan ${r.plan}${r.title ? ` (${r.title})` : ''}: ${r.state}`, ...r.tasks.map(t => `  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`)].join('\n'));
+        return out([`Plan ${r.plan}${r.title ? ` (${r.title})` : ''}: ${r.state}`, ...r.tasks.flatMap(t => [`  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`, ...mapLines(t.map)])].join('\n'));
       }
       if (sub === 'retry') {
         if (!plan || !task) throw new Error('plan retry PLAN TASK [--vendor V] [--model M] [--brief FILE]');
@@ -701,6 +701,13 @@ function repoNames(r) {
 }
 
 /** `hosts`: show where each agent runs (any satellite joined), and "host offline" for those whose host is. */
+/** A map task's lines under it in `plan show` / `goal status` (PRD "Software Factory" part 5): what it maps, then its batches. */
+function mapLines(m) {
+  if (!m) return [];
+  const head = m.kind === 'script' ? 'script map (not run yet)' : `map: ${m.items ?? '?'} items${m.itemsFrom ? ` from \`${m.itemsFrom.join(' ')}\`` : ''}, batches of ${m.batch}`;
+  return [`    ${head}${m.error ? `; ${m.error}` : ''}`, ...m.batches.map(b => `    ${b.task.padEnd(14)} ${(b.agent || '-').padEnd(30)} ${(b.state || '-').padEnd(8)} ${b.items} items${b.status ? `  · ${b.status}` : ''}${b.pr ? `  ${b.pr}` : ''}`)];
+}
+
 function board(agents, { hosts = false } = {}) {
   if (!agents.length) return 'No agents.';
   return agents.map(a => {
@@ -789,7 +796,7 @@ async function goalCmd(call, args) {
     ...(s.planner ? [`  planner ${s.planner.id} (${s.planner.model}): ${s.planner.state}${s.planner.warmMinutes != null ? `, warm ${s.planner.warmMinutes} min more` : ''}`] : []),
     ...s.blocks.map(b => `  BLOCKED (${b.kind}): ${b.text}`),
     ...(s.requirements.length ? ['  requirements:', ...s.requirements.map(r => `    ${r.id}: ${r.text}${verdictOf(s, r.id)}`)] : []),
-    ...s.tasks.map(t => `  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.covers.length ? ` covers ${t.covers.join(',')}` : ''}${t.retries ? ` retried ${t.retries}x` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`),
+    ...s.tasks.flatMap(t => [`  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.covers.length ? ` covers ${t.covers.join(',')}` : ''}${t.retries ? ` retried ${t.retries}x` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`, ...mapLines(t.map)]),
     ...(s.final ? [`  end: ${s.final.stage || '-'}${s.final.culprit ? `, culprit ${s.final.culprit.slice(0, 8)}` : ''}${s.final.fix ? `, fix ${s.final.fix}` : ''}${s.final.verifier ? `, final reviewer ${s.final.verifier}` : ''}`] : []),
   ].join('\n');
   if (worker) {
