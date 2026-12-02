@@ -1,5 +1,5 @@
 // Map tasks (PRD "Software Factory" part 5) on the dashboard: a map task's progress in one line (goal task table and
-// graph), and in the detail view of its agents its batches, a script map's counts, digest and kept ledger.
+// graph, plan panel), and in the detail view of its agents its batches, a script map's counts, digest and kept ledger.
 // Pure DOM building from plan show's `map` object; `h` is app.js's element helper.
 
 /** Where a script map's run is, in words. */
@@ -43,17 +43,23 @@ export function mapShort(m) {
   return b.total ? `${b.merged}/${b.total} batches` : 'item map';
 }
 
+/** A map's batches as small state-colored buttons; a click selects the batch's agent. Null without batches. */
+export function batchButtons(h, batches, { select = () => {}, selected = null } = {}) {
+  if (!batches?.length) return null;
+  return h('p', { class: 'mapbatches' }, batches.map(b => h('button', {
+    type: 'button', class: `minibtn mb s-${b.state || 'none'}${selected && selected === b.agent ? ' selected' : ''}`, disabled: b.agent ? null : true,
+    title: `${b.task}: ${b.state || 'no agent'}, ${b.items} items${b.followup ? ' (a follow-up on its leftovers)' : ''}${b.status ? ` · ${b.status}` : ''}`,
+    onclick: () => b.agent && select(b.agent),
+  }, `${b.task}${b.followup ? '+' : ''} ${b.state || '—'}`)));
+}
+
 /** The detail view's map block for an agent of a map task (`a.map`: its map, plus `batchTask`/`isFollowup`). */
 export function mapBlock(h, m, { select = () => {} } = {}) {
   if (!m) return null;
   const role = m.isFollowup ? ` — this agent finishes ${m.batchTask || m.task}'s leftovers` : m.batchTask ? ` — this agent is ${m.batchTask}` : '';
   return h('div', { class: 'mapbox' },
     h('p', {}, h('b', { text: `Map task ${m.task}: ` }), mapLine(m), role),
-    m.batches?.length ? h('p', { class: 'mapbatches' }, m.batches.map(b => h('button', {
-      type: 'button', class: `minibtn mb s-${b.state || 'none'}`, disabled: b.agent ? null : true,
-      title: `${b.task}: ${b.state || 'no agent'}, ${b.items} items${b.followup ? ' (a follow-up on its leftovers)' : ''}${b.status ? ` · ${b.status}` : ''}`,
-      onclick: () => b.agent && select(b.agent),
-    }, `${b.task}${b.followup ? '+' : ''} ${b.state || '—'}`))) : null,
+    batchButtons(h, m.batches, { select }),
     m.digest ? h('details', { class: 'mapdigest' }, h('summary', { text: `Digest${m.version > 1 ? ` (script v${m.version})` : ''}` }), h('pre', { text: m.digest })) : null,
     m.ledger ? h('p', { class: 'mono empty', title: 'The script map\'s ledger, kept on the host', text: `Ledger: ${m.ledger}` }) : null,
     m.error ? h('p', { class: 'resets', text: m.error }) : null);

@@ -13,6 +13,7 @@ import { newStuck, stuckLines } from './stuck.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
 import { goalPanel, endedGoals } from './goals.js';
 import { mapBlock } from './maps.js';
+import { planPanel } from './plans.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
@@ -754,7 +755,8 @@ function renderBoard(b) {
   const [miniTop, miniLeft] = [miniAt?.scrollTop ?? 0, miniAt?.scrollLeft ?? 0];
   const active = new Map(b.delegators.map(d => [d.id, d]));
   const live = b.agents.filter(a => !a.ended && active.has(a.delegator));
-  const recent = b.agents.filter(a => a.ended).sort((x, y) => (x.updated_at < y.updated_at ? 1 : -1));
+  // `plan_only`: old agents sent along only so their plan panel can open them.
+  const recent = b.agents.filter(a => a.ended && !a.plan_only).sort((x, y) => (x.updated_at < y.updated_at ? 1 : -1));
   const groups = new Map();
   for (const a of live) {
     const key = `${a.delegator}|${a.repo}`; // delegator ids have no |
@@ -774,6 +776,7 @@ function renderBoard(b) {
       h('h2', {}, h('span', { class: 'mono', text: s.repo || 'No repo' }), ' · ', h('span', { text: s.alive ? `${s.cli || 'CLI'} starting` : `${s.cli || 'CLI'} exited` }),
         terminalButton(h, { session: s }, { selected: state.selected === `${DLG}${s.sid}`, onclick: () => select(`${DLG}${s.sid}`) }))));
   }
+  const planned = new Set(); // delegators whose plan panels have had their place: their first group
   for (const [key, list] of groups) {
     const d = key.slice(0, key.indexOf('|')), repo = key.slice(key.indexOf('|') + 1);
     const idle = list.length === 0;
@@ -782,6 +785,8 @@ function renderBoard(b) {
     const rank = (a) => (a.queue != null ? ORDER.queued : ORDER[a.state] ?? 9);
     list.sort((x, y) => rank(x) - rank(y) || (x.queue ?? 0) - (y.queue ?? 0) || (x.created_at < y.created_at ? -1 : 1));
     const shut = shutGroups.has(key);
+    const plans = delegator?.kind === 'goal' || planned.has(d) ? [] : (b.plans || []).filter(p => p.delegator === d);
+    planned.add(d);
     const toggleTitle = idle
       ? (shut ? 'Show delegator status' : 'Hide delegator status')
       : (shut ? 'Show the cards' : 'Hide the cards (keep the status dots)');
@@ -795,6 +800,8 @@ function renderBoard(b) {
       delegator?.kind === 'goal' ? null : terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
       // A goal's panel: state, blocks, budget, planner, task graph and controls (PRD "Software Factory" part 4).
       delegator?.kind === 'goal' && b.goals?.find(x => x.id === d) && !shut ? goalPanel(h, b.goals.find(x => x.id === d), { act, select, selected: state.selected }) : null,
+      // An interactive delegator's plans: task graph, tasks and controls.
+      shut ? null : plans.map(p => planPanel(h, p, { act, select, selected: state.selected })),
       idle
         ? (shut ? null : h('p', { class: 'empty', text: `No agents running · started ${ago(delegator.created_at)} ago${delegator.handoff_waiting ? ' · handoff waiting' : ''}` }))
         : shut
