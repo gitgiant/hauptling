@@ -4,7 +4,7 @@
 - `main` pushed; image `b53ca09487dc` built, broker restarted after it; #70, #72 merged later (restart unconfirmed). Satellites not.
 - Not live (image + broker restart + `setup --no-host --no-login`): Flows v1, test loop 1, Leaner sessions A, C, Factory 1–3.
 - Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
-- Factory part 3 (deterministic core) on branch `factory-part3`, unmerged; parts 4 (goals), 5 decided in `PRD.md`. Next: build 4.
+- Factory part 3 (deterministic core) on `main`; parts 4 (goals), 5 decided in `PRD.md`. Next: build 4.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Header tidy-up, Start progress, favicon.
