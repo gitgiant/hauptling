@@ -1,0 +1,13 @@
+{
+  "id": "failure-class",
+  "type": "choice",
+  "version": 1,
+  "instructions": "The state is the end of an error message from a coding worker that failed (its container, CLI or start-up). Which kind of failure is it?",
+  "criteria": {
+    "disk": "The disk or a quota is full: no space left, ENOSPC, disk quota exceeded.",
+    "oom": "Memory ran out: out of memory, killed by the OOM killer, exit code 137, cannot allocate memory.",
+    "rate": "A rate or usage limit: too many requests, 429, usage limit reached, quota exceeded, the service is overloaded.",
+    "network": "The network failed: connection reset or refused, timeouts, DNS failures, TLS errors, a 502/503/504 from a server.",
+    "other": "Anything else: a bug, a bad configuration, a missing file or command, a crash for a reason that is not one above."
+  }
+}

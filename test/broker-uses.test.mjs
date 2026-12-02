@@ -1,0 +1,409 @@
+// PRD "Decision models", broker uses: failure-class fallback, gate classes, stuck screens, task difficulty, proposal
+// match, report checks. `local.decide` is faked: it answers per catalogue question id and logs like the real one.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openDb } from '../src/db.mjs';
+import { createCore } from '../src/core.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels } from '../src/models.mjs';
+import * as D from '../src/decisions.mjs';
+import * as bd from '../src/broker-decisions.mjs';
+import * as judge from '../src/judge.mjs';
+import { ruleFor } from '../src/rules.mjs';
+
+const settle = (ms = 40) => new Promise(r => setTimeout(r, ms));
+const ago = (m) => new Date(Date.now() - m * 60e3).toISOString();
+const qid = (q) => (typeof q === 'string' ? q : q.id);
+const cat = D.loadCatalogue();
+
+/**
+ * `answers`: question id → answer (noul true/false, choice the option), or a function (id, state) → answer; none
+ * (undefined) falls back. Questions in `sure` answer calibrated and sure; the rest advisory.
+ */
+function fakeLocal(db, answers = {}, { sure = [] } = {}) {
+  const asked = [];
+  return {
+    asked,
+    list: () => ({ endpoints: [] }),
+    workerReady: () => ({ reason: 'no endpoint' }),
+    async decide({ state, questions, subject, agent }) {
+      asked.push({ state, subject, agent, ids: Object.values(questions).map(qid), questions });
+      return Object.fromEntries(Object.entries(questions).map(([name, q]) => {
+        const id = qid(q);
+        const a = typeof answers === 'function' ? answers(id, state) : answers[id];
+        if (a === undefined) return [name, { fallback: 'down' }];
+        const type = cat.get(id).type, p = 0.95;
+        const call = D.logCall(db, { question: id, version: 1, type, model: 'kev', p, answer: D.answerText({ type }, a), subject, agent, at: new Date().toISOString() });
+        const cal = sure.includes(id);
+        return [name, { type, answer: a, p, ...(type === 'noul' ? { p_yes: a ? p : 1 - p } : {}), id: call, model: 'kev', advisory: !cal, threshold: 0.8, sure: cal }];
+      }));
+    },
+  };
+}
+const calls = (db, q) => db.prepare("SELECT * FROM decision_calls WHERE question = ? AND subject IS NOT 'seed' ORDER BY id").all(q);
+/** 30 labelled answers: the question counts as calibrated (`bd.calibrated`), so its use waits for the answer. */
+function seedLabels(db, q, truth = null) {
+  const c = cat.get(q);
+  truth ??= c.type === 'noul' ? 'yes' : c.options[0].name;
+  for (let i = 0; i < D.ADVISORY_UNDER; i++) D.labelDecision(db, D.logCall(db, { question: q, version: 1, type: c.type, model: 'kev', p: 0.99, answer: truth, subject: 'seed', at: '2026-11-01T00:00:00.000Z' }), truth);
+}
+
+function fakeHost(state) {
+  const calls = [];
+  return {
+    calls, screen: '', cli: 'up',
+    workRoot: '/hl/work',
+    async run(user, argv) {
+      calls.push(argv.join(' '));
+      const g = argv[0] === 'git' ? argv.slice(3) : null;
+      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
+      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
+      if (g?.[0] === 'rev-parse') return { stdout: `${state.sha}\n` };
+      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
+      if (g?.[0] === 'diff' && g[1] === '--stat') return { stdout: ' src/a.mjs | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)\n' };
+      if (argv[0] === 'cat') throw new Error('no file');
+      return { stdout: '' };
+    },
+    async startWorker({ id }) { calls.push(`start ${id}`); },
+    async restartWorker({ id }) { calls.push(`restartWorker ${id}`); return false; },
+    async stopWorker(slot, id) { calls.push(`stop ${id}`); },
+    async tmuxType() {},
+    async tmuxAlive() { return this.cli === 'up'; },
+    async cliState() { return this.cli; },
+    async tmuxCapture() { return this.screen; },
+    attachArgv: () => [], async hostGit() { return 'main'; },
+  };
+}
+
+async function setup({ answers = {}, sure = [], gate = false, rules = true, local = true, seed = [], spawn = true } = {}) {
+  const db = openDb(':memory:');
+  const state = { sha: 'abc1234def' };
+  const host = fakeHost(state);
+  const merged = [];
+  const gh = {
+    gitAuthEnv: async () => ({}), prFind: async () => null,
+    prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }),
+    requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async (s, n) => merged.push(n),
+    prView: async () => ({ state: 'OPEN', headRefOid: state.sha, statusCheckRollup: [] }),
+  };
+  for (const [q, truth] of seed) seedLabels(db, q, truth);
+  for (const q of sure) if (!seed.some(([x]) => x === q)) seedLabels(db, q);
+  const fl = local ? fakeLocal(db, answers, { sure }) : null;
+  const core = createCore({ db, host, github: gh, local: fl, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', gate, rules });
+  let id = null;
+  if (spawn) ({ id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' }));
+  await settle();
+  db.prepare('DELETE FROM events').run();
+  const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = id ? core.authenticate(row().token, 'ADMIN') : null;
+  const events = () => db.prepare('SELECT kind, text, quiet, data FROM events ORDER BY id').all().map(e => ({ ...e, data: e.data ? JSON.parse(e.data) : null }));
+  const mails = () => db.prepare("SELECT text FROM mail WHERE recipient = ? AND sender = 'hauptling' ORDER BY id").all(id).map(m => m.text);
+  const quiet = (m) => {
+    db.prepare('UPDATE identities SET seen_at = ? WHERE identity = ?').run(ago(m), id);
+    db.prepare('UPDATE agents SET last_activity_at = ? WHERE id = ?').run(ago(m), id);
+  };
+  return { db, host, core, fl, d, id, row, who, merged, events, mails, quiet, state };
+}
+
+// ---------- failure-class fallback ----------
+
+const unknownError = 'container runtime: shim reaped the task unexpectedly';
+
+test('failure class, advisory: the event goes out at once, unchanged (wakes); the answer is only logged', async () => {
+  const s = await setup({ answers: { 'failure-class': 'network' } });
+  s.core.emit(s.d, s.id, 'failed', `${s.id} failed: ${unknownError}`, new Date().toISOString(), { cause: 'failed', error: unknownError });
+  const ev = s.events();
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].quiet, 0);
+  assert.equal(ev[0].data.class, undefined);
+  await settle();
+  assert.equal(calls(s.db, 'failure-class').length, 1, 'asked, logged');
+  assert.equal(s.events().length, 1, 'no second event');
+  assert.ok(!s.host.calls.includes(`restartWorker ${s.id}`));
+});
+
+test('failure class, calibrated: the event waits for the answer; a sure class acts as a pattern match would', async () => {
+  const s = await setup({ answers: { 'failure-class': 'network' }, sure: ['failure-class'], seed: [['failure-class', 'network']] });
+  s.core.emit(s.d, s.id, 'failed', `${s.id} failed: ${unknownError}`, new Date().toISOString(), { cause: 'failed', error: unknownError });
+  assert.equal(s.events().length, 0, 'held for the answer');
+  await settle();
+  const ev = s.events();
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].data.class, 'network');
+  assert.equal(ev[0].data.classBy, 'decision');
+  assert.equal(ev[0].data.rule, 'network');
+  assert.equal(ev[0].quiet, 1);
+  assert.match(ev[0].text, /class network: decision model.*→ restarting \(rules\)/);
+  // `other`, or an answer under the threshold: the event goes out as before.
+  const o = await setup({ answers: { 'failure-class': 'other' }, sure: ['failure-class'], seed: [['failure-class', 'other']] });
+  o.core.emit(o.d, o.id, 'failed', 'x', new Date().toISOString(), { cause: 'failed', error: unknownError });
+  await settle();
+  assert.equal(o.events()[0].quiet, 0);
+  assert.equal(o.events()[0].data.class, undefined);
+  assert.equal(o.events()[0].data.classAsked, true);
+  // No decision model at all (down): the deferred event still goes out, unchanged.
+  const n = await setup({ answers: {}, seed: [['failure-class', 'other']] });
+  n.core.emit(n.d, n.id, 'failed', 'x', new Date().toISOString(), { cause: 'failed', error: unknownError });
+  await settle();
+  assert.equal(n.events().length, 1);
+  assert.equal(n.events()[0].quiet, 0);
+});
+
+test('failure class: a pattern match acts as before and labels the asked answer; the rules off never wait', async () => {
+  const s = await setup({ answers: { 'failure-class': 'oom' }, sure: ['failure-class'], seed: [['failure-class', 'oom']] });
+  s.core.emit(s.d, s.id, 'failed', 'x', new Date().toISOString(), { cause: 'failed', error: 'ECONNRESET while cloning' });
+  assert.equal(s.events()[0].data.rule, 'network', 'the regex decides at once');
+  await settle();
+  const c = calls(s.db, 'failure-class').filter(r => r.subject === s.id);
+  assert.equal(c.length, 1);
+  assert.equal(c[0].truth, 'network', 'labelled with the regex class');
+  const off = await setup({ answers: { 'failure-class': 'network' }, sure: ['failure-class'], rules: false, seed: [['failure-class', 'network']] });
+  off.core.emit(off.d, off.id, 'failed', 'x', new Date().toISOString(), { cause: 'failed', error: unknownError });
+  assert.equal(off.events().length, 1, 'rules off: out at once');
+  // Without a local decision model: exactly as before.
+  const none = await setup({ local: false });
+  none.core.emit(none.d, none.id, 'failed', 'x', new Date().toISOString(), { cause: 'failed', error: unknownError });
+  assert.equal(none.events().length, 1);
+});
+
+// ---------- gate classes ----------
+
+async function gated(opts) {
+  const s = await setup({ gate: true, ...opts });
+  await s.core.call('report', { text: 'done' }, s.who);
+  await settle();
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  return { ...s, job };
+}
+
+test('gate class: a failed job is asked once; the flaky rerun labels it (pass → flaky, fail → tests)', async () => {
+  const s = await gated({ answers: { 'gate-class': 'tests' } });
+  await s.core.call('test.report', { id: s.job.id, report: { sha: s.job.sha, status: 'fail', passed: 9, failed: 1, failures: [{ test_id: 'net › retries', loc: 'test/net.test.mjs:40', message: 'timeout' }] } });
+  await settle();
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, status: 'pass', passed: 1, failed: 0 } });
+  await settle();
+  const c = calls(s.db, 'gate-class');
+  assert.equal(c.length, 1);
+  assert.equal(c[0].subject, s.job.id);
+  assert.equal(c[0].truth, 'flaky');
+  assert.deepEqual(s.merged, [5]);
+  const f = await gated({ answers: { 'gate-class': 'flaky' } });
+  await f.core.call('test.report', { id: f.job.id, report: { sha: f.job.sha, status: 'fail', passed: 9, failed: 1, failures: [{ test_id: 'a', loc: 'test/a.test.mjs:1' }] } });
+  await settle();
+  const { job: r2 } = await f.core.call('test.claim', { wait: 0 });
+  await f.core.call('test.report', { id: r2.id, report: { sha: r2.sha, status: 'fail', passed: 0, failed: 1 } });
+  await settle();
+  assert.equal(calls(f.db, 'gate-class')[0].truth, 'tests');
+  assert.equal(f.row().state, 'working', 'sent back as before');
+});
+
+test('gate class: an errored job (no flaky rerun) is rerun once only when a calibrated answer says infra', async () => {
+  const err = { status: 'error', passed: 0, failed: 0, notes: 'npm ERR! network ETIMEDOUT registry.npmjs.org' };
+  const adv = await gated({ answers: { 'gate-class': 'infra' } });
+  await adv.core.call('test.report', { id: adv.job.id, report: { sha: adv.job.sha, ...err } });
+  await settle();
+  assert.equal(adv.row().state, 'working', 'advisory: sent back as before');
+  assert.ok(adv.events().some(e => e.kind === 'gate-failed'));
+  const s = await gated({ answers: { 'gate-class': 'infra' }, sure: ['gate-class'] });
+  await s.core.call('test.report', { id: s.job.id, report: { sha: s.job.sha, ...err } });
+  await settle();
+  assert.equal(s.row().state, 'done', 'not sent back');
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  assert.ok(rerun, 'a rerun job');
+  assert.equal(rerun.selector || '', '', 'the whole suite');
+  await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, status: 'pass', passed: 9, failed: 0 } });
+  await settle();
+  assert.deepEqual(s.merged, [5]);
+  assert.equal(calls(s.db, 'gate-class')[0].truth, 'infra');
+  assert.equal(ruleFor({ kind: 'gate-failed', data: { class: 'infra', classBy: 'decision' }, count: () => 1 }), null, 'once per agent');
+});
+
+// ---------- stuck screens ----------
+
+const oddPrompt = 'Some new dialog nobody wrote a pattern for\n  1. Continue\n  2. Stop\nPick one';
+
+test('screens, advisory: a still, quiet screen no pattern reads is asked once; nothing changes before the stall budget', async () => {
+  const s = await setup({ answers: { 'screen-state': 'prompt' } });
+  s.host.screen = oddPrompt;
+  s.quiet(3);
+  await s.core.watch();
+  await s.core.watch();
+  await s.core.watch();
+  assert.equal(s.row().state, 'working');
+  assert.equal(calls(s.db, 'screen-state').length, 1, 'once per screen');
+});
+
+test('screens, calibrated: prompt blocks it as a pattern would; waiting makes it idle; a pattern match is labelled prompt', async () => {
+  const s = await setup({ answers: { 'screen-state': 'prompt' }, sure: ['screen-state'] });
+  s.host.screen = oddPrompt;
+  s.quiet(3);
+  await s.core.watch();
+  await s.core.watch();
+  assert.equal(s.row().state, 'blocked');
+  assert.equal(JSON.parse(s.db.prepare("SELECT value FROM kv WHERE key = ?").get(`watch:${s.id}`).value).what, 'a prompt on screen (decision model)');
+  const w = await setup({ answers: { 'screen-state': 'waiting' }, sure: ['screen-state'] });
+  w.host.screen = '> \n  ? for shortcuts';
+  w.quiet(3);
+  await w.core.watch();
+  await w.core.watch();
+  assert.equal(w.row().idle, 1);
+  assert.equal(w.row().state, 'working');
+  const p = await setup({ answers: { 'screen-state': 'working' } });
+  p.host.screen = 'Bash(rm -rf build)\n Do you want to proceed?\n ❯ 1. Yes\n   2. No';
+  p.quiet(3);
+  await p.core.watch();
+  await p.core.watch();
+  await settle();
+  assert.equal(p.row().state, 'blocked');
+  assert.equal(calls(p.db, 'screen-state').at(-1).truth, 'prompt');
+});
+
+// ---------- task difficulty ----------
+
+test('difficulty: --mode rule without --difficulty asks; advisory keeps normal, calibrated uses the answer; a given one labels', async () => {
+  const a = await setup({ answers: { 'task-difficulty': 'hard' }, spawn: false });
+  await a.core.call('spawn', { brief: 'Redesign the scheduler', vendor: 'claude', mode: 'rule' });
+  await settle();
+  assert.equal(a.db.prepare('SELECT difficulty FROM agents').get().difficulty, 'normal');
+  assert.equal(calls(a.db, 'task-difficulty').length, 1);
+  const c = await setup({ answers: { 'task-difficulty': 'hard' }, sure: ['task-difficulty'], spawn: false });
+  const r = await c.core.call('spawn', { brief: 'Redesign the scheduler', vendor: 'claude', mode: 'rule' });
+  assert.equal(r.difficulty, 'hard');
+  assert.equal(c.db.prepare('SELECT difficulty FROM agents').get().difficulty, 'hard');
+  const g = await setup({ answers: { 'task-difficulty': 'normal' }, spawn: false });
+  await g.core.call('spawn', { brief: 'Fix a typo', vendor: 'claude', mode: 'rule', difficulty: 'easy' });
+  await settle();
+  assert.equal(calls(g.db, 'task-difficulty')[0].truth, 'easy');
+  // Other modes never ask.
+  const m = await setup({ answers: { 'task-difficulty': 'hard' }, spawn: false });
+  await m.core.call('spawn', { brief: 'x', vendor: 'claude', mode: 'cheapest' });
+  assert.equal(calls(m.db, 'task-difficulty').length, 0);
+});
+
+// ---------- proposal match ----------
+
+async function scoreSetup(opts) {
+  const s = await setup({ spawn: false, ...opts });
+  const at = '2026-12-01T00:00:00.000Z';
+  s.db.prepare(`INSERT INTO proposals (id, title, rubric, failure_mode, cause, suggested, target, difficulty, state, count, judge, created_at, updated_at)
+    VALUES ('ip_old', 'Re-reads whole files', 'efficiency', 'reads', 'no ranges', 'use ranges', 'gitgiant/hauptling', 'easy', 'open', 2, 'j0', ?, ?)`).run(at, at);
+  s.db.prepare("INSERT INTO agent_metrics (agent, role, repo, ended_at) VALUES ('w1', 'impl', 'gitgiant/demo', ?)").run(at);
+  s.db.prepare("INSERT INTO judge_queue (agent, reason, queued_at) VALUES ('w1', 'sample', ?)").run(at);
+  return s;
+}
+const submission = (match = null) => ({
+  scores: judge.RUBRICS.map(r => ({ agent: 'w1', rubric: r, label: r === 'efficiency' ? 0.2 : 1, reason: 'why [1]' })),
+  proposals: [{ ...(match ? { match } : {}), rubric: 'efficiency', agents: ['w1'], title: 'Reads files whole again', failure_mode: 'whole reads', cause: 'no line ranges', evidence: [{ agent: 'w1', excerpt: '[1] read a.mjs' }], suggested: 'ranges', target: 'gitgiant/hauptling', difficulty: 'easy' }],
+});
+
+test('proposal match: the decision model offers the live proposals; calibrated, a new one attaches; the worker\'s own matches label it', async () => {
+  for (const [sure, expectNew] of [[[], true], [['proposal-match'], false]]) {
+    const s = await scoreSetup({ answers: { 'proposal-match': 'ip_old' }, sure });
+    const v = judge.validateSubmission(submission(), { batch: ['w1'], repos: { w1: 'gitgiant/demo' }, known: new Map([['ip_old', { id: 'ip_old', state: 'open' }]]), hauptlingRepo: 'gitgiant/hauptling' });
+    // The pre-pass alone (improve submit runs it before storing the submission).
+    await s.core.matchProposals(v.proposals, 'j1');
+    assert.equal(s.fl.asked.length, 1);
+    const q = s.fl.asked[0].questions.match;
+    assert.deepEqual(Object.keys(q.criteria), ['ip_old', 'none']);
+    assert.equal(v.proposals[0].match, expectNew ? null : 'ip_old');
+    assert.equal(calls(s.db, 'proposal-match')[0].truth, expectNew ? 'none' : null);
+  }
+  const m = await scoreSetup({ answers: { 'proposal-match': 'none' } });
+  const v = judge.validateSubmission(submission('ip_old'), { batch: ['w1'], repos: { w1: 'gitgiant/demo' }, known: new Map([['ip_old', { id: 'ip_old', state: 'open' }]]), hauptlingRepo: 'gitgiant/hauptling' });
+  await m.core.matchProposals(v.proposals, 'j1');
+  assert.equal(v.proposals[0].match, 'ip_old', 'the worker\'s match stands');
+  assert.equal(calls(m.db, 'proposal-match')[0].truth, 'ip_old');
+});
+
+// ---------- report checks ----------
+
+test('report checks, advisory: logged on the report and diff stat; the merge goes on as today', async () => {
+  const s = await setup({ answers: { 'report-unfinished': true, 'report-untested': false } });
+  await s.core.call('report', { text: 'Did half; the rest is TODO' }, s.who);
+  await settle();
+  assert.deepEqual(s.merged, [5]);
+  const a = s.fl.asked.find(x => x.ids.includes('report-unfinished'));
+  assert.deepEqual(a.ids, ['report-unfinished', 'report-untested']);
+  assert.match(a.state, /Did half[\s\S]*Diff stat:[\s\S]*1 file changed/);
+  assert.equal(a.subject, `${s.id}@abc1234def`);
+});
+
+test('report checks, calibrated: hold, one mail; a new report re-checks; the second hold wakes; hauptling merge overrides', async () => {
+  let unfinished = true;
+  const s = await setup({ answers: (id) => (id === 'report-unfinished' ? unfinished : false), sure: ['report-unfinished', 'report-untested'] });
+  await s.core.call('report', { text: 'Did half; the rest is TODO' }, s.who);
+  await settle();
+  assert.deepEqual(s.merged, [], 'held');
+  let held = s.events().filter(e => e.kind === 'held');
+  assert.equal(held.length, 1);
+  assert.equal(held[0].quiet, 1);
+  assert.equal(held[0].data.reason, 'report check: admits unfinished work');
+  assert.match(held[0].text, /report check: admits unfinished work/);
+  assert.equal(s.mails().length, 1);
+  assert.match(s.mails()[0], /admits unfinished work/);
+  assert.equal(s.row().state, 'done', 'not brought back: the mail only asks');
+  // The worker reports again (same head): checked again, held again → the delegator wakes; no second mail.
+  await s.core.call('report', { text: 'Did half; the rest is TODO' }, s.who);
+  await settle();
+  held = s.events().filter(e => e.kind === 'held');
+  assert.equal(held.length, 2);
+  assert.equal(held[1].quiet, 0, 'second hold wakes');
+  assert.equal(s.mails().length, 1);
+  // hauptling merge overrides.
+  await s.core.call('merge', { agent: s.id });
+  await settle();
+  assert.deepEqual(s.merged, [5]);
+});
+
+test('report checks: a new report that no longer fires merges; a partial report or changed work labels the check yes', async () => {
+  let unfinished = true;
+  const s = await setup({ answers: (id) => (id === 'report-unfinished' ? unfinished : false), sure: ['report-unfinished', 'report-untested'] });
+  await s.core.call('report', { text: 'Did half' }, s.who);
+  await settle();
+  assert.deepEqual(s.merged, []);
+  unfinished = false;
+  s.state.sha = 'fff0000aaa';
+  await s.core.call('report', { text: 'Finished the rest, npm test passes' }, s.who);
+  await settle();
+  assert.deepEqual(s.merged, [5]);
+  const first = calls(s.db, 'report-unfinished').filter(r => r.subject === `${s.id}@abc1234def`);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].truth, 'yes', 'the work changed after the hold');
+  assert.equal(calls(s.db, 'report-untested').find(r => r.subject === `${s.id}@abc1234def`).truth, 'yes');
+});
+
+test('report checks: merged and not reverted for 7 days → labelled no (hourly, from poll)', async () => {
+  const s = await setup({ answers: { 'report-unfinished': false, 'report-untested': false } });
+  await s.core.call('report', { text: 'Done, npm test passes' }, s.who);
+  await settle();
+  assert.deepEqual(s.merged, [5]);
+  s.db.prepare("UPDATE agents SET state = 'merged' WHERE id = ?").run(s.id);
+  s.db.prepare("INSERT INTO events (delegator, agent, kind, text, at) VALUES (?, ?, 'merged', 'm', ?)").run(s.d, s.id, ago(8 * 1440));
+  s.db.prepare('UPDATE decision_calls SET at = ?').run(ago(8 * 1440));
+  s.core.reportMergeLabels(Date.now() + 3601e3); // hourly: the merge's own poll already ran it
+  assert.deepEqual(calls(s.db, 'report-unfinished').map(r => r.truth), ['no']);
+  assert.equal(bd.reportTruth({ merged: true, mergedAt: ago(3 * 1440) }), null, 'too soon');
+  assert.equal(bd.reportTruth({ merged: true, mergedAt: ago(8 * 1440), reverted: true }), null, 'reverted: no label');
+  assert.equal(bd.reportTruth({ laterPartial: true }), 'yes');
+});
+
+test('report checks: no decision model (or a satellite) → merges as today', async () => {
+  const s = await setup({ local: false });
+  await s.core.call('report', { text: 'Did half; the rest is TODO' }, s.who);
+  await settle();
+  assert.deepEqual(s.merged, [5]);
+  const d = await setup({ answers: {}, sure: ['report-unfinished'] }); // the model is down
+  await d.core.call('report', { text: 'Did half' }, d.who);
+  await settle();
+  assert.deepEqual(d.merged, [5]);
+});
+
+test('the catalogue has the broker questions; failure classes are rules.mjs\'s plus other', () => {
+  for (const id of [bd.FAILURE_CLASS, bd.GATE_CLASS, bd.SCREEN_STATE, bd.DIFFICULTY, bd.PROPOSAL_MATCH, ...Object.keys(bd.REPORT_CHECKS)]) assert.ok(cat.has(id), id);
+  assert.deepEqual(cat.get(bd.FAILURE_CLASS).options.map(o => o.name), bd.FAILURE_OPTIONS);
+  assert.deepEqual(cat.get(bd.DIFFICULTY).options.map(o => o.name), ['easy', 'normal', 'hard']);
+});

@@ -311,7 +311,7 @@ async function main() {
         brief: readFileSync(args.brief, 'utf8'), host: args.host, gpu: Boolean(args.gpu),
         review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel,
       });
-      out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}`);
+      out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}${r.difficultyBy ? ` — difficulty ${r.difficulty} (decision model)` : ''}`);
       if (r.testWriter) out(`${r.testWriter.id} (${r.testWriter.vendor} ${r.testWriter.model}${bill(r.testWriter)}) ${r.testWriter.state} — writes spec tests first`);
       for (const note of new Set([r.warning, r.testWriter?.warning, r.waiting, r.testWriter?.waiting].filter(Boolean))) out(note);
       return;

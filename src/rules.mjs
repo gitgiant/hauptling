@@ -35,6 +35,8 @@ export const RULES = {
   disk: { action: 'wake', limit: Infinity },
   unstick: { action: 'unstick', limit: 1 },
   merge: { action: 'merge', limit: 3 },
+  // A failed gate job the decision model calls flaky or infra (calibrated; PRD "Decision models") is rerun once.
+  'gate-rerun': { action: 'rerun', limit: 1 },
   'test-rounds': { action: 'keep-going', limit: 1 },
   // Map tasks (part 5): a partial script map or batch hands its leftovers to one follow-up worker; a lost follow-up is
   // spawned again once (its counts go along), so its delegator or planner hears only when it is lost twice.
@@ -43,7 +45,7 @@ export const RULES = {
 };
 
 /** Words for the event line: "[exited] … → restarted (rules)". */
-export const DONE_WORDS = { restart: 'restarting', respawn: 'respawning as a new agent', unstick: 'running unstick', merge: 'merging', 'keep-going': 'answered "Keep going"', followup: 'a follow-up takes the leftovers' };
+export const DONE_WORDS = { rerun: 'rerunning the gate job once', restart: 'restarting', respawn: 'respawning as a new agent', unstick: 'running unstick', merge: 'merging', 'keep-going': 'answered "Keep going"', followup: 'a follow-up takes the leftovers' };
 
 /**
  * The rule for an event, or null. `count(rule)` is how often that rule already fired for this agent.
@@ -70,6 +72,7 @@ export function ruleFor({ kind, data, count = () => 0 }) {
     case 'report': return data.status === 'partial' && data.leftovers ? pick('leftovers') : null;
     case 'stuck': return UNSTICK_CAUSES.includes(data.cause) ? pick('unstick', `unstick:${data.cause}`) : null;
     case 'gate-passed': return data.local ? pick('merge') : null;
+    case 'gate-failed': return data.classBy === 'decision' && ['flaky', 'infra'].includes(data.class) ? pick('gate-rerun') : null;
     case 'test-rounds': return pick('test-rounds');
     default: return null;
   }

@@ -1,0 +1,11 @@
+{
+  "id": "gate-class",
+  "type": "choice",
+  "version": 1,
+  "instructions": "The state is the end of a failed test run that gates a coding worker's change (its summary and failure output). Why did it fail?",
+  "criteria": {
+    "tests": "The change is wrong: assertions fail, the code throws, does not compile or a test expects other behaviour. Running it again would fail the same way.",
+    "flaky": "A test that depends on timing, ordering or chance failed: timeouts in a test, races, random data. Running it again would likely pass.",
+    "infra": "The environment failed, not the code: the runner or container crashed, network or registry errors while installing, out of memory or disk, the job timed out as a whole."
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "id": "proposal-match",
+  "type": "choice",
+  "version": 1,
+  "instructions": "The state is a new improvement proposal from a judge: an agent failure, its cause and the suggested change. The options are the open proposals, named by id and described by title. Which open proposal describes the same failure with the same cause?",
+  "criteria": {
+    "proposal": "An open proposal (each call lists them by id, described by their titles) for the same failure and cause.",
+    "none": "None of these: a different failure or a different cause."
+  }
+}

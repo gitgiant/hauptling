@@ -17,14 +17,15 @@ import { WORKER_MIN_CTX, withLocalVendor, workerLocalEnv } from './local.mjs';
 import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, isWorkerVendor, now, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
-import { DONE_WORDS, ruleFor } from './rules.mjs';
+import { DONE_WORDS, classifyFailure, ruleFor } from './rules.mjs';
+import * as bd from './broker-decisions.mjs';
 import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
 import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
 import * as candidates from './candidates.mjs';
 import { decide } from './decide.mjs';
-import { brokerAsk } from './decisions.mjs';
+import { brokerAsk, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
@@ -247,8 +248,11 @@ export function createCore({ db, host, github, notify = () => false, models: bas
       log(`event ${kind} ${agent} (to hub): ${text}`);
       return null;
     }
-    let quiet = isQuietEvent(kind, text);
+    // An unclassified failure waits for the decision model when its class question is calibrated (PRD "Decision models").
+    if (kind === 'failed' && agent && failureFallback(delegator, agent, kind, text, at, data)) return null;
+    let quiet = isQuietEvent(kind, text) && !data?.wake;
     let line = String(text);
+    if (data?.classBy === 'decision') line = `${line.slice(0, 500)} (class ${data.class}: decision model)`;
     // A local worker that failed, was lost twice or failed its gate 3 rounds goes to a paid vendor instead of the rules.
     const escalation = agent ? localTrigger(agentRow(agent), kind, text, data) : null;
     if (escalation) {
@@ -309,7 +313,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
         if (u.did.length === 1 && u.did[0] === 'nothing wrong') throw new Error(`unstick found nothing to repair (${u.found.join('; ') || a.state})`);
         return u;
       }
-      if (r.action === 'merge') return merge({ agent });
+      if (r.action === 'merge') return merge({ agent, auto: true });
       if (r.action === 'respawn') return respawn(a);
       if (r.action === 'followup') return spawnFollowup(a, r.rule);
       // keep-going: nothing to do; the caller acted on the returned rule.
@@ -339,6 +343,195 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     const r = await spawn({ delegator: a.delegator, vendor: a.vendor, model: a.model, repo: a.repo, base: a.base, brief: a.brief, title: a.title, effort: a.effort || undefined, gpu: Boolean(a.gpu), host: a.want_host || undefined, review: Boolean(a.review), allowTier: true });
     kvSet(db, `rules:${r.id}`, kvGet(db, `rules:${a.id}`) || '{}'); // its counts go along: no endless respawns
     return r;
+  }
+
+  // ---------- decision models in the broker (PRD "Decision models": failure classes, screens, broker choices, report checks) ----------
+  /** One request to the local decision model; null without one (a satellite, no endpoints). Never throws. */
+  async function brokerDecide(o) {
+    if (typeof local?.decide !== 'function' || satellite) return null;
+    try { return await local.decide(o); } catch (e) { log(`decide ${Object.values(o.questions || {}).map(q => q?.id ?? q).join(',')}: ${e.message}`); return null; }
+  }
+  /** Labels a logged answer; a bad label is logged, never thrown. */
+  const label = (id, truth) => { try { if (id) labelDecision(db, id, truth); } catch (e) { log(`label ${id}: ${e.message}`); } };
+
+  /**
+   * A `[failed]` whose error no rules.mjs pattern classifies: a `choice` over the classes picks one. Calibrated, the event
+   * waits for the answer (true: it is sent again with `class`, so the rules act as for a pattern match); advisory or with
+   * the rules off, it goes out now and the answer is only logged. A pattern match is asked too, labelled with its class.
+   */
+  function failureFallback(delegator, agent, kind, text, at, data) {
+    if (!data?.error || data.class || data.classAsked || data.noRule || ['start-stuck', 'no-cli'].includes(data.cause)) return false;
+    if (typeof local?.decide !== 'function' || satellite) return false;
+    const ask = async () => (await brokerDecide({ state: bd.tail(data.error), questions: { cls: bd.FAILURE_CLASS }, subject: agent, agent, timeoutMs: bd.TIMEOUT_MS.failure }))?.cls;
+    const known = classifyFailure(data.error);
+    if (known || !rulesOn(delegator) || !bd.calibrated(db, bd.FAILURE_CLASS)) {
+      later(`failure class ${agent}`, async () => { const a = await ask(); if (known && a?.id) label(a.id, known); });
+      return false;
+    }
+    later(`failure class ${agent}`, async () => {
+      const a = await ask();
+      const cls = bd.acts(a) && a.answer !== 'other' ? a.answer : null;
+      emit(delegator, agent, kind, text, at, { ...data, classAsked: true, ...(cls ? { class: cls, classBy: 'decision' } : {}) });
+    });
+    return true;
+  }
+
+  /**
+   * A failed gate job's class (tests, flaky, infra), asked once per job (kv `gate-class:<job>` = {call, answer, acts}).
+   * The flaky rerun labels it; a calibrated flaky or infra answer reruns a job the flaky rerun skips (error, timeout).
+   */
+  async function gateClass(a, failed) {
+    const key = `gate-class:${failed.id}`;
+    const prior = kvGet(db, key);
+    if (prior) { try { return JSON.parse(prior); } catch { return null; } }
+    if (typeof local?.decide !== 'function' || satellite) return null;
+    kvSet(db, key, JSON.stringify({ pending: true }));
+    const ask = async () => {
+      const r = (await brokerDecide({ state: bd.tail(`${gateSummary(failed.report)}\n${failureText(failed.report)}`), questions: { cls: bd.GATE_CLASS }, subject: failed.id, agent: a.id, timeoutMs: bd.TIMEOUT_MS.gate }))?.cls;
+      const out = r && !r.fallback ? { call: r.id, answer: r.answer, acts: bd.acts(r) } : { fallback: r?.fallback || 'no answer' };
+      kvSet(db, key, JSON.stringify(out));
+      return out;
+    };
+    if (bd.calibrated(db, bd.GATE_CLASS)) return ask();
+    later(`gate class ${failed.id}`, ask); // advisory: the gate goes on now
+    return null;
+  }
+
+  /**
+   * A still, quiet screen no pattern reads: the `screen-state` choice, once per screen (kv `screen-ask:<id>` = its
+   * hash). → the answer when it may act (calibrated and sure), else null.
+   */
+  async function screenState(a, screen) {
+    const hash = screenHash(screen);
+    if (typeof local?.decide !== 'function' || kvGet(db, `screen-ask:${a.id}`) === hash) return null;
+    kvSet(db, `screen-ask:${a.id}`, hash);
+    const ask = () => brokerDecide({ state: bd.tail(screen), questions: { state: bd.SCREEN_STATE }, subject: a.id, agent: a.id, timeoutMs: bd.TIMEOUT_MS.screen });
+    if (!bd.calibrated(db, bd.SCREEN_STATE)) { later(`screen ${a.id}`, ask); return null; }
+    const r = (await ask())?.state;
+    return bd.acts(r) ? r.answer : null;
+  }
+  /** A screen a pattern read as a prompt: asked too (in the background), labelled `prompt`. */
+  function screenLabel(a, screen) {
+    if (typeof local?.decide !== 'function') return;
+    later(`screen label ${a.id}`, async () => {
+      const r = (await brokerDecide({ state: bd.tail(screen), questions: { state: bd.SCREEN_STATE }, subject: a.id, agent: a.id, timeoutMs: bd.TIMEOUT_MS.screen }))?.state;
+      if (r?.id) label(r.id, 'prompt');
+    });
+  }
+
+  /**
+   * `--mode rule` without `--difficulty`: the `task-difficulty` choice on the brief; a calibrated, sure answer is the
+   * difficulty (else normal, as before). A spawn that names its difficulty is asked too, labelled with it.
+   */
+  async function withDifficulty(opts) {
+    if (opts?.mode !== 'rule' || opts.model || !opts.brief || typeof local?.decide !== 'function' || satellite) return opts;
+    const ask = async () => (await brokerDecide({ state: String(opts.brief).slice(0, 12000), questions: { d: bd.DIFFICULTY }, subject: opts.title || null, timeoutMs: bd.TIMEOUT_MS.difficulty }))?.d;
+    if (opts.difficulty) {
+      const given = opts.difficulty;
+      later('difficulty label', async () => { const r = await ask(); if (r?.id) label(r.id, given); });
+      return opts;
+    }
+    if (!bd.calibrated(db, bd.DIFFICULTY)) { later('difficulty', ask); return opts; }
+    const r = await ask();
+    return bd.acts(r) ? { ...opts, difficulty: r.answer, difficultyBy: 'decision' } : opts;
+  }
+
+  /**
+   * Before a Score submission is stored: each new proposal is matched against the live ones by the `proposal-match`
+   * choice. A calibrated, sure match attaches it there; the Score worker's own matches (and its "new") are the labels.
+   */
+  async function matchProposals(proposals, judgeId, { act = true } = {}) {
+    if (typeof local?.decide !== 'function' || satellite || !proposals.length) return;
+    const live = db.prepare(`SELECT id, title FROM proposals WHERE state IN (${judge.LIVE_STATES.map(() => '?').join(',')}) ORDER BY count DESC, updated_at DESC LIMIT ?`).all(...judge.LIVE_STATES, bd.MATCH_MAX);
+    const q = bd.proposalQuestion(live);
+    if (!q) return;
+    const offered = new Set(live.map(p => p.id));
+    for (const p of proposals) {
+      const r = (await brokerDecide({ state: bd.proposalState(p), questions: { match: q }, subject: judgeId, agent: judgeId, timeoutMs: bd.TIMEOUT_MS.proposal }))?.match;
+      if (!r?.id) continue;
+      if (p.match) { if (offered.has(p.match)) label(r.id, p.match); continue; }
+      if (act && bd.acts(r) && r.answer !== 'none' && offered.has(r.answer)) { p.match = r.answer; p.matchedBy = 'decision'; log(`proposal match: "${p.title}" → ${r.answer} (decision model)`); }
+      else label(r.id, 'none');
+    }
+  }
+
+  /**
+   * Report checks before an automatic merge: `noul` questions on the report and its diff stat. A calibrated "yes" holds
+   * it (`[held]`, "report check: …"), mails the worker once and, from the second hold, wakes the delegator. Cached per
+   * head and report text (kv `report-check:<id>` = {sig, sha, fired}; a new report clears it). `hauptling merge` skips it.
+   * → true when held.
+   */
+  async function reportHeld(a) {
+    if (typeof local?.decide !== 'function' || satellite || !a.report) return false;
+    const sig = bd.reportSig(a.sha, a.report);
+    let c = null;
+    try { c = JSON.parse(kvGet(db, `report-check:${a.id}`) || 'null'); } catch {}
+    if (c?.sig === sig) return Boolean(c.fired);
+    const stat = (() => { try { const s = JSON.parse(kvGet(db, `report-stat:${a.id}`) || 'null'); return s?.sha === a.sha ? s.stat : ''; } catch { return ''; } })();
+    const ids = Object.keys(bd.REPORT_CHECKS);
+    const ask = () => brokerDecide({ state: bd.reportState(a.report, stat), questions: Object.fromEntries(ids.map(q => [q, q])), subject: bd.reportSubject(a.id, a.sha), agent: a.id, timeoutMs: bd.TIMEOUT_MS.report });
+    if (!ids.some(q => bd.calibrated(db, q))) { // advisory: logged in the background, the merge goes on now
+      kvSet(db, `report-check:${a.id}`, JSON.stringify({ sig, sha: a.sha, fired: null }));
+      later(`report check ${a.id}`, ask);
+      return false;
+    }
+    const answers = await ask() || {};
+    const fired = ids.find(q => bd.acts(answers[q]) && answers[q].answer === true) || null;
+    kvSet(db, `report-check:${a.id}`, JSON.stringify({ sig, sha: a.sha, fired }));
+    if (!fired) return false;
+    const n = Number(kvGet(db, `report-holds:${a.id}`) || 0) + 1;
+    kvSet(db, `report-holds:${a.id}`, String(n));
+    const words = bd.REPORT_CHECKS[fired];
+    emit(a.delegator, a.id, 'held', n > 1
+      ? `${a.id}: merge held again, report check: ${words} (held ${n}×). Look at it: \`hauptling merge ${a.id}\` merges anyway, or reply with what to finish`
+      : `${a.id}: merge held, report check: ${words}; the worker was asked about it (\`hauptling merge ${a.id}\` merges anyway)`,
+    now(), { reason: `report check: ${words}`, question: fired, call: answers[fired].id ?? null, p: answers[fired].p ?? null, holds: n, sha: a.sha, ...(n > 1 ? { wake: true } : {}) });
+    if (n === 1) {
+      await sendMail('hauptling', a.id, `Not merged: a check says your report ${words} ("${String(a.report).slice(0, 90)}"). Unfinished? Finish it, commit, report again, or report --status partial. Done after all? Report again saying what you did and ran.`.slice(0, MAIL_MAX), { hold: false });
+    }
+    return true;
+  }
+  /** An automatic merge (auto-merge, the rules' merge): the report checks first. → null, or why it didn't merge. */
+  async function autoMerge(a) {
+    if (await reportHeld(a)) return 'held by a report check';
+    return mergeNow(agentRow(a.id) || a);
+  }
+  /**
+   * A new report labels the last report's checks: partial, or other work after a hold or being brought back → yes.
+   * Then the cache goes, so this report is checked afresh.
+   */
+  function reportCheckLabels(a, { partial, sha }) {
+    let c = null;
+    try { c = JSON.parse(kvGet(db, `report-check:${a.id}`) || 'null'); } catch {}
+    kvDel(db, `report-check:${a.id}`);
+    if (!c?.sha) return;
+    const truth = bd.reportTruth({ laterPartial: partial, laterChanged: sha !== c.sha && Boolean(c.fired || heldMerge(a.id)) });
+    if (!truth) return;
+    const rows = db.prepare(`SELECT id FROM decision_calls WHERE subject = ? AND truth IS NULL AND question IN (${Object.keys(bd.REPORT_CHECKS).map(() => '?').join(',')})`).all(bd.reportSubject(a.id, c.sha), ...Object.keys(bd.REPORT_CHECKS));
+    for (const r of rows) label(r.id, truth);
+  }
+  /**
+   * Hourly (poll): report checks of work merged REVERT_DAYS ago and not reverted since are labelled no. A revert is a
+   * later merged agent of the same repo whose title or report says revert and names the agent, its branch or its PR.
+   */
+  function reportMergeLabels(at = Date.now()) {
+    const last = Date.parse(kvGet(db, 'report-labels-at') || 0);
+    if (at - last < 3600e3) return;
+    kvSet(db, 'report-labels-at', new Date(at).toISOString());
+    const qs = Object.keys(bd.REPORT_CHECKS);
+    const cutoff = new Date(at - bd.REVERT_DAYS * 864e5).toISOString();
+    const rows = db.prepare(`SELECT id, subject FROM decision_calls WHERE truth IS NULL AND at <= ? AND question IN (${qs.map(() => '?').join(',')})`).all(cutoff, ...qs);
+    for (const r of rows) {
+      const [agent, sha12] = String(r.subject || '').split('@');
+      const a = agent && agentRow(agent);
+      if (!a || a.state !== 'merged' || !String(a.sha || '').startsWith(sha12)) continue;
+      const mergedAt = db.prepare("SELECT at FROM events WHERE agent = ? AND kind = 'merged' ORDER BY id DESC LIMIT 1").get(a.id)?.at;
+      const names = [a.id, a.branch, a.pr_number ? `#${a.pr_number}` : null].filter(Boolean);
+      const reverted = db.prepare("SELECT title, report FROM agents WHERE repo = ? AND state = 'merged' AND id != ? AND created_at >= ?").all(a.repo, a.id, mergedAt || a.created_at)
+        .some(x => /revert/i.test(`${x.title} ${x.report}`) && names.some(n => `${x.title} ${x.report}`.includes(n)));
+      const truth = bd.reportTruth({ merged: true, mergedAt, reverted, at });
+      if (truth) label(r.id, truth);
+    }
   }
 
   const mustSessions = () => { if (!sessions) throw new Error('This broker runs no delegator sessions'); return sessions; };
@@ -462,6 +655,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   async function spawn(opts) {
+    opts = await withDifficulty(opts);
     await readPlanSlots();
     const { d, id, tw, auto } = spawnRows(opts);
     const started = await startQueued(d);
@@ -475,7 +669,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const waiting = headroomNote(a);
       return { id: x, vendor: a.vendor, model: a.model, effort: a.effort, state: started.includes(x) ? 'spawning' : a.state, host: a.host, billing: above ? 'plan' : a.billing, ...(above ? { aboveCeiling: true } : {}), ...(warning ? { warning } : {}), ...(waiting ? { waiting } : {}) };
     };
-    return { ...result(id, !auto), ...(tw ? { testWriter: result(tw.id, !tw.auto) } : {}) };
+    return { ...result(id, !auto), ...(opts.difficultyBy ? { difficulty: opts.difficulty, difficultyBy: opts.difficultyBy } : {}), ...(tw ? { testWriter: result(tw.id, !tw.auto) } : {}) };
   }
 
   /**
@@ -2103,7 +2297,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * Mail between hosts: on the hub, a recipient on a satellite gets it through a `mail` command (the hub's copy
    * is marked read); on a satellite, mail from a worker to an identity it doesn't know goes up to the hub.
    */
-  async function sendMail(from, to, text, { worker = false } = {}) {
+  async function sendMail(from, to, text, { worker = false, hold = true } = {}) {
     if (satellite && agentRow(from) && !isFamily(to)) {
       let local = null;
       try { local = mail.resolve(db, to); } catch {}
@@ -2122,7 +2316,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         if (a) {
           const why = `mail from ${from}: "${String(text).slice(0, 120)}"`;
           // Another worker has no say over a merge: its mail only wakes (PRD "Brought back after its report").
-          if (!worker) await holdMerge(r, why);
+          if (!worker && hold) await holdMerge(r, why);
           else if (awaitingMerge(a) && !heldMerge(r)) kvSet(db, `peer-woken:${r}`, JSON.stringify({ why }));
         }
         await wake(r).catch(e => log(`wake ${r} failed: ${e.message}`));
@@ -2264,6 +2458,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       await cleanup(a, 'handed-off');
       return { sha, pushed: true, branch: a.branch, committed, note: 'Spec tests handed to the implementer. You are done; this session will close.' };
     }
+    reportCheckLabels(a, { partial: fields.status === 'partial', sha });
+    if (ahead && a.role === 'impl') kvSet(db, `report-stat:${a.id}`, JSON.stringify({ sha, stat: (await git(a, ['diff', '--stat', `origin/${a.base}...HEAD`]).catch(() => '')).slice(-4000) }));
     kvDel(db, `held-merge:${a.id}`); // reported again: gate and merge start afresh on this head
     kvDel(db, `peer-woken:${a.id}`);
     kvDel(db, `nudged:${a.id}`);
@@ -2343,7 +2539,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         // GitHub runs the checks; a review runs beside them and arms the auto-merge once it approves.
         if (await awaitReview(agentRow(id))) return;
         if (awaitHolds(agentRow(id))) return; // stacked or protected: the auto-merge is armed after its dependencies merge and it moves onto base
-        if (d.automerge) await mergeNow(agentRow(id));
+        if (d.automerge) await autoMerge(agentRow(id));
         else emitReady(agentRow(id));
         return;
       }
@@ -2432,7 +2628,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     markCleared(a);
     if (awaitHolds(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a);
-    if (await mergeNow(a)) return;
+    if (await autoMerge(a)) return;
     if (githubSlug(a.repo)) await poll();
   }
 
@@ -3397,7 +3593,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   /** A held merge goes on from where it waited: the CI path, a gate that is off, or a passed gate (else the gate's result merges). */
   async function resumeMerge(a) {
-    if (a.gate === 'ci') return awaitHolds(a) ? null : delegatorRow(a.delegator).automerge ? mergeNow(a) : emitReady(a);
+    if (a.gate === 'ci') return awaitHolds(a) ? null : delegatorRow(a.delegator).automerge ? autoMerge(a) : emitReady(a);
     if (a.gate === 'off' || (a.gate === 'push' && !delegatorRow(a.delegator).gate)) return land(a);
     const round = gateRound(a.id, a.sha);
     if (round.length && round.every(x => x.report?.status === 'pass')) return gatePassed(a);
@@ -5160,7 +5356,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** Approved: the merge goes on where the review held it (the gate first for 'before-gate'). */
   async function reviewPassed(a) {
     if (reviewOf(a)?.order === 'before-gate') return gate(a.id);
-    if (a.gate === 'ci') return delegatorRow(a.delegator).automerge ? mergeNow(a) : emitReady(a, ' (review approved)');
+    if (a.gate === 'ci') return delegatorRow(a.delegator).automerge ? autoMerge(a) : emitReady(a, ' (review approved)');
     if (a.gate === 'off') return land(a);
     if (a.gate === 'push' && !delegatorRow(a.delegator).gate) return land(a);
     const round = gateRound(a.id, a.sha);
@@ -6079,8 +6275,13 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (!reportStands(a)) return; // back at work (a sibling job failed the gate first)
     const round = gateRound(a.id, t.sha);
     const failed = round.find(x => x.id === t.id && x.report && x.report.status !== 'pass') || round.find(x => x.report && x.report.status !== 'pass');
+    // Its class (decision model, PRD "Decision models"): labelled by the flaky rerun; a calibrated flaky/infra answer reruns it.
+    const cls = failed ? await gateClass(a, failed) : null;
+    if (cls && !cls.fallback && (agentRow(a.id)?.sha !== t.sha || heldMerge(a.id) || !reportStands(agentRow(a.id)))) return;
+    const infra = Boolean(cls?.acts && bd.RERUN_CLASSES.includes(cls.answer) && failed.report.status !== 'fail' && !failed.gpu && !failed.on_host
+      && !kvGet(db, `rerun-of:${failed.id}`) && takeRule(a.delegator, a.id, 'gate-failed', { class: cls.answer, classBy: 'decision' }));
     // A failed container job reruns its failing tests once first (PRD "Software Factory" part 3, flaky tests).
-    if (failed && await flakyRerun(a, failed)) return;
+    if (failed && await flakyRerun(a, failed, { infra })) return;
     if (failed) {
       const pending = round.filter(x => !x.report);
       if (pending.length) cancelTests(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
@@ -6354,6 +6555,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const repos = Object.fromEntries(ids.map(x => [x, db.prepare('SELECT repo FROM agent_metrics WHERE agent = ?').get(x)?.repo || null]));
     const known = new Map(db.prepare('SELECT * FROM proposals').all().map(p => [p.id, p]));
     const v = judge.validateSubmission(sub, { batch: ids, repos, known, hauptlingRepo: judge.settings(db).repo });
+    if (bd.calibrated(db, bd.PROPOSAL_MATCH)) await matchProposals(v.proposals, a.id);
+    else later(`proposal match ${a.id}`, () => matchProposals(v.proposals.map(p => ({ ...p })), a.id, { act: false })); // advisory: labels only
     const newId = () => { let x; do x = `ip_${hex(3)}`; while (judge.proposalRow(db, x)); return x; };
     const r = judge.recordSubmission(db, { id: a.id, vendor: a.vendor, model: a.model }, v, { newId });
     for (const e of r.events) improveEvent(e.text, { proposal: e.proposal, change: e.kind, judge: a.id });
@@ -6398,8 +6601,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    * (every failure must name its file; else the whole suite). True while that rerun is queued or running, or just
    * queued; false once it is done (the job then fails the gate as usual) or for jobs that aren't rerun.
    */
-  async function flakyRerun(a, failed) {
-    if (failed.gpu || failed.on_host || failed.report.status !== 'fail' || failed.report.flaky) return false;
+  async function flakyRerun(a, failed, { infra = false } = {}) {
+    if (failed.gpu || failed.on_host || (failed.report.status !== 'fail' && !infra) || failed.report.flaky) return false;
     if (host.flakyRerun?.() === false) return false; // config.json "flakyRerun": false turns reruns off
     const prior = kvGet(db, `rerun-of:${failed.id}`);
     if (prior) return ['queued', 'running'].includes(db.prepare('SELECT state FROM tests WHERE id = ?').get(prior)?.state);
@@ -6422,6 +6625,10 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const orig = origId && db.prepare('SELECT * FROM tests WHERE id = ?').get(origId);
     if (!orig?.report) return;
     let r = JSON.parse(orig.report);
+    try {
+      const gc = JSON.parse(kvGet(db, `gate-class:${orig.id}`) || 'null');
+      if (gc?.call && ['pass', 'fail'].includes(report.status)) label(gc.call, bd.gateTruth(gc.answer, report.status === 'pass'));
+    } catch {}
     if (report.status === 'pass') {
       const ids = (r.failures || []).map(f => f.test_id).filter(Boolean);
       const known = [];
@@ -6456,9 +6663,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     markCleared(a);
     if (awaitHolds(a)) return;
     if (!delegatorRow(a.delegator).automerge) return emitReady(a, ' (gate tests passed)');
-    if (a.gate === 'push') return mergeNow(a);
+    if (a.gate === 'push') return autoMerge(a);
     if (githubSlug(a.repo)) {
-      if (await mergeNow(a)) return;
+      if (await autoMerge(a)) return;
       emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
       await poll();
     } else emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`, now(), { sha: a.sha, local: true });
@@ -6826,7 +7033,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   });
 
   /** Manual merge, for when auto-merge is off (or local repos): needs a passing gate test unless the gate is off or GitHub's own checks gate it. */
-  async function merge({ agent }) {
+  /** `hauptling merge` (and the dashboard's Merge): skips the report checks. `auto`: the rules' merge, which runs them. */
+  async function merge({ agent, auto = false }) {
     const a = mustAgent(agent);
     if (!reportStands(a) || a.state === 'paused') throw new Error(`${a.id} is ${a.state}; merge works after it reports`);
     if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
@@ -6838,6 +7046,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const round = gateRound(a.id, a.sha);
       if (!round.length || round.some(x => x.report?.status !== 'pass')) throw new Error('No passing gate test job for the reported sha (every gate job of the report, host tests included, must pass)');
     }
+    if (auto && await reportHeld(a)) return { held: a.id };
     const failed = await mergeNow(a);
     if (failed) throw new Error(`Merge of ${a.id} failed: ${failed}`);
     if (githubSlug(a.repo)) await poll();
@@ -6935,10 +7144,25 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         if (view.prompt && !shot.changed && quiet >= QUIET_BUDGETS.prompt * 60e3) {
           // A prompt waits for you: named, never answered for the worker.
           if (once()) {
+            screenLabel(a, screen);
             stuckBlock(a, 'prompt on screen', { what: `${view.what} on screen`, todo: `\`hauptling attach ${a.id}\` to answer it (nothing is answered for it)`, since: lastActive(a), minutes: QUIET_BUDGETS.prompt },
               view.what, `${view.what} on screen for ${min(quiet)} min. Run: hauptling attach ${a.id} to answer it`);
           }
           continue;
+        }
+        // No pattern reads this still, quiet screen: the decision model's `screen-state`, once per screen; a calibrated
+        // answer is handled as a pattern would be (a prompt blocks it; waiting at its input box makes it idle).
+        if (!view.prompt && !a.idle && !shot.changed && quiet >= QUIET_BUDGETS.prompt * 60e3) {
+          const s = await screenState(a, screen);
+          if (!unchanged()) continue;
+          if (s === 'prompt') {
+            if (once()) {
+              stuckBlock(a, 'prompt on screen', { what: 'a prompt on screen (decision model)', todo: `\`hauptling attach ${a.id}\` to answer it (nothing is answered for it)`, since: lastActive(a), minutes: QUIET_BUDGETS.prompt },
+                'a prompt on screen', `A prompt on screen for ${min(quiet)} min (decision model). Run: hauptling attach ${a.id} to answer it`);
+            }
+            continue;
+          }
+          if (s === 'waiting') { update(a.id, { idle: 1 }); log(`watch ${a.id}: waiting at its input (decision model): idle`); continue; }
         }
         if (a.idle) {
           // Ended its turn without `hauptling report` (e.g. asked a question in plain text), unless it waits on background work.
@@ -7016,6 +7240,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     // The reconciler also starts every queue (PRD "Standing checks").
     await reconcile().catch(e => log(`reconcile: ${e.message}`));
     await watch();
+    try { reportMergeLabels(); } catch (e) { log(`report check labels: ${e.message}`); }
     await watchTests().catch(e => log(`test watchdog: ${e.message}`));
     syncTests();
     goalTick();
@@ -7490,5 +7715,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate };
+  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
 }
