@@ -58,11 +58,12 @@ test('repeated-failing-command: the same command failing 3 times with no edit be
   assert.deepEqual(l.detect(transcript([fail('x'), sh('x'), fail('x')])), [], 'only failures count');
 });
 
-test('long-command-output: 3 shell commands printing 20k+ chars', async () => {
+test('long-command-output: 3 shell commands printing 12k+ chars', async () => {
   const { 'long-command-output': l } = await byId();
   const loud = (c) => sh(c, { resultChars: 30000 });
   assert.equal(l.detect(transcript([loud('npm test'), loud('git log'), loud('cat x | grep y')].map((c, i) => (i === 2 ? { ...c, read: null } : c)))).length, 1);
   assert.deepEqual(l.detect(transcript([loud('a'), loud('b')])), []);
+  assert.equal(l.detect(transcript([0, 1, 2].map(i => sh('c' + i, { resultChars: 12000 })))).length, 1);
 });
 
 test('role-scoped lints and a lint that throws', async () => {
