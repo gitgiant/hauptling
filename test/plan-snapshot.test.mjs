@@ -1,0 +1,194 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { setTimeout } from 'node:timers/promises';
+import { createCore } from '../src/core.mjs';
+import { createDashboard, dashToken } from '../src/dashboard.mjs';
+import { openDb } from '../src/db.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels } from '../src/models.mjs';
+
+const ago = (hours) => new Date(Date.now() - hours * 3600e3).toISOString();
+const task = (name, extra = {}) => ({
+  name, brief: `Do ${name}.`, paths: [`src/${name}/**`], vendor: 'claude', model: 'haiku-5-5', ...extra,
+});
+
+async function setup(t) {
+  const db = openDb(':memory:');
+  const settle = () => setTimeout(30);
+  t.after(async () => { await settle(); db.close(); });
+  const host = {
+    workRoot: '/hl/work',
+    async run(_user, argv) {
+      if (argv[0] === 'cat') throw new Error('no file');
+      if (argv.includes('--abbrev-ref')) return { stdout: 'main\n' };
+      if (argv.includes('rev-parse')) return { stdout: 'abc123\n' };
+      if (argv.includes('rev-list')) return { stdout: '1\n' };
+      return { stdout: '' };
+    },
+    async startWorker() {}, async tmuxType() {}, async stopWorker() {},
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+  };
+  const merged = new Set();
+  let nextPr = 1;
+  const github = {
+    gitAuthEnv: async () => ({}),
+    prFind: async () => null,
+    prCreate: async (repo) => {
+      const number = nextPr++;
+      return { url: `https://github.com/${repo}/pull/${number}`, number };
+    },
+    requiredChecks: async () => [],
+    prMerge: async (_repo, number) => merged.add(number),
+    prView: async (_repo, number) => ({ state: merged.has(number) ? 'MERGED' : 'OPEN', headRefOid: 'abc123', statusCheckRollup: [] }),
+  };
+  const core = createCore({
+    db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null },
+    notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')),
+    workerUrl: 'http://w', runnerToken: 'RUN',
+  });
+  const dash = createDashboard({ db, dbPath: '', core, host });
+  const repo = 'gitgiant/demo';
+  const { id: d } = await core.call('delegator.start', { repo, max: 10, gate: false, automerge: false });
+  const submit = async (tasks, title) => {
+    const result = await core.call('plan.submit', { delegator: d, plan: { tasks, title } });
+    await settle();
+    return result;
+  };
+  const as = (id) => core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
+  const mergeTask = async (id) => {
+    await core.call('report', { text: 'Done' }, as(id));
+    await settle();
+    await core.call('merge', { agent: id });
+    await settle();
+  };
+  const goalPlan = async () => {
+    const { goal, planner } = await core.call('goal.start', { repo, spec: 'Build a goal' });
+    await core.call('goal.submit', {
+      plan: {
+        requirements: [{ id: 'R1', text: 'Build and use the API' }],
+        tasks: [task('api', { covers: ['R1'] }), task('ui', { dependsOn: ['api'], covers: ['R1'] })],
+      },
+    }, as(planner));
+    const { plan } = db.prepare('SELECT plan FROM goals WHERE id = ?').get(goal);
+    assert.ok(plan);
+    return { goal, plan };
+  };
+  async function post(action, body, withHeader = true) {
+    const url = new URL(`http://localhost/dash/do/${action}`);
+    const headers = { cookie: `hl_dash=${dashToken(db)}`, ...(withHeader ? { 'x-hauptling': '1' } : {}) };
+    const req = { method: 'POST', headers, socket: { localAddress: '127.0.0.1' },
+      async *[Symbol.asyncIterator]() { yield JSON.stringify(body); } };
+    const res = { writeHead(code) { this.code = code; }, end(data) { this.json = JSON.parse(data); } };
+    assert.equal(await dash.handle(req, res, url), true);
+    return res;
+  }
+  return { db, core, dash, d, submit, mergeTask, goalPlan, post };
+}
+
+test('the board shows interactive plan tasks and map batches and keeps their older agents selectable', async (t) => {
+  const { db, core, dash, d, submit, mergeTask, goalPlan } = await setup(t);
+  const { plan, tasks } = await submit([
+    task('api'),
+    task('ui', { dependsOn: ['api', 'files'] }),
+    task('files', { map: { brief: 'Port these files.', items: ['a.js', 'b.js'], batch: 1 } }),
+  ], 'Port files');
+  const api = tasks.find(task => task.task === 'api').id;
+  const files = tasks.find(task => task.task === 'files').id;
+  const ui = tasks.find(task => task.task === 'ui').id;
+  const show = () => core.call('plan.show', { plan });
+  const [firstBatch, secondBatch] = (await show()).tasks.find(task => task.task === 'files').map.batches;
+  await mergeTask(api);
+  await mergeTask(firstBatch.agent);
+  db.prepare('UPDATE agents SET updated_at = ? WHERE id IN (?, ?)').run(ago(25), api, firstBatch.agent);
+  const { goal, plan: goalId } = await goalPlan();
+
+  const board = await dash.snapshot();
+  assert.deepEqual(board.plans, [{ ...await show(), merged: 1 }]);
+  assert.ok(board.goals.some(row => row.id === goal));
+  assert.ok(board.plans.every(row => row.plan !== goalId));
+  const [shown] = board.plans;
+  assert.deepEqual({ plan: shown.plan, title: shown.title, state: shown.state, delegator: shown.delegator },
+    { plan, title: 'Port files', state: 'active', delegator: d });
+  const apiTask = shown.tasks.find(task => task.task === 'api');
+  assert.equal(apiTask.state, 'merged');
+  assert.match(apiTask.pr, /\/pull\//);
+  assert.ok(apiTask.status);
+  const uiTask = shown.tasks.find(task => task.task === 'ui');
+  assert.equal(uiTask.state, 'waiting');
+  assert.deepEqual(uiTask.dependsOn, ['api', 'files']);
+  const mapTask = shown.tasks.find(task => task.task === 'files');
+  assert.equal(mapTask.agent, files);
+  assert.deepEqual(mapTask.map.batches.map(({ task, agent, state, items }) => ({ task, agent, state, items })), [
+    { task: 'files.1', agent: firstBatch.agent, state: 'merged', items: 1 },
+    { task: 'files.2', agent: secondBatch.agent, state: 'working', items: 1 },
+  ]);
+  for (const id of [api, firstBatch.agent]) {
+    const agent = board.agents.find(row => row.id === id);
+    assert.equal(agent?.ended, true);
+    assert.equal(agent.plan_only, true);
+  }
+  for (const id of [ui, secondBatch.agent]) assert.equal(board.agents.find(row => row.id === id)?.plan_only, undefined);
+
+  // The goals.plan link also excludes plans owned by an interactive delegator.
+  db.prepare('UPDATE plans SET delegator = ? WHERE id = ?').run(d, goalId);
+  assert.deepEqual((await dash.snapshot()).plans.map(row => row.plan), [plan]);
+  db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(d);
+  const endedDelegator = await dash.snapshot();
+  assert.deepEqual(endedDelegator.plans, []);
+  assert.ok(endedDelegator.agents.every(row => row.id !== api && row.id !== firstBatch.agent));
+});
+
+test('completed and cancelled plans expire from the board one day after ending', async (t) => {
+  const { db, dash, submit, mergeTask, post } = await setup(t);
+  const done = await submit([task('done')]);
+  await mergeTask(done.tasks[0].id);
+  const cancelled = await submit([task('start'), task('later', { dependsOn: ['start'] })]);
+  assert.equal((await post('plan.cancel', { plan: cancelled.plan })).code, 200);
+  assert.deepEqual(db.prepare('SELECT task, state FROM agents WHERE plan = ? ORDER BY task').all(cancelled.plan)
+    .map(({ task, state }) => [task, state]), [['later', 'killed'], ['start', 'working']]);
+  for (const id of [done.plan, cancelled.plan]) {
+    const { ended_at } = db.prepare('SELECT ended_at FROM plans WHERE id = ?').get(id);
+    assert.ok(ended_at >= ago(1));
+  }
+  db.prepare('UPDATE plans SET ended_at = ?').run(ago(23));
+  assert.deepEqual((await dash.snapshot()).plans.map(({ plan, state, merged }) => ({ plan, state, merged })), [
+    { plan: cancelled.plan, state: 'cancelled', merged: 0 },
+    { plan: done.plan, state: 'done', merged: 1 },
+  ]);
+  db.prepare('UPDATE plans SET ended_at = ?').run(ago(25));
+  assert.deepEqual((await dash.snapshot()).plans, []);
+});
+
+test('dashboard plan actions require the header and goal plans use goal.task', async (t) => {
+  const { db, core, submit, goalPlan, post } = await setup(t);
+  const { plan, tasks } = await submit([task('api'), task('ui', { dependsOn: ['api'] })]);
+  const args = { plan, task: 'ui' };
+  assert.equal((await post('plan.detach', args, false)).code, 403);
+  const dependencies = async (id) => (await core.call('plan.show', { plan: id })).tasks.find(task => task.task === 'ui').dependsOn;
+  assert.deepEqual(await dependencies(plan), ['api']);
+  const detached = await post('plan.detach', args);
+  assert.equal(detached.code, 200);
+  assert.deepEqual(detached.json.result.dropped, ['api']);
+  assert.deepEqual(await dependencies(plan), []);
+  const api = tasks.find(row => row.task === 'api').id;
+  await core.call('kill', { agent: api });
+  const retried = await post('plan.retry', { plan, task: 'api' });
+  assert.equal(retried.code, 200);
+  assert.equal(retried.json.result.replaces, api);
+  assert.notEqual(retried.json.result.id, api);
+  const goal = await goalPlan();
+  for (const action of ['plan.detach', 'plan.retry', 'plan.cancel']) {
+    const refused = await post(action, { ...args, plan: goal.plan });
+    assert.equal(refused.code, 400);
+    assert.match(refused.json.error, /goal\.task/);
+  }
+  assert.deepEqual(await dependencies(goal.plan), ['api']);
+  await core.call('goal.kill', { goal: goal.goal });
+  const killed = db.prepare('SELECT state, ended_at FROM plans WHERE id = ?').get(goal.plan);
+  assert.equal(killed.state, 'cancelled');
+  assert.ok(killed.ended_at >= ago(1));
+});
