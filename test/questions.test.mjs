@@ -42,7 +42,7 @@ async function setup() {
   const mails = () => db.prepare("SELECT text FROM mail WHERE recipient = ? AND sender = 'user'").all(id);
   const after = (m) => core.reconcile(Date.now() + m * 60e3);
   const escalations = () => events('stuck').filter(e => /waiting on a question/.test(e.text));
-  return { db, core, id, row, who, events, asks, mails, after, escalations };
+  return { db, core, typed, id, row, who, events, asks, mails, after, escalations };
 }
 
 test('ask: the delegator hears [question] with choices, page and how to reply; a reply settles it once', async () => {
@@ -109,4 +109,25 @@ test('unanswered report --status question: [stuck] after 20 min even after its t
   await answered.core.call('reply', { agent: answered.id, text: 'A' });
   await answered.after(25);
   assert.equal(answered.escalations().length, 0);
+});
+
+test('report --status question: hooks keep it blocked and it gets no idle nudge, until answered', async () => {
+  const s = await setup();
+  await s.core.call('report', { text: 'need a call', status: 'question', questions: ['A or B?'] }, s.who);
+  for (const event of ['PostToolUse', 'Stop']) await s.core.call('hook', { vendor: 'claude', event }, s.who);
+  assert.equal(s.row().state, 'blocked');
+  assert.equal(s.row().idle, 1);
+  const old = new Date(Date.now() - 60 * 60e3).toISOString();
+  s.db.prepare('UPDATE identities SET seen_at = ? WHERE identity = ?').run(old, s.id);
+  s.db.prepare('UPDATE agents SET last_activity_at = ? WHERE id = ?').run(old, s.id);
+  await s.core.watch();
+  assert.equal(s.row().state, 'blocked');
+  assert.deepEqual(s.typed, []);
+  assert.equal(s.mails().length, 0);
+  await s.core.call('unstick', { agent: s.id });
+  assert.equal(s.row().state, 'blocked');
+  await s.core.call('reply', { agent: s.id, text: 'A' });
+  assert.equal(s.row().state, 'working');
+  await s.core.call('hook', { vendor: 'claude', event: 'PostToolUse' }, s.who);
+  assert.equal(s.row().state, 'working');
 });
