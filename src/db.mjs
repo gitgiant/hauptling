@@ -157,6 +157,13 @@ CREATE TABLE IF NOT EXISTS proposal_evidence (
 );
 CREATE INDEX IF NOT EXISTS proposal_evidence_p ON proposal_evidence (proposal);
 CREATE INDEX IF NOT EXISTS proposal_evidence_agent ON proposal_evidence (agent);
+-- Local model requests (src/local.mjs, PRD "Local models"): broker jobs and the worker proxy alike; cost $0, no points.
+-- outcome: ok, a fallback reason (down, paused, busy, …) or "error <status>"; gpu_ms from llama.cpp's timings, else wall time.
+CREATE TABLE IF NOT EXISTS local_calls (
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, endpoint TEXT, model TEXT, job TEXT NOT NULL, agent TEXT,
+  tokens_in INTEGER, tokens_out INTEGER, gpu_ms INTEGER, ms INTEGER, outcome TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS local_calls_at ON local_calls (at);
 `;
 
 /**

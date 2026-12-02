@@ -10,6 +10,8 @@ import { createHub } from './hub.mjs';
 import { createSatellite, readSatellite } from './satellite.mjs';
 import { platform } from './platform/index.mjs';
 import { createDelegatorSessions } from './delegators.mjs';
+import { createLocal } from './local.mjs';
+import { loadModels } from './models.mjs';
 import { ensureBaseImage, config as dockerConfig, dockerHost, gpuAvailable, vendorRoot, signinSlot, signOutSlot, WORKER_BROKER_URL } from './docker.mjs';
 import { logins } from './setup.mjs';
 import { createUpdater } from './update.mjs';
@@ -60,7 +62,7 @@ async function answerPage(core, req, res, url) {
  * The broker's HTTP handler: /health, the hub's /hub/* (satellites), answer pages, the dashboard, then /api/<call>.
  * Exported so tests can serve a hub on a spare port.
  */
-export function brokerHandler({ core, hub, dash, adminToken, log = () => {}, recovery = Promise.resolve() }) {
+export function brokerHandler({ core, hub, dash, local = null, adminToken, log = () => {}, recovery = Promise.resolve() }) {
   return async (req, res) => {
     const send = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     try {
@@ -72,17 +74,28 @@ export function brokerHandler({ core, hub, dash, adminToken, log = () => {}, rec
       if (await dash.handle(req, res, url)) return;
       const who = core.authenticate((req.headers.authorization || '').replace(/^Bearer /, ''), adminToken, req.headers['x-hauptling-host']);
       if (!who) return send(401, { error: 'Bad or expired token' });
+      // Local models (PRD "Local models"): workers' OpenAI-compatible requests, passed through in the endpoint's queue.
+      if (url.pathname.startsWith('/local/')) {
+        if (!local) return send(404, { error: 'Local models are served by the hub' });
+        if (who.role === 'satellite') return send(403, { error: 'Not for satellites' });
+        return await local.handle(req, res, url, who);
+      }
       const m = /^\/api\/([\w.-]+)$/.exec(url.pathname);
       if (who.role === 'satellite') log(`hub ${who.host} ${req.method} ${url.pathname}`);
       if (req.method !== 'POST' || !m) return send(404, { error: 'Not found' });
       let raw = '';
       for await (const chunk of req) { raw += chunk; if (raw.length > 1 << 20) throw new Error('Body too large'); }
       if (m[1] === 'shutdown' && who.role === 'admin') { send(200, { ok: true }); log(`broker ${process.pid} stopping (shutdown request)`); setTimeout(() => process.exit(0), 50); return; }
+      if (m[1].startsWith('local.')) {
+        if (who.role !== 'admin') return send(403, { error: `${m[1]} is for the host CLI` });
+        if (!local) throw new Error('Local models are served by the hub, not a satellite');
+        return send(200, { ok: true, result: (await local.api(m[1], raw ? JSON.parse(raw) : {})) ?? null });
+      }
       const result = await core.call(m[1], raw ? JSON.parse(raw) : {}, who);
       send(200, { ok: true, result: result ?? null });
     } catch (e) {
       log(`error ${req.url}: ${e.message}`);
-      send(400, { error: e.message });
+      if (!res.headersSent) send(400, { error: e.message }); else res.destroy();
     }
   };
 }
@@ -139,17 +152,19 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
     const { machineName } = await import('./statusline.mjs');
     process.env.HAUPTLING_MACHINE = machineName(join(home(), 'statusline'));
   }
-  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, log });
+  // Local model endpoints (hub only): checked every minute once recovery is done.
+  const local = joined ? null : createLocal({ db, log, config: loadModels });
+  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, local, log });
   const updater = createUpdater({ log, announce: (from, to) => core.call('update.announce', { from, to }) });
   // The dashboard's host features (Hosts panel, relayed terminal/diff) are the hub's; a joined satellite has none.
-  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
+  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, local, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
 
   // Recovery acts on containers and the queue, so it waits for the port: a second broker must fail before touching anything.
   let bound;
   const listening = new Promise(r => { bound = r; });
   const recovery = listening.then(() => core.recover());
   recovery.then(() => dash.terms.restoreSizes()).catch(e => log(`terminal sizes: ${e.message}`)); // nobody is watching yet
-  const handler = brokerHandler({ core, hub, dash, adminToken, log, recovery });
+  const handler = brokerHandler({ core, hub, dash, local, adminToken, log, recovery });
   // 127.0.0.1 for you; the docker0 bridge address for the egress proxy's relay (containers never reach it directly).
   const docker0 = networkInterfaces().docker0?.find(a => a.family === 'IPv4')?.address;
   const servers = [];
@@ -169,6 +184,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   setInterval(() => core.poll().catch(e => log(`poll: ${e.message}`)), 60e3).unref();
   setInterval(() => { try { hub.tick(); } catch (e) { log(`hub tick: ${e.message}`); } }, 30e3).unref();
   core.pump().catch(e => log(`test pump: ${e.message}`));
+  local?.start();
   // Is main ahead? Quietly, for the dot on the dashboard's ⋯ button (PRD "Update from the dashboard").
   const lookForUpdate = () => updater.check().catch(e => log(`update check: ${e.message}`));
   setTimeout(lookForUpdate, 30e3).unref();

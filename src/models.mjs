@@ -81,6 +81,21 @@ export function setPrefer(value, override = join(home(), 'models.json')) {
   return value;
 }
 
+/**
+ * Adds (or re-points) a local endpoint in the override file's `local.endpoints` (PRD "Local models"); `url: null`
+ * removes it. Shipped models.json has none, and arrays replace on merge, so the override holds the whole list.
+ */
+export function setLocalEndpoint(name, url, override = join(home(), 'models.json')) {
+  let found = false;
+  editOverride(override, cur => {
+    const l = (cur.local ||= {});
+    const eps = Array.isArray(l.endpoints) ? l.endpoints : [];
+    found = eps.some(e => e.name === name);
+    l.endpoints = url == null ? eps.filter(e => e.name !== name) : found ? eps.map(e => (e.name === name ? { ...e, url } : e)) : [...eps, { name, url, api: 'openai' }];
+  });
+  return { name, url, existed: found };
+}
+
 /** Switches a vendor off for new work (`vendors.<v>.enabled: false` in the override file) or back on (removes it). */
 export function setVendorEnabled(vendor, enabled, override = join(home(), 'models.json')) {
   const cfg = loadModels(override);

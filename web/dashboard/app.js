@@ -1344,6 +1344,13 @@ function renderUsageBar(u) {
     chips.push(h('span', { class: `uchip spend ${b.spent >= b.usd ? 'full' : b.spent >= b.stop_at ? 'warn' : ''}${off(v)}`, title: `${v.vendor}${disabled(v)} API budget this month (resets ${new Date(b.until).toLocaleDateString()}); at $${b.stop_at} new workers move to your plan${cap}` },
       h('span', { class: 'vname', text: 'API' }), `$${Math.round(b.spent)}/$${b.usd}${v.up_to ? ` ≤${v.up_to.name}` : ''}`));
   }
+  // Local model endpoints (PRD "Local models"): up, down or paused; local calls cost nothing, so no bars.
+  for (const e of u.local || []) {
+    const tip = e.state === 'up' ? `up; loaded: ${e.models.join(', ') || 'none'}${e.busy ? ` · busy, ${e.queued} queued` : ''}`
+      : e.state === 'down' ? `down${e.error ? ` (${e.error})` : ''}: jobs take their fallback` : e.state === 'paused' ? 'paused: jobs take their fallback. Resume: hauptling local unpause' : 'not checked yet';
+    chips.push(h('span', { class: `uchip local ${e.state === 'down' ? 'full' : ''}${e.state === 'paused' ? ' off' : ''}`, title: `local endpoint ${e.name}: ${tip}` },
+      h('span', { class: 'vname', text: e.name }), h('span', { class: 'vnone', text: e.state })));
+  }
   const t = u.spend.total;
   chips.push(h('span', { class: 'uchip spend', title: t ? `Spend, last 30 days: ${t.agents} agents · ${kfmt(t.tokens_in)} in / ${kfmt(t.tokens_out)} out tokens` : 'No spend recorded yet', text: t ? money(t.cost_usd, t.estimated > 0) : '$0' }));
   put($('#usagebar'), ...chips);
