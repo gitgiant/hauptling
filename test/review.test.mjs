@@ -232,3 +232,40 @@ test('same vendor when no other is enabled: a different model at the same or a h
   assert.ok(tiers[r.model] >= tiers[row(id).model], 'same or higher tier');
   assert.match(db.prepare("SELECT text FROM events WHERE kind = 'review-requested'").get().text, /same vendor: no other has headroom/);
 });
+
+test('review pre-pass: facts for the head (repo commands, debug leftovers, CodeGraph) are computed once, served to the reviewer and posted on the PR', async () => {
+  const { host, gh, core, row, as, claim, pass, spawnImpl } = await setup();
+  host.state.config = { lint: ['npm', 'run', 'lint'], typecheck: ['tsc', '--noEmit'], codegraph: false };
+  const run = host.run.bind(host);
+  host.run = async (user, argv, opts) => {
+    if (argv[0] === 'cat' && argv[1].endsWith('hauptling.json')) return { stdout: JSON.stringify(host.state.config) };
+    const g = argv[0] === 'git' ? argv.slice(3) : null;
+    if (g?.[0] === 'diff' && g[1] === '-U0') return { stdout: '+++ b/src/x.mjs\n+  console.log("here");\n+  const y = 1;\n+++ b/test/x.test.mjs\n+test.only("a", () => {});\n' };
+    if (g?.[0] === 'diff' && g[1] === '--name-only') return { stdout: 'src/x.mjs\ntest/x.test.mjs\n' };
+    return run(user, argv, opts);
+  };
+  const execs = [];
+  host.workerExec = async (id, argv) => {
+    execs.push(argv.join(' '));
+    if (argv[0] === 'tsc') { const e = new Error('docker exec: exit 2'); e.stdout = 'src/x.mjs(3,1): error TS2304: Cannot find name y'; throw e; }
+    return { stdout: 'lint clean\n', stderr: '' };
+  };
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const rid = row(id).reviewer;
+  await core.call('hook', { vendor: 'codex', event: 'SessionStart', sessionId: 's1' }, as(rid));
+  const { text } = await core.call('review.facts', { timeout: 2 }, as(rid));
+  assert.match(text, /## lint: passed\nlint clean/);
+  assert.match(text, /## typecheck: failed\n[\s\S]*TS2304/);
+  assert.match(text, /src\/x\.mjs: console\.log/);
+  assert.match(text, /test\/x\.test\.mjs: \.only/);
+  assert.doesNotMatch(text, /const y = 1/);
+  assert.doesNotMatch(text, /CodeGraph/, 'codegraph off for this repo');
+  const n = execs.length;
+  await core.call('review.facts', {}, as(rid));
+  assert.equal(execs.length, n, 'once per head');
+  await settle();
+  assert.ok(gh.log.some(l => l[0] === 'comment' && /Pre-review facts/.test(l[2])));
+  await assert.rejects(core.call('review.facts', {}, as(id)), /Only reviewers/);
+});

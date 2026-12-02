@@ -52,7 +52,7 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
 const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
@@ -304,6 +304,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       return `# Review: ${a.title.replace(/^Review: /, '')}
 
 You are the adversarial reviewer of another worker's change: ${a.depends_on} on branch ${impl?.branch || a.start_from}, base ${a.base}. Your clone is checked out at its head. Review it against the task brief below. Look for real problems: bugs and wrong behaviour, requirements of the brief it misses, edge cases it breaks, missing or weak tests, security problems, and anything against the repo's own conventions (its AGENTS.md or CLAUDE.md, if present). Don't fix anything: don't edit files, commit or push.
+- First run \`hauptling review facts\`: what Hauptling already checked for this head (the repo's lint, typecheck and coverage commands when it has them, debug leftovers the diff adds, where changed files are used). Don't repeat those checks; judge design and behaviour.
 - The change: ${impl?.stack_base ? `\`git diff ${impl.stack_base.slice(0, 12)}..HEAD\` and \`git log ${impl.stack_base.slice(0, 12)}..HEAD\` (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)` : `\`git diff origin/${a.base}...HEAD\` and \`git log origin/${a.base}..HEAD\``}. Run its tests if that helps you judge it.
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
 - Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "high", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
@@ -1762,6 +1763,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         return canInject(vendor, event) && mail.unread(db, identity) ? { context: mail.take(db, identity).join('\n') } : {};
       }
       if (sessionId && a.session_id !== sessionId) update(identity, { session_id: sessionId });
+      if (a.role === 'review' && event === 'SessionStart') later(`review facts ${a.depends_on}`, () => reviewFacts(agentRow(identity)));
       mail.touch(db, identity);
       update(identity, { last_activity_at: now() });
       if (a.state === 'restarting') return {};
@@ -2624,7 +2626,79 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     // A reviewer that gave its verdict is back at work (unparked if parked); a queued or starting one starts at the new head anyway.
     if (['done', 'parked', 'paused'].includes(r.state)) reworkAgent(r.id, `review round ${round}`);
     if (live) await syncReviewer(agentRow(r.id)).catch(e => log(`review ${r.id}: moving to the new head failed: ${e.message}`));
-    await sendMail('hauptling', r.id, `Review round ${round}: ${a.id} reported again (head ${a.sha.slice(0, 8)}); your clone is now at that head. Review the change again and check your earlier findings were addressed (\`hauptling review show\`), then give your verdict.`);
+    if (live) later(`review facts ${a.id}`, () => reviewFacts(agentRow(r.id)));
+    await sendMail('hauptling', r.id, `Review round ${round}: ${a.id} reported again (head ${a.sha.slice(0, 8)}); your clone is now at that head. Run \`hauptling review facts\`, review the change again and check your earlier findings were addressed (\`hauptling review show\`), then give your verdict.`);
+  }
+
+  // ---------- review pre-pass (PRD "Software Factory" part 3) ----------
+  /** Lines a diff adds that are usually left over from debugging. */
+  const LEFTOVERS = [[/\bconsole\.(log|debug)\(/, 'console.log'], [/\bdebugger\b/, 'debugger'], [/\b(it|test|describe)\.only\(/, '.only'], [/\b(TODO|FIXME|XXX)\b/, 'TODO'], [/\bbreakpoint\(\)|pdb\.set_trace\(/, 'breakpoint']];
+  const FACT_CMDS = ['lint', 'typecheck', 'coverage'];
+  const tail = (text, n = 30) => String(text || '').trim().split('\n').slice(-n).join('\n');
+  /**
+   * Facts for the reviewer of `r.depends_on` at its reported head, computed once per head in the reviewer's container
+   * (its clone is at that head): the repo's `lint`/`typecheck`/`coverage` argv (hauptling.json), debug leftovers the
+   * diff adds, and CodeGraph's view of the changed files. Stored in kv `review-facts:<implementer>`; also a PR comment.
+   */
+  async function reviewFacts(r) {
+    const a = r && agentRow(r.depends_on);
+    if (!a?.sha || !r.slot || !r.dir) return null;
+    const key = `review-facts:${a.id}`;
+    try { if (JSON.parse(kvGet(db, key) || '{}').sha === a.sha) return null; } catch {}
+    const range = a.stack_base ? `${a.stack_base}..${a.sha}` : `origin/${a.base}...${a.sha}`;
+    const cfg = await repoConfig(r);
+    const parts = [];
+    for (const name of FACT_CMDS) {
+      const argv = cfg[name];
+      if (!Array.isArray(argv) || !argv.length || !argv.every(x => typeof x === 'string') || !host.workerExec) continue;
+      try {
+        const out = await host.workerExec(r.id, argv, { timeout: 300e3 });
+        parts.push(`## ${name}: passed\n${tail(`${out.stdout || ''}${out.stderr || ''}`, 10) || '(no output)'}`);
+      } catch (e) {
+        parts.push(`## ${name}: failed\n${tail(`${e.stdout || ''}\n${e.message}`)}`);
+      }
+    }
+    const diff = await host.run(r.slot, ['git', '-C', r.dir, 'diff', '-U0', range]).then(x => x.stdout, () => '');
+    const hits = [];
+    let file = null;
+    for (const line of diff.split('\n')) {
+      if (line.startsWith('+++ ')) { file = line.replace(/^\+\+\+ (b\/)?/, ''); continue; }
+      if (!line.startsWith('+') || line.startsWith('+++')) continue;
+      for (const [re, what] of LEFTOVERS) if (re.test(line)) { hits.push(`${file}: ${what}: ${line.slice(1).trim().slice(0, 120)}`); break; }
+    }
+    parts.push(`## Debug leftovers added by the diff\n${hits.length ? hits.slice(0, 20).join('\n') + (hits.length > 20 ? `\n… and ${hits.length - 20} more` : '') : 'none'}`);
+    const files = (await host.run(r.slot, ['git', '-C', r.dir, 'diff', '--name-only', range]).then(x => x.stdout, () => '')).split('\n').filter(Boolean);
+    if (codegraph.enabled(cfg) && host.workerExec && files.length) {
+      const seen = [];
+      for (const f of files.slice(0, 5)) {
+        const out = await host.workerExec(r.id, ['codegraph', 'node', f], { timeout: 60e3 }).then(x => x.stdout, () => '');
+        if (out.trim()) seen.push(`### ${f}\n${String(out).trim().split('\n').slice(0, 25).join('\n')}`);
+      }
+      if (seen.length) parts.push(`## Where the changed files are used (CodeGraph)\n${seen.join('\n')}`);
+    }
+    const text = `# Facts for ${a.id} at ${a.sha.slice(0, 8)} (computed by Hauptling, no model)\n\n${parts.join('\n\n')}`.slice(0, 12000);
+    kvSet(db, key, JSON.stringify({ sha: a.sha, text }));
+    bus.emit(`facts:${a.id}`);
+    const slug = githubSlug(a.repo);
+    if (slug && a.pr_number && github.prComment) Promise.resolve(github.prComment(slug, a.pr_number, `### Pre-review facts (${a.sha.slice(0, 8)})\n\n${text.replace(/^# .*\n\n/, '')}`.slice(0, 60000))).catch(e => log(`facts comment ${a.id}: ${e.message}`));
+    return text;
+  }
+  /** `hauptling review facts` (a reviewer): the facts for its implementer's head, waiting up to `timeout` s for them. */
+  async function reviewFactsGet(who, { timeout = 240 } = {}) {
+    const r = agentRow(who.agent);
+    if (r?.role !== 'review') throw new Error('Only reviewers have review facts');
+    const a = agentRow(r.depends_on);
+    const read = () => { try { const f = JSON.parse(kvGet(db, `review-facts:${a.id}`) || '{}'); return f.sha === a.sha ? f.text : null; } catch { return null; } };
+    let text = read();
+    if (!text) {
+      later(`review facts ${a.id}`, () => reviewFacts(r));
+      const end = Date.now() + Math.min(Number(timeout) || 240, 540) * 1000;
+      while (!text && Date.now() < end) {
+        await new Promise(res => { const t = setTimeout(res, Math.min(5000, end - Date.now())); bus.once(`facts:${a.id}`, () => { clearTimeout(t); res(); }); });
+        text = read();
+      }
+    }
+    return { text: text || 'Facts are not ready yet (still running). Review without them, or run `hauptling review facts` again later.' };
   }
 
   /**
@@ -4560,6 +4634,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
     'review.show': (a, who) => reviewShow(a, who),
+    'review.facts': (a, who) => reviewFactsGet(who, a),
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
     'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel,
     'usage.host': ({ vendor, payload, session }) => {

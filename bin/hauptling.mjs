@@ -65,7 +65,8 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
   test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
-  review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show   (reviewers)
+  review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show   (reviewers;
+                                           facts: what Hauptling checked for this head before you, no model)
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
   mail peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]
@@ -326,6 +327,7 @@ async function main() {
     case 'review': {
       const [sub, agent] = args._;
       if (sub === 'show') return out((await call('review.show', { agent: agent && await target(agent) })).text);
+      if (sub === 'facts') return out((await call('review.facts', {})).text);
       if (sub === 'approve') return out((await call('review.submit', { verdict: 'approve', summary: args.summary || '' })).note);
       if (sub === 'changes') {
         if (!args.file) throw new Error('review changes --file FINDINGS.json [--summary S]');
