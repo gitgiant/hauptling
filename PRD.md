@@ -1047,4 +1047,4 @@ Decided by the user, 2026-12-02. One Codex reviewer of a large refactor (PR #110
 Decided by the user, 2026-12-02. Completed plans stayed inside their delegator's group, and ended goals had their own "Goals, ended in the last week" section. Both move into the board's collapsed "Recent, last 24 h" section beside the ended agents, with the same 24 h window: plans completed (every task merged, or cancelled) and goals ended in the last 24 h. Older ones stay reachable by `hauptling plan show` and `goal status`. A delegator's group shows only its unfinished plans.
 
 - **Built** (2026-12-02): `core.planPanel` rows carry `ended_at`; `core.goalPanel` sends ended goals for 24 h (was a week). `web/dashboard/app.js` renders Recent as completed plans, ended goals, then ended agents, newest first within each, counted together (`endedPlans`, `endedGoals`). Tests: `dashboard`.
-- Decided while building: completed plans are still sent only for active interactive delegators, as before.
+- Completed plans are sent whether or not their delegator has ended (the user, 2026-12-02); unfinished ones only while it is active.
