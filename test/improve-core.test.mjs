@@ -40,12 +40,12 @@ function fakeHost(root) {
   };
 }
 
-async function setup() {
+async function setup(extra = {}) {
   const root = mkdtempSync(join(tmpdir(), 'improve-core-'));
   const db = openDb(':memory:');
   const host = fakeHost(root);
   const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) };
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0 });
+  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, ...extra });
   await core.call('slots.set', { slots: ['hl-w1'] });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', tmux: 'dlg-demo-ab12' });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -129,4 +129,26 @@ test('improve backfill: ended agents whose transcripts are still in some slot', 
   assert.equal(db.prepare('SELECT tool_calls FROM agent_metrics WHERE agent = ?').get(a).tool_calls, 8);
   assert.deepEqual(await core.call('improve.backfill', {}), { agents: 1, kept: 0, measured: 0, filled: 0 }, 'nothing twice');
   assert.equal(row(a).state, 'merged');
+});
+
+test('an ended agent is triaged locally after its metrics: verdicts stored, likely failed queued; a backfill is not', async () => {
+  const calls = [];
+  const verdict = JSON.stringify(Object.fromEntries(['efficiency', 'tests', 'code', 'procedure'].map(r => [r, { verdict: r === 'code' ? 'failed' : 'fine', note: 'n' }])));
+  const local = { async call(job, o) { calls.push([job, o.agent]); return { text: verdict, model: 'qwen' }; } };
+  const { db, core, working } = await setup({ local, judgeRand: () => 0.99 });
+  await core.call('improve.set', { sample: 0 });
+  const a = await working('sess-triage-1');
+  await core.call('kill', { agent: a });
+  await settle();
+  await settle();
+  assert.deepEqual(calls, [['triage', a]]);
+  const s = await core.call('improve.show', { agent: a });
+  assert.equal(s.triage.find(v => v.rubric === 'code').failed, 1);
+  assert.ok(['triage', 'flagged'].includes(s.queue.reason), s.queue.reason);
+  assert.equal(s.queue.outcome, null);
+  assert.deepEqual((await core.call('improve.stats', {})).triage, { models: [], stopped: null });
+  db.prepare('DELETE FROM agent_metrics').run();
+  await core.call('improve.backfill', {});
+  await settle();
+  assert.equal(calls.length, 1);
 });

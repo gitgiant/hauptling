@@ -34,7 +34,7 @@ function fakeHost(root, written) {
   };
 }
 
-async function setup({ cap } = {}) {
+async function setup({ cap, local = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'improve-score-'));
   const db = openDb(':memory:');
   const written = new Map();
@@ -42,7 +42,7 @@ async function setup({ cap } = {}) {
   const cfg = loadModels(join(tmpdir(), 'none.json'));
   cfg.vendors.codex.enabled = false; // as on the user's host
   const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) };
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => cfg, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, scoreCloseMs: 0, judgeRand: () => 0.99 });
+  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => cfg, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, scoreCloseMs: 0, judgeRand: () => 0.99, local });
   await core.call('slots.set', { slots: ['hl-w1', 'hl-w2', 'hl-w3'] });
   if (cap != null) judge.setSettings(db, { cap });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -196,4 +196,33 @@ test('an agent that ends is drawn for judging when measured (with a kept transcr
   assert.equal(db.prepare('SELECT reason FROM judge_queue WHERE agent = ?').get(a)?.reason, 'sample', 'drawn: --sample 100');
   const b = await spawnOne('sess-j2', false);
   assert.equal(db.prepare('SELECT reason FROM judge_queue WHERE agent = ?').get(b), undefined, 'no transcript: nothing to judge');
+});
+
+test('long transcripts reach the judge with a local summary; a sampled miss too many stops triage with an event', async () => {
+  const jobs = [];
+  const local = { async call(job) { jobs.push(job); return { text: 'Read x again and again [2].', model: 'qwen' }; } };
+  const { root, db, core, who, ended, scorers, written } = await setup({ local });
+  const ids = ended(judge.BATCH);
+  const line = (i) => JSON.stringify({ type: 'assistant', timestamp: '2026-12-01T10:00:00Z', sessionId: 's1', message: { id: `m${i}`, role: 'assistant', content: [{ type: 'text', text: `step ${i} ${'y'.repeat(600)}` }] } });
+  writeFileSync(join(root, 'transcripts', ids[0], 'claude/projects/-work/s1.jsonl'), Array.from({ length: 50 }, (_, i) => line(i)).join('\n'));
+  await core.call('improve.set', {});
+  await settle(150);
+  const [s] = scorers();
+  assert.deepEqual(jobs, ['summary']);
+  assert.match(written.get(`${ids[0]}.md`), /summarised by local model qwen[\s\S]*Read x again[\s\S]*step 49 /);
+  // 29 sampled agents already judged, all misses; this batch's sampled one is the 30th.
+  const at = new Date().toISOString();
+  const tri = db.prepare("INSERT INTO triage (agent, rubric, failed, note, model, at) VALUES (?, 'code', 0, '', 'qwen', ?)");
+  for (let i = 0; i < 29; i++) {
+    db.prepare("INSERT INTO judge_queue (agent, reason, queued_at, judge, done_at, outcome) VALUES (?, 'sample', ?, 'j', ?, 'scored')").run(`old${i}`, at, at);
+    db.prepare("INSERT INTO scores (agent, rubric, label, reason, judge, at) VALUES (?, 'code', 0.2, 'r', 'j', ?)").run(`old${i}`, at);
+    tri.run(`old${i}`, at);
+  }
+  db.prepare("UPDATE judge_queue SET reason = 'sample' WHERE agent = ?").run(ids[1]);
+  tri.run(ids[1], at);
+  await core.call('hook', { vendor: 'agy', event: 'SessionStart', sessionId: 'x' }, who(s.id));
+  const scores = ids.flatMap(a => judge.RUBRICS.map(r => ({ agent: a, rubric: r, label: 1, reason: 'ok' })));
+  await core.call('improve.submit', { scores: { scores, proposals: [] } }, who(s.id));
+  assert.match(db.prepare("SELECT text FROM events WHERE delegator = 'improve' AND kind = 'triage'").get().text, /stops escalating.*29 of the 30/);
+  assert.equal((await core.call('improve.stats', {})).triage.stopped.missed, 29);
 });

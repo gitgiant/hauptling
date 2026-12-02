@@ -157,6 +157,11 @@ CREATE TABLE IF NOT EXISTS proposal_evidence (
 );
 CREATE INDEX IF NOT EXISTS proposal_evidence_p ON proposal_evidence (proposal);
 CREATE INDEX IF NOT EXISTS proposal_evidence_agent ON proposal_evidence (agent);
+-- Local triage (src/triage.mjs): a local model's verdict per agent × rubric at its end (failed 1 = likely failed).
+CREATE TABLE IF NOT EXISTS triage (
+  agent TEXT NOT NULL, rubric TEXT NOT NULL, failed INTEGER NOT NULL, note TEXT NOT NULL, model TEXT, at TEXT NOT NULL,
+  PRIMARY KEY (agent, rubric)
+);
 -- Local model requests (src/local.mjs, PRD "Local models"): broker jobs and the worker proxy alike; cost $0, no points.
 -- outcome: ok, a fallback reason (down, paused, busy, …) or "error <status>"; gpu_ms from llama.cpp's timings, else wall time.
 CREATE TABLE IF NOT EXISTS local_calls (

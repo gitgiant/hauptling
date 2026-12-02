@@ -20,6 +20,7 @@ import { DONE_WORDS, ruleFor } from './rules.mjs';
 import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
 import * as judge from './judge.mjs';
+import * as triage from './triage.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
 
@@ -118,6 +119,8 @@ const SMALL_FIX_USD = 0.2;
 export const REVIEW_TURNS = 15;
 /** How long a reviewer's start or round mail waits for its review facts before going without them. */
 export const FACTS_WAIT_MS = 120e3;
+/** How long a Score worker's start may spend on local summaries of its batch (PRD "Local models"). */
+export const SUMMARY_BATCH_MS = 4 * 60e3;
 const SMALL_FIX_POINTS = 2;
 /** The pane must stay unchanged this long after the handoff before the CLI is restarted. */
 export const ROTATE_QUIET_MS = 20e3;
@@ -5905,7 +5908,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
   const loadKept = (id, vendor) => { const root = transcriptsRoot(); return root && improve.transcriptRow(db, id) ? improve.loadTranscript(join(root, improve.safeName(id)), vendor) : null; };
   /** An ended agent: transcript kept, measured, linted (src/improve.mjs measure). Again when it ends again after a restart. */
-  async function measureAgent(id, { where = 'slot' } = {}) {
+  async function measureAgent(id, { where = 'slot', screen = true } = {}) {
     if (measuring.has(id)) return null;
     measuring.add(id);
     try {
@@ -5917,7 +5920,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (!cur || !IMPROVE_END.has(cur.state)) return null; // brought back meanwhile
       const r = improve.measure(db, cur, loadKept(id, cur.vendor), { lints, log });
       pruneTranscripts();
-      judged(r);
+      judged(r, { screen });
       return r;
     } finally { measuring.delete(id); }
   }
@@ -5964,7 +5967,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const had = improve.transcriptRow(db, id);
       const fresh = !had && sid ? Boolean(keepTranscript(agentRow(id), { where: 'all' })) : false;
       if (fresh) kept++;
-      if (fresh || !db.prepare('SELECT 1 FROM agent_metrics WHERE agent = ?').get(id)) { if (await measureAgent(id)) measured++; }
+      if (fresh || !db.prepare('SELECT 1 FROM agent_metrics WHERE agent = ?').get(id)) { if (await measureAgent(id, { screen: false })) measured++; }
       await new Promise(r => setImmediate(r));
     }
     return { agents: ended.length, kept, measured, filled: improve.backfillTurns(db, loadKept) };
@@ -5978,10 +5981,32 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return judge.DELEGATOR;
   }
   const improveEvent = (text, data = null) => { improveDelegator(); emit(judge.DELEGATOR, null, 'proposal', text, now(), data); };
-  /** A measured agent: drawn for judging (flagged, or the random share), then a batch may be due. */
-  function judged(row) {
+  /**
+   * A measured agent: drawn for judging (flagged, or the random share), then a batch may be due. Then the local
+   * triage (`screen`: not for a backfill's old agents), which may queue it too.
+   */
+  function judged(row, { screen = true } = {}) {
     if (!row) return;
     try { if (judge.considerAgent(db, row, { rand: judgeRand })) later('score batches', scoreKick); } catch (e) { log(`judge ${row.agent}: ${e.message}`); }
+    if (screen && local && row.has_transcript) triageLater(row.agent);
+  }
+  /** One triage at a time, so a call's timeout doesn't run out behind the others'. Nothing waits on it. */
+  let triaging = Promise.resolve();
+  function triageLater(id) {
+    triaging = triaging.then(() => triageAgent(id)).catch(e => log(`triage ${id}: ${e.message}`));
+  }
+  /** What `condense` says about a measured agent: {t, meta}. */
+  function judgeInput(id) {
+    const m = db.prepare('SELECT * FROM agent_metrics WHERE agent = ?').get(id) || {};
+    const row = agentRow(id);
+    return { t: loadKept(id, m.vendor || row?.vendor), meta: { agent: id, role: m.role, vendor: m.vendor, model: m.model, repo: m.repo, state: m.state, title: row?.title, brief: row?.brief, metrics: m, hits: improve.lintHits(db, id) } };
+  }
+  async function triageAgent(id) {
+    const { t, meta } = judgeInput(id);
+    if (!t) return;
+    const r = await triage.triage(local, t, meta);
+    if (r.fallback) { if (r.fallback === 'bad answer') log(`triage ${id}: unusable answer`); return; }
+    if (triage.recordTriage(db, id, r)) later('score batches', scoreKick);
   }
   const liveScorers = () => db.prepare(`SELECT id, vendor FROM agents WHERE role = 'score' AND state NOT IN (${IMPROVE_END_LIST})`).all(...IMPROVE_END);
   /** May `vendor` judge now (PRD: no Score worker live there, under its daily cap, below 80% of every window)? {model} or null. */
@@ -6029,16 +6054,23 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     log(`score: ${id} (${b.vendor} ${entry.id}) judges ${items.map(x => x.agent).join(', ')}`);
     return id;
   }
-  /** The batch's condensed transcripts and the rubrics, into the Score worker's `.hauptling/score/` (outside git). */
+  /**
+   * The batch's condensed transcripts and the rubrics, into the Score worker's `.hauptling/score/` (outside git).
+   * Long ones get a local summary of their middle, within SUMMARY_BATCH_MS for the batch; once the endpoint doesn't
+   * answer, the rest go as they are.
+   */
   async function writeScoreFiles(a) {
     const put = (path, text) => host.run(a.slot, ['sh', '-c', 'mkdir -p "$(dirname "$0")" && cat > "$0"', `${a.dir}/.hauptling/score/${path}`], { input: text });
     for (const r of judge.rubricFiles()) await put(`rubrics/${r.name}`, r.text);
+    let summarizer = local;
+    const until = Date.now() + SUMMARY_BATCH_MS;
+    if (summarizer) step(a.id, 'summarising transcripts');
     for (const q of judge.batchOf(db, a.id)) {
-      const m = db.prepare('SELECT * FROM agent_metrics WHERE agent = ?').get(q.agent) || {};
-      const row = agentRow(q.agent);
-      const t = loadKept(q.agent, m.vendor || row?.vendor);
-      const text = judge.condense(t, { agent: q.agent, role: m.role, vendor: m.vendor, model: m.model, repo: m.repo, state: m.state, title: row?.title, brief: row?.brief, metrics: m, hits: improve.lintHits(db, q.agent) });
-      await put(`${improve.safeName(q.agent)}.md`, text);
+      const { t, meta } = judgeInput(q.agent);
+      const left = until - Date.now();
+      const r = await judge.condenseSummarized(t, meta, { local: left > 1000 ? summarizer : null, timeoutMs: Math.min(judge.SUMMARY_TIMEOUT_MS, left) });
+      if (r.fallback && !['empty', 'error'].includes(r.fallback)) summarizer = null;
+      await put(`${improve.safeName(q.agent)}.md`, r.text);
     }
   }
   /** An agent ended: a Score worker's unscored batch goes back to the queue; an Improve worker moves its proposal on. */
@@ -6068,6 +6100,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const r = judge.recordSubmission(db, { id: a.id, vendor: a.vendor, model: a.model }, v, { newId });
     for (const e of r.events) improveEvent(e.text, { proposal: e.proposal, change: e.kind, judge: a.id });
     for (const p of judge.checkVerified(db, { hauptlingRepo: judge.settings(db).repo })) improveEvent(`proposal ${p.id} verified: ${p.judged} judged agents since its fix merged, no recurrence: ${p.title}`, { proposal: p.id, state: 'verified' });
+    const quiet = triage.checkQuality(db);
+    if (quiet) emit(judge.DELEGATOR, null, 'triage', quiet, now(), triage.stopped(db));
     const failed = v.scores.filter(s => s.label != null && s.label < judge.FAIL_BELOW).length;
     emit(judge.DELEGATOR, a.id, 'scored', `${a.id} scored ${ids.length} agent(s): ${failed} failed score(s), ${r.events.filter(e => e.kind === 'new').length} new proposal(s)`, now(), { agents: ids.length, failed });
     update(a.id, { state: 'done', report: `scored ${ids.length} agent(s)`, idle: 0, gate: 'none' });
@@ -7094,8 +7128,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'review.facts': (a, who) => reviewFactsGet(who, a),
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
     // Self-improvement loop, part A: metrics and lint hits of ended agents.
-    'improve.stats': (a) => improve.stats(db, { repo: a.repo, role: a.role, since: a.since }),
-    'improve.show': ({ agent }) => { let id = String(agent); if (!agentRow(id)) { try { id = mail.resolve(db, id) || id; } catch {} } const r = improve.show(db, id); if (!r) throw new Error(`Nothing measured for ${agent} (it hasn't ended, or ended before this was built: \`hauptling improve backfill\`)`); return { ...r, scores: judge.scoresOf(db, id), queue: db.prepare('SELECT reason, outcome, judge FROM judge_queue WHERE agent = ?').get(id) || null }; },
+    'improve.stats': (a) => ({ ...improve.stats(db, { repo: a.repo, role: a.role, since: a.since }), triage: triage.quality(db, { repo: a.repo, role: a.role, since: a.since }) }),
+    'improve.show': ({ agent }) => { let id = String(agent); if (!agentRow(id)) { try { id = mail.resolve(db, id) || id; } catch {} } const r = improve.show(db, id); if (!r) throw new Error(`Nothing measured for ${agent} (it hasn't ended, or ended before this was built: \`hauptling improve backfill\`)`); return { ...r, scores: judge.scoresOf(db, id), triage: triage.triageOf(db, id), queue: db.prepare('SELECT reason, outcome, judge FROM judge_queue WHERE agent = ?').get(id) || null }; },
     'improve.backfill': () => improveBackfill(),
     'improve.trends': (a) => trends(db, { role: a.role, model: a.model, repo: a.repo, judge: a.judge, days: a.days, hauptlingRepo: judge.settings(db).repo }),
     // Part B: proposals, the judge's settings and its submissions.
