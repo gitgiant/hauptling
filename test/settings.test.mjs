@@ -27,32 +27,38 @@ test('every key has a default its own check accepts; no file means the defaults'
   const s = createSettings({ path: join(file(t).dir, 'none.json'), warn: (m) => warns.push(m) });
   assert.deepEqual(s.get(), defaults());
   assert.equal(s.get().maxWorkers, 6);
-  assert.equal(s.get().headroomPct, 80);
+  assert.deepEqual(s.get().reserve, { claude: 20, codex: 30, agy: 30 });
+  assert.deepEqual(s.get().hard, ['claude', 'codex', 'gemini']);
+  assert.equal(s.get().headroomPct, null);
   assert.equal(s.get().testConcurrency, null, 'unset: the automatic choice');
   assert.deepEqual(warns, []);
 });
 
 test('ranges and types: good values pass, bad ones take the default with a reason', () => {
-  const good = { maxWorkers: 2, headroomPct: 100, contextPct: 40.5, testConcurrency: 1, gpuConcurrency: null, testScaling: 'fixed', gpuRunner: 'host', testRetries: 0,
+  const good = { maxWorkers: 2, reserve: { claude: 15, codex: 25, agy: 35 }, hard: ['claude', 'codex'], headroomPct: 100, contextPct: 40.5, testConcurrency: 1, gpuConcurrency: null, testScaling: 'fixed', gpuRunner: 'host', testRetries: 0,
     memory: '6g', gpuMemory: '4096m', cpus: 1.5, smallFixUsd: 0, flakyRerun: false, gpu: false, hostTests: ['a/b'], signins: { claude: 3 }, issueRepo: 'me/repo', reviewTurns: '4' };
   const r = validate(good);
   assert.deepEqual(r.problems, []);
   assert.equal(r.values.reviewTurns, 4, 'a numeric string counts, as Number() did');
   assert.deepEqual({ ...r.values, reviewTurns: '4' }, { ...defaults(), ...good });
-  const bad = { maxWorkers: 0, headroomPct: 150, contextPct: 0, testConcurrency: 0, testScaling: 'Fixed', gpuRunner: 'gpu', testRetries: -1, testRoundAsk: 2.5,
+  // Deprecated headroomPct alias fills reserve when reserve is omitted.
+  assert.deepEqual(validate({ headroomPct: 90 }).values.reserve, { claude: 10, codex: 10, agy: 10 });
+  const bad = { maxWorkers: 0, reserve: 'lots', hard: ['bogus'], headroomPct: 150, contextPct: 0, testConcurrency: 0, testScaling: 'Fixed', gpuRunner: 'gpu', testRetries: -1, testRoundAsk: 2.5,
     memory: 'lots', gpuMemory: [1000], cpus: 0, smallFixUsd: -1, flakyRerun: 'no', gpu: 1, testShards: 'nope', reviewTurns: true, issueRepo: '' };
   const b = validate(bad);
   for (const k of Object.keys(bad)) assert.deepEqual(b.values[k], SCHEMA[k].default, k);
   assert.deepEqual(b.problems.map(p => p.key).sort(), Object.keys(bad).sort());
-  assert.match(b.problems.find(p => p.key === 'headroomPct').why, /at most 100; using the default 80/);
+  assert.match(b.problems.find(p => p.key === 'headroomPct').why, /at most 100; using the default null/);
 });
 
 test('lists and per-vendor counts keep their good entries; unknown keys and a non-object are reported', () => {
-  const r = validate({ hostTests: ['a/b', 3], signins: { claude: 2, codex: 0 }, colour: 'red' });
+  const r = validate({ hostTests: ['a/b', 3], signins: { claude: 2, codex: 0 }, reserve: { claude: 10, codex: 150 }, hard: ['claude', 'nope'], colour: 'red' });
   assert.deepEqual(r.values.hostTests, ['a/b']);
   assert.deepEqual(r.values.signins, { claude: 2 });
-  assert.deepEqual(r.problems.map(p => p.key), ['hostTests', 'signins', 'colour']);
-  assert.match(r.problems[2].why, /unknown key/);
+  assert.deepEqual(r.values.reserve, { claude: 10, codex: 30, agy: 30 });
+  assert.deepEqual(r.values.hard, ['claude']);
+  assert.deepEqual(r.problems.map(p => p.key), ['hostTests', 'signins', 'reserve', 'hard', 'colour']);
+  assert.match(r.problems[4].why, /unknown key/);
   assert.deepEqual(validate([1]).values, defaults());
   assert.equal(validate([1]).problems.length, 1);
 });
@@ -63,14 +69,15 @@ test('a bad value warns once while the file keeps it; an edit is read on the nex
   const s = createSettings({ path: f.path, warn: (m) => warns.push(m) });
   f.write({ maxWorkers: 2, headroomPct: 'high' });
   assert.equal(s.get().maxWorkers, 2);
-  assert.equal(s.get().headroomPct, 80);
+  assert.equal(s.get().headroomPct, null);
   s.get();
-  assert.deepEqual(warns, ['config.json: "headroomPct": "high" not a number; using the default 80']);
+  assert.deepEqual(warns, ['config.json: "headroomPct": "high" not a number; using the default null']);
   f.write({ maxWorkers: 3, headroomPct: 'high' });
   assert.equal(s.get().maxWorkers, 3, 'live edit applies');
   assert.equal(warns.length, 1, 'the same bad value is not warned again');
   f.write({ maxWorkers: 3, headroomPct: 70 });
   assert.equal(s.get().headroomPct, 70);
+  assert.deepEqual(s.get().reserve, { claude: 30, codex: 30, agy: 30 });
   f.write({ maxWorkers: 3, headroomPct: 'high' });
   s.get();
   assert.equal(warns.length, 2, 'fixed, then broken again: warned again');

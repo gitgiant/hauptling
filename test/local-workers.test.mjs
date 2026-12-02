@@ -89,11 +89,11 @@ test('rotation: easy work goes to a local worker first while its endpoint can ta
   for (const o of [{ mode: 'rule', difficulty: 'normal' }, { mode: 'rule', difficulty: 'hard' }, { mode: 'cheapest' }, { vendor: 'claude', model: 'haiku-5-5' }]) {
     assert.notEqual((await core.call('spawn', { delegator: d, brief: 'x', ...o })).vendor, 'local', JSON.stringify(o));
   }
-  // `local list` and `models` name the worker on its endpoint; local models are tier 0.
+  // `local list` and `models` name the worker on its endpoint; local Qwen counts as tier 1.
   const l = local.list();
   assert.equal(l.endpoints[0].worker, a.id);
-  assert.equal(l.endpoints[0].models[0].tier, 0);
-  assert.match(listText(l), new RegExp(`up\\s+worker: ${a.id}[\\s\\S]*tier 0`));
+  assert.equal(l.endpoints[0].models[0].tier, 1);
+  assert.match(listText(l), new RegExp(`up\\s+worker: ${a.id}[\\s\\S]*tier 1`));
 });
 
 test('one local worker per endpoint: a second easy task goes to the paid rotation; an explicit one queues', async () => {

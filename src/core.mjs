@@ -13,7 +13,8 @@ import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
-import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel } from './usage.mjs';
+import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
+import { detectAgyPlan, formatScores, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, scorePool } from './balance.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
@@ -661,19 +662,31 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function spawn(opts) {
     opts = await withDifficulty(opts);
     await readPlanSlots();
-    const { d, id, tw, auto } = spawnRows(opts);
+    const { d, id, tw, auto, scores, moved, forced } = spawnRows(opts);
     const started = await startQueued(d);
     // The rows as they are now: a queued agent may have moved to another vendor.
-    const result = (spawned, chosen) => {
+    const result = (spawned, chosen, { isForced = false, scoresText = null, movedText = null } = {}) => {
       const x = mail.resolve(db, spawned);
       const a = agentRow(x);
-      const warning = chosen ? headroomWarning(a.vendor, a.model) : null;
+      const warning = (chosen && (isForced || !movedText)) ? headroomWarning(a.vendor, a.model, { forced: isForced }) : null;
       // A satellite bills by its own keys, so only a hub agent can be told what the ceiling does here.
       const above = a.host === 'hub' && a.billing !== 'api' && aboveCeiling(a.vendor, a.model);
       const waiting = headroomNote(a);
-      return { id: x, vendor: a.vendor, model: a.model, effort: a.effort, state: A.shown(a, { started: started.includes(x) }), host: a.host, billing: above ? 'plan' : a.billing, ...(above ? { aboveCeiling: true } : {}), ...(warning ? { warning } : {}), ...(waiting ? { waiting } : {}) };
+      return {
+        id: x, vendor: a.vendor, model: a.model, effort: a.effort, state: A.shown(a, { started: started.includes(x) }),
+        host: a.host, billing: above ? 'plan' : a.billing,
+        ...(above ? { aboveCeiling: true } : {}),
+        ...(scoresText ? { scores: scoresText } : {}),
+        ...(movedText ? { moved: movedText } : {}),
+        ...(warning ? { warning } : {}),
+        ...(waiting ? { waiting } : {}),
+      };
     };
-    return { ...result(id, !auto), ...(opts.difficultyBy ? { difficulty: opts.difficulty, difficultyBy: opts.difficultyBy } : {}), ...(tw ? { testWriter: result(tw.id, !tw.auto) } : {}) };
+    return {
+      ...result(id, !auto || Boolean(forced), { isForced: forced, scoresText: scores, movedText: moved }),
+      ...(opts.difficultyBy ? { difficulty: opts.difficulty, difficultyBy: opts.difficultyBy } : {}),
+      ...(tw ? { testWriter: result(tw.id, !tw.auto || Boolean(forced), { isForced: forced, scoresText: tw.scores, movedText: tw.moved }) } : {}),
+    };
   }
 
   /**
@@ -681,7 +694,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * first and starts the queue after. `plan`/`task`: a plan task (PRD "Software Factory" part 2); `hold`: it waits for
    * its dependencies (`waiting`; with a test writer, the test writer waits and the implementer waits for it).
    */
-  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, hold = false }) {
+  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, hold = false, forceVendor = false }) {
     const d = delegatorId(delegator);
     const drow = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     repo ||= drow.repo;
@@ -700,21 +713,68 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (reviewModel) findModel(cfg, rv, reviewModel);
     }
     const reviewWith = reviewVendor || reviewModel ? JSON.stringify({ vendor: reviewVendor || null, model: reviewModel || null }) : null;
+    const explicitVendor = Boolean(vendor || model);
     vendor ||= model && impliedVendor(cfg, model);
-    // What the rotation needs to move a queued agent to another vendor; null when the caller chose the vendor.
-    const auto = vendor || model ? null : JSON.stringify({ mode, difficulty, allowTier: Boolean(allowTier), effort: effort ?? null });
-    // Easy work goes to a local worker first while an endpoint can take one (PRD "Local models" phase 2).
     const where = wantHost ?? drow.host;
-    const lp = !vendor && !model && mode === 'rule' && difficulty === 'easy' && (!where || where === 'hub') ? localPick() : null;
-    if (vendor === 'local' && local) { // by name: refused when no model qualifies; a busy endpoint just queues it
-      const r = local.workerReady({ model });
-      if (r.reason) throw new Error(`No local worker now: ${r.reason}`);
-      model ||= r.model;
+    const allowLocal = !where || where === 'hub';
+    const localOpt = () => (allowLocal ? localCandidate({ queued: true }) : null);
+    let entry, eff, auto, scores = null, moved = null;
+    if (explicitVendor) {
+      if (vendor === 'local' && local) { // by name: refused when no model qualifies; a busy endpoint just queues it
+        const r = local.workerReady({ model });
+        if (r.reason) throw new Error(`No local worker now: ${r.reason}`);
+        model ||= r.model;
+      }
+      const pinEntry = checkTier(cfg, vendor, model ? findModel(cfg, vendor, model) : pick(cfg, vendor, mode, difficulty), allowTier);
+      // Validate requested effort against the pinned vendor before balancing (e.g. --effort on agy).
+      const pinEff = effortFor(cfg, vendor, pinEntry, effort);
+      const res = rankVendors(balanceOpts({
+        cfg,
+        pin: { vendor, model: pinEntry.id, tier: pinEntry.tier },
+        forceVendor: Boolean(forceVendor),
+        tier: pinEntry.tier,
+        hard: difficulty === 'hard' || pinEntry.tier >= 3,
+        mode,
+        difficulty,
+        allowTier: Boolean(allowTier),
+        effort,
+        local: localOpt(),
+      }));
+      scores = res.scoresText || null;
+      if (res.moved) {
+        vendor = res.chosen.vendor;
+        entry = findModel(cfg, vendor, res.chosen.model);
+        eff = effortForMoved(cfg, vendor, entry, effort);
+        moved = res.moved.reason;
+        if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
+        auto = JSON.stringify({ mode, difficulty, tier: pinEntry.tier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: res.moved.from.vendor, pinModel: res.moved.from.model });
+      } else {
+        entry = pinEntry;
+        eff = pinEff;
+        auto = forceVendor || vendor === 'local' ? null : JSON.stringify({ mode, difficulty, tier: pinEntry.tier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: vendor, pinModel: pinEntry.id });
+      }
+    } else {
+      const wantTier = neededTier(cfg, { mode, difficulty, allowTier: Boolean(allowTier) });
+      if (wantTier == null) pick(cfg, enabledVendors(cfg)[0], mode, difficulty); // throws suggest-mode / bad-difficulty error
+      const res = rankVendors(balanceOpts({
+        cfg,
+        tier: wantTier,
+        hard: difficulty === 'hard' || wantTier >= 3,
+        mode,
+        difficulty,
+        allowTier: Boolean(allowTier),
+        effort,
+        local: localOpt(),
+      }));
+      scores = res.scoresText || null;
+      const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
+      if (!picked) throw new Error('No enabled vendor has a matching model');
+      vendor = picked.vendor;
+      entry = checkTier(cfg, vendor, findModel(cfg, vendor, picked.model), allowTier);
+      eff = effortForMoved(cfg, vendor, entry, effort);
+      if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
+      auto = JSON.stringify({ mode, difficulty, tier: wantTier, allowTier: Boolean(allowTier), effort: effort ?? null });
     }
-    const picked = (v, m) => { try { return (m ? findModel(cfg, v, m) : pick(cfg, v, mode, difficulty)).id; } catch { return null; } };
-    vendor ||= lp ? 'local' : rotate(cfg, v => picked(v, model));
-    const entry = checkTier(cfg, vendor, model ? findModel(cfg, vendor, model) : lp ? findModel(cfg, 'local', lp.model) : pick(cfg, vendor, mode, difficulty), allowTier);
-    const eff = effortFor(cfg, vendor, entry, effort);
     if (vendor === 'local' && entry.ctx != null && entry.ctx < WORKER_MIN_CTX) throw new Error(`local ${entry.id} has ${entry.ctx} tokens of context; a worker needs at least ${WORKER_MIN_CTX} (raise --ctx-size on ${entry.endpoint})`);
     if (!brief?.trim()) throw new Error('Brief is empty');
     // A satellite has its own keys, so only a spawn that can't run anywhere else is refused here.
@@ -731,17 +791,51 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     let tw = null;
     if (testWriter) {
       // Tests first: the test writer (cheapest model unless chosen) commits spec tests on the task branch; the implementer waits.
+      const twExplicit = Boolean(testWriter.vendor || testWriter.model);
       let twVendor = testWriter.vendor || (testWriter.model && impliedVendor(cfg, testWriter.model));
-      const twAuto = twVendor || testWriter.model ? null : JSON.stringify({ mode: 'cheapest' });
-      twVendor ||= rotate(cfg, v => { try { return pick(cfg, v, 'cheapest').id; } catch { return null; } });
-      const twEntry = testWriter.model ? findModel(cfg, twVendor, testWriter.model) : pick(cfg, twVendor, 'cheapest');
+      let twEntry, twAuto, twScores = null, twMoved = null;
+      if (twExplicit) {
+        const pinTw = testWriter.model ? findModel(cfg, twVendor, testWriter.model) : pick(cfg, twVendor, 'cheapest');
+        const twRes = rankVendors(balanceOpts({
+          cfg,
+          pin: { vendor: twVendor, model: pinTw.id, tier: pinTw.tier },
+          forceVendor: Boolean(forceVendor),
+          tier: pinTw.tier,
+          hard: pinTw.tier >= 3,
+          mode: 'cheapest',
+          allowTier: true,
+          local: localOpt(),
+        }));
+        twScores = twRes.scoresText || null;
+        if (twRes.moved) {
+          twVendor = twRes.chosen.vendor;
+          twEntry = findModel(cfg, twVendor, twRes.chosen.model);
+          twMoved = twRes.moved.reason;
+          if (twVendor !== 'local') kvSet(db, 'rr_vendor', twVendor);
+          twAuto = JSON.stringify({ mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twRes.moved.from.vendor, pinModel: twRes.moved.from.model });
+        } else {
+          twEntry = pinTw;
+          twAuto = forceVendor || twVendor === 'local' ? null : JSON.stringify({ mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twVendor, pinModel: pinTw.id });
+        }
+      } else {
+        const twRes = rankVendors(balanceOpts({ cfg, tier: 1, hard: false, mode: 'cheapest', allowTier: true, local: localOpt() }));
+        twScores = twRes.scoresText || null;
+        const twPicked = twRes.chosen || twRes.ranked.find(c => !c.refused) || twRes.ranked[0];
+        twVendor = twPicked.vendor;
+        twEntry = findModel(cfg, twVendor, twPicked.model);
+        if (twVendor !== 'local') kvSet(db, 'rr_vendor', twVendor);
+        twAuto = JSON.stringify({ mode: 'cheapest', tier: 1, allowTier: true });
+      }
       checkCredit(twVendor, twEntry.id);
-      tw = { id: `${twVendor}_${sanitizeModel(twEntry.id)}_${hex(3).slice(0, 5)}`, vendor: twVendor, model: twEntry.id, effort: effortFor(cfg, twVendor, twEntry), auto: twAuto };
+      tw = { id: `${twVendor}_${sanitizeModel(twEntry.id)}_${hex(3).slice(0, 5)}`, vendor: twVendor, model: twEntry.id, effort: effortFor(cfg, twVendor, twEntry), auto: twAuto, scores: twScores, moved: twMoved };
     }
     insert({ id, vendor, model: entry.id, effort: eff, title, waiting: Boolean(tw || hold), role: 'impl', depends_on: tw?.id, gpu, auto });
     if (review || reviewWith) update(id, { review: review || reviewWith ? 1 : null, review_with: reviewWith });
-    if (tw) insert({ ...tw, title: `Spec tests: ${title}`.slice(0, 72), waiting: Boolean(hold), role: 'tests' });
-    return { d, id, tw, auto };
+    if (tw) {
+      const { scores: _s, moved: _m, ...twRow } = tw;
+      insert({ ...twRow, title: `Spec tests: ${title}`.slice(0, 72), waiting: Boolean(hold), role: 'tests' });
+    }
+    return { d, id, tw, auto, scores, moved, forced: Boolean(forceVendor) };
   }
 
   /** Refuses a spawn that names a disabled vendor, or a model that only disabled vendors have. */
@@ -755,8 +849,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (has.length && has.every(v => isDisabled(cfg, v))) throw new Error(disabledMessage(has[0]));
   }
   const vendorOff = (vendor) => isDisabled(models(), vendor);
-  /** A rotation-chosen queued agent whose vendor was disabled since: it starts nowhere until it has moved. */
-  const stranded = (a) => headroomGated(a) && vendorOff(a.vendor);
+  /** An unpinned queued agent whose vendor was disabled since: it starts nowhere until it has moved. */
+  const stranded = (a) => isUnpinned(a) && vendorOff(a.vendor);
   function vendorEnable({ vendor, enabled }) {
     if (satellite) throw new Error('This broker is a satellite: enable or disable vendors on the hub');
     if (typeof enabled !== 'boolean') throw new Error('enabled must be true or false');
@@ -773,12 +867,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /**
-   * Round robin, skipping vendors without headroom (or out of credit). If none has it, the turn still moves on by
-   * one among the vendors that can start at all: the spawn waits in the queue and may change vendor there.
+   * Highest-headroom paid vendor (with round-robin tie-breaking) for callers picking a vendor without a full spawn.
    */
-  function rotate(cfg, modelOf) {
-    const tried = enabledVendors(cfg).map(() => nextVendor(db, cfg));
-    const v = tried.find(v => roomy(v, modelOf(v))) || tried.find(v => !refused(v, modelOf(v))) || tried[0] || nextVendor(db, cfg);
+  function rotate(cfg, modelOf, { tier = 1, hard = false, mode = 'cheapest' } = {}) {
+    const res = rankVendors(balanceOpts({ cfg, tier, hard, mode, allowTier: true, exactTier: false, local: null }));
+    const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
+    const v = picked?.vendor || nextVendor(db, cfg);
     kvSet(db, 'rr_vendor', v);
     return v;
   }
@@ -802,20 +896,25 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** May a local worker of `model` start now: its endpoint ready (when this broker knows endpoints) and free. */
   function localFree(model, except = null) {
     const busy = localBusy({ except });
-    if (!local) return !busy.has(localEndpoint(model));
+    if (!local?.workerReady) return !busy.has(localEndpoint(model));
     return !local.workerReady({ model, busy }).reason;
   }
   /** Why a queued local worker waits, or null. */
   function localWait(a) {
     if (a.vendor !== 'local' || localFree(a.model)) return null;
     const busy = localBusy();
-    return local ? local.workerReady({ model: a.model, busy }).reason : `${busy.get(localEndpoint(a.model))} runs on its endpoint`;
+    return local?.workerReady ? local.workerReady({ model: a.model, busy }).reason : `${busy.get(localEndpoint(a.model))} runs on its endpoint`;
   }
-  /** The rotation's pick for an easy task: {endpoint, model} while an endpoint can take a worker, else null. */
-  function localPick() {
-    if (!local || isDisabled(models(), 'local')) return null;
-    const r = local.workerReady({ busy: localBusy({ queued: true }) });
+  /** The rotation's pick for a tier ≤ 1 task: {endpoint, model} while an endpoint can take a worker, else null. */
+  function localPick({ queued = true, except = null } = {}) {
+    if (!local?.workerReady || isDisabled(models(), 'local')) return null;
+    const r = local.workerReady({ busy: localBusy({ queued, except }) });
     return r.reason ? null : r;
+  }
+  /** Local candidate descriptor for `rankVendors`. */
+  function localCandidate(opts = {}) {
+    const lp = localPick(opts);
+    return lp ? { free: true, model: lp.model, endpoint: lp.endpoint } : null;
   }
   const localTurns = () => cfg().localTurns;
   /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating}. */
@@ -1039,10 +1138,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
             if (moved) { ({ a, place } = moved); break; }
             continue;
           }
+          // Re-score queued and released plan tasks at start time (PRD "Balancing by headroom").
+          if (headroomGated(q) && !changing.has(q.id)) {
+            const picked = pickAtStart(q, room, drow, hubGpu);
+            if (picked) { ({ a, place } = picked); break; }
+            continue;
+          }
           [place] = placements(q, drow, hubGpu);
           if (place) { a = q; break; }
-          const moved = revendor(q, drow, hubGpu);
-          if (moved) { ({ a, place } = moved); break; }
         }
         if (!a) return null;
         if (place.name !== 'hub') {
@@ -1079,30 +1182,103 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * API key): the newest reading from any slot speaks for all of them.
    */
   const readings = (vendor) => [...new Map(db.prepare('SELECT window, used_pct, resets_at FROM slot_usage WHERE vendor = ? ORDER BY at, used_pct').all(vendor).map(r => [r.window, r])).values()];
+  /** The newest reading per (vendor, window) across every vendor, for `balance.rankVendors`. */
+  const allReadings = () => [...new Map(db.prepare('SELECT vendor, window, used_pct, resets_at FROM slot_usage ORDER BY at, used_pct').all().map(r => [`${r.vendor}\0${r.window}`, r])).values()];
   /** The windows `model` draws from (agy's Claude/GPT models have their own) at `pct` or more that haven't reset yet. */
   const over = (vendor, model, pct) => readings(vendor).filter(r => windowPool(r.window) === poolOf(vendor, model) && r.used_pct >= pct && live(r.resets_at));
   /** The vendor's account is at 100% of one of the model's windows (until it resets). */
   const exhausted = (vendor, model) => over(vendor, model, 100).length > 0;
 
-  // ---------- headroom (PRD "Token economy", stage 3; this host's readings only) ----------
-  const headroomPct = () => cfg().headroomPct;
+  // ---------- headroom & balancing (PRD "Balancing by headroom"; this host's readings only) ----------
+  const reserveOf = (vendor) => reserveFor(cfg(), vendor);
+  const capOf = (vendor) => Math.max(0, 100 - reserveOf(vendor));
+  const overReserve = (vendor, model) => over(vendor, model, capOf(vendor));
   /** An amendment answering a final review estimated under this many $ is a small fix (`smallFixUsd` in config.json). */
   const smallFixUsd = () => cfg().smallFixUsd;
   /** The same for a goal with a points budget: estimated 5h window points (`smallFixPoints`). */
   const smallFixPoints = () => cfg().smallFixPoints;
-  const headroom = (vendor, model) => !over(vendor, model, headroomPct()).length;
-  /** May the rotation give this vendor a worker (running `model`) now? API billing ignores the windows. */
+  const headroom = (vendor, model) => !overReserve(vendor, model).length;
+  /** May a worker of this vendor (running `model`) start now? API billing ignores the plan windows. */
   const roomy = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model))));
-  /** Only a vendor the rotation chose is held below 100%; an unparking agent was already running. */
+  const autoOpts = (a) => { if (!a?.auto) return null; try { return JSON.parse(a.auto); } catch { return null; } };
+  /** True for unpinned and non-forced pinned spawns (both are held by reserve / re-scored at start); false for forced or unparking. */
   const headroomGated = (a) => Boolean(a.auto) && !a.unpark;
-  /** The model each vendor would run for queued agent `a`: its own, or what the rotation would pick elsewhere. */
+  /** True only for unpinned spawns (not explicit pins or forced spawns). */
+  const isUnpinned = (a) => headroomGated(a) && !autoOpts(a)?.pinned;
+  /** Safe effort computation when moving a task to another vendor (e.g. claude --effort high → agy which has no effortArgs). */
+  const effortForMoved = (cfg, vendor, entry, requested) => effortFor(cfg, vendor, entry, cfg.vendors[vendor]?.effortArgs ? requested : undefined);
+  /** Common arguments for `balance.rankVendors`. */
+  function balanceOpts(extra = {}) {
+    const m = extra.cfg || models();
+    return {
+      cfg: m,
+      readings: allReadings(),
+      settings: cfg(),
+      now: Date.now(),
+      billing: (v, mod) => billingFor(v, mod),
+      refused: (v, mod) => refused(v, mod),
+      signedIn: (v, mod) => planSignedIn(v, mod),
+      tieOrder: vendorsAfter(m, kvGet(db, 'rr_vendor')),
+      ...extra,
+    };
+  }
+  /** Evaluates `rankVendors` for a queued agent `a`, returning its ranked candidates and availability. */
+  function rankForAgent(a, { room = goalRoom(goalOf(a.delegator)), allowLocal = false, except = null } = {}) {
+    const cfg = models();
+    const o = autoOpts(a) || {};
+    const tier = o.tier ?? neededTier(cfg, { mode: o.mode, difficulty: o.difficulty, allowTier: Boolean(o.allowTier) })
+      ?? cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier ?? null;
+    const hard = o.difficulty === 'hard' || (tier != null && tier >= 3);
+    const localOpt = allowLocal ? localCandidate({ queued: false, except }) : null;
+    if (o.pinned) {
+      const pv = o.pinVendor || a.vendor;
+      const pm = o.pinModel || a.model;
+      return rankVendors(balanceOpts({
+        cfg,
+        pin: { vendor: pv, model: pm, tier },
+        forceVendor: false,
+        tier,
+        hard,
+        mode: o.mode || 'rule',
+        difficulty: o.difficulty || 'normal',
+        allowTier: Boolean(o.allowTier),
+        effort: o.effort ?? null,
+        only: room?.room || null,
+        local: localOpt,
+        tieOrder: vendorsAfter(cfg, kvGet(db, 'rr_vendor')),
+      }));
+    }
+    // Unpinned: break ties by keeping a.vendor when it is still enabled and paid, avoiding pointless renames.
+    const tieOrder = !vendorOff(a.vendor) && a.vendor !== 'local'
+      ? [a.vendor, ...vendorsAfter(cfg, a.vendor).filter(v => v !== a.vendor)]
+      : vendorsAfter(cfg, kvGet(db, 'rr_vendor'));
+    return rankVendors(balanceOpts({
+      cfg,
+      tier,
+      hard,
+      mode: o.mode || 'rule',
+      difficulty: o.difficulty || 'normal',
+      allowTier: Boolean(o.allowTier),
+      effort: o.effort ?? null,
+      only: room?.room || null,
+      local: localOpt,
+      tieOrder,
+    }));
+  }
+  /** The model each vendor would run for queued agent `a`: its own, or what balancing would pick elsewhere. */
   const modelsFor = (a) => (vendor) => {
     if (!a) return null;
     if (vendor === a.vendor) return a.model;
-    try { const o = JSON.parse(a.auto); return pick(models(), vendor, o.mode, o.difficulty).id; } catch { return null; }
+    const o = autoOpts(a);
+    if (!o) return null;
+    const m = models();
+    const tier = o.tier ?? neededTier(m, { mode: o.mode, difficulty: o.difficulty, allowTier: Boolean(o.allowTier) });
+    const hard = o.difficulty === 'hard' || (tier != null && tier >= 3);
+    return modelForVendor(m, vendor, { tier, hard, hardList: hardListOf(cfg()), mode: o.mode, allowTier: Boolean(o.allowTier) })?.id ?? null;
   };
-  /** No enabled vendor (that can start at all) has headroom, for `a`'s models if given. */
+  /** No allowed vendor (that can start at all) has headroom, for `a`'s options if given. */
   function allFull(a = null) {
+    if (a && headroomGated(a)) return rankForAgent(a).allInReserve;
     const modelOf = modelsFor(a);
     const usable = enabledVendors(models()).filter(v => !refused(v, modelOf(v)));
     return usable.length > 0 && !usable.some(v => roomy(v, modelOf(v)));
@@ -1116,61 +1292,91 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** "claude 91% 5h, codex 84% week; next reset 14:20": each full vendor, and when the first one has headroom again. */
   function headroomSummary(a = null) {
     const modelOf = modelsFor(a);
-    const full = enabledVendors(models()).filter(v => !refused(v, modelOf(v))).map(v => [v, over(v, modelOf(v), headroomPct())]).filter(([, rows]) => rows.length);
+    const full = enabledVendors(models()).filter(v => !refused(v, modelOf(v))).map(v => [v, overReserve(v, modelOf(v))]).filter(([, rows]) => rows.length);
     // A vendor is free again when the last of its full windows resets.
     const free = full.filter(([, rows]) => rows.every(r => r.resets_at)).map(([, rows]) => Math.max(...rows.map(r => Date.parse(r.resets_at))));
     return `${full.map(([v, rows]) => `${v} ${Math.round(fullest(rows).used_pct)}% ${windowPool(fullest(rows).window) ? windowLabel(fullest(rows).window) : fullest(rows).window}`).join(', ')}; ${free.length ? `next reset ${clock(Math.min(...free))}` : 'reset time unknown'}`;
   }
   /**
    * Why a queued agent is held back on this host, else null: "waiting for plan (…)" when its model is above the
-   * API ceiling and the plan can't take it, else "waiting for headroom (…)" for a rotation-chosen vendor.
+   * API ceiling and the plan can't take it, else "waiting for headroom (…)" when all allowed vendors are in reserve.
    */
   function headroomNote(a) {
     if (!A.queued(a) || a.host !== 'hub') return null;
     const pin = a.want_host || db.prepare('SELECT host FROM delegators WHERE id = ?').get(a.delegator)?.host;
     if (pin && pin !== 'hub') return null;
     const gated = headroomGated(a);
-    if (gated && !allFull(a)) return null;
-    if (aboveCeiling(a.vendor, a.model) && (gated || exhausted(a.vendor, a.model) || !planSignedIn(a.vendor, a.model))) {
-      const cfg = models();
-      return `waiting for plan (${shortModel(a.model)} above API ceiling ${tierName(cfg, a.vendor, getUpTo(a.vendor))})`;
+    const full = gated && allFull(a);
+    if (aboveCeiling(a.vendor, a.model) && (full || (!isUnpinned(a) && (exhausted(a.vendor, a.model) || !planSignedIn(a.vendor, a.model))))) {
+      const m = models();
+      return `waiting for plan (${shortModel(a.model)} above API ceiling ${tierName(m, a.vendor, getUpTo(a.vendor))})`;
     }
-    return gated ? `waiting for headroom (${headroomSummary(a)})` : null;
+    return full ? `waiting for headroom (${headroomSummary(a)})` : null;
   }
-  /** The warning for a spawn whose caller chose a vendor that is short on headroom. */
-  function headroomWarning(vendor, model) {
-    if (billingFor(vendor, model) === 'api' || headroom(vendor, model)) return null;
-    const r = fullest(over(vendor, model, headroomPct()));
-    return `warning: ${vendor} is at ${Math.round(r.used_pct)}% of its ${windowPool(r.window) ? windowLabel(r.window) : r.window} window${r.resets_at ? ` (resets ${clock(Date.parse(r.resets_at))})` : ''}; ${exhausted(vendor, model) ? 'the spawn waits for the reset' : 'starting there anyway, as you chose it'}`;
+  /** The warning for a forced/pinned spawn whose vendor is in reserve or exhausted. */
+  function headroomWarning(vendor, model, { forced = false } = {}) {
+    if (vendor === 'local' || billingFor(vendor, model) === 'api' || headroom(vendor, model)) return null;
+    const r = fullest(overReserve(vendor, model));
+    return `warning: ${vendor} is at ${Math.round(r.used_pct)}% of its ${windowPool(r.window) ? windowLabel(r.window) : r.window} window${r.resets_at ? ` (resets ${clock(Date.parse(r.resets_at))})` : ''}; ${exhausted(vendor, model) ? 'the spawn waits for the reset' : forced ? 'starting there anyway (--force-vendor)' : 'starting there anyway, as you chose it'}`;
   }
-  /** The other vendors' versions of a rotation-chosen agent, in rotation order. */
-  function* alternatives(a) {
+  /** Candidate agent rows for queued agent `a` in ranked balance order (excluding `a`'s current vendor/model if `otherOnly`). */
+  function* alternatives(a, { room = goalRoom(goalOf(a.delegator)), allowLocal = false, otherOnly = true, except = null } = {}) {
     const cfg = models();
-    const opts = JSON.parse(a.auto);
-    const room = goalRoom(goalOf(a.delegator));
-    for (const vendor of vendorsAfter(cfg, a.vendor)) {
-      if (room && !room.room.includes(vendor)) continue; // its goal's points on that vendor are spent
+    const o = autoOpts(a);
+    if (!o) return;
+    const res = rankForAgent(a, { room, allowLocal, except });
+    const list = [];
+    if (res.chosen?.local) list.push(res.chosen);
+    const planReady = res.ranked.filter(c => !c.local && c.billing === 'plan' && c.available);
+    const apiReady = planReady.length ? [] : res.ranked.filter(c => !c.local && c.billing === 'api' && !c.refused);
+    list.push(...planReady, ...apiReady);
+    // For a pinned task whose pinned vendor has headroom, only the pinned vendor itself is tried.
+    const candidates = o.pinned && res.chosen && !res.moved ? [res.chosen] : list;
+    for (const c of candidates) {
+      if (otherOnly && c.vendor === a.vendor && c.model === a.model) continue;
       let entry, effort;
       try {
-        entry = checkTier(cfg, vendor, pick(cfg, vendor, opts.mode, opts.difficulty), opts.allowTier);
-        effort = effortFor(cfg, vendor, entry, opts.effort);
-      } catch (e) { log(`headroom: ${a.id} can't move to ${vendor}: ${e.message}`); continue; }
-      yield { ...a, vendor, model: entry.id, effort };
+        entry = findModel(cfg, c.vendor, c.model);
+        if (!o.allowTier) checkTier(cfg, c.vendor, entry, false);
+        effort = effortForMoved(cfg, c.vendor, entry, o.effort ?? undefined);
+      } catch (e) { log(`headroom: ${a.id} can't move to ${c.vendor}: ${e.message}`); continue; }
+      yield { moved: { ...a, vendor: c.vendor, model: entry.id, effort }, candidate: c, res };
     }
   }
   /** May this queued agent move to another vendor now? */
-  const movableVendor = (a) => !changing.has(a.id) && headroomGated(a) && (vendorOff(a.vendor) || !roomy(a.vendor, a.model));
+  const movableVendor = (a) => !changing.has(a.id) && headroomGated(a) && (stranded(a) || !roomy(a.vendor, a.model));
   /**
-   * A queued agent whose rotation-chosen vendor is full or disabled moves to the next vendor with headroom and a free
-   * slot. Off a disabled vendor it may go straight to a satellite: it can't be placed anywhere as it is.
+   * Re-scores queued agent `a` at start time (PRD "Balancing by headroom") and picks the highest-ranked vendor
+   * that can be placed now. Moves and renames when a different vendor/model wins.
    */
-  function revendor(a, drow, hubGpu) {
-    if (!movableVendor(a)) return null;
-    for (const moved of alternatives(a)) {
-      const off = vendorOff(a.vendor);
-      const place = placements(moved, drow, hubGpu).find(p => off || p.name === 'hub');
+  function pickAtStart(a, room, drow, hubGpu) {
+    const o = autoOpts(a);
+    if (!o) return null;
+    const where = a.want_host || drow.host;
+    const allowLocal = !where || where === 'hub';
+    const off = isUnpinned(a) && vendorOff(a.vendor);
+    // Pinned (non-forced) whose pinned vendor is disabled stays on it (matches `vendor disable` rule for explicit spawns).
+    if (o.pinned && vendorOff(a.vendor) && !overReserve(a.vendor, a.model).length) {
+      const [place] = placements(a, drow, hubGpu);
+      return place ? { a, place } : null;
+    }
+    for (const { moved, candidate, res } of alternatives(a, { room, allowLocal, otherOnly: false, except: a.id })) {
+      const same = moved.vendor === a.vendor && moved.model === a.model;
+      const place = placements(moved, drow, hubGpu).find(p => same || off || p.name === 'hub');
       if (!place) continue;
-      return shift(a, moved, place, off ? `${a.vendor} is disabled` : `headroom: ${a.vendor} is short`);
+      if (same) {
+        if (moved.vendor !== 'local') kvSet(db, 'rr_vendor', moved.vendor);
+        return { a, place };
+      }
+      const why = off
+        ? `${a.vendor} is disabled`
+        : res.moved
+          ? res.moved.reason
+          : !roomy(a.vendor, a.model)
+            ? `headroom: ${a.vendor} is in reserve`
+            : `headroom: ${candidate.vendor} scored higher (${formatScores(res)})`;
+      if (moved.vendor !== 'local') kvSet(db, 'rr_vendor', moved.vendor);
+      return shift(a, moved, place, why);
     }
     return null;
   }
@@ -1191,7 +1397,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function fitsWithout(a, drow, hubGpu, gone) {
     if (activeOf(a.delegator, gone).length >= drow.max_agents || pointsCapped(a)) return false;
     if (placements(a, drow, hubGpu, gone).length) return true;
-    return movableVendor(a) && [...alternatives(a)].some(m => placements(m, drow, hubGpu, gone).some(p => p.name === 'hub'));
+    return movableVendor(a) && [...alternatives(a)].some(({ moved }) => placements(moved, drow, hubGpu, gone).some(p => p.name === 'hub'));
   }
   /**
    * A queued agent of `d` held back only by limits that paused workers hold: those paused longest are parked, as
@@ -1309,7 +1515,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvSet(db, 'headroom:stretch', JSON.stringify([...told, d]));
     const note = headroomNote(held);
     const text = note.startsWith('waiting for headroom')
-      ? `All vendors are at ${headroomPct()}% or more (${headroomSummary(held)}): new spawns stay queued until one has headroom; running workers continue`
+      ? `All allowed vendors are in reserve (${headroomSummary(held)}): new spawns stay queued until one has headroom; running workers continue`
       : `${held.id} is ${note}: it stays queued until a plan can take it; running workers continue`;
     emit(d, null, 'headroom', text);
     if (!told.length) toast(held.id, { title: 'Spawns are waiting for headroom', body: text, choices: [], links: null, dashboard: `${publicUrl}/#usage` });
@@ -1663,6 +1869,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (who.role !== 'agent') throw new Error('usage.report comes from a worker\'s status line');
     const a = agentRow(who.agent);
     if (vendor !== a.vendor) throw new Error(`usage for ${vendor} from a ${a.vendor} worker`);
+    if (vendor === 'agy') { const p = detectAgyPlan(payload); if (p) kvSet(db, 'plan:agy', p); }
     return { text: statusText(recordUsage(a, scrub(payload), typeof payload?.session_id === 'string' ? payload.session_id : null)) };
   }
 
@@ -1788,10 +1995,45 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       let timer;
       const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error(`timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs); });
       const limits = parseProbe(vendor, await Promise.race([probe, late]).finally(() => clearTimeout(timer)));
+      if (vendor === 'agy' && limits.plan) kvSet(db, 'plan:agy', limits.plan);
       recordSlotUsage(slot, vendor, limits);
-      return { vendor, status: 'ok', slot, limits };
+      return { vendor, status: 'ok', slot, limits, plan: vendorPlan(vendor), reserve: reserveOf(vendor) };
     }
     return skipped(`refreshes while a worker runs (every signed-in slot is busy: ${why})`);
+  }
+
+  /** Plan type detected from the slot sign-in (claude/codex) or agy usage readings; never tokens. */
+  function vendorPlan(vendor) {
+    if (vendor === 'agy') return kvGet(db, 'plan:agy') || null;
+    try { return host.slotPlan?.(slots(), vendor) || null; } catch { return null; }
+  }
+  /** Current per-vendor plan, reserve, and window pace scores (for `hauptling usage` and the dashboard). */
+  function usageSummary() {
+    const m = models();
+    const nowMs = Date.now();
+    return {
+      vendors: ['claude', 'codex', 'agy'].map(vendor => {
+        const reserve = reserveOf(vendor);
+        const enabled = !vendorOff(vendor);
+        const plan = vendorPlan(vendor);
+        const sampleModel = m.vendors[vendor]?.models?.[0]?.id ?? null;
+        const billing = sampleModel ? billingFor(vendor, sampleModel) : 'plan';
+        const vReadings = readings(vendor);
+        const pools = [''];
+        if (vendor === 'agy' && vReadings.some(r => windowPool(r.window) === THIRD_PARTY)) pools.push(THIRD_PARTY);
+        return {
+          vendor,
+          enabled,
+          plan,
+          billing,
+          reserve,
+          cap: Math.max(0, 100 - reserve),
+          pools: pools.map(pool => scorePool(vReadings, { vendor, pool, reserve, now: nowMs })),
+        };
+      }),
+      hard: hardListOf(cfg()),
+      reserve: cfg().reserve,
+    };
   }
 
   let refreshedAt = -Infinity;
@@ -2646,7 +2888,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const PLAN_TASKS_MAX = 30;
   const TASK_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
   /** The spawn options a plan task may carry, besides name, brief, dependsOn and paths. */
-  const TASK_SPAWN_KEYS = ['title', 'vendor', 'model', 'effort', 'mode', 'difficulty', 'allowTier', 'testWriter', 'gpu', 'review', 'reviewVendor', 'reviewModel'];
+  const TASK_SPAWN_KEYS = ['title', 'vendor', 'model', 'effort', 'mode', 'difficulty', 'allowTier', 'testWriter', 'gpu', 'review', 'reviewVendor', 'reviewModel', 'forceVendor'];
   /** Goal fields a plan task may carry (PRD "Software Factory" part 4; valid in any plan): see goals.checkTaskGoalFields. */
   const TASK_GOAL_KEYS = ['covers', 'checks', 'goal', 'acceptance', 'notes'];
   /** Map tasks (PRD "Software Factory" part 5): a task's `map` fans out over items, or (later) runs a script as a Flow. */
@@ -3870,18 +4112,30 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.unpark || a.role === 'plan' || changing.has(a.id)) return null;
     const cfg = models();
     const opts = goalJson(a.auto, null);
-    const tier = cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier;
-    for (const vendor of vendorsAfter(cfg, a.vendor).filter(v => room.room.includes(v))) {
+    const tier = opts?.tier ?? cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier ?? null;
+    const hard = opts?.difficulty === 'hard' || (tier != null && tier >= 3);
+    const res = rankVendors(balanceOpts({
+      cfg,
+      tier,
+      hard,
+      mode: opts?.mode || 'rule',
+      difficulty: opts?.difficulty || 'normal',
+      allowTier: Boolean(opts?.allowTier ?? true),
+      effort: opts?.effort ?? null,
+      only: room.room,
+      exclude: [a.vendor],
+      exactTier: false,
+    }));
+    const planReady = res.ranked.filter(c => c.billing === 'plan' && c.available);
+    const apiReady = planReady.length ? [] : res.ranked.filter(c => c.billing === 'api' && !c.refused);
+    for (const c of [...planReady, ...apiReady]) {
       let entry, effort;
       try {
-        const list = cfg.vendors[vendor]?.models || [];
-        entry = opts ? checkTier(cfg, vendor, pick(cfg, vendor, opts.mode, opts.difficulty), opts.allowTier)
-          : [...list].sort((x, y) => Math.abs(x.tier - tier) - Math.abs(y.tier - tier) || x.tier - y.tier)[0];
-        if (!entry) continue;
-        effort = effortFor(cfg, vendor, entry, opts?.effort ?? undefined);
-      } catch (e) { log(`points: ${a.id} can't move to ${vendor}: ${e.message}`); continue; }
-      const moved = { ...a, vendor, model: entry.id, effort };
-      if (!roomy(vendor, entry.id)) continue;
+        entry = findModel(cfg, c.vendor, c.model);
+        if (opts && !opts.allowTier) checkTier(cfg, c.vendor, entry, false);
+        effort = effortForMoved(cfg, c.vendor, entry, opts?.effort ?? undefined);
+      } catch (e) { log(`points: ${a.id} can't move to ${c.vendor}: ${e.message}`); continue; }
+      const moved = { ...a, vendor: c.vendor, model: entry.id, effort };
       const place = placements(moved, drow, hubGpu).find(p => p.name === 'hub');
       if (!place) continue;
       return shift(a, moved, place, `points: goal ${a.delegator} is at its ${a.vendor} cap`);
@@ -4211,14 +4465,20 @@ ${footer}`;
     const room = goalRoom(g)?.room;
     let last = kvGet(db, 'rr_vendor');
     return new Map(tasks.map(t => {
-      const model = (v) => { try { return (t.model ? findModel(cfg, v, t.model) : pick(cfg, v, t.mode || (t.difficulty ? 'rule' : 'suggest'), t.difficulty || 'normal')).id; } catch { return null; } };
+      const mode = t.mode || (t.difficulty ? 'rule' : 'suggest');
+      const difficulty = t.difficulty || 'normal';
+      const model = (v) => { try { return (t.model ? findModel(cfg, v, t.model) : pick(cfg, v, mode, difficulty)).id; } catch { return null; } };
       let vendor = t.vendor || (t.model && impliedVendor(cfg, t.model));
+      let chosenModel = vendor ? model(vendor) : null;
       if (!vendor) {
-        const next = vendorsAfter(cfg, last);
-        vendor = next.find(v => (!room || room.includes(v)) && roomy(v, model(v))) || next[0];
-        last = vendor;
+        const tier = neededTier(cfg, { mode, difficulty, allowTier: Boolean(t.allowTier) });
+        const res = rankVendors(balanceOpts({ cfg, tier, hard: difficulty === 'hard' || (tier != null && tier >= 3), mode, difficulty, allowTier: Boolean(t.allowTier), only: room || null, tieOrder: vendorsAfter(cfg, last) }));
+        const picked = res.chosen || res.ranked[0];
+        vendor = picked?.vendor ?? vendorsAfter(cfg, last)[0];
+        chosenModel = picked?.model ?? (vendor ? model(vendor) : null);
+        if (vendor) last = vendor;
       }
-      return [t, vendor ? { vendor, model: model(vendor) } : null];
+      return [t, vendor ? { vendor, model: chosenModel } : null];
     }));
   }
   /** A plan's new tasks estimated in $ and tokens (estimatePlan), with `points` per vendor beside them. */
@@ -4733,8 +4993,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const commits = fin.commits?.length ? fin.commits : await goalCommits(g);
     const cfg = models();
     const hard = (v) => { try { return pick(cfg, v, 'rule', 'hard'); } catch { return null; } };
-    const vendor = vendorsAfter(cfg, 'claude').filter(v => v !== 'claude').find(v => hard(v) && roomy(v, hard(v).id)) || 'claude';
-    const entry = vendor === 'claude' ? plannerModel(cfg, null) : hard(vendor);
+    const finalRes = rankVendors(balanceOpts({ cfg, tier: 3, hard: true, exclude: ['claude'], review: true, allowTier: true, exactTier: false }));
+    const vendor = finalRes.chosen?.vendor || 'claude';
+    const entry = vendor === 'claude' ? plannerModel(cfg, null) : findModel(cfg, vendor, finalRes.chosen.model);
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
     const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(g.id).n;
     agents.create({ id, delegator: g.id, vendor, model: entry.id, repo: g.repo, base: g.base || '', brief: g.spec, title: `Final review: ${g.title}`.slice(0, 72), role: 'verify', effort: effortFor(cfg, vendor, entry), want_host: 'hub', priority: front });
@@ -5167,13 +5428,14 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   /**
-   * The reviewer's vendor and model: the implementer's tier, at least 2; on another enabled vendor with headroom, else
-   * the implementer's vendor with a different model at that tier or higher. `review_with` overrides.
+   * The reviewer's vendor and model: the implementer's tier, at least 2; scored by headroom excluding the implementer's
+   * vendor, else the implementer's vendor with a different model at that tier or higher. `review_with` overrides.
    */
   function reviewerChoice(cfg, a) {
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];
     const tier = Math.max(2, own.find(m => m.id === a.model)?.tier ?? 0);
+    const hard = tier >= 3;
     const fitting = (v) => reviewModels(cfg.vendors[v]?.models || [], tier);
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
     if (want.vendor || want.model) {
@@ -5183,9 +5445,18 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (!entry) throw new Error(`No models for ${vendor}`);
       return { vendor, entry };
     }
-    for (const vendor of vendorsAfter(cfg, a.vendor).filter(v => v !== a.vendor)) {
-      const entry = withRoom(vendor);
-      if (entry) return { vendor, entry };
+    const res = rankVendors(balanceOpts({
+      cfg,
+      tier,
+      hard,
+      exclude: [a.vendor],
+      review: true,
+      allowTier: true,
+      exactTier: false,
+      tieOrder: vendorsAfter(cfg, a.vendor).filter(v => v !== a.vendor),
+    }));
+    if (res.chosen) {
+      return { vendor: res.chosen.vendor, entry: findModel(cfg, res.chosen.vendor, res.chosen.model), scores: res.scoresText };
     }
     const others = own.filter(m => m.id !== a.model);
     const entry = reviewModels(others, tier)[0] || own.find(m => m.id === a.model);
@@ -6774,12 +7045,14 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel, 'plan.mapScript': mapScript,
     'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
+      if (vendor === 'agy') { const p = detectAgyPlan(payload); if (p) kvSet(db, 'plan:agy', p); }
       const u = recordHostUsage(vendor, normalizeUsage(vendor, scrub(payload)));
       // agy has no trigger until its context size can be read (PRD "Leaner long sessions", part C).
       if (session && vendor !== 'agy') contextReading(session, u.context_pct);
       return { text: statusText(u) };
     },
     'usage.refresh': () => refreshAllUsage(),
+    'usage.summary': () => usageSummary(),
     // `hauptling login` runs in the user's terminal: it says so, so no refresh touches that sign-in meanwhile.
     'signin.begin': ({ slot, vendor }) => { const release = holdSignin(slot, vendor); kvSet(db, `signin:${signinOf(slot, vendor)}:${vendor}`, now()); release(); return { ok: true }; },
     'signin.out': signOut,
@@ -6843,5 +7116,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) tests.sync();
 
-  return { call, tests, authenticate, emit, clone, goalPanel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
+  return { call, tests, authenticate, emit, clone, goalPanel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
 }

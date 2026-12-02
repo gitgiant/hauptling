@@ -1103,6 +1103,13 @@ Decided by the user (design interview, 2026-12-02). The rotation was round robin
 - **API billing:** API-billed vendors only when every allowed plan vendor is in its reserve, or when pinned.
 - **Shown:** each spawn's line gives the scores it chose between; `hauptling usage` shows pace and reserve per window, and the plan type.
 
+**Decided while building (2026-12-02):**
+- Deprecated `headroomPct` stays as an alias in `src/settings.mjs` (when set without `reserve`, sets every vendor's reserve to `100 − headroomPct`) so existing `config.json` files keep working.
+- Unmeasured windows/pools score `1.0` (on pace); score ties break by round-robin order (`rr_vendor`) on new spawns, and by keeping the current vendor when re-scoring a queued task so ties never cause pointless renames.
+- `agy`'s `3p` (Claude/GPT) pool joins auto-balancing when Gemini is disallowed (e.g., `hard` excludes `gemini`, so Opus on agy still runs as `claude`), when `3p` readings exist, or for reviewers (cheapest at tier).
+
+**Built (2026-12-02):** `src/balance.mjs` (pure pace scoring, reserve/hard/local-first/API-fallback/pin-move ranking, Claude/Codex/agy plan detection, `hauptling usage` formatter), `reserve`/`hard` settings in `src/settings.mjs`, local Qwen tier 1 in `src/local.mjs`, `slotPlan` in `src/docker.mjs`, core start-time re-scoring / reviewer scoring / `usage.summary` in `src/core.mjs`, `--force-vendor` + spawn scores + `hauptling usage` in `bin/hauptling.mjs` and `src/cliargs.mjs`, and `test/balance.test.mjs`.
+
 ## Lean fix rounds (2026-12-02)
 
 Decided by the user, 2026-12-02. A reported implementer woken for more work (review changes, a failed gate or CI, a rebase, mail) resumes its session with all its context: the Agents task (PR #110) went from $8.59 at its first report to $18.45, mostly from three fix rounds and a rebase at ~186k context per turn. Unlike a reviewer, a fixer needs the session's reasons (deliberate choices, the tests that matter), so it isn't simply restarted fresh.

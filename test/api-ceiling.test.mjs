@@ -86,7 +86,7 @@ test('opus queued while the plan is at 100% never goes to the API', async () => 
   const { host, core, row, plan, start, spawn } = setup();
   await start();
   plan(100);
-  const r = await spawn('opus-5-5');
+  const r = await spawn('opus-5-5', { forceVendor: true });
   assert.equal(r.waiting, 'waiting for plan (opus above API ceiling sonnet)');
   await core.poll();
   await settle();

@@ -579,13 +579,19 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const rows = db.prepare('SELECT * FROM slot_usage ORDER BY at DESC').all();
     // A slot runs one worker per vendor: key by both, or a codex worker would hide the claude one on the same slot.
     const busy = new Map(db.prepare(`SELECT slot, id, vendor FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND ${A.sql.active()}`).all().map(r => [`${r.slot}:${r.vendor}`, r.id]));
+    const summary = core.usageSummary?.();
+    const bySummary = new Map((summary?.vendors || []).map(v => [v.vendor, v]));
     // One account per vendor (signed in on every slot, or one API key): the newest reading of each window, from any slot.
     const vendors = VENDOR_LIST.map(vendor => {
       const latest = new Map();
       for (const r of rows) if (r.vendor === vendor && !latest.has(r.window)) latest.set(r.window, { window: r.window, used_pct: r.used_pct, resets_at: r.resets_at, at: r.at, slot: r.slot });
+      const sv = bySummary.get(vendor);
       return {
         vendor,
         enabled: !core.vendorOff(vendor), // off: no new workers (PRD "Disabling a vendor")
+        plan: sv?.plan || null,
+        reserve: sv?.reserve ?? null,
+        pools: sv?.pools || [],
         key: keyOf.get(vendor) || null,
         budget: core.budgetState?.(vendor) || null, // API first, then the plan: { usd, spent, stop_at, until, … }
         up_to: core.ceiling?.(vendor) || null, // the key pays for models up to this tier: { tier, name }
