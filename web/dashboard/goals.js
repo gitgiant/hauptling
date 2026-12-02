@@ -51,6 +51,15 @@ const duration = (a, b) => { const m = Math.round((Date.parse(b) - Date.parse(a)
 const until = (iso) => { const m = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 60e3)); return m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
 const money = (b) => (b.unit === 'usd' ? `$${b.used.toFixed(2)} / $${b.cap.toFixed(2)}` : `${Math.round(b.used / 1e3)}k / ${Math.round(b.cap / 1e3)}k tok`);
 
+/** Collapsed planner notes section (plain text only, never innerHTML); null when there are no notes. */
+export function plannerNotesBox(h, g) {
+  if (!g?.notes) return null;
+  const when = g.notes_at ? ` (written ${g.notes_at.replace('T', ' ').replace(/\.\d+Z$/, 'Z')})` : '';
+  return h('details', { class: 'goal-notes' },
+    h('summary', { text: `Planner notes${when}` }),
+    h('pre', { text: g.notes }));
+}
+
 export function goalPanel(h, g, { act, select, selected }) {
   const ask = (what, label) => { const text = prompt(label); if (text && text.trim()) act(what, { goal: g.id, text: text.trim() }, `Sent to goal ${g.id}`); };
   const live = !['done', 'killed'].includes(g.state);
@@ -116,9 +125,10 @@ export function goalPanel(h, g, { act, select, selected }) {
   const verdict = g.verdict ? h('ul', { class: 'goal-verdict' }, g.requirements.map(r => { const v = g.verdict.find(x => x.id === r.id); const minor = v && !v.met && v.severity === 'minor'; return h('li', { class: v?.met ? 'met' : minor ? 'minor' : 'gap', text: `${r.id} ${v?.met ? '✓' : minor ? '~' : '✗'} ${r.text}${v && !v.met ? ` — ${minor ? 'minor: ' : ''}${v.reason}` : ''}` }); })) : null;
   const follow = followupLine(g);
   const followBox = follow ? h('p', { class: 'goal-followup' }, follow, g.followup?.agent ? [' ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); select(g.followup.agent); }, text: g.followup.agent })] : null, g.followup?.pr ? [' ', h('a', { href: g.followup.pr, target: '_blank', rel: 'noopener', text: 'PR' })] : null) : null;
+  const notesBox = plannerNotesBox(h, g);
   return h('div', { class: `goal-panel g-${g.state}`, 'data-goal': g.id },
     h('p', { class: 'goal-line' }, h('strong', { text: g.title }), ' · ', h('span', { text: goalLine(g) })),
-    blocks, bar, estimate, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, followBox, controls, specBox);
+    blocks, bar, estimate, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, followBox, controls, specBox, notesBox);
 }
 
 /** Swaps in a textarea with Save/Cancel under the spec (the board re-renders on the next snapshot anyway). */

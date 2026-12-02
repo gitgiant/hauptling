@@ -1652,6 +1652,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   async function cleanup(a, state, options) {
     cancelAgentTests(a.id, state, options);
+    if (a.role === 'plan') await savePlannerNotes(a).catch(e => log(`cleanup ${a.id}: saving planner notes failed: ${e.message}`));
     if (a.slot) {
       await host.stopWorker(a.slot, a.id, { paused: a.state === 'paused' && !isHeld(a) });
       await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
@@ -1699,6 +1700,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         return false;
       }
       if (screen) kvSet(db, `screen:${id}`, screen);
+      if (a.role === 'plan') await savePlannerNotes(a).catch(e => log(`park ${id}: saving planner notes failed: ${e.message}`));
       await host.stopWorker(a.slot, a.id);
       const cur = agentRow(id);
       if (ENDED.includes(cur.state)) { await Promise.resolve(host.dropSession?.(id)).catch(() => {}); kvDel(db, `screen:${id}`); return false; }
@@ -3769,9 +3771,26 @@ ${footer}`;
     await git(a, ['checkout', '--quiet', '--force', '-B', a.branch, `origin/${a.base}`]);
   }
   const lastSeen = (a) => Math.max(Date.parse(db.prepare('SELECT seen_at FROM identities WHERE identity = ?').get(a.id)?.seen_at) || 0, Date.parse(a.last_activity_at) || 0);
+  const NOTES_MAX = 16384;
+  const NOTES_TRUNC = '\n… (truncated)';
+  const capNotes = (text) => {
+    const s = typeof text === 'string' ? text.trimEnd() : '';
+    if (!s.trim()) return '';
+    return s.length <= NOTES_MAX ? s : `${s.slice(0, NOTES_MAX - NOTES_TRUNC.length).trimEnd()}${NOTES_TRUNC}`;
+  };
   async function plannerNotes(p) {
     if (!p?.slot || !p.dir) return '';
     return host.run(p.slot, ['cat', `${p.dir}/.hauptling/notes.md`]).then(r => r.stdout || '', () => '');
+  }
+  /** Copies a planner's `.hauptling/notes.md` onto its goal (capped at 16 KiB); empty/missing never erases stored notes. */
+  async function savePlannerNotes(p) {
+    if (!p || p.role !== 'plan') return '';
+    const g = goalRow(p.delegator);
+    if (!g) return '';
+    const text = capNotes(await plannerNotes(p));
+    if (!text) return g.notes || '';
+    if (text !== g.notes) goalSet(g.id, { notes: text, notes_at: now() });
+    return text;
   }
   /** The digest a fresh planner starts from. */
   function goalDigest(g, notes, event) {
@@ -3800,7 +3819,7 @@ ${footer}`;
       later(`goal ${g.id}: planner`, () => startQueued(g.id));
       return p.id;
     }
-    const notes = await plannerNotes(p);
+    const notes = (p ? await savePlannerNotes(p).catch(() => '') : '') || goalRow(g.id)?.notes || '';
     if (p && !ENDED.includes(p.state)) await cleanup(p, 'closed').catch(e => log(`goal ${g.id}: closing planner ${p.id}: ${e.message}`));
     const fresh = spawnPlanner(goalRow(g.id), { digest: goalDigest(goalRow(g.id), notes, text) });
     emit(g.id, fresh.id, 'planner-fresh', `goal ${g.id}: ${p ? `planner ${p.id}'s cache went cold; ` : ''}fresh planner ${fresh.id} starts from the broker's digest`);

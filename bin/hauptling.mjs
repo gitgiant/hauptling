@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/util.mjs';
 import { cliArgs, raiseBudget, onOff } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
@@ -46,6 +47,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
                                            claude:30pt/5h,codex:20pt/week,claude:200pt/total (a vendor at a cap
                                            gets no new tasks: they go to another; all capped: pause or block)
   goal list | goal status [ID] [--spec]    state, tasks, budget, planner, blocks
+  goal notes [ID]                          the planner's latest saved notes (.hauptling/notes.md)
   goal approve ID | goal revise ID <text>  the waiting plan (--approve-plan) or amendment (--approve-amendments)
   goal set ID --approve-amendments on|off  amendments wait for you (small ones don't); off applies a waiting one
   goal ask ID <text>                       a note to the planner (wakes it)
@@ -882,7 +884,11 @@ async function hook(vendor, event, call) {
   }
 }
 
-main().catch((e) => { console.error(`hauptling: ${e.message}`); process.exitCode = 1; });
+const isMain = (() => {
+  try { return Boolean(process.argv[1]) && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); }
+  catch { return false; }
+})();
+if (isMain) main().catch((e) => { console.error(`hauptling: ${e.message}`); process.exitCode = 1; });
 
 /** Reads a line from the terminal without echoing it. */
 function hiddenPrompt(question) {
@@ -903,6 +909,14 @@ function hiddenPrompt(question) {
     const done = () => { stdin.setRawMode(false); stdin.pause(); stdin.off('data', onData); process.stderr.write('\n'); };
     stdin.on('data', onData);
   });
+}
+
+/** Formats a goal's stored planner notes for `hauptling goal notes ID`. */
+export function formatGoalNotes(s) {
+  if (!s?.notes) return 'No planner notes yet.';
+  const by = s.planner?.id ? ` by ${s.planner.id}` : '';
+  const at = s.notes_at || 'unknown time';
+  return `Planner notes for ${s.id} (written ${at}${by}):\n\n${s.notes}`;
 }
 
 /** `hauptling goal …` (PRD "Software Factory" part 4): your verbs on the host, the planner's and final reviewer's in a worker. */
@@ -967,6 +981,7 @@ async function goalCmd(call, args) {
       return out(rows.length ? rows.map(g => `${g.id}  ${g.state.padEnd(9)} ${g.merged}/${g.tasks} merged${g.blocks ? `  BLOCKED x${g.blocks}` : ''}${g.budget ? `  ${money(g.budget)}` : ''}${g.approveAmendments ? '  approve amendments: on' : ''}  ${g.title}`).join('\n') : 'No goals.');
     }
     case 'status': { const s = await call('goal.status', { goal: id }); return out(args.spec ? s.spec : status(s)); }
+    case 'notes': { const s = await call('goal.status', { goal: id }); return out(formatGoalNotes(s)); }
     case 'approve': { const r = await call('goal.approve', { goal: id }); return out(`Goal ${r.goal}: approved; plan ${r.plan} runs.`); }
     case 'revise': { const r = await call('goal.revise', { goal: id, text: rest() }); return out(`Goal ${r.goal}: sent back to the planner ${r.planner}.`); }
     case 'ask': { const r = await call('goal.ask', { goal: id, text: rest() }); return out(`Goal ${r.goal}: told the planner ${r.planner}.`); }
@@ -992,6 +1007,6 @@ async function goalCmd(call, args) {
       return out(`Goal ${id}: ${action} on ${task} done.`);
     }
     case 'again': { const r = await call('goal.again', { goal: id }); return out(`Goal ${r.goal} (${r.title}) started from ${id}: planner ${r.planner}.`); }
-    default: throw new Error('goal start | list | status | approve | revise | set | ask | raise | spec | task | again | pause | unpause | adopt | release | kill');
+    default: throw new Error('goal start | list | status | notes | approve | revise | set | ask | raise | spec | task | again | pause | unpause | adopt | release | kill');
   }
 }
