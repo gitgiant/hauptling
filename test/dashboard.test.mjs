@@ -146,7 +146,7 @@ test('dashboard board includes idle active delegators and drops them when ended'
   const board = async () => (await s.req('/dash/board')).json;
   const initial = await board();
   assert.ok(!initial.agents.some(a => a.delegator === id));
-  const idle = { id, repo: 'gitgiant/docs', cli: 'codex', gate: true, automerge: true, review: false, review_order: 'after-gate', fix_rounds: 3, created_at, handoff_waiting: false, session: null };
+  const idle = { id, repo: 'gitgiant/docs', cli: 'codex', gate: true, automerge: true, review: false, review_order: 'after-gate', fix_rounds: 3, rules: true, created_at, handoff_waiting: false, session: null };
   assert.deepEqual(initial.delegators.find(d => d.id === id), idle);
 
   await s.core.call('handoff', { delegator: id, text: 'Work can resume later.' });
@@ -516,4 +516,11 @@ test('hostinfo: blocking imageTag is computed off the request path, fills on a l
   const refreshed = await s.req('/dash/hostinfo');
   assert.equal(refreshed.json.broker.image, 'hauptling-worker:tag2');
   s.done();
+});
+
+test('headlines for part 3: a question to the delegator, a partial report, a merge held for protected paths', async () => {
+  const { headline } = await import('../src/dashboard.mjs');
+  assert.equal(headline({ state: 'blocked', report_status: 'question', status: 'question: Which table?' }), 'Asked its delegator: Which table?');
+  assert.equal(headline({ state: 'done', gate: 'partial', pr_number: 7 }), 'Partial: PR #7 open, not merging; the delegator decides');
+  assert.equal(headline({ state: 'done', gate: 'tests', status: 'held: touches protected .github/ci.yml' }), 'Passed; needs your OK to merge: touches protected .github/ci.yml');
 });

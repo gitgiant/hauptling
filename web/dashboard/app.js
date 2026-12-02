@@ -718,8 +718,9 @@ const ICONS = {
   gate: ['M8 1.5 2.8 3.4v4.2c0 3.2 2.2 5.6 5.2 6.9 3-1.3 5.2-3.7 5.2-6.9V3.4z', 'M5.6 8.1l1.7 1.7 3.2-3.4'],
   review: ['M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z', 'M8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 1 0 0-3.6z'],
   automerge: ['M3.5 2.5 8 7v6.5', 'M12.5 2.5 8 7', 'M5.8 11.5 8 13.7l2.2-2.2'],
+  rules: ['M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'],
 };
-const SETTING_NAMES = { gate: 'Merge gate', review: 'Review', automerge: 'Auto-merge' };
+const SETTING_NAMES = { gate: 'Merge gate', review: 'Review', automerge: 'Auto-merge', rules: 'Rules' };
 function mergeToggle(d, delegator, kind) {
   const gate = kind === 'gate', on = !!delegator?.[kind];
   const ns = 'http://www.w3.org/2000/svg';
@@ -732,7 +733,9 @@ function mergeToggle(d, delegator, kind) {
     ? (on ? 'Merge gate on: click to merge without tests' : 'Merge gate off: click to run tests before merging')
     : kind === 'review'
       ? (on ? `Review on (${delegator.review_order}, ${delegator.fix_rounds} fix rounds): another vendor's worker reviews each PR before it merges; click to merge without review` : 'Review off: click to have another vendor\'s worker review each PR before it merges')
-      : (on ? 'Auto-merge on: click to stop at [ready] and merge yourself' : 'Auto-merge off: click to merge automatically');
+      : kind === 'rules'
+        ? (on ? 'Rules on: the broker handles routine events (exited, stuck, failed starts, local merges); click to wake the delegator for them instead' : 'Rules off: every routine event wakes the delegator; click to let the broker handle them')
+        : (on ? 'Auto-merge on: click to stop at [ready] and merge yourself' : 'Auto-merge off: click to merge automatically');
   return h('button', { type: 'button', class: `gset${on ? ' on' : ''}`, 'aria-pressed': String(on), 'aria-label': SETTING_NAMES[kind], title,
     onclick: () => {
       if (gate && on && !confirm(`Turn the merge gate off for ${d}? Reports will merge without a test job.`)) return;
@@ -786,6 +789,7 @@ function renderBoard(b) {
       mergeToggle(d, delegator, 'gate'),
       mergeToggle(d, delegator, 'review'),
       mergeToggle(d, delegator, 'automerge'),
+      mergeToggle(d, delegator, 'rules'),
       terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
       idle
         ? (shut ? null : h('p', { class: 'empty', text: `No agents running · started ${ago(delegator.created_at)} ago${delegator.handoff_waiting ? ' · handoff waiting' : ''}` }))
@@ -890,6 +894,8 @@ function renderDetailHead(a, el) {
     a.ended ? null : reply,
     a.ended ? null : h('div', { class: 'actions' },
       canMerge ? h('button', { class: 'primary', onclick: () => act('merge', { agent: a.id }, `${a.id} merged into ${a.base}`) }, `Merge into ${a.base}`) : null,
+      // Held for protected paths or its size (PRD "Software Factory" part 3): your OK merges this head.
+      ['done', 'parked'].includes(a.state) && a.status?.startsWith('held:') ? h('button', { class: 'primary', title: a.status, onclick: () => act('allow', { agent: a.id }, `${a.id} allowed`) }, 'Allow merge') : null,
       ['paused', 'restarting'].includes(a.state) ? null : runNow(a.test),
       a.state === 'paused'
         ? h('button', { onclick: () => act('unpause', { agent: a.id }, `${a.id} resumed`) }, 'Resume')

@@ -296,7 +296,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   // ---------- spawning ----------
   function briefText(a) {
     const common = `- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn; the answer arrives as your next message.
-- When finished: run \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own (not chained with git or anything else); it commits and pushes for you.
+- When finished: run \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
 - The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
 - This clone has a CodeGraph index: find code with the codegraph_explore and codegraph_node tools (in a shell: \`codegraph explore "<what you look for>"\`, \`codegraph node <symbol or file>\`) before grep or reading whole files, and tell any subagent you start to use them too.` : ''}`;
     if (a.role === 'review') {

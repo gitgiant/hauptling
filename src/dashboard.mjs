@@ -82,7 +82,11 @@ export function headline(a, at = Date.now()) {
   switch (a.state) {
     case 'paused': return isHeld(a) && a.paused_state !== 'queued' ? 'Paused by you (parked, slot freed)' : 'Paused by you';
     case 'restarting': return 'Restarting its session';
-    case 'blocked': return a.ask ? `Needs your answer: ${a.ask.question}` : `Stuck${why ? `: ${why}` : ''}; attach or message it`;
+    case 'blocked': {
+      if (a.ask) return `Needs your answer: ${a.ask.question}`;
+      if (a.report_status === 'question') return `Asked its delegator: ${why || 'a question'}`;
+      return `Stuck${why ? `: ${why}` : ''}; attach or message it`;
+    }
     case 'queued': {
       if (a.headroom) return cap(a.headroom);
       if (a.unpark) return `Unparking (${a.unpark}): ${a.blocker || `waiting for a free ${a.vendor} slot`}`;
@@ -103,6 +107,8 @@ export function headline(a, at = Date.now()) {
     case 'done':
       if (a.status === 'gate: waiting for GPU') return 'Merge gate waiting for the GPU';
       if (a.status?.startsWith('stacked:')) return `Passed; stacked: ${why}`;
+      if (a.gate === 'partial') return `Partial: ${pr || 'its branch'} open, not merging; the delegator decides`;
+      if (a.status?.startsWith('held:')) return `Passed; needs your OK to merge: ${why}`;
       if (inReview && a.review_state === 'stuck') return 'Review still requests changes after its fix rounds; the delegator decides';
       if (inReview && a.review_state === 'reviewing' && !pending) return `Being reviewed${a.reviewer ? ` by ${a.reviewer}` : ''}${a.status?.startsWith('gate passed') ? ' (gate passed)' : ''}`;
       if (a.gate === 'ci') return `${pr} open, waiting for CI to merge`;
@@ -125,7 +131,7 @@ export function headline(a, at = Date.now()) {
   }
 }
 
-const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'delegator.set', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
+const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -392,9 +398,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
     const onTmux = sessions ? await sessions.list().catch(() => []) : [];
     const bySid = new Map(onTmux.map(x => [x.sid, x]));
     const delegators = db.prepare(`
-      SELECT id, repo, cli, gate, automerge, review, review_order, fix_rounds, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
+      SELECT id, repo, cli, gate, automerge, review, review_order, fix_rounds, rules, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
       FROM delegators WHERE active = 1 ORDER BY created_at
-    `).all().map(({ tmux, ...d }) => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), review: Boolean(d.review), handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
+    `).all().map(({ tmux, ...d }) => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), review: Boolean(d.review), rules: d.rules !== 0, handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
     const paired = new Set(delegators.map(d => d.session?.sid).filter(Boolean));
     const loose = onTmux.filter(x => !paired.has(x.sid));
     const { line: _l, ...tests } = tq;
