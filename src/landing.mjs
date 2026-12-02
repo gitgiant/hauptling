@@ -105,7 +105,8 @@ export function gateKind(f) {
  * The next step toward the merge, from the facts alone. `{ step, ... }`:
  * stop (`why`, maybe `status`), refuse (`why`: a manual merge can't go on), defer (paused: on at the unpause),
  * mode-push, open-pr, request-review, choose-mode, request-gate, clear, wait-deps, wait-protect, ready (`suffix`),
- * announce (a local repo's passed gate: the rules' merge merges it), merge (`auto`: report checks first).
+ * announce (a local repo's passed gate: the rules' merge merges it), merge (`auto`: report checks first; one that
+ * holds it ends `advance` with step `held`).
  * @param {Facts} f
  */
 export function decide(f) {
@@ -120,6 +121,7 @@ export function decide(f) {
     if (f.mode == null && f.github && f.pushToMain) return { step: 'mode-push' };
     if (f.mode == null && f.github && !f.pr) return { step: 'open-pr' };
     if (review && review.order !== 'after-gate') {
+      if (review.stuck) return { step: 'stop', why: 'review stuck' }; // its status says so: left as it is
       if (!review.requested) return { step: 'request-review' };
       if (review.order === 'before-gate') return { step: 'stop', why: 'review first', status: 'review: waiting for it before the gate' };
     }
@@ -312,11 +314,13 @@ export function createLanding(ctx) {
         emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`, now(), { sha: a.sha, local: true });
         return { step: 'announce' };
       case 'merge': {
-        const failed = await merge(a, { auto: s.auto });
-        if (!failed && f.github && a.gate !== 'push') {
-          // Hauptling's own gate on a PR: say it passed and merged; poll then ends the agent.
-          if (a.gate === 'tests') emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
-          if (a.gate !== 'ci') await ctx.poll();
+        if (s.auto && await ctx.reportHeld(a)) return { step: 'held' }; // a report check holds it (it said so)
+        const failed = await merge(a);
+        const manual = f.trigger === 'merge' || f.trigger === 'rule';
+        if (!failed && f.github) {
+          // Hauptling's own gate passed on a PR: say so; poll then ends the agent (a manual merge always polls).
+          if (!manual && a.gate === 'tests' && f.round === 'passed') emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
+          if (manual || (a.gate !== 'ci' && a.gate !== 'push')) await ctx.poll();
         }
         return { step: 'merge', failed: failed || null };
       }
@@ -346,24 +350,25 @@ export function createLanding(ctx) {
   /** Unpaused (or its restart is back): a gate result or a landing step that waited goes on. */
   async function resume(id) {
     const row = store.get(id);
+    let gated = false; // the gate result on the current head advanced it already
     if (row.held_gate) {
       store.set(id, { held_gate: null });
       const t = ctx.testGet({ id: row.held_gate });
+      gated = t.sha === agentRow(id)?.sha;
       await ctx.gateResult(agentRow(id), t, t.report).catch(e => log(`held gate ${id}: ${e.message}`));
     }
     if (row.held_land) {
       store.set(id, { held_land: null });
       const a = agentRow(id);
-      if (a?.sha === row.held_land && !A.ended(a)) await advance(id, 'unpause').catch(e => log(`held merge ${id}: ${e.message}`));
+      if (!gated && a?.sha === row.held_land && !A.ended(a)) await advance(id, 'unpause').catch(e => log(`held merge ${id}: ${e.message}`));
     }
   }
 
   /**
-   * Merges a reported agent's work, pinned to the reported commit, at its merge target; `auto`: the report checks
-   * first. Emits `merged` (PRs: poll does). Returns null, or why it didn't merge (the delegator is told).
+   * Merges a reported agent's work, pinned to the reported commit, at its merge target. Emits `merged` (PRs: poll
+   * does). Returns null, or why it didn't merge (the delegator is told).
    */
-  async function merge(a, { auto = false } = {}) {
-    if (auto && await ctx.reportHeld(a)) return 'held by a report check';
+  async function merge(a) {
     a = agentRow(a.id) || a;
     if (store.merging(a.id)) throw new Error(`${a.id} already has a merge in progress`);
     store.set(a.id, { merging_since: now() });

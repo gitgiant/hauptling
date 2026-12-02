@@ -25,6 +25,7 @@ const TABLE = [
   ['pushToMain needs no PR', { mode: 'push', pr: false }, {}, 'request-gate'],
   ['review first: requested', {}, { review: rv('before-gate') }, 'request-review'],
   ['review first: waits for it', {}, { review: rv('before-gate', { requested: true }) }, 'stop'],
+  ['review first, stuck: waits, its status left alone', {}, { review: rv('before-gate', { requested: true, stuck: true }) }, 'stop'],
   ['review first, approved: the mode', {}, { review: rv('before-gate', { approved: true }) }, 'choose-mode'],
   ['parallel review: requested beside the gate', {}, { review: rv('parallel') }, 'request-review'],
   ['parallel review running: the mode', {}, { review: rv('parallel', { requested: true }) }, 'choose-mode'],
@@ -68,6 +69,7 @@ test('decide: [ready] says what just finished (D7)', () => {
 });
 
 test('decide: the waits that tell why carry a status line', () => {
+  assert.equal(decide({ ...F, review: rv('before-gate', { requested: true, stuck: true }) }).status, undefined, 'a stuck review keeps its blocked status');
   assert.equal(decide({ ...F, review: rv('before-gate', { requested: true }) }).status, 'review: waiting for it before the gate');
   assert.equal(decide({ ...F, mode: 'tests', round: 'passed', review: rv('after-gate', { requested: true }) }).status, 'gate passed: waiting for the review');
   assert.equal(decide({ ...F, mode: 'off', review: rv('after-gate', { requested: true }) }).status, undefined);
@@ -259,4 +261,62 @@ test('landing rows: set and clear, deferred, merging cleared at start, renamed a
   kvCleanAgent(db, 'b1');
   assert.equal(db.prepare('SELECT COUNT(*) n FROM landing').get().n, 0);
   db.close();
+});
+
+// ---------- createLanding over a fake core ----------
+/** Landing on a stub ctx: one reported GitHub agent `a1`, gate tests passed on its head, auto-merge on. */
+function harness({ agent = {}, delegator = {}, round = [{ report: { status: 'pass' } }], ctx = {} } = {}) {
+  const db = openDb(':memory:');
+  const rows = new Map([['a1', { id: 'a1', delegator: 'd', repo: 'o/r', base: 'main', branch: 'b', title: 'T', sha: 's1', gate: 'tests', pr_number: 5, pr_url: 'u', state: 'done', role: 'impl', report: 'done', ...agent }]]);
+  const events = [], calls = [];
+  const h = { db, rows, events, calls, kinds: () => events.map(e => e[0]) };
+  const base = {
+    db, log() {}, now: () => 'now', emit: (d, id, kind, text) => events.push([kind, text]), update: (id, f) => rows.set(id, { ...rows.get(id), ...f }), agentRow: (id) => rows.get(id),
+    A: { ended: () => false, paused: () => false, restarting: () => false, shown: (a) => a.state },
+    toast() {}, setStatus() {}, sendMail: async () => {}, delegatorRow: () => ({ gate: 1, automerge: 1, ...delegator }),
+    awaitingMerge: () => true, reportStands: () => true, slug: (a) => (a.repo.includes('/') ? a.repo : null), repoConfig: async () => ({}), stackedNote: () => '',
+    reviewOf: () => null, approved: () => false, requestReview: async () => {}, gateRound: () => round, requestGate: async () => {}, openDeps: () => [],
+    protectOf: () => null, protectWhy: () => '', releasePlan() {}, reportHeld: async () => false, headMoved: async () => 'moved', unreadNote: () => null, emitUnread() {},
+    cleanup: async () => {}, reworkAgent() {}, rebaseReported: async () => null, gateResult: async () => {}, testGet: ({ id }) => ({ id, sha: 's1', report: { status: 'pass' } }),
+    poll: async () => calls.push('poll'), mailMax: 1000, statusMax: 200, publicUrl: '',
+    targets: { github: { merge: async () => { calls.push('merge'); return { handed: true }; } } },
+    ...ctx,
+  };
+  h.landing = createLanding(base);
+  h.landing.store.set('a1', { gated: 's1' });
+  return h;
+}
+
+test('advance: a report check holding the rules\' merge ends with step held (no merge, no error)', async () => {
+  const h = harness({ ctx: { reportHeld: async () => true } });
+  assert.deepEqual(await h.landing.advance('a1', 'rule'), { step: 'held' });
+  assert.deepEqual(await h.landing.advance('a1', 'gate'), { step: 'held' });
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(await harness({ ctx: { reportHeld: async () => true } }).landing.advance('a1', 'merge'), { step: 'merge', failed: null }, '`hauptling merge` skips the checks');
+});
+
+test('advance: [gate-passed] only when Hauptling\'s gate passed, never for `hauptling merge`', async () => {
+  const auto = harness();
+  assert.deepEqual(await auto.landing.advance('a1', 'gate'), { step: 'merge', failed: null });
+  assert.deepEqual(auto.kinds(), ['gate-passed']);
+  assert.deepEqual(auto.calls, ['merge', 'poll']);
+  // The gate failed, then was turned off: the user's merge goes through and says nothing about tests.
+  const manual = harness({ delegator: { gate: 0 }, round: [{ report: { status: 'fail' } }] });
+  assert.deepEqual(await manual.landing.advance('a1', 'merge'), { step: 'merge', failed: null });
+  assert.deepEqual(manual.kinds(), []);
+  assert.deepEqual(manual.calls, ['merge', 'poll']);
+});
+
+test('resume: a gate result and a landing step both waiting for the unpause advance it once', async () => {
+  let h = null;
+  h = harness({ delegator: { automerge: 0 }, ctx: { gateResult: async () => { h.calls.push('gateResult'); await h.landing.advance('a1', 'gate'); } } });
+  h.landing.store.set('a1', { held_gate: 't1', held_land: 's1' });
+  await h.landing.resume('a1');
+  assert.deepEqual(h.calls, ['gateResult']);
+  assert.deepEqual(h.kinds(), ['ready'], 'one [ready], not two');
+  assert.equal(h.landing.store.deferred('a1'), false);
+  // A landing step alone goes on at the unpause.
+  h.landing.store.set('a1', { held_land: 's1' });
+  await h.landing.resume('a1');
+  assert.deepEqual(h.kinds(), ['ready', 'ready']);
 });
