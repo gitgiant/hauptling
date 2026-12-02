@@ -1004,3 +1004,11 @@ Decided by the user, 2026-12-02, after a plan worker stood blocked for hours: it
 - **Non-blocking choices:** worker rules: a choice that changes no behaviour users see is not a question; go on with your pick and record it under "Decided while building". Ask only for what users would see or what the brief leaves open.
 - **Decided while building:** the broker's own test-round ask raises no `[question]` (it has `[test-rounds]`). A report `--status question` counts as answered by mail from the user (`reply`), its delegator or its planner, or by the worker's next report; until then it stays `blocked` through hooks, restarts and `unstick`, with no idle nudge.
 - **Built** (2026-12-02): `postAsk` emits `[question]` for a worker's own ask (satellite asks through the hub); reconciler check `unanswered question` (20 min, `src/reconcile.mjs`; kv `question:<id>`, `question-told:<id>`); two lines in `prompts/worker-rules.md`; delegator skill. Tests: `questions`.
+
+## Lean review rounds (2026-12-02)
+
+Decided by the user, 2026-12-02. One Codex reviewer of a large refactor (PR #110) used 77 points of Codex's 5-hour window: 7.3M input tokens (7.1M cached) over 51 turns in 4 rounds, average context 143k, 22 big outputs. It resumed one session for all four rounds, and each read stayed in context for every later turn. The turn budget limits turns, not their size.
+
+- **Fresh session per round:** review rounds 2 and later start a fresh reviewer session (same reviewer agent and model). Its brief carries the task brief, the previous round's findings and the implementer's reply, and says to review only the change since the last reviewed sha (`git diff <last>..HEAD`), then confirm each earlier finding.
+- **Diff discipline:** the reviewer brief says to start with `git diff --stat`, read the diff one file at a time, and read files by line range rather than whole. No full-repo greps without a path.
+- **Context budget:** beside the turn budget, a reviewer whose context passes `reviewContextK` (config, default 100k tokens) is mailed once per round to give its verdict now. Shown like `[review-turns]` (quiet).
