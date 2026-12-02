@@ -19,6 +19,7 @@ import { createReconciler, startLimit } from './reconcile.mjs';
 import { DONE_WORDS, ruleFor } from './rules.mjs';
 import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
+import * as judge from './judge.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -52,6 +53,7 @@ const TASK_LOST = ['killed', 'failed', 'closed'];
 const LOST_KINDS = ['killed', 'failed', 'closed'];
 /** An agent in one of these states has ended (for now): its transcript is kept and it is measured (src/improve.mjs). */
 const IMPROVE_END = new Set([...ENDED, 'failed', 'exited']);
+const IMPROVE_END_LIST = [...IMPROVE_END].map(() => '?').join(', ');
 /** Reported and waiting on its gate or PR: `done` still has its container, `parked` gave it up (PRD "Parking"). */
 const REPORTED = ['done', 'parked'];
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
@@ -60,9 +62,9 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript', 'improve.submit']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
-const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit', 'goal.submit', 'goal.verdict']);
+const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit', 'goal.submit', 'goal.verdict', 'improve.submit']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
 const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
 /** Why a worker recorded as working has no CLI at all (`host.cliState`). */
@@ -95,7 +97,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -119,7 +121,7 @@ const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
 
-export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000 }) {
+export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
   const changing = new Set();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
   const launching = new Set();
@@ -143,7 +145,10 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       if (r?.plan && r.role === 'impl') Promise.resolve().then(() => planChanged(r.plan, id, fields.state)).catch(e => log(`plan ${r.plan}: ${id} ${fields.state}: ${e.message}`));
     }
     // Self-improvement loop: an agent that ended is measured (its transcript kept first, if cleanup hasn't yet).
-    if (IMPROVE_END.has(fields.state)) Promise.resolve().then(() => measureAgent(id)).catch(e => log(`measure ${id}: ${e.message}`));
+    if (IMPROVE_END.has(fields.state)) {
+      Promise.resolve().then(() => measureAgent(id)).catch(e => log(`measure ${id}: ${e.message}`));
+      Promise.resolve().then(() => improveEnded(id, fields.state)).catch(e => log(`improve ${id}: ${e.message}`));
+    }
   };
   /** The step a starting agent is at (PRD "Start progress"); ignored once it is no longer starting. */
   const step = (id, text) => {
@@ -235,6 +240,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       data = { ...data, rule: r.rule };
       runRule(delegator, agent, kind, String(text), data, r);
     }
+    if (delegator === judge.DELEGATOR) quiet = true; // the self-improvement loop's workers: for the dashboard, no CLI to wake
     const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(delegator, agent, kind, line.slice(0, 600), at, quiet ? 1 : 0, data == null ? null : JSON.stringify(data).slice(0, 4000));
     if (!quiet) bus.emit(`ev:${delegator}`);
     log(`event ${kind} ${agent || ''}: ${line}`);
@@ -336,6 +342,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   function briefText(a) {
     if (a.role === 'plan') return plannerBrief(a);
     if (a.role === 'verify') return verifierBrief(a);
+    if (a.role === 'score') return `${a.brief.trim()}\n\n---\nHauptling worker notes: you are ${a.id}. Work only in this clone. Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn.`;
     const common = `- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn; the answer arrives as your next message.
 - When finished: run \`hauptling report "<what you did, ≤300 chars>"\` (a hard limit: a longer report, followup, question or mail is refused) as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
 - The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
@@ -1413,6 +1420,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const exclude = `printf '%s\\n' ${CLONE_EXCLUDES.join(' ')} >> "$1/.git/info/exclude"`;
     await host.run(a.slot, ['sh', '-c', `mkdir -p "$(dirname "$0")" && cat > "$0"${newClone ? ` && ${exclude}` : ''}`, briefPath, a.dir],
       { input: restart ? `${preamble}\n\n${brief}` : brief });
+    if (a.role === 'score') await writeScoreFiles(a);
     await writeMapFiles(a).catch(e => log(`map files ${a.id}: ${e.message}`));
     const prompt = restart ? `${preamble}\n${START_PROMPT}` : START_PROMPT;
     const argv = launchArgv(cfg, a.vendor, entry, prompt, a.effort);
@@ -1981,6 +1989,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
     if (a.role === 'plan') throw new Error('A planner submits its plan instead of a report: `hauptling goal submit .hauptling/plan.json`, then write .hauptling/notes.md and end your turn');
     if (a.role === 'verify') throw new Error('The final reviewer gives a verdict instead of a report: `hauptling goal verdict --file .hauptling/verdict.json`');
+    if (a.role === 'score') throw new Error('A Score worker submits scores instead of a report: `hauptling improve submit .hauptling/scores.json`');
     if (fields.status === 'question') return reportQuestion(a, body, fields);
     const committed = await commitFor(a, a.title);
     const fixNote = a.role === 'impl' ? await autoFix(a) : null;
@@ -5704,6 +5713,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (!cur || !IMPROVE_END.has(cur.state)) return null; // brought back meanwhile
       const r = improve.measure(db, cur, loadKept(id, cur.vendor), { lints, log });
       pruneTranscripts();
+      judged(r);
       return r;
     } finally { measuring.delete(id); }
   }
@@ -5735,7 +5745,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     keepTranscript(a, { where: 'host', kind: 'delegator', sessionIds: sessions.map(x => x.sessionId) });
     const lints = await improve.loadLints(improve.LINTS_DIR, log);
     const facts = { ...improve.agentFacts(db, a, identities), test_rounds: 0, gate_failures: 0, ci_failures: 0, review_rounds: 0 };
-    return improve.measure(db, a, loadKept(d, vendor), { lints, facts, log });
+    const r = improve.measure(db, a, loadKept(d, vendor), { lints, facts, log });
+    judged(r);
+    return r;
   }
   /**
    * `hauptling improve backfill`: ended agents on this host with no kept transcript get theirs from whichever slot
@@ -5752,6 +5764,133 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       await new Promise(r => setImmediate(r));
     }
     return { agents: ended.length, kept, measured };
+  }
+
+  // ---------- self-improvement loop, part B (PRD "Self-improvement loop"; src/judge.mjs) ----------
+  /** The built-in delegator Score and Improve workers belong to: inactive (no CLI to wake), on the hub. */
+  function improveDelegator() {
+    db.prepare(`INSERT OR IGNORE INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds, rules, kind, active)
+      VALUES (?, NULL, NULL, 3, 1, 1, ?, 'hub', 0, 'after-gate', 3, 1, 'improve', 0)`).run(judge.DELEGATOR, now());
+    return judge.DELEGATOR;
+  }
+  const improveEvent = (text, data = null) => { improveDelegator(); emit(judge.DELEGATOR, null, 'proposal', text, now(), data); };
+  /** A measured agent: drawn for judging (flagged, or the random share), then a batch may be due. */
+  function judged(row) {
+    if (!row) return;
+    try { if (judge.considerAgent(db, row, { rand: judgeRand })) later('score batches', scoreKick); } catch (e) { log(`judge ${row.agent}: ${e.message}`); }
+  }
+  const liveScorers = () => db.prepare(`SELECT id, vendor FROM agents WHERE role = 'score' AND state NOT IN (${IMPROVE_END_LIST})`).all(...IMPROVE_END);
+  /** May `vendor` judge now (PRD: no Score worker live there, under its daily cap, below 80% of every window)? {model} or null. */
+  function canJudge(vendor, scoredVendors) {
+    const cfg = models();
+    if (isDisabled(cfg, vendor) || liveScorers().some(r => r.vendor === vendor)) return null;
+    const entry = judge.judgeModel(cfg, vendor, scoredVendors);
+    if (!entry || refused(vendor, entry.id)) return null;
+    if (judge.spentToday(db, vendor) >= judge.settings(db).cap) return null;
+    if (billingFor(vendor, entry.id) !== 'api' && over(vendor, entry.id, judge.WINDOW_MAX_PCT).length) return null;
+    return { model: entry.id };
+  }
+  let kicking = false;
+  /** Starts every due batch (PRD: ~10 transcripts, or the oldest waited 24 h), one Score worker per judge vendor. */
+  async function scoreKick() {
+    if (satellite || kicking) return [];
+    kicking = true;
+    const started = [];
+    try {
+      for (;;) {
+        const b = judge.nextBatch(judge.waiting(db, liveScorers().map(r => r.id)), { enabledInOrder: enabledVendors(models()), canJudge });
+        if (!b) break;
+        started.push(spawnScorer(b));
+      }
+    } finally { kicking = false; }
+    if (started.length) await startQueued(judge.DELEGATOR);
+    return started;
+  }
+  /** A `Score:` worker row for a batch, on the Hauptling repo, on the hub. Its brief lists the batch and the proposals. */
+  function spawnScorer(b) {
+    const d = improveDelegator();
+    const cfg = models();
+    const entry = findModel(cfg, b.vendor, b.model);
+    const id = `${b.vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
+    const items = b.agents.map(q => { const m = db.prepare('SELECT role, repo FROM agent_metrics WHERE agent = ?').get(q.agent) || {}; return { agent: q.agent, role: m.role, repo: m.repo, file: `${improve.safeName(q.agent)}.md` }; });
+    const brief = judge.scoreBrief({ items, proposals: judge.matchable(db), hauptlingRepo: judge.settings(db).repo });
+    const repo = judge.settings(db).repo;
+    tx(db, () => {
+      db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, effort, want_host, priority)
+        VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 0, 'queued', ?, ?, ?, 'score', ?, 'hub', ?)`).run(
+        id, d, b.vendor, entry.id, repo, `hl/${id}`, brief, `Score: ${items.length} transcript(s)`, token(), now(), now(), effortFor(cfg, b.vendor, entry), nextPriority(d));
+      mail.addIdentity(db, id, b.vendor, sanitizeModel(entry.id), repo);
+      judge.assignBatch(db, id, b.agents.map(q => q.agent));
+    });
+    log(`score: ${id} (${b.vendor} ${entry.id}) judges ${items.map(x => x.agent).join(', ')}`);
+    return id;
+  }
+  /** The batch's condensed transcripts and the rubrics, into the Score worker's `.hauptling/score/` (outside git). */
+  async function writeScoreFiles(a) {
+    const put = (path, text) => host.run(a.slot, ['sh', '-c', 'mkdir -p "$(dirname "$0")" && cat > "$0"', `${a.dir}/.hauptling/score/${path}`], { input: text });
+    for (const r of judge.rubricFiles()) await put(`rubrics/${r.name}`, r.text);
+    for (const q of judge.batchOf(db, a.id)) {
+      const m = db.prepare('SELECT * FROM agent_metrics WHERE agent = ?').get(q.agent) || {};
+      const row = agentRow(q.agent);
+      const t = loadKept(q.agent, m.vendor || row?.vendor);
+      const text = judge.condense(t, { agent: q.agent, role: m.role, vendor: m.vendor, model: m.model, repo: m.repo, state: m.state, title: row?.title, brief: row?.brief, metrics: m, hits: improve.lintHits(db, q.agent) });
+      await put(`${improve.safeName(q.agent)}.md`, text);
+    }
+  }
+  /** An agent ended: a Score worker's unscored batch goes back to the queue; an Improve worker moves its proposal on. */
+  function improveEnded(id, state) {
+    const a = agentRow(id);
+    if (!a) return;
+    if (a.role === 'score') {
+      const r = judge.releaseBatch(db, id);
+      if (r.requeued || r.dropped) log(`score: ${id} ${state} without scores: ${r.requeued} requeued, ${r.dropped} dropped`);
+      later('score batches', scoreKick);
+      return;
+    }
+    const p = judge.workerEnded(db, id, state);
+    if (p) improveEvent(p.state === 'watching' ? `proposal ${p.id} watching: its fix ${id} merged; ${judge.VERIFY_AFTER} judged agents without a recurrence verify it` : `proposal ${p.id} open again: its fix ${id} ended ${state} without merging`, { proposal: p.id, state: p.state, worker: id });
+  }
+  /** `hauptling improve submit FILE` from a Score worker: checked against its batch, stored, the worker closed. */
+  async function improveSubmit(who, { scores: sub }) {
+    const a = agentRow(who.agent);
+    if (a.role !== 'score') throw new Error('Only a Score worker submits scores; run `hauptling report` when your task is done');
+    const batch = judge.batchOf(db, a.id);
+    if (!batch.length) throw new Error('Your batch is already scored (or was handed back). End your turn.');
+    const ids = batch.map(q => q.agent);
+    const repos = Object.fromEntries(ids.map(x => [x, db.prepare('SELECT repo FROM agent_metrics WHERE agent = ?').get(x)?.repo || null]));
+    const known = new Map(db.prepare('SELECT * FROM proposals').all().map(p => [p.id, p]));
+    const v = judge.validateSubmission(sub, { batch: ids, repos, known, hauptlingRepo: judge.settings(db).repo });
+    const newId = () => { let x; do x = `ip_${hex(3)}`; while (judge.proposalRow(db, x)); return x; };
+    const r = judge.recordSubmission(db, { id: a.id, vendor: a.vendor, model: a.model }, v, { newId });
+    for (const e of r.events) improveEvent(e.text, { proposal: e.proposal, change: e.kind, judge: a.id });
+    for (const p of judge.checkVerified(db, { hauptlingRepo: judge.settings(db).repo })) improveEvent(`proposal ${p.id} verified: ${p.judged} judged agents since its fix merged, no recurrence: ${p.title}`, { proposal: p.id, state: 'verified' });
+    const failed = v.scores.filter(s => s.label != null && s.label < judge.FAIL_BELOW).length;
+    emit(judge.DELEGATOR, a.id, 'scored', `${a.id} scored ${ids.length} agent(s): ${failed} failed score(s), ${r.events.filter(e => e.kind === 'new').length} new proposal(s)`, now(), { agents: ids.length, failed });
+    update(a.id, { state: 'done', report: `scored ${ids.length} agent(s)`, idle: 0, gate: 'none' });
+    setStatus(a.id, `done: scored ${ids.length} agent(s)`);
+    setTimeout(() => later(`close ${a.id}`, async () => { const cur = agentRow(a.id); if (cur && !IMPROVE_END.has(cur.state)) await cleanup(cur, 'closed'); }), scoreCloseMs).unref?.();
+    return { recorded: r.scores, proposals: r.events, note: 'Accepted. End your turn: you are done.' };
+  }
+  /** `hauptling improve approve <p>`: one worker on the proposal's target repo, model by rule from its difficulty. */
+  async function improveApprove({ proposal }) {
+    const before = judge.proposalRow(db, String(proposal))?.state;
+    const p = judge.approve(db, String(proposal));
+    let r;
+    try {
+      const ev = judge.showProposal(db, p.id).evidence;
+      r = await spawn({ delegator: improveDelegator(), repo: p.target, brief: judge.improveBrief(p, ev), title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', allowTier: true });
+    } catch (e) {
+      db.prepare("UPDATE proposals SET state = ?, updated_at = ? WHERE id = ? AND state = 'approved'").run(before, now(), p.id);
+      throw e;
+    }
+    judge.setWorker(db, p.id, r.id);
+    improveEvent(`proposal ${p.id} approved: ${r.id} (${r.vendor} ${r.model}) works on ${p.target}`, { proposal: p.id, state: 'approved', worker: r.id });
+    return { proposal: p.id, worker: r.id, vendor: r.vendor, model: r.model, state: r.state };
+  }
+  function improveReject({ proposal }) {
+    const p = judge.reject(db, String(proposal));
+    improveEvent(`proposal ${p.id} rejected: ${p.title}`, { proposal: p.id, state: 'rejected' });
+    return { proposal: p.id, state: p.state };
   }
 
   // ---------- flaky tests (PRD "Software Factory" part 3) ----------
@@ -6725,8 +6864,16 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
     // Self-improvement loop, part A: metrics and lint hits of ended agents.
     'improve.stats': (a) => improve.stats(db, { repo: a.repo, role: a.role, since: a.since }),
-    'improve.show': ({ agent }) => { let id = String(agent); if (!agentRow(id)) { try { id = mail.resolve(db, id) || id; } catch {} } const r = improve.show(db, id); if (!r) throw new Error(`Nothing measured for ${agent} (it hasn't ended, or ended before this was built: \`hauptling improve backfill\`)`); return r; },
+    'improve.show': ({ agent }) => { let id = String(agent); if (!agentRow(id)) { try { id = mail.resolve(db, id) || id; } catch {} } const r = improve.show(db, id); if (!r) throw new Error(`Nothing measured for ${agent} (it hasn't ended, or ended before this was built: \`hauptling improve backfill\`)`); return { ...r, scores: judge.scoresOf(db, id), queue: db.prepare('SELECT reason, outcome, judge FROM judge_queue WHERE agent = ?').get(id) || null }; },
     'improve.backfill': () => improveBackfill(),
+    // Part B: proposals, the judge's settings and its submissions.
+    'improve.list': (a) => judge.listProposals(db, { state: a.state }),
+    'improve.proposal': ({ proposal }) => judge.showProposal(db, String(proposal)),
+    'improve.approve': (a) => improveApprove(a),
+    'improve.reject': (a) => improveReject(a),
+    'improve.set': (a) => { const r = judge.setSettings(db, a); later('score batches', scoreKick); return r; },
+    'improve.settings': () => judge.settings(db),
+    'improve.submit': (a, who) => { if (who.role !== 'agent') throw new Error('improve submit is for Score workers'); return improveSubmit(who, a); },
     // Goals (PRD "Software Factory" part 4): the user's verbs, then the planner's and the final reviewer's.
     'goal.start': goalStart, 'goal.list': goalList, 'goal.approve': goalApprove, 'goal.revise': goalRevise, 'goal.adopt': goalAdopt,
     'goal.task': goalTask, 'goal.again': goalAgain, 'goal.release': goalRelease, 'goal.kill': goalKill, 'goal.raise': goalRaise, 'goal.ask': goalAsk, 'goal.spec': goalSpec, 'goal.pause': goalPause,
@@ -6782,7 +6929,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (who.role === 'agent' && !AGENT_CALLS.has(name)) throw new Error(`${name} is not allowed for workers`);
     if (who.role === 'runner' && !RUNNER_CALLS.has(name)) throw new Error(`${name} is not allowed for the test runner`);
     if (who.role === 'agent' && PROOF_CALLS.has(name)) await proofOfLife(who.agent);
-    if (who.role === 'agent' && ['report', 'ask', 'test.request', 'review.submit'].includes(name)) {
+    if (who.role === 'agent' && ['report', 'ask', 'test.request', 'review.submit', 'improve.submit'].includes(name)) {
       try {
         const r = await lifecycle(who.agent, a => {
           if (!PAUSABLE.includes(a.state)) throw new Error(`Agent is ${a.state}`);

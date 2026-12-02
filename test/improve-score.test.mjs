@@ -1,0 +1,199 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openDb } from '../src/db.mjs';
+import { createCore } from '../src/core.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels } from '../src/models.mjs';
+import * as judge from '../src/judge.mjs';
+import { slotSources } from '../src/improve.mjs';
+
+// Self-improvement loop, part B, in the broker: a due batch starts a Score worker on another vendor (claude ↔ agy
+// with codex off), its files are written, its submission is checked and stored, proposals are approved into
+// `Improve:` workers; the cap and the 80% window hold batches back. The judge's output is faked.
+const CLAUDE = readFileSync(new URL('./fixtures/transcripts/claude-session.jsonl', import.meta.url), 'utf8');
+const settle = (ms = 60) => new Promise(r => setTimeout(r, ms));
+
+function fakeHost(root, written) {
+  const slot = (s) => join(root, 'slots', s);
+  return {
+    workRoot: '/hl/work', slot, home: join(root, 'host-home'),
+    flakyRerun: () => false,
+    async run(_s, argv, opts = {}) {
+      if (argv[0] === 'sh' && typeof argv[3] === 'string' && argv[3].includes('/.hauptling/score/')) written.set(argv[3].replace(/^.*\/\.hauptling\/score\//, ''), opts.input);
+      const g = argv[0] === 'git' ? argv.slice(3) : null; if (g?.[0] === 'rev-parse') return { stdout: g[1] === '--abbrev-ref' ? 'main\n' : 'abc1234def\n' }; if (g?.[0] === 'rev-list') return { stdout: '1\n' }; if (argv[0] === 'cat') throw new Error('no file'); return { stdout: '' };
+    },
+    async startWorker() {}, async stopWorker() {}, async pauseWorker() {}, async unpauseWorker() {}, async tmuxType() {},
+    async tmuxAlive() { return true; }, async tmuxCapture() { return ''; }, async tmuxScreen() { return 'screen'; },
+    transcriptsRoot: () => join(root, 'transcripts'),
+    transcriptSources: ({ slot: s, vendor }) => (s ? slotSources(slot(s), vendor) : []),
+    attachArgv: () => ['tmux', 'attach'],
+    async hostGit() { return 'main'; },
+  };
+}
+
+async function setup({ cap } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'improve-score-'));
+  const db = openDb(':memory:');
+  const written = new Map();
+  const host = fakeHost(root, written);
+  const cfg = loadModels(join(tmpdir(), 'none.json'));
+  cfg.vendors.codex.enabled = false; // as on the user's host
+  const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) };
+  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => cfg, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, scoreCloseMs: 0, judgeRand: () => 0.99 });
+  await core.call('slots.set', { slots: ['hl-w1', 'hl-w2', 'hl-w3'] });
+  if (cap != null) judge.setSettings(db, { cap });
+  const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = (id) => core.authenticate(row(id).token, 'ADMIN');
+  /** n ended, flagged, measured claude agents waiting for a judge; the first has a kept transcript. */
+  let made = 0;
+  function ended(n, { vendor = 'claude', repo = 'gitgiant/demo' } = {}) {
+    const ids = [];
+    for (let i = 0; i < n; i++) {
+      const id = `${vendor}_haiku-5-5_${(0x10000 + made++).toString(16).slice(-5)}`;
+      db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, created_at, updated_at, role)
+        VALUES (?, 'd_x', ?, 'haiku-5-5', ?, 'main', ?, 'Fix the parser', 'Fix the parser', 'merged', ?, ?, ?, 'impl')`).run(id, vendor, repo, `hl/${id}`, `t-${id}`, new Date().toISOString(), new Date().toISOString());
+      db.prepare("INSERT INTO agent_metrics (agent, role, vendor, model, repo, state, ended_at, has_transcript, flagged, tool_calls) VALUES (?, 'impl', ?, 'haiku-5-5', ?, 'merged', ?, 1, 1, 8)").run(id, vendor, repo, new Date().toISOString());
+      if (!i) {
+        mkdirSync(join(root, 'transcripts', id, 'claude/projects/-work'), { recursive: true });
+        writeFileSync(join(root, 'transcripts', id, 'claude/projects/-work/s1.jsonl'), CLAUDE);
+      }
+      db.prepare('INSERT INTO transcripts (agent, vendor, saved_at) VALUES (?, ?, ?)').run(id, vendor, new Date().toISOString());
+      judge.considerAgent(db, { agent: id, vendor, has_transcript: 1, flagged: 1 });
+      ids.push(id);
+    }
+    return ids;
+  }
+  const scorers = () => db.prepare("SELECT * FROM agents WHERE role = 'score' ORDER BY created_at").all();
+  return { root, db, core, row, who, ended, scorers, written };
+}
+
+test('a full batch of claude agents starts one agy Score worker on the Hauptling repo, with condensed transcripts and rubrics', async () => {
+  const { db, core, ended, scorers, written } = await setup();
+  const ids = ended(judge.BATCH);
+  await core.call('improve.set', { sample: 20 }); // kicks the batches
+  await settle(150);
+  const [s] = scorers();
+  assert.ok(s, 'a Score worker was spawned');
+  assert.deepEqual([s.vendor, s.delegator, s.repo, s.title, s.want_host], ['agy', 'improve', 'gitgiant/hauptling', `Score: ${judge.BATCH} transcript(s)`, 'hub']);
+  assert.match(s.model, /^gemini/, 'not agy\'s Claude models: the agents were Claude');
+  assert.equal(judge.judgeModel(loadModels(join(tmpdir(), 'none.json')), 'agy', ['claude']).id, s.model);
+  assert.deepEqual(db.prepare('SELECT agent FROM judge_queue WHERE judge = ? ORDER BY agent').all(s.id).map(r => r.agent), [...ids].sort());
+  const d = db.prepare("SELECT * FROM delegators WHERE id = 'improve'").get();
+  assert.deepEqual([d.kind, d.active, d.gate, d.automerge], ['improve', 0, 1, 1]);
+  assert.match(s.brief, /hauptling improve submit/);
+  for (const r of ['efficiency.md', 'tests.md', 'code.md', 'procedure.md']) assert.match(written.get(`rubrics/${r}`) || '', /insufficient_evidence/, r);
+  assert.match(written.get(`${ids[0]}.md`), new RegExp(`^# ${ids[0]}\\nrole impl, claude haiku-5-5, repo gitgiant/demo`));
+  assert.match(written.get(`${ids[0]}.md`), /## Transcript\n\n\[0\] user:/);
+  assert.match(written.get(`${ids[1]}.md`), /\(no transcript\)/);
+  // One Score worker per judge vendor at a time: ten more wait.
+  ended(judge.BATCH);
+  await core.call('improve.set', { cap: 10 });
+  await settle(100);
+  assert.equal(scorers().length, 1);
+});
+
+test('submit: refused with the problems listed, then stored; quiet proposal events; the worker closes; approve and reject', async () => {
+  const { db, core, row, who, ended, scorers } = await setup();
+  const ids = ended(judge.BATCH);
+  await core.call('improve.set', {});
+  await settle(150);
+  const [s] = scorers();
+  await core.call('hook', { vendor: 'agy', event: 'SessionStart', sessionId: 'x' }, who(s.id));
+  await assert.rejects(core.call('report', { text: 'done' }, who(s.id)), /submits scores instead of a report/);
+  await assert.rejects(core.call('improve.submit', { scores: { scores: [] } }, who(s.id)), /Not accepted:\n- missing: /);
+  await assert.rejects(core.call('improve.submit', { scores: { scores: [] } }), /for Score workers/);
+  const scores = ids.flatMap(a => judge.RUBRICS.map(r => ({ agent: a, rubric: r, label: a === ids[0] && r === 'efficiency' ? 0.2 : 1, reason: 'ok' })));
+  const proposals = [{ agents: [ids[0]], rubric: 'efficiency', title: 'Reads whole files', failure_mode: 'Re-reads', cause: 'No line ranges', suggested: 'A brief line', target: 'gitgiant/hauptling', difficulty: 'easy', evidence: [{ agent: ids[0], excerpt: '[3] read src/x.mjs (whole)' }] }];
+  const r = await core.call('improve.submit', { scores: { scores, proposals } }, who(s.id));
+  assert.equal(r.recorded, judge.BATCH * 4);
+  const [p] = await core.call('improve.list', {});
+  assert.deepEqual([p.state, p.count, p.target, p.title], ['open', 1, 'gitgiant/hauptling', 'Reads whole files']);
+  assert.equal(db.prepare('SELECT pinned FROM transcripts WHERE agent = ?').get(ids[0]).pinned, 1);
+  const ev = db.prepare("SELECT kind, quiet, text FROM events WHERE delegator = 'improve' ORDER BY id").all();
+  assert.ok(ev.some(e => e.kind === 'proposal' && e.text.includes(p.id)), 'a [proposal] event');
+  assert.deepEqual(ev.filter(e => !e.quiet), [], 'quiet: they wake no delegator');
+  await settle(60);
+  assert.equal(row(s.id).state, 'closed', 'closed after its submit');
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM judge_queue WHERE done_at IS NULL').get().n, 0);
+  const shown = await core.call('improve.show', { agent: ids[0] });
+  assert.equal(shown.scores.find(x => x.rubric === 'efficiency').label, 0.2);
+  assert.equal(shown.scores[0].judge_model, s.model);
+
+  // Approve: one worker on the target, no delegator CLI, titled Improve:, model by rule from the difficulty.
+  const a = await core.call('improve.approve', { proposal: p.id });
+  await settle();
+  const w = row(a.worker);
+  assert.deepEqual([w.delegator, w.repo, w.title, w.role], ['improve', 'gitgiant/hauptling', 'Improve: Reads whole files', 'impl']);
+  const tier = loadModels(join(tmpdir(), 'none.json')).vendors[w.vendor].models.find(m => m.id === w.model).tier;
+  assert.equal(tier, 1, 'easy → the rule\'s tier 1');
+  assert.match(w.brief, /Failure mode: Re-reads/);
+  assert.match(w.brief, /\[3\] read src\/x\.mjs \(whole\)/);
+  const shownP = await core.call('improve.proposal', { proposal: p.id });
+  assert.deepEqual([shownP.state, shownP.worker], ['approved', a.worker]);
+  await assert.rejects(core.call('improve.approve', { proposal: p.id }), /only an open or reopened/);
+  // Its worker ends without merging: the proposal is open again; then rejected.
+  await core.call('kill', { agent: a.worker });
+  await settle();
+  assert.equal((await core.call('improve.proposal', { proposal: p.id })).state, 'open');
+  assert.equal((await core.call('improve.reject', { proposal: p.id })).state, 'rejected');
+  assert.equal(db.prepare('SELECT pinned FROM transcripts WHERE agent = ?').get(ids[0]).pinned, 0);
+});
+
+test('a Score worker that ends without submitting hands its batch back', async () => {
+  const { db, core, ended, scorers } = await setup();
+  ended(judge.BATCH);
+  await core.call('improve.set', {});
+  await settle(150);
+  const [s] = scorers();
+  await core.call('kill', { agent: s.id });
+  await settle(150);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM judge_queue WHERE judge = ? AND done_at IS NULL').get(s.id).n, 0);
+  const next = scorers().find(x => x.id !== s.id);
+  assert.ok(next, 'a new Score worker took the batch');
+  assert.equal(db.prepare('SELECT MAX(attempts) n FROM judge_queue').get().n, 2);
+});
+
+test('cap and window: no Score worker on a vendor over its daily points or at 80% of a window', async () => {
+  const { db, core, ended, scorers } = await setup();
+  ended(judge.BATCH);
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, created_at, updated_at, role, points_5h)
+    VALUES ('agy_gemini_aaaaa', 'improve', 'agy', 'gemini-4-neon-medium', 'gitgiant/hauptling', '', 'b', 'x', 'Score: 1', 'closed', 'tk', ?, ?, 'score', 10)`).run(new Date().toISOString(), new Date().toISOString());
+  await core.call('improve.set', {});
+  await settle(100);
+  assert.equal(scorers().filter(x => x.state !== 'closed').length, 0, 'agy spent its 10 points today');
+  db.prepare("INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', 'agy', '5h', 85, ?, ?)").run(new Date(Date.now() + 3600e3).toISOString(), new Date().toISOString());
+  await core.call('improve.set', { cap: '20pt' });
+  await settle(100);
+  assert.equal(scorers().filter(x => x.state !== 'closed').length, 0, 'agy at 85% of its Gemini 5h window');
+  db.prepare("UPDATE slot_usage SET used_pct = 40").run();
+  await core.call('improve.set', { cap: '20pt' });
+  await settle(150);
+  assert.equal(scorers().filter(x => x.state !== 'closed').length, 1);
+});
+
+test('an agent that ends is drawn for judging when measured (with a kept transcript)', async () => {
+  const { root, db, core, row, who } = await setup();
+  judge.setSettings(db, { sample: 100 });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const spawnOne = async (sessionId, transcript) => {
+    const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest', delegator: d });
+    await settle();
+    await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId }, who(id));
+    if (transcript) {
+      const dir = join(root, 'slots', row(id).slot, 'claude/projects/-work');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, `${sessionId}.jsonl`), CLAUDE);
+    }
+    await core.call('kill', { agent: id });
+    await settle(100);
+    return id;
+  };
+  const a = await spawnOne('sess-j1', true);
+  assert.equal(row(a).state, 'killed');
+  assert.equal(db.prepare('SELECT reason FROM judge_queue WHERE agent = ?').get(a)?.reason, 'sample', 'drawn: --sample 100');
+  const b = await spawnOne('sess-j2', false);
+  assert.equal(db.prepare('SELECT reason FROM judge_queue WHERE agent = ?').get(b), undefined, 'no transcript: nothing to judge');
+});
