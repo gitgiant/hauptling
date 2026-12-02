@@ -25,9 +25,10 @@ export function installStatusLines(h = homedir()) {
     const p = path(h);
     if (!existsSync(dirname(p))) continue; // that CLI isn't installed on the host
     const s = readJson(p);
-    if (s.statusLine?.command !== OURS(vendor)) {
-      if (s.statusLine?.command) prev[vendor] = s.statusLine.command;
-      s.statusLine = { ...(s.statusLine || {}), type: 'command', command: OURS(vendor) };
+    // refreshInterval: the line's reset and cache countdowns move while the CLI is idle.
+    if (s.statusLine?.command !== OURS(vendor) || (vendor === 'claude' && s.statusLine.refreshInterval == null)) {
+      if (s.statusLine?.command && s.statusLine.command !== OURS(vendor)) prev[vendor] = s.statusLine.command;
+      s.statusLine = { ...(s.statusLine || {}), type: 'command', command: OURS(vendor), ...(vendor === 'claude' ? { refreshInterval: s.statusLine?.refreshInterval ?? 60 } : {}) };
       writeJson(p, s);
     }
     done.push(`${vendor}: ${p}${prev[vendor] ? ` (chains: ${prev[vendor]})` : ''}`);

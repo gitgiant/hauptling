@@ -36,7 +36,7 @@ export function managedFiles() {
   const json = (v) => JSON.stringify(v, null, 2) + '\n';
   return {
     // Usage (context %, cost, 5h/weekly limits) reaches the broker through the status line; no model tokens.
-    '/etc/claude-code/managed-settings.json': json({ allowManagedHooksOnly: true, hooks: hooks('claude'), statusLine: { type: 'command', command: 'hauptling usage claude' } }),
+    '/etc/claude-code/managed-settings.json': json({ allowManagedHooksOnly: true, hooks: hooks('claude'), statusLine: { type: 'command', command: 'hauptling usage claude', refreshInterval: 60 } }),
     '/etc/codex/hooks.json': json({ hooks: hooks('codex') }),
     '/etc/codex/requirements.toml': 'allow_managed_hooks_only = true\n',
   };
