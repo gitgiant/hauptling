@@ -928,7 +928,7 @@ test('points budget at submit: a total cap refuses, a rate cap only informs; sma
 
   // A small fix: the amendment answering a final review is judged by its 5h points.
   const amended = async (max) => {
-    t.host.smallFixPoints = () => max;
+    t.settings.set({ smallFixPoints: max });
     t.db.prepare('UPDATE goals SET review = ? WHERE id = ?').run(JSON.stringify({ sha: 'a'.repeat(40), gaps: [{ id: 'R1', reason: 'x' }], minor: [], small: null }), r.goal);
     const p = structuredClone(only);
     p.tasks.push({ name: `fix${max}`, goal: 'Fix', paths: [`src/f${max}/**`], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });

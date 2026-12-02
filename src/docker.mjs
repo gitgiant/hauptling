@@ -16,6 +16,7 @@ import { runHostJob } from './host-runner.mjs';
 import * as sessions from './sessions.mjs';
 import { hostSources, slotSources } from './improve.mjs';
 import { PROBE } from './usage-refresh.mjs';
+import { hostSettings } from './settings.mjs';
 
 /*
  * Where workers run: a fresh Docker container per task.
@@ -66,11 +67,8 @@ export function scaleMem(mem, n = 1) {
   return m ? `${Math.round(Number(m[1]) * n)}${m[2]}` : String(mem);
 }
 
-export function config() {
-  const p = join(home(), 'config.json');
-  const c = existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : {};
-  return { memory: '2560m', cpus: 3, gpu: true, gpuMemory: '6g', gpuCpus: 4, gpuMemMB: 6144, gpuWaitMinutes: 30, maxWorkers: 6, testStallSec: 300, testRetries: 2, ...c };
-}
+/** This host's settings (src/settings.mjs): ~/.hauptling/config.json, validated, re-read when it changes. */
+export const config = () => hostSettings().get();
 
 /** Scrollback the web terminal shows above the screen (tmux keeps 2000). */
 export const HISTORY_LINES = 500;
@@ -1048,15 +1046,11 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       if (!live) return null;
       try { return JSON.parse(readFileSync(join(live.art, 'progress.json'), 'utf8')); } catch { return null; }
     },
-    headroomPct: () => config().headroomPct,
-    contextPct: () => config().contextPct,
-    testShards: () => config().testShards,
     signinSlot: (slot, vendor) => signinSlot(slot, vendor),
     /** When the credential file a worker slot uses was last written (ms), or null when it is missing or empty. */
     signinStamp: (slot, vendor) => signinStamp(slot, vendor),
     signins: (vendor) => signins(vendor),
     setSignins,
-    testWatchdog: () => { const c = config(); return { stallSec: c.testStallSec, retries: c.testRetries }; },
 
     /** `gpu pause --now`: stop a running test job's container (the broker has already requeued it). */
     async killTestJob(id) { await dockerCmd(['rm', '-f', testContainer(id)]).catch(() => {}); },
@@ -1117,39 +1111,14 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     async hostCodexUsage(since) {
       return codexRollout([join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions')], since);
     },
-    gpuConfig: () => { const c = config(); return { memMB: c.gpuMemMB, waitMinutes: c.gpuWaitMinutes, concurrency: c.gpuConcurrency }; },
-    /** "host": GPU jobs wait for `hauptling runner --gpu` (test.claim) instead of a `--gpus all` container. */
-    gpuRunner: () => (config().gpuRunner === 'host' ? 'host' : 'container'),
     /** Repos allowed to run host jobs; a host job runs in a child process, its checkout under ~/.hauptling/host-tests. */
-    hostTests: () => hostTests(),
     runHostJob: (job, opts) => runHostJob(job, { root: join(home(), 'host-tests'), ...opts }),
-    testConcurrency: () => config().testConcurrency,
-    /** `"testScaling": "fixed"` in config.json turns resource-based admission off (fixed limits as before). */
-    testScaling: () => config().testScaling,
     /** What the host has now: free and total RAM (MiB), cores, 1-minute load. */
     resources() {
       let free = freemem();
       try { const m = /^MemAvailable:\s+(\d+) kB/m.exec(readFileSync('/proc/meminfo', 'utf8')); if (m) free = Number(m[1]) * 1024; } catch {}
       return { memFreeMB: Math.floor(free / 2 ** 20), memTotalMB: Math.floor(totalmem() / 2 ** 20), cores: availableParallelism(), load1: loadavg()[0] };
     },
-    /** A test container's own limits, the cost assumed for a repo nothing was measured for yet. */
-    testLimits(gpu) {
-      const c = config();
-      const mb = (v) => { const m = /^([\d.]+)\s*([kmg]?)b?$/i.exec(String(v)); return m ? Math.round(Number(m[1]) * ({ k: 1 / 1024, m: 1, g: 1024 }[m[2].toLowerCase()] ?? 1 / 2 ** 20)) : null; };
-      return { memMB: mb(gpu ? c.gpuMemory : c.memory), cpus: Number(gpu ? c.gpuCpus : c.cpus) || null };
-    },
-    maxWorkers: () => config().maxWorkers,
-    /** A goal's amendment answering a final review is a small fix under this estimate (default $0.20; PRD part 4). */
-    smallFixUsd: () => config().smallFixUsd,
-    /** The same threshold in estimated 5h window points, for a goal with a points budget (default 2). */
-    smallFixPoints: () => config().smallFixPoints,
-    /** A PR or final reviewer is mailed to give its verdict after this many turns of a round (default 15). */
-    reviewTurns: () => config().reviewTurns,
-    /** ...and once its context passes this many thousand tokens (default 100). */
-    reviewContextK: () => config().reviewContextK,
-    localTurns: () => config().localTurns,
-    testRoundAsk: () => config().testRoundAsk,
-    flakyRerun: () => config().flakyRerun,
 
     /**
      * Asks the vendor's CLI for its usage, in a throwaway container with the slot's credentials for that vendor

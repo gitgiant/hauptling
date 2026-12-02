@@ -32,6 +32,7 @@ import { brokerAsk, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
+import { staticSettings, testLimits } from './settings.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -47,8 +48,6 @@ export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
  * `call(name, args, who)` is the whole API; who = {role: admin|agent|runner|satellite, agent?, host?}.
  */
 
-/** An agent is asked "Keep iterating?" at every multiple of this many test rounds (`testRoundAsk` overrides it). */
-export const TEST_ROUND_ASK = 5;
 const TEST_ELIGIBLE = `NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = q.agent AND ${A.sql.pausedOrRestarting('a')})`;
 const START_PROMPT = 'Read your brief at .hauptling/brief.md and carry it out.';
 const RESTART_PREAMBLE = 'You were restarted; continue from the current state of the branch and working tree.';
@@ -106,28 +105,13 @@ export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind ===
 /** Quiet events are delivered after this long at the latest. */
 export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
-/** A vendor with a usage window at this % or more is skipped by the rotation (`headroomPct` in config.json). */
-const HEADROOM_PCT = 80;
-/** A local (pi) worker is escalated past this many turns (`localTurns` in config.json; PRD "Local models" phase 2). */
-const LOCAL_TURNS = 80;
-/** ...or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
+/** A local (pi) worker is escalated past `localTurns` (settings) turns (PRD "Local models" phase 2), or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
 const LOCAL_GATE_ROUNDS = 3;
 const LOCAL_LOST = 2;
 /** ...or once its endpoint was down or paused this long; past the proxy's queue wait it is parked meanwhile. */
 const LOCAL_DOWN_MS = 30 * 60e3;
 /** The text of an `[escalated]` event whose respawn failed: that one wakes the delegator. */
 const ESCALATE_FAILED = 'could not be escalated';
-/** A `delegator run` delegator is rotated once its context window reaches this % (`contextPct` in config.json). */
-const CONTEXT_PCT = 60;
-/**
- * A goal's amendment answering a final review is a small fix under this estimate (PRD part 4, "Faster goal endings"):
- * its tasks skip review and the next final review is incremental. $, or 5h window points with a points budget.
- */
-const SMALL_FIX_USD = 0.2;
-/** A PR or final reviewer is mailed once per round to give its verdict after this many turns (`reviewTurns` in config.json). */
-export const REVIEW_TURNS = 15;
-/** ...and once per round when its live context passes this many thousand tokens (`reviewContextK` in config.json). */
-export const REVIEW_CONTEXT_K = 100;
 /** How a PR reviewer's brief ends (PRD "Lean review rounds"). */
 const REVIEW_ENDING = `- Then end your turn. If the worker reports again, you are started again in a fresh session with a new brief.
 - Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn.`;
@@ -139,7 +123,6 @@ const DIFF_RULES = `Keep your context small:
 export const FACTS_WAIT_MS = 120e3;
 /** How long a Score worker's start may spend on local summaries of its batch (PRD "Local models"). */
 export const SUMMARY_BATCH_MS = 4 * 60e3;
-const SMALL_FIX_POINTS = 2;
 /** The pane must stay unchanged this long after the handoff before the CLI is restarted. */
 export const ROTATE_QUIET_MS = 20e3;
 const ROTATE_CHECK_MS = 5e3;
@@ -148,8 +131,10 @@ const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
 
-export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
   const changing = new Set();
+  /** Validated config.json values (src/settings.mjs): read as they are, never checked here. */
+  const cfg = () => settings.get();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
   const launching = new Set();
   const merging = new Set();
@@ -854,7 +839,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const r = local.workerReady({ busy: localBusy({ queued: true }) });
     return r.reason ? null : r;
   }
-  const localTurns = () => { const n = Number(host.localTurns?.() ?? LOCAL_TURNS); return Number.isInteger(n) && n > 0 ? n : LOCAL_TURNS; };
+  const localTurns = () => cfg().localTurns;
   /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating}. */
   const localState = (id) => { try { return JSON.parse(kvGet(db, `local-worker:${id}`) || '{}') || {}; } catch { return {}; } };
   const setLocalState = (id, patch) => kvSet(db, `local-worker:${id}`, JSON.stringify({ ...localState(id), ...patch }));
@@ -1044,7 +1029,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Live worker containers on this host, across every delegator. */
   const workerCount = (except = null) => db.prepare(`SELECT COUNT(*) n FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND ${notIn} AND ${inActive}`).get(ids(except)).n;
   /** Host-wide cap on live workers (`maxWorkers` in ~/.hauptling/config.json, default 6), so CPU and RAM aren't overrun. */
-  const maxWorkers = () => Math.max(1, Number(host.maxWorkers?.() ?? 6) || 6);
+  const maxWorkers = () => cfg().maxWorkers;
 
   /** The agents counting toward the delegator's `max_agents`, on every host. */
   const activeOf = (d, except = null) => db.prepare(`SELECT id FROM agents WHERE delegator = ? AND ${notIn} AND (${inActive} OR (${A.sql.queued()} AND host != 'hub'))`).all(d, ids(except)).map(r => r.id);
@@ -1122,11 +1107,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const exhausted = (vendor, model) => over(vendor, model, 100).length > 0;
 
   // ---------- headroom (PRD "Token economy", stage 3; this host's readings only) ----------
-  const headroomPct = () => Math.min(100, Number(host.headroomPct?.() ?? HEADROOM_PCT) || HEADROOM_PCT);
+  const headroomPct = () => cfg().headroomPct;
   /** An amendment answering a final review estimated under this many $ is a small fix (`smallFixUsd` in config.json). */
-  const smallFixUsd = () => { const n = Number(host.smallFixUsd?.() ?? SMALL_FIX_USD); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_USD; };
+  const smallFixUsd = () => cfg().smallFixUsd;
   /** The same for a goal with a points budget: estimated 5h window points (`smallFixPoints`). */
-  const smallFixPoints = () => { const n = Number(host.smallFixPoints?.() ?? SMALL_FIX_POINTS); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_POINTS; };
+  const smallFixPoints = () => cfg().smallFixPoints;
   const headroom = (vendor, model) => !over(vendor, model, headroomPct()).length;
   /** May the rotation give this vendor a worker (running `model`) now? API billing ignores the windows. */
   const roomy = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model))));
@@ -1435,7 +1420,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- context rotation (PRD "Leaner long sessions", part C; delegators started with `delegator run`) ----------
-  const contextPct = () => Math.min(100, Number(host.contextPct?.() ?? CONTEXT_PCT) || CONTEXT_PCT);
+  const contextPct = () => cfg().contextPct;
   /** delegator id → { hash, since } of its pane, while a rotation waits for it to go quiet. */
   const panes = new Map();
   let rotateTimer = null;
@@ -2633,7 +2618,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   // ---------- host tests (PRD "Host tests in the gate") ----------
   /** The repo is on the host's allowlist (`hostTests` in config.json): GitHub owner/name, or a local repo's path. */
-  const hostTestsAllowed = (repo) => { const list = host.hostTests?.() || []; return list.includes(repo) || list.includes(githubSlug(repo)); };
+  const hostTestsAllowed = (repo) => { const list = cfg().hostTests; return list.includes(repo) || list.includes(githubSlug(repo)); };
   /**
    * Whether the agent's repo has a host suite ("host" in hauptling.json on the base branch, read host-side, or
    * in the agent's head) and what happens to it here: 'run', 'not-allowed', 'satellite', or null (none).
@@ -5525,7 +5510,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   // ---------- tests ----------
-  const testRoundAsk = () => Math.max(1, Math.floor(Number(host.testRoundAsk?.() ?? TEST_ROUND_ASK)) || TEST_ROUND_ASK);
+  const testRoundAsk = () => cfg().testRoundAsk;
   /**
    * `reuse`: a full-suite job that already passed on this commit (`passedOn`). The new job is then done at once
    * with that result and never runs (PRD "Faster test loop").
@@ -5597,11 +5582,11 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    * in config.json the broker starts no GPU containers and leaves GPU jobs to that runner.
    */
   /** Resource-based admission (PRD "Tests scale with the host"): on unless the host can't say what it has, or `"testScaling": "fixed"`. */
-  const scaling = () => Boolean(host.resources) && host.testScaling?.() !== 'fixed';
+  const scaling = () => Boolean(host.resources) && cfg().testScaling !== 'fixed';
   /** Most CPU jobs at once: the host's `testConcurrency` if set; else one per core when scaling, 3 when fixed. */
   const concurrency = () => {
-    const set = Math.floor(Number(host.testConcurrency?.()));
-    if (set >= 1) return set;
+    const set = cfg().testConcurrency;
+    if (set != null) return set;
     return scaling() ? Math.max(1, Number(host.resources().cores) || 1) : 3;
   };
 
@@ -5627,8 +5612,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    * above its container's limits; a repo with no measured run counts as those limits.
    */
   function estimate(t) {
-    const lim = host.testLimits?.(Boolean(t.gpu)) || {};
-    const memMax = lim.memMB || (t.gpu ? 6144 : 2560), cpuMax = lim.cpus || (t.gpu ? 4 : 3);
+    const { memMB: memMax, cpus: cpuMax } = testLimits(cfg(), Boolean(t.gpu));
     const runs = costRuns(t);
     if (!runs.length) return { memMB: memMax, cores: cpuMax, measured: false };
     const cores = Math.max(...runs.map(r => r.cores ?? cpuMax));
@@ -5735,7 +5719,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     }
   }
   async function pumpGpu() {
-    if (pumping.gpu || !host.runTestJob || host.gpuRunner?.() === 'host') return;
+    if (pumping.gpu || !host.runTestJob || cfg().gpuRunner === 'host') return;
     pumping.gpu = true;
     try {
       // Up to `gpuConcurrency` at once (default 1), each only when its VRAM fits beside the running ones.
@@ -5829,9 +5813,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** Locally running jobs: id → { claimed_at, abandon() }. Jobs claimed by external runners aren't watched. */
   const localRuns = new Map();
   const watchCfg = () => {
-    const c = host.testWatchdog?.() || {};
-    const n = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : d);
-    return { stallSec: Math.max(1, n(c.stallSec, 300)), retries: Math.max(0, n(c.retries, 2)) };
+    const c = cfg();
+    return { stallSec: c.testStallSec, retries: c.testRetries };
   };
 
   /**
@@ -5905,9 +5888,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   // ---------- GPU queue ----------
-  const gpuCfg = () => ({ memMB: 6144, waitMinutes: 30, ...host.gpuConfig?.() });
+  const gpuCfg = () => { const c = cfg(); return { memMB: c.gpuMemMB, waitMinutes: c.gpuWaitMinutes, concurrency: c.gpuConcurrency }; };
   /** Most GPU jobs at once: `gpuConcurrency` if set; else as many as fit when scaling, 1 when fixed. */
-  const gpuLimit = () => { const set = Math.floor(Number(gpuCfg().concurrency)); return set >= 1 ? set : scaling() ? Infinity : 1; };
+  const gpuLimit = () => gpuCfg().concurrency ?? (scaling() ? Infinity : 1);
   const gpuRunning = () => db.prepare("SELECT id, repo FROM tests WHERE state = 'running' AND gpu = 1 AND host = 'hub'").all();
 
   // ----- measured VRAM per repo (PRD "GPU jobs in parallel") -----
@@ -6143,7 +6126,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         const running = gpuRunning();
         const s = shortOf(t, at);
         if (kvGet(db, 'gpu:paused')) reason = 'the GPU queue is paused (`hauptling gpu resume`)';
-        else if (host.gpuRunner?.() === 'host') reason = 'left to the host GPU runner (`hauptling runner --gpu`)';
+        else if (cfg().gpuRunner === 'host') reason = 'left to the host GPU runner (`hauptling runner --gpu`)';
         else if (running.length >= gpuLimit()) reason = `all ${gpuLimit()} GPU job slots are in use`;
         else if (s) reason = short(s);
         else {
@@ -6201,7 +6184,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    */
   function shardsFor(t) {
     if (t.selector || t.on_host || !scaling()) return 1;
-    const max = Math.floor(Number(host.testShards?.() ?? 4));
+    const max = cfg().testShards;
     if (!(max > 1)) return 1;
     const times = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = 0 AND state = 'done' AND report IS NOT NULL AND (selector IS NULL OR selector = '') ORDER BY done_at DESC LIMIT 20").all(t.repo, t.gpu ? 1 : 0)
       .map(x => { try { const r = JSON.parse(x.report); return ['pass', 'fail'].includes(r.status) && !r.reused && Number(r.test_s) > 0 ? Number(r.test_s) * (Number(r.shards) || 1) : null; } catch { return null; } });
@@ -6617,7 +6600,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    */
   async function flakyRerun(a, failed, { infra = false } = {}) {
     if (failed.gpu || failed.on_host || (failed.report.status !== 'fail' && !infra) || failed.report.flaky) return false;
-    if (host.flakyRerun?.() === false) return false; // config.json "flakyRerun": false turns reruns off
+    if (!cfg().flakyRerun) return false; // config.json "flakyRerun": false turns reruns off
     const prior = kvGet(db, `rerun-of:${failed.id}`);
     if (prior) return ['queued', 'running'].includes(db.prepare('SELECT state FROM tests WHERE id = ?').get(prior)?.state);
     const fails = failed.report.failures || [];
@@ -7220,8 +7203,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   /** Every minute: PR state for done agents (merged → free the slot; CI failure → wake the worker). */
-  const reviewTurns = () => { const n = Number(host.reviewTurns?.() ?? REVIEW_TURNS); return Number.isInteger(n) && n > 0 ? n : REVIEW_TURNS; };
-  const reviewContextK = () => { const n = Number(host.reviewContextK?.() ?? REVIEW_CONTEXT_K); return n > 0 ? n : REVIEW_CONTEXT_K; };
+  const reviewTurns = () => cfg().reviewTurns;
+  const reviewContextK = () => cfg().reviewContextK;
   /** The context a reviewer's current session holds now, in tokens, from its latest usage reading; null when unknown. */
   function liveContext(r) {
     const u = goalJson(r.usage, null);

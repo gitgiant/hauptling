@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { diffBlock, diffStat, BATCH_RULES } from '../src/reviewbrief.mjs';
@@ -88,7 +89,8 @@ async function reviewed(hostOpts) {
   const db = openDb(':memory:');
   const host = fakeHost(hostOpts);
   host.state.diffs['origin/main...HEAD'] = fileDiff('src/x.mjs', [3]);
-  const core = createCore({ db, host, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('no'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const settings = staticSettings();
+  const core = createCore({ db, host, settings, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('no'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'gitgiant/demo', review: true });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
@@ -100,7 +102,7 @@ async function reviewed(hostOpts) {
   await passGate();
   const rid = row(id).reviewer;
   const brief = () => host.files.get(`${row(rid).dir}/.hauptling/brief.md`);
-  return { db, host, core, row, as, id, rid, brief, passGate };
+  return { db, host, core, row, as, id, rid, brief, passGate, settings };
 }
 
 test('reviewer brief: the implementer\'s brief, the review facts (run before the CLI starts) and the full diff', async () => {
@@ -196,13 +198,13 @@ function turns(file, n, at = Date.now()) {
 }
 
 test('turn budget: the reviewer is mailed once at reviewTurns turns; a new round counts afresh', async () => {
-  const { db, host, core, row, as, id, rid, passGate } = await reviewed();
+  const { db, host, core, row, as, id, rid, passGate, settings } = await reviewed();
   const dir = mkdtempSync(join(tmpdir(), 'hl-turns-'));
   mkdirSync(join(dir, '-work'));
   const file = join(dir, '-work', 'sess-1234.jsonl');
   writeFileSync(file, '');
   host.transcriptSources = () => [{ dir, prefix: 'claude/projects' }];
-  host.reviewTurns = () => 4;
+  settings.set({ reviewTurns: 4 });
   assert.equal(liveTranscriptFile({ sources: host.transcriptSources(), vendor: 'claude', sessionId: 'sess-1234' }), file);
   const vendor = row(rid).vendor;
   db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run('claude', rid); // the fixture is a Claude transcript

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
 import { createCore, isQuietEvent } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels, setVendorEnabled } from '../src/models.mjs';
@@ -28,7 +29,6 @@ function fakeHost() {
       return { stdout: '' };
     },
     workRoot: '/hl/work',
-    flakyRerun: () => false,
     async startWorker({ slot, id, argv }) { calls.push(['tmux', slot, id, argv]); },
     async tmuxType() {},
     async stopWorker(slot, id) { calls.push(['kill', id]); },
@@ -73,12 +73,13 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
   await local?.refresh();
   const flags = { localOff: false };
   const models = () => { const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg }; if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } }; return m; };
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const settings = staticSettings({ flakyRerun: false });
+  const core = createCore({ db, host, settings, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const events = (kind) => db.prepare('SELECT * FROM events WHERE kind = ? ORDER BY id').all(kind);
   const easy = (brief = '# Small\nDo it.') => core.call('spawn', { delegator: d, brief, mode: 'rule', difficulty: 'easy' });
-  return { db, host, gh, ep, local, core, d, row, events, easy, flags };
+  return { db, host, gh, ep, local, core, d, row, events, easy, flags, settings };
 }
 
 test('rotation: easy work goes to a local worker first while its endpoint can take one; other work never', async () => {
@@ -246,7 +247,7 @@ test('escalation triggers: lost twice, its gate failed 3 rounds, past localTurns
   const turns = await setup();
   const dir = mkdtempSync(join(tmpdir(), 'hl-pi-'));
   turns.host.transcriptSources = () => [{ dir }];
-  turns.host.localTurns = () => 3;
+  turns.settings.set({ localTurns: 3 });
   const c = await running(turns);
   turns.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run('sess-9', c);
   const line = (j) => JSON.stringify(j);

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import { createHub, JOIN_TTL_MS, LOST_AFTER_MS, OFFLINE_AFTER_MS } from '../src/hub.mjs';
 import { checkHubUrl, createSatellite, joinHub, readSatellite, satelliteFile } from '../src/satellite.mjs';
 import { brokerHandler } from '../src/server.mjs';
@@ -34,7 +35,7 @@ const waitFor = async (cond, what, ms = DEADLINE_MS) => {
  * `joinTo` it joins that hub first and runs as its satellite (`sat`: the link, not started yet).
  */
 async function startBroker(t, name, opts = {}) {
-  const { clock = () => Date.now(), host = {}, github = {}, notify = () => false, joinTo = null, capabilities = CAPS } = typeof opts === 'function' ? { clock: opts } : opts;
+  const { clock = () => Date.now(), host = {}, github = {}, notify = () => false, joinTo = null, capabilities = CAPS, settings = staticSettings() } = typeof opts === 'function' ? { clock: opts } : opts;
   const homeDir = mkdtempSync(join(tmpdir(), `hl-${name}-`));
   const db = openDb(join(homeDir, 'hauptling.db'));
   const logs = [];
@@ -46,7 +47,7 @@ async function startBroker(t, name, opts = {}) {
     sat = createSatellite({ db, config, log, heartbeatMs: 40, minDelayMs: 10, maxDelayMs: 40, capabilities: async () => capabilities, onCommand: (c) => core.command(c), onRpc: (op, args) => dash.remote(op, args) });
     t.after(() => sat.stop());
   }
-  core = createCore({ db, host, github, notify, hub, satellite: sat, parkDelayMs: 0, log, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
+  core = createCore({ db, host, settings, github, notify, hub, satellite: sat, parkDelayMs: 0, log, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
   // The real dashboard (part 3): the hub's has its hub, a satellite's none (as in runBroker).
   dash = createDashboard({ db, dbPath: join(homeDir, 'hauptling.db'), core, host, hub: joinTo ? null : hub, log });
   const server = createServer(brokerHandler({ core, hub, dash, adminToken: `ADMIN-${name}`, log }));
@@ -294,7 +295,7 @@ test('without satellites the hub answers as before and has none to list', async 
 // ---------- part 2: placement, commands, mirror ----------
 
 /** A worker host that records what it is asked to do; git answers from a tiny model, test jobs pass. */
-function fakeHost({ gpu = false, maxWorkers = 6 } = {}) {
+function fakeHost({ gpu = false } = {}) {
   const calls = [];
   const typed = [];
   return {
@@ -324,7 +325,6 @@ function fakeHost({ gpu = false, maxWorkers = 6 } = {}) {
     async tmuxResize(slot, id, size) { this.sizes.push([id, size]); },
     async runTestJob(job) { calls.push(['test', job.id]); return { id: job.id, sha: job.sha, status: 'pass', passed: 3, failed: 0, skipped: 0, failures: [], duration_s: 1 }; },
     gpuAvailable: async () => gpu,
-    maxWorkers: () => maxWorkers,
     attachArgv: () => ['tmux'],
   };
 }
@@ -344,11 +344,11 @@ function fakeGithub() {
 }
 
 /** A hub core with satellites as plain rows (no link): enough for placement. */
-function placementHub({ hubHost = fakeHost(), satellites = {} } = {}) {
+function placementHub({ hubHost = fakeHost(), satellites = {}, settings = staticSettings() } = {}) {
   const db = openDb(':memory:');
   let core;
   const hub = createHub({ db, emit: (...a) => core.emit(...a) });
-  core = createCore({ db, host: hubHost, github: fakeGithub(), hub, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
+  core = createCore({ db, host: hubHost, settings, github: fakeGithub(), hub, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
   const at = new Date().toISOString();
   for (const [name, { online = true, ...caps }] of Object.entries(satellites)) {
     db.prepare('INSERT INTO hosts (name, key_hash, created_at, online, capabilities) VALUES (?, ?, ?, ?, ?)').run(name, `hash-${name}`, at, online ? 1 : 0, JSON.stringify({ ...CAPS, ...caps }));
@@ -420,7 +420,7 @@ test('placement: GPU tasks only on GPU hosts, offline hosts never, local repos o
 });
 
 test('placement: maxWorkers per host, and the delegator limit counts agents on every host', async () => {
-  const p = placementHub({ hubHost: fakeHost({ maxWorkers: 1 }), satellites: { sat1: { maxWorkers: 1 } } });
+  const p = placementHub({ settings: staticSettings({ maxWorkers: 1 }), satellites: { sat1: { maxWorkers: 1 } } });
   const d = (await p.core.call('delegator.start', { repo: 'gitgiant/demo', max: 3 })).id;
   assert.equal((await p.spawn({ delegator: d })).host, 'hub');
   assert.equal((await p.spawn({ delegator: d })).host, 'sat1');
@@ -438,7 +438,7 @@ test('placement: maxWorkers per host, and the delegator limit counts agents on e
 async function twoHosts(t) {
   const toasts = [];
   const satToasts = [];
-  const hub = await startBroker(t, 'hub', { host: fakeHost({ maxWorkers: 1 }), github: fakeGithub(), notify: (n) => toasts.push(n) });
+  const hub = await startBroker(t, 'hub', { host: fakeHost(), settings: staticSettings({ maxWorkers: 1 }), github: fakeGithub(), notify: (n) => toasts.push(n) });
   const sat = await startBroker(t, 'sat1', { joinTo: hub, host: fakeHost(), github: fakeGithub(), notify: (n) => satToasts.push(n) });
   sat.sat.start();
   await waitFor(() => hub.hub.list()[0]?.capabilities, 'satellite state');

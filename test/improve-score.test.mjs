@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import * as judge from '../src/judge.mjs';
@@ -20,7 +21,6 @@ function fakeHost(root, written) {
   const slot = (s) => join(root, 'slots', s);
   return {
     workRoot: '/hl/work', slot, home: join(root, 'host-home'),
-    flakyRerun: () => false,
     async run(_s, argv, opts = {}) {
       if (argv[0] === 'sh' && typeof argv[3] === 'string' && argv[3].includes('/.hauptling/score/')) written.set(argv[3].replace(/^.*\/\.hauptling\/score\//, ''), opts.input);
       const g = argv[0] === 'git' ? argv.slice(3) : null; if (g?.[0] === 'rev-parse') return { stdout: g[1] === '--abbrev-ref' ? 'main\n' : 'abc1234def\n' }; if (g?.[0] === 'rev-list') return { stdout: '1\n' }; if (argv[0] === 'cat') throw new Error('no file'); return { stdout: '' };
@@ -42,7 +42,8 @@ async function setup({ cap, local = null } = {}) {
   const cfg = loadModels(join(tmpdir(), 'none.json'));
   cfg.vendors.codex.enabled = false; // as on the user's host
   const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) };
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => cfg, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, scoreCloseMs: 0, judgeRand: () => 0.99, local });
+  const settings = staticSettings({ flakyRerun: false });
+  const core = createCore({ db, host, settings, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => cfg, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, scoreCloseMs: 0, judgeRand: () => 0.99, local });
   await core.call('slots.set', { slots: ['hl-w1', 'hl-w2', 'hl-w3'] });
   if (cap != null) judge.setSettings(db, { cap });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);

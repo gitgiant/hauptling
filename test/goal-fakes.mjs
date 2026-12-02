@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 
@@ -72,7 +73,8 @@ export async function setup({ models = () => loadModels(join(tmpdir(), 'none.jso
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
-  const core = createCore({ db, host, local, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models, saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 5 });
+  const settings = staticSettings();
+  const core = createCore({ db, host, settings, local, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models, saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 5 });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const goal = (id) => db.prepare('SELECT * FROM goals WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
@@ -89,7 +91,7 @@ export async function setup({ models = () => loadModels(join(tmpdir(), 'none.jso
   const events = (kind) => db.prepare('SELECT text FROM events WHERE kind = ? ORDER BY id').all(kind).map(e => e.text);
   const mailTo = (id) => db.prepare('SELECT text FROM mail WHERE recipient = ? ORDER BY id').all(id).map(m => m.text);
   const stop = async (id) => { core.call('hook', { vendor: row(id).vendor, event: 'Stop' }, as(id)); await settle(); };
-  return { db, host, gh, core, row, goal, as, runTests, events, mailTo, stop };
+  return { db, host, gh, core, settings, row, goal, as, runTests, events, mailTo, stop };
 }
 
 export const plan = (extra = {}) => ({

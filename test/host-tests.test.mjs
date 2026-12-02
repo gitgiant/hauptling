@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 
@@ -20,7 +21,7 @@ function fakeHost(config) {
     r.done({ id: job.id, sha: job.sha, status, passed: status === 'pass' ? 3 : 1, failed: status === 'pass' ? 0 : 1, skipped: 0, failures, duration_s: 1 });
   };
   return {
-    state, runs, hostRuns, killed, allowed: ['gitgiant/demo'],
+    state, runs, hostRuns, killed,
     async run(user, argv) {
       const g = argv[0] === 'git' ? argv.slice(3) : null;
       if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
@@ -30,13 +31,11 @@ function fakeHost(config) {
       return { stdout: '' };
     },
     workRoot: '/hl/work',
-    flakyRerun: () => false, // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
     async startWorker() {}, async tmuxType() {}, async stopWorker() {},
     async tmuxAlive() { return true; }, async tmuxCapture() { return ''; },
     attachArgv: () => [], async hostGit() { return 'main'; },
     killTestJob: async (id) => { killed.push(id); runs.find(r => r.job.id === id)?.done(null); },
     runTestJob: (job) => new Promise(resolve => runs.push({ job, done: (r) => resolve(r || { id: job.id, sha: job.sha, status: 'error', passed: 0, failed: 0, skipped: 0, failures: [], duration_s: 0, notes: 'killed' }) })),
-    hostTests() { return this.allowed; },
     runHostJob: (job, opts) => new Promise(resolve => {
       const r = { job, opts, done: resolve };
       hostRuns.push(r);
@@ -56,7 +55,8 @@ async function setup(config = { pushToMain: true, host: ['npm', 'run', 'test:mod
     prMerge: async () => {}, prAutoMerge: async () => {}, prView: async () => ({ state: 'MERGED', headRefOid: 'abc1234def', statusCheckRollup: [] }),
     fileAt: async () => { throw new Error('HTTP 404'); }, ...gh,
   };
-  const core = createCore({ db, host, github, ...(satellite ? { satellite } : {}), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const settings = staticSettings({ flakyRerun: false, hostTests: ['gitgiant/demo'] });
+  const core = createCore({ db, host, settings, github, ...(satellite ? { satellite } : {}), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -65,7 +65,7 @@ async function setup(config = { pushToMain: true, host: ['npm', 'run', 'test:mod
   const events = () => db.prepare('SELECT kind, text FROM events WHERE agent = ? ORDER BY id').all(id);
   const tests = () => db.prepare('SELECT id, on_host, gpu, purpose, state, report FROM tests WHERE agent = ? ORDER BY rowid').all(id).map(t => ({ ...t, report: t.report ? JSON.parse(t.report) : null }));
   const report = async () => { await core.call('report', { text: 'done' }, who); await settle(); };
-  return { db, host, core, id, who, agent, events, tests, report, finishCpu: host._finish(host.runs), finishHost: host._finish(host.hostRuns) };
+  return { db, host, core, id, who, agent, events, tests, report, settings, finishCpu: host._finish(host.runs), finishHost: host._finish(host.hostRuns) };
 }
 
 test('allowed repo with "host": the gate is a container job and a host job on the same sha; it merges only when both pass', async () => {
@@ -127,7 +127,7 @@ test('container job fails while the host job runs: [gate-failed], the host job i
 
 test('repo not allowed: container job only, and the delegator is told once how to allow it', async () => {
   const g = await setup();
-  g.host.allowed = [];
+  g.settings.set({ hostTests: [] });
   await g.report();
   assert.equal(g.tests().length, 1);
   assert.equal(g.tests()[0].on_host, 0);
@@ -179,7 +179,7 @@ test('test request --host: a host job for the worker\'s HEAD (allowed repos only
   assert.equal(got.on_host, 1);
   assert.equal(got.report.status, 'pass');
 
-  g.host.allowed = [];
+  g.settings.set({ hostTests: [] });
   await assert.rejects(g.core.call('test.request', { host: true }, g.who), /aren't allowed for gitgiant\/demo.*hauptling host-tests allow gitgiant\/demo/);
   g.host.state.config = {};
   await assert.rejects(g.core.call('test.request', { host: true }, g.who), /No "host": \[argv\]/);

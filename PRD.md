@@ -994,6 +994,15 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - Columns `paused_state` and `parked` stay in the schema (cleared, unused).
   - Not moved: plan/goal/map task lists in `plans.js`, `goals.js`, `maps.js` (task views, not agent rows); dependency words `merged`/`cleared` in core.
 - **Unverified live (Agents):** needs `hauptling broker restart` (broker code only). Then: an existing paused or parked worker shows the same in `status` and on the dashboard after the migration; pause, unpause, give way, park, unpark, restart and attach on real Docker; a satellite on the new code mirrors pause and park to the hub, and one on old code until it is updated; the Claude mod's pause key unpauses.
+- **Built** (2026-12-02, Settings): `src/settings.mjs`: `SCHEMA` (every config.json key: default, check, doc), `validate`, `createSettings` (mtime reload, one warning per bad value), `hostSettings` (the process's reader; docker `config()` wraps it), `staticSettings` (tests, createCore's default). `createCore({ settings })` reads values as they are; the docker host lost its 17 settings members. Tests: `settings`.
+- Decided while building, Settings (asked: the first four):
+  - Counts (`testRoundAsk`, `testConcurrency`, `gpuConcurrency`, `testShards`, `signins`) must be whole numbers, like `reviewTurns`/`localTurns`; 2.5 was floored, now it takes the default.
+  - `headroomPct`/`contextPct` out of (0, 100] take the default (150 was clamped to 100; a negative was accepted).
+  - `testConcurrency` 0 or unset: automatic (core's rule); the dashboard's own fallback (`≥ 1`, else 3) is gone, it shows core's limit.
+  - A bad `memory`/`gpuMemory` takes the default for containers and admission alike (admission fell back to 2560/6144 MiB, `docker run` got the bad string).
+  - An unknown key is warned about and dropped; `config()` returns schema keys only. A file that doesn't parse keeps the last good values (it threw before). Numeric strings still count.
+  - A satellite's `maxWorkers` capability is checked on the hub as before (remote data, not this host's settings).
+- **Unverified live (Settings):** needs `hauptling broker restart`. Then: editing `~/.hauptling/config.json` (say `maxWorkers`) applies without a restart; a bad value logs one `config.json:` line in `broker.log`.
 
 ## Questions never sit unseen (2026-12-02)
 

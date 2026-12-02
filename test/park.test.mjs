@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import { createDashboard } from '../src/dashboard.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
@@ -20,7 +21,6 @@ function fakeHost() {
   return {
     calls, typed, starts, sessions, state,
     workRoot: '/hl/work',
-    flakyRerun: () => false, // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
     async run(slot, argv, opts = {}) {
       calls.push([slot, ...argv]);
       const g = argv[0] === 'git' ? argv.slice(3) : null;
@@ -67,7 +67,8 @@ async function setup({ slots = ['hl-w1'] } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')),
+  const settings = staticSettings({ flakyRerun: false });
+  const core = createCore({ db, host, settings, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')),
     workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0 });
   host.unreadAtStart = (id) => db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id).n;
   await core.call('slots.set', { slots });
@@ -88,7 +89,7 @@ async function setup({ slots = ['hl-w1'] } = {}) {
     await settle();
     return id;
   }
-  return { db, host, gh, core, row, who, runner, kinds, parked, claim };
+  return { db, host, gh, core, row, who, runner, kinds, parked, claim, settings };
 }
 
 test('report → parked: container removed, slot free, a queued agent starts in that slot', async () => {
@@ -310,7 +311,7 @@ test('pause holds a parked agent without Docker; unpause after a failed gate unp
 /** \`n\` running agents with recorded sessions, of a delegator allowing \`max\`. */
 async function running({ n = 3, max = 3, slots = ['hl-w1', 'hl-w2', 'hl-w3'], maxWorkers } = {}) {
   const s = await setup({ slots });
-  if (maxWorkers) s.host.maxWorkers = () => maxWorkers;
+  if (maxWorkers) s.settings.set({ maxWorkers });
   const { id: delegator } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max });
   const spawn = async (brief = 'task') => { const r = await s.core.call('spawn', { delegator, brief, vendor: 'claude', mode: 'cheapest' }); await settle(); return r.id; };
   const ids = [];

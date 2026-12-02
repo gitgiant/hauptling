@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { join } from 'node:path';
@@ -30,7 +31,6 @@ function fakeHost() {
       return { stdout: '' };
     },
     workRoot: '/hl/work',
-    flakyRerun: () => false, // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
     async startWorker({ slot, id, dir, argv, env, mcp, codegraphCache }) { calls.push(['tmux', slot, id, dir, argv, env]); state.mcp = mcp; state.codegraphCache = codegraphCache; },
     async tmuxType(user, session, text) { typed.push([session, text]); },
     async stopWorker(user, session) { calls.push(['kill', session]); },
@@ -63,8 +63,9 @@ function setup(gh = fakeGithub()) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const toasts = [];
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
-  return { db, host, core, gh, toasts };
+  const settings = staticSettings({ flakyRerun: false }); // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
+  const core = createCore({ db, host, settings, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  return { db, host, core, gh, toasts, settings };
 }
 
 test('pause holds its slot, hooks, mail, and CPU and GPU jobs until unpause restores the state', async () => {
@@ -319,8 +320,8 @@ test('required checks → auto-merge; queue beyond 3; ask → toast → answer; 
 
 test('testRoundAsk in the host config overrides the test-round cap; an unusable value falls back to 5', async () => {
   for (const [setting, asks] of [[2, [2, 4, 6]], ['nope', [5]], [0, [5]]]) {
-    const { db, core, host, toasts } = setup();
-    host.testRoundAsk = () => setting;
+    const { db, core, host, toasts, settings } = setup();
+    settings.set({ testRoundAsk: setting });
     await core.call('delegator.start', { repo: 'gitgiant/demo', rules: false });
     const { id } = await core.call('spawn', { brief: 'task', mode: 'cheapest' });
     await settle();
@@ -439,7 +440,6 @@ async function gpuSetup(cfg, { free = 8000, available = true } = {}) {
   host.gpu = { available, free, runs: [], killed: [] };
   host.gpuAvailable = async () => host.gpu.available;
   host.gpuFreeMB = async () => host.gpu.free;
-  host.gpuConfig = () => ({ memMB: 6144, waitMinutes: 30 });
   host.killTestJob = async (id) => { host.gpu.killed.push(id); host.gpu.runs.find(r => r.job.id === id)?.done(null); };
   // Jobs block until the test calls done(report); a killed job resolves null (→ error report, discarded).
   host.runTestJob = (job) => new Promise(resolve => host.gpu.runs.push({ job, done: (r) => resolve(r || { id: job.id, sha: job.sha, status: 'error', passed: 0, failed: 0, skipped: 0, failures: [], duration_s: 0, notes: 'killed' }) }));
@@ -493,7 +493,7 @@ test('gpu: held while VRAM is short; error after the wait limit; gpuMemMB overri
 
 test('gpuRunner host: no GPU container; runner claims one job at a time, behind pause and the VRAM wait', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'], gpuMemMB: 2000 }, { free: 1000 });
-  g.host.gpuRunner = () => 'host';
+  g.settings.set({ gpuRunner: 'host' });
   const runner = g.core.authenticate('RUN', 'ADMIN');
   const a = await g.core.call('test.request', { gpu: true }, g.who);
   const b = await g.core.call('test.request', { gpu: true }, g.who);
@@ -517,7 +517,7 @@ test('gpuRunner host: no GPU container; runner claims one job at a time, behind 
 
 test('test.heartbeat: an external runner\'s progress is kept while its job runs, ignored for another attempt, cleared on report', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'] });
-  g.host.gpuRunner = () => 'host';
+  g.settings.set({ gpuRunner: 'host' });
   const runner = g.core.authenticate('RUN', 'ADMIN');
   const a = await g.core.call('test.request', { gpu: true }, g.who);
   await g.core.call('test.heartbeat', { id: a.id, progress: { step: 'tests', line: 'early', results: 1 } }, runner);
@@ -807,8 +807,8 @@ function blockingRunner(host) {
 }
 
 test('kill cancels the agent\'s queued and running test jobs; cancelled gates emit nothing', async () => {
-  const { db, core, host, gh } = setup();
-  host.testConcurrency = () => 1;
+  const { db, core, host, gh, settings } = setup();
+  settings.set({ testConcurrency: 1 });
   const r = blockingRunner(host);
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const a = (await core.call('spawn', { brief: 'task a', vendor: 'claude', mode: 'cheapest' })).id;
@@ -837,8 +837,8 @@ test('kill cancels the agent\'s queued and running test jobs; cancelled gates em
 });
 
 test('CPU jobs: up to testConcurrency at once, one per repo, FIFO; Run now starts one past the limit', async () => {
-  const { db, core, host } = setup();
-  host.testConcurrency = () => 2;
+  const { db, core, host, settings } = setup();
+  settings.set({ testConcurrency: 2 });
   const r = blockingRunner(host);
   const req = (repo) => core.call('test.request', { repo, sha: `sha-${repo}` }).then(x => x.id);
   const x1 = await req('gitgiant/a');
@@ -939,19 +939,19 @@ test('migration: a delegators table from before the merge settings gains gate an
 });
 
 /** Test watchdog: jobs block until finished; liveness per job is set by the test (docker and clock stubbed). */
-function watchedRunner(host, { stallSec = 300, retries = 2 } = {}) {
+function watchedRunner(host, settings, { stallSec = 300, retries = 2 } = {}) {
   const r = blockingRunner(host);
   const live = {};
   host.testLiveness = async (id) => live[id] || { state: 'preparing' };
-  host.testWatchdog = () => ({ stallSec, retries });
+  settings.set({ testStallSec: stallSec, testRetries: retries });
   return { ...r, live };
 }
 const testRow = (db, id) => db.prepare('SELECT state, attempt, retry_note, report FROM tests WHERE id = ?').get(id);
 
 test('watchdog: a vanished container is killed and requeued at the front of its repo', async () => {
-  const { db, core, host } = setup();
-  host.testConcurrency = () => 1;
-  const w = watchedRunner(host);
+  const { db, core, host, settings } = setup();
+  settings.set({ testConcurrency: 1 });
+  const w = watchedRunner(host, settings);
   const first = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's1' })).id;
   const later = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's2' })).id;
   await settle();
@@ -975,8 +975,8 @@ test('watchdog: a vanished container is killed and requeued at the front of its 
 });
 
 test('watchdog: no heartbeat past testStallSec → killed and requeued; a long test with heartbeats is not', async () => {
-  const { db, core, host } = setup();
-  const w = watchedRunner(host, { stallSec: 300 });
+  const { db, core, host, settings } = setup();
+  const w = watchedRunner(host, settings, { stallSec: 300 });
   const id = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's1' })).id;
   await settle();
   const t0 = Date.now();
@@ -998,8 +998,8 @@ test('watchdog: no heartbeat past testStallSec → killed and requeued; a long t
 });
 
 test('watchdog: a run that comes back lost (container ended without a result) is requeued', async () => {
-  const { db, core, host } = setup();
-  watchedRunner(host);
+  const { db, core, host, settings } = setup();
+  watchedRunner(host, settings);
   const runs = [];
   host.runTestJob = (job) => new Promise(resolve => runs.push({ job, resolve }));
   const id = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's1' })).id;
@@ -1014,8 +1014,8 @@ test('watchdog: a run that comes back lost (container ended without a result) is
 });
 
 test('watchdog: retries exhausted → the gate fails with "runner unresponsive (3 attempts)"', async () => {
-  const { db, core, host } = setup();
-  const w = watchedRunner(host);
+  const { db, core, host, settings } = setup();
+  const w = watchedRunner(host, settings);
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id: agent } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -1047,7 +1047,7 @@ test('watchdog: a hung GPU job releases the GPU queue before it is requeued', as
   g.host.killTestJob = async (id) => { g.host.gpu.killed.push(id); };
   const live = {};
   g.host.testLiveness = async (id) => live[id] || { state: 'preparing' };
-  g.host.testWatchdog = () => ({ stallSec: 300, retries: 2 });
+  g.settings.set({ testStallSec: 300, testRetries: 2 });
   const t = await g.core.call('test.request', { gpu: true }, g.who);
   const next = await g.core.call('test.request', { gpu: true }, g.who);
   await settle();
@@ -1103,8 +1103,8 @@ test('slots per vendor: a second claude agent never shares a slot with an active
 });
 
 test('maxWorkers caps live workers across every delegator; freeing one starts the next', async () => {
-  const { core, db, host } = setup();
-  host.maxWorkers = () => 2;
+  const { core, db, host, settings } = setup();
+  settings.set({ maxWorkers: 2 });
   await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });
   await core.call('delegator.start', { repo: 'gitgiant/other', max: 6 });
   const d = db.prepare('SELECT id, repo FROM delegators').all();
@@ -1236,8 +1236,8 @@ const states = (db, ids) => ids.map(id => db.prepare('SELECT state FROM tests WH
 test('per-repo testConcurrency: two jobs of a repo that allows two run at once, a third waits; the default stays one', async () => {
   const gh = fakeGithub();
   baseConfigs(gh, { 'gitgiant/a@': { testConcurrency: 2 }, 'gitgiant/bad@': { testConcurrency: '5' } });
-  const { db, core, host } = setup(gh);
-  host.testConcurrency = () => 10;
+  const { db, core, host, settings } = setup(gh);
+  settings.set({ testConcurrency: 10 });
   const r = blockingRunner(host);
   const req = async (repo, n) => (await core.call('test.request', { repo, sha: `${repo}-${n}` })).id;
   const a = [], plain = [], bad = [];
@@ -1256,7 +1256,7 @@ test('per-repo testConcurrency: the host cap still binds; external runners follo
   const gh = fakeGithub();
   baseConfigs(gh, { 'gitgiant/a@': { testConcurrency: 3 } });
   const ctx = setup(gh);
-  ctx.host.testConcurrency = () => 2;
+  ctx.settings.set({ testConcurrency: 2 });
   blockingRunner(ctx.host);
   const ids = [];
   for (const n of [1, 2, 3]) ids.push((await ctx.core.call('test.request', { repo: 'gitgiant/a', sha: `s${n}` })).id);
@@ -1277,8 +1277,8 @@ test('per-repo testConcurrency: read from the base branch host-side, never the a
   for (const [onBase, second] of [[1, 'queued'], [2, 'running']]) {
     const gh = fakeGithub();
     const reads = baseConfigs(gh, { 'gitgiant/demo@main': { testConcurrency: onBase }, 'gitgiant/demo@hl/x': { testConcurrency: 5 } });
-    const { db, core, host } = setup(gh);
-    host.testConcurrency = () => 5;
+    const { db, core, host, settings } = setup(gh);
+    settings.set({ testConcurrency: 5 });
     host.state.config = { testConcurrency: 5 }; // the worker's clone
     blockingRunner(host);
     await core.call('delegator.start', { repo: 'gitgiant/demo' });
@@ -1293,8 +1293,8 @@ test('per-repo testConcurrency: read from the base branch host-side, never the a
 });
 
 test('per-repo testConcurrency: a local-path repo is read from the host checkout', async () => {
-  const { db, core, host } = setup();
-  host.testConcurrency = () => 5;
+  const { db, core, host, settings } = setup();
+  settings.set({ testConcurrency: 5 });
   const shown = [];
   host.hostGit = async (repo, args) => { shown.push([repo, ...args]); return JSON.stringify({ testConcurrency: 2 }); };
   blockingRunner(host);
@@ -1309,7 +1309,7 @@ test('tests scale with the host: jobs start while measured RAM and cores fit; un
   const g = await gpuSetup({ gpu: ['run-gpu'] });
   const res = { memFreeMB: 6200, memTotalMB: 8000, cores: 8, load1: 0 };
   g.host.resources = () => res;
-  g.host.testLimits = (gpu) => (gpu ? { memMB: 6144, cpus: 4 } : { memMB: 2560, cpus: 3 });
+  g.settings.set({ gpuMemory: '6144m', gpuCpus: 4, memory: '2560m', cpus: 3 });
   const done = (id, extra = {}) => { const r = g.host.gpu.runs.find(x => x.job.id === id); r.done({ ...g.pass(r.job), duration_s: 100, ...extra }); };
   // Unmeasured: 2560 MiB each; 6200 free less a 1024 margin fits one beside the first, not two.
   const a = await g.core.call('test.request', {}, g.who), b = await g.core.call('test.request', {}, g.who), c = await g.core.call('test.request', {}, g.who);
@@ -1333,7 +1333,7 @@ test('tests scale with the host: jobs start while measured RAM and cores fit; un
   await g.core.poll();
   await settle();
   assert.equal(g.state(more[2].id).state, 'queued', 'so does short RAM');
-  g.host.testScaling = () => 'fixed';
+  g.settings.set({ testScaling: 'fixed' });
   assert.equal(g.core.testScale().scaling, false);
 });
 
@@ -1341,7 +1341,7 @@ test('host info: why the next queued test job of each queue waits', async () => 
   const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
   const res = { memFreeMB: 6200, memTotalMB: 8000, cores: 8, load1: 0 };
   g.host.resources = () => res;
-  g.host.testLimits = (gpu) => (gpu ? { memMB: 2000, cpus: 2 } : { memMB: 2560, cpus: 3 });
+  g.settings.set({ gpuMemory: '2000m', gpuCpus: 2, memory: '2560m', cpus: 3 });
   assert.deepEqual(await g.core.testWaits(), [], 'nothing queued');
   const a = await g.core.call('test.request', {}, g.who), b = await g.core.call('test.request', {}, g.who), c = await g.core.call('test.request', {}, g.who), d = await g.core.call('test.request', {}, g.who);
   await settle();
@@ -1352,9 +1352,9 @@ test('host info: why the next queued test job of each queue waits', async () => 
   res.memFreeMB = 30000; res.load1 = 7;
   assert.equal((await g.core.testWaits())[0].reason, 'short on cores: needs 3, 1 idle');
   res.load1 = 0;
-  g.host.testConcurrency = () => 2;
+  g.settings.set({ testConcurrency: 2 });
   assert.equal((await g.core.testWaits())[0].reason, 'all 2 CPU job slots are in use');
-  g.host.testConcurrency = () => 0;
+  g.settings.set({ testConcurrency: 0 });
   assert.equal((await g.core.testWaits())[0].reason, 'short on cores: needs 3, 2 idle', 'two running jobs count as 3 cores each');
   res.cores = 16;
   assert.equal((await g.core.testWaits())[0].reason, 'nothing: it starts on the next check');
@@ -1373,8 +1373,8 @@ test('host info: why the next queued test job of each queue waits', async () => 
 test('host info: a queue whose every job belongs to a paused or restarting agent says which', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
   g.host.resources = () => ({ memFreeMB: 30000, memTotalMB: 32000, cores: 16, load1: 0 });
-  g.host.testLimits = () => ({ memMB: 2000, cpus: 2 });
-  g.host.testConcurrency = () => 1;
+  g.settings.set({ gpuMemory: '2000m', gpuCpus: 2, memory: '2000m', cpus: 2 });
+  g.settings.set({ testConcurrency: 1 });
   await g.core.call('test.request', {}, g.who);
   const t = await g.core.call('test.request', {}, g.who);
   await settle();
@@ -1388,7 +1388,7 @@ test('host info: a queue whose every job belongs to a paused or restarting agent
 test('gpu in parallel: a repo measured alone is counted by its VRAM peak; a second job starts only when it fits beside the first', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
   g.host.resources = () => ({ memFreeMB: 30000, memTotalMB: 32000, cores: 16, load1: 0 });
-  g.host.testLimits = () => ({ memMB: 2000, cpus: 2 });
+  g.settings.set({ gpuMemory: '2000m', gpuCpus: 2, memory: '2000m', cpus: 2 });
   const run = (id) => g.host.gpu.runs.find(x => x.job.id === id);
   const a = await g.core.call('test.request', { gpu: true }, g.who), b = await g.core.call('test.request', { gpu: true }, g.who);
   await settle();
@@ -1411,7 +1411,7 @@ test('gpu in parallel: a repo measured alone is counted by its VRAM peak; a seco
   await settle();
   assert.deepEqual((await g.core.call('gpu.status')).measured[0].peaksMB, [2000], 'a run that shared the GPU is not measured');
   assert.equal(g.state(d.id).state, 'running', '3000 free, c counted as claimed: 4000 of its 2656 already taken');
-  g.host.gpuConfig = () => ({ memMB: 6144, waitMinutes: 30, concurrency: 1 });
+  g.settings.set({ gpuConcurrency: 1 });
   const e = await g.core.call('test.request', { gpu: true }, g.who);
   g.host.gpu.free = 8000;
   await g.core.poll(); await settle();
@@ -1422,7 +1422,7 @@ test('faster test loop stage 3: a slow full suite is sharded by free cores; a wo
   const g = await gpuSetup({});
   const res = { memFreeMB: 30000, memTotalMB: 32000, cores: 8, load1: 0 };
   g.host.resources = () => res;
-  g.host.testLimits = () => ({ memMB: 2560, cpus: 3 });
+  g.settings.set({ gpuMemory: '2560m', gpuCpus: 3, memory: '2560m', cpus: 3 });
   const run = (id) => g.host.gpu.runs.find(r => r.job.id === id);
   const first = await g.core.call('test.request', {}, g.who);
   await settle();
@@ -1435,7 +1435,7 @@ test('faster test loop stage 3: a slow full suite is sharded by free cores; a wo
   assert.equal(run(second.id).job.shards, 4, 'median 390 s: as many as free cores allow, at most testShards (4)');
   run(second.id).done({ ...g.pass(run(second.id).job), duration_s: 110, test_s: 100, shards: 4 });
   await settle();
-  g.host.testShards = () => 2;
+  g.settings.set({ testShards: 2 });
   const third = await g.core.call('test.request', {}, g.who);
   await settle();
   assert.equal(run(third.id).job.shards, 2, 'a sharded run counts as its time × shards (400 s), so it stays sharded');
