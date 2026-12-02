@@ -77,6 +77,10 @@ const NUDGE_TEXT = 'You went idle without reporting. Run `hauptling report "<wha
 const PLAN_NUDGE_TEXT = 'You went idle without submitting your plan. Run `hauptling goal submit .hauptling/plan.json` (problems come back at once), write .hauptling/notes.md, then end your turn.';
 const VERIFY_NUDGE_TEXT = 'You went idle without a verdict. Write .hauptling/verdict.json and run `hauptling goal verdict --file .hauptling/verdict.json`.';
 const REVIEW_NUDGE_TEXT = 'You went idle without a verdict. Run `hauptling review approve --summary "<why>"` or `hauptling review changes --file <findings.json> --summary "<why>"`.';
+/** Read-only tools that don't change the working tree. */
+const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
+/** Consecutive single-read turns before a PostToolUse nudge. */
+const SERIAL_READS_NUDGE = 4;
 /** When an adversarial review runs, per delegator (PRD "Software Factory", part 1). */
 export const REVIEW_ORDERS = ['after-gate', 'parallel', 'before-gate'];
 /** A worker's report status (PRD "Software Factory" part 3): done gates and merges; partial opens a PR only; question pushes nothing. */
@@ -2348,7 +2352,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- worker calls ----------
-  function hook(who, { vendor, event, sessionId, model, cwd, tmux }) {
+  function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool }) {
     let identity;
     if (who.agent) {
       identity = who.agent;
@@ -2393,6 +2397,20 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         return { block: `Mail arrived: ${mail.take(db, identity).join(' | ')}` };
       }
       update(identity, { idle: 0 });
+      // PostToolUse nudge for serial single-read turns (ip_e6221c).
+      if (event === 'PostToolUse' && A.working(a)) {
+        const prev = Number(kvGet(db, `serial-reads:${identity}`) || 0);
+        if (tool && READ_TOOLS.has(tool)) {
+          const next = prev + 1;
+          kvSet(db, `serial-reads:${identity}`, String(next));
+          if (next >= SERIAL_READS_NUDGE) {
+            mail.add(db, 'hauptling', identity, `Nudge: you made ${next} read-only tool(s) in a row (read/grep/find/ls). Combine them with parallel calls or one shell command to save tokens.`);
+            kvSet(db, `serial-reads:${identity}`, '0');
+          }
+        } else if (prev) {
+          kvSet(db, `serial-reads:${identity}`, '0');
+        }
+      }
     } else {
       if (!sessionId) return {};
       identity = mail.register(db, vendor, sessionId, model, cwd ? cwd.split(/[\\/]/).pop() : null);
