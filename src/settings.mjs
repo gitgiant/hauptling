@@ -26,7 +26,7 @@ const optional = (check) => (v) => (v === null ? { value: null } : check(v));
 const bool = (v) => (typeof v === 'boolean' ? { value: v } : { why: 'not true or false' });
 const oneOf = (...xs) => (v) => (xs.includes(v) ? { value: v } : { why: `not one of ${xs.map(x => JSON.stringify(x)).join(', ')}` });
 /** A Docker memory size: '2560m', '6g', '512k' or bytes. */
-const size = (v) => (/^\d+(\.\d+)?[bkmg]?$/i.test(String(v).trim()) && Number.parseFloat(String(v)) > 0 ? { value: String(v).trim() } : { why: "not a size like '2560m' or '6g'" });
+const size = (v) => ((typeof v === 'string' || typeof v === 'number') && /^\d+(\.\d+)?[bkmg]?$/i.test(String(v).trim()) && Number.parseFloat(String(v)) > 0 ? { value: String(v).trim() } : { why: "not a size like '2560m' or '6g'" });
 const strings = (v) => {
   if (!Array.isArray(v)) return { why: 'not a list' };
   const ok = v.filter(x => typeof x === 'string');

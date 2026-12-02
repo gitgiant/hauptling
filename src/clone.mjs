@@ -132,7 +132,7 @@ export function createClone(io) {
           break;
         }
         try {
-          await git(a, ['-c', 'core.editor=true', 'rebase', '--continue']);
+          await git(a, ['rebase', '--continue'], { env: { GIT_EDITOR: 'true' } }); // keeps the message; GIT_EDITOR beats core.editor
           log(`regenerated ${files.join(', ')}`);
           return 'clean';
         } catch (e) {
@@ -193,7 +193,7 @@ export function createClone(io) {
  */
 export function hostAdapter({ host, url, env }) {
   return {
-    async git(a, args, opts = {}) { return (await host.run(a.slot, ['git', '-C', a.dir, ...args], { env: await env(a), ...opts })).stdout.trim(); },
+    async git(a, args, opts = {}) { return (await host.run(a.slot, ['git', '-C', a.dir, ...args], { ...opts, env: { ...(await env(a)), ...opts.env } })).stdout.trim(); },
     async fresh(a) {
       await host.run(a.slot, ['rm', '-rf', a.dir]);
       await host.run(a.slot, ['mkdir', '-p', host.workRoot]);
@@ -206,9 +206,9 @@ export function hostAdapter({ host, url, env }) {
 }
 
 /** Runs git in `cwd` (null: anywhere); resolves trimmed stdout, rejects with stderr in the message. */
-export function runGit(cwd, args, { timeout = 60e3, input } = {}) {
+export function runGit(cwd, args, { timeout = 60e3, input, env = {} } = {}) {
   return new Promise((resolve, reject) => {
-    const child = execFile('git', cwd ? ['-C', cwd, ...args] : args, { timeout, maxBuffer: 32 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
+    const child = execFile('git', cwd ? ['-C', cwd, ...args] : args, { timeout, maxBuffer: 32 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } }, (err, stdout, stderr) => {
       if (err) { err.message = `git ${args[0]}: ${(stderr || err.message).trim().slice(-800)}`; reject(err); }
       else resolve(stdout.trim());
     });
@@ -226,7 +226,7 @@ export function localAdapter({ root, origin }) {
   const path = (a) => join(root, a.dir);
   return {
     path,
-    git: (a, args) => runGit(path(a), args),
+    git: (a, args, opts) => runGit(path(a), args, opts),
     async fresh(a) {
       rmSync(path(a), { recursive: true, force: true });
       mkdirSync(dirname(path(a)), { recursive: true });

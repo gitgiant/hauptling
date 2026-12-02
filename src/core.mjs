@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import * as A from './agents.mjs';
-import { changeRange, createClone, hostAdapter } from './clone.mjs';
+import { createClone, hostAdapter } from './clone.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
