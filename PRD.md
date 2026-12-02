@@ -994,7 +994,7 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - Columns `paused_state` and `parked` stay in the schema (cleared, unused).
   - Not moved: plan/goal/map task lists in `plans.js`, `goals.js`, `maps.js` (task views, not agent rows); dependency words `merged`/`cleared` in core.
 - **Unverified live (Agents):** needs `hauptling broker restart` (broker code only). Then: an existing paused or parked worker shows the same in `status` and on the dashboard after the migration; pause, unpause, give way, park, unpark, restart and attach on real Docker; a satellite on the new code mirrors pause and park to the hub, and one on old code until it is updated; the Claude mod's pause key unpauses.
-- **Built** (2026-12-02, Clone): `src/clone.mjs`: `createClone(adapter)` with intents `make remove presence branch defaultBranch pushed checkout fetch head ahead has forkPoint commitAll push pushToBase rebase stack files size stat diff commits remoteHead`, and `changeRange`. Adapters: `hostAdapter` (container exec, production) and `localAdapter` (a directory, tests). Core and reconcile build no git argv (`createCore({ clone })`). Tests: `clone`. `test/clone-fixture.mjs` (a bare origin and real clones; its `settle` waits for git) replaces the fakes' git branches.
+- **Built** (2026-12-02, Clone): `src/clone.mjs`: `createClone(adapter)` with intents `make remove presence branch defaultBranch pushed checkout fetch head ahead has contains forkPoint commitAll push pushToBase rebase stack files size stat diff commits remoteHead`, and `changeRange`. Adapters: `hostAdapter` (container exec, production) and `localAdapter` (a directory, tests). Core and reconcile build no git argv (`createCore({ clone })`). Tests: `clone`. `test/clone-fixture.mjs` (a bare origin and real clones; its `settle` waits for git) replaces the fakes' git branches.
 - Decided while building, Clone (nothing asked: no change users see):
   - One `checkout` (fetch, then `checkout --force -B`) serves new clones, planners and reviewers. A fresh clone skips the fetch.
   - `presence` (clone, missing, other) replaces the rev-parse + `test -e` pairs. Something there that is not a work tree fails the start with "<dir> is not a git work tree" everywhere (unpark and restart showed git's own error).
@@ -1011,6 +1011,7 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - `testConcurrency` 0 or unset: automatic (core's rule); the dashboard's own fallback (`≥ 1`, else 3) is gone, it shows core's limit.
   - A bad `memory`/`gpuMemory` takes the default for containers and admission alike (admission fell back to 2560/6144 MiB, `docker run` got the bad string).
   - An unknown key is warned about and dropped; `config()` returns schema keys only. A file that doesn't parse keeps the last good values (it threw before). Numeric strings still count.
+  - `reviewContextK` (added on main meanwhile, "Lean review rounds") joined the schema: a number above 0, default 100.
   - A satellite's `maxWorkers` capability is checked on the hub as before (remote data, not this host's settings).
 - **Unverified live (Settings):** needs `hauptling broker restart`. Then: editing `~/.hauptling/config.json` (say `maxWorkers`) applies without a restart; a bad value logs one `config.json:` line in `broker.log`.
 

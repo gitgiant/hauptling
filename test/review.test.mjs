@@ -7,21 +7,17 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
 /** Adversarial review (PRD "Software Factory", part 1) on fakes like test/core.test.mjs's. */
 function fakeHost() {
   const calls = [];
   const typed = [];
-  const state = { dirty: '', ahead: '1', head: 'aaaa1111' };
+  const state = {};
   return {
     calls, typed, state, workRoot: '/hl/work',
     async run(user, argv, opts = {}) {
       calls.push([user, ...argv]);
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${state.head}\n` };
-      if (g?.[0] === 'status') return { stdout: state.dirty };
-      if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -52,8 +48,6 @@ function fakeGithub() {
   };
 }
 
-const settle = () => new Promise(r => setTimeout(r, 20));
-
 /** `overrides`: a models.json override of the test's own (never the user's ~/.hauptling/models.json). */
 async function setup(review = { review: true }, overrides = null) {
   const db = openDb(':memory:');
@@ -61,7 +55,8 @@ async function setup(review = { review: true }, overrides = null) {
   const gh = fakeGithub();
   let file = join(tmpdir(), 'none.json');
   if (overrides) { file = join(mkdtempSync(join(tmpdir(), 'hl-review-')), 'models.json'); writeFileSync(file, JSON.stringify(overrides)); }
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(file), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(file), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', ...review });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
@@ -74,7 +69,7 @@ async function setup(review = { review: true }, overrides = null) {
     await settle();
     return id;
   };
-  return { db, host, gh, core, d, row, as, claim, pass, kinds, spawnImpl };
+  return { db, host, gh, clones, core, d, row, as, claim, pass, kinds, spawnImpl };
 }
 
 const findings = [{ file: 'src/x.mjs', line: 3, severity: 'high', text: 'Off by one in the loop bound' }];
@@ -107,9 +102,10 @@ test('review after the gate: a codex reviewer is spawned once the gate passes; i
 });
 
 test('changes requested: the implementer is mailed and reworked; its next report is reviewed again by the same reviewer', async () => {
-  const { db, host, gh, core, row, as, claim, pass, spawnImpl } = await setup();
+  const { db, clones, gh, core, row, as, claim, pass, spawnImpl } = await setup();
   const id = await spawnImpl();
   await core.call('report', { text: 'done' }, as(id)); await settle();
+  const first = row(id).sha;
   await pass(await claim()); await settle();
   const rid = row(id).reviewer;
   await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: [] }, as(rid)), /at least one finding/);
@@ -122,26 +118,27 @@ test('changes requested: the implementer is mailed and reworked; its next report
   const shown = await core.call('review.show', {}, as(id));
   assert.match(shown.text, /Off by one/);
   await assert.rejects(core.call('review.submit', { verdict: 'approve' }, as(rid)), /No review of .* is waiting/);
-  host.state.head = 'bbbb2222';
+  const second = clones.commit(id);
   await core.call('report', { text: 'fixed' }, as(id)); await settle();
   await pass(await claim()); await settle();
   assert.equal(row(id).reviewer, rid, 'the same reviewer');
   assert.equal(row(rid).state, 'working');
   assert.equal(row(rid).session_id, null, 'in a fresh session');
-  assert.ok(host.calls.some(c => c.includes('checkout') && c.includes(`origin/hl/${id}`) && c.includes(row(rid).dir)), 'its clone moves to the new head');
+  assert.ok(clones.log.some(([k, who, ref]) => k === 'checkout' && who === rid && ref === `hl/${id}`), 'its clone moves to the new head');
+  assert.equal(clones.head(rid), second);
   await core.call('review.submit', { verdict: 'approve' }, as(rid)); await settle();
   assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
-  assert.deepEqual(db.prepare('SELECT round, sha, verdict FROM reviews ORDER BY id').all().map(x => [x.round, x.sha, x.verdict]), [[1, 'aaaa1111', 'changes'], [2, 'bbbb2222', 'approve']]);
+  assert.deepEqual(db.prepare('SELECT round, sha, verdict FROM reviews ORDER BY id').all().map(x => [x.round, x.sha, x.verdict]), [[1, first, 'changes'], [2, second, 'approve']]);
 });
 
 test('fix rounds used up: the task is held with [review-stuck] for the delegator, not merged and not reworked', async () => {
-  const { host, gh, core, d, row, as, claim, pass, kinds, spawnImpl } = await setup({ review: true, fixRounds: 1 });
+  const { clones, gh, core, d, row, as, claim, pass, kinds, spawnImpl } = await setup({ review: true, fixRounds: 1 });
   const id = await spawnImpl();
   await core.call('report', { text: 'done' }, as(id)); await settle();
   await pass(await claim()); await settle();
   const rid = row(id).reviewer;
   await core.call('review.submit', { verdict: 'changes', findings }, as(rid)); await settle();
-  host.state.head = 'bbbb2222';
+  clones.commit(id);
   await core.call('report', { text: 'fixed' }, as(id)); await settle();
   await pass(await claim()); await settle();
   await core.call('review.submit', { verdict: 'changes', summary: 'still off', findings }, as(rid)); await settle();
@@ -182,20 +179,19 @@ test('review in parallel: gate and reviewer start together; the merge waits for 
 });
 
 test('review off: no reviewer; spawn --review reviews one task; turning review off releases a held report', async () => {
-  const { host, gh, core, d, row, as, claim, pass, spawnImpl } = await setup({});
+  const { gh, core, d, row, as, claim, pass, spawnImpl } = await setup({});
   const plain = await spawnImpl();
   await core.call('report', { text: 'done' }, as(plain)); await settle();
   await pass(await claim()); await settle();
   assert.equal(row(plain).reviewer, null);
   assert.equal(row(plain).state, 'merged');
   const asked = await spawnImpl({ review: true, reviewVendor: 'agy' });
-  host.state.head = 'bbbb2222'; // a commit of its own: a pass on the same commit would be reused, with no job
+  // Each task's work is a commit of its own: a pass on the same commit would be reused, with no job.
   await core.call('report', { text: 'done' }, as(asked)); await settle();
   await pass(await claim()); await settle();
   assert.equal(row(row(asked).reviewer).vendor, 'agy', '--review-vendor picks the reviewer');
   await core.call('delegator.set', { delegator: d, review: true });
   const held = await spawnImpl();
-  host.state.head = 'cccc3333';
   await core.call('report', { text: 'done' }, as(held)); await settle();
   await pass(await claim()); await settle();
   assert.equal(row(held).state, 'done');
@@ -234,14 +230,11 @@ test('same vendor when no other is enabled: a different model at the same or a h
 });
 
 test('review pre-pass: facts for the head (repo commands, debug leftovers, CodeGraph) are computed once, served to the reviewer and posted on the PR', async () => {
-  const { host, gh, core, row, as, claim, pass, spawnImpl } = await setup();
+  const { host, clones, gh, core, row, as, claim, pass, spawnImpl } = await setup();
   host.state.config = { lint: ['npm', 'run', 'lint'], typecheck: ['tsc', '--noEmit'], codegraph: false };
   const run = host.run.bind(host);
   host.run = async (user, argv, opts) => {
     if (argv[0] === 'cat' && argv[1].endsWith('hauptling.json')) return { stdout: JSON.stringify(host.state.config) };
-    const g = argv[0] === 'git' ? argv.slice(3) : null;
-    if (g?.[0] === 'diff' && g[1] === '-U0') return { stdout: '+++ b/src/x.mjs\n+  console.log("here");\n+  const y = 1;\n+++ b/test/x.test.mjs\n+test.only("a", () => {});\n' };
-    if (g?.[0] === 'diff' && g[1] === '--name-only') return { stdout: 'src/x.mjs\ntest/x.test.mjs\n' };
     return run(user, argv, opts);
   };
   const execs = [];
@@ -251,6 +244,8 @@ test('review pre-pass: facts for the head (repo commands, debug leftovers, CodeG
     return { stdout: 'lint clean\n', stderr: '' };
   };
   const id = await spawnImpl();
+  clones.started(id);
+  clones.commit(id, { 'src/x.mjs': '  console.log("here");\n  const y = 1;\n', 'test/x.test.mjs': 'test.only("a", () => {});\n' });
   await core.call('report', { text: 'done' }, as(id)); await settle();
   await pass(await claim()); await settle();
   const rid = row(id).reviewer;
