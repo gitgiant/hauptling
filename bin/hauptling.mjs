@@ -558,7 +558,8 @@ async function main() {
       const r = await call('report', { text: summary, ...body });
       if (r.note) return out(r.note);
       if (r.status === 'partial') return out(`Reported as partial. Pushed ${r.branch} at ${r.sha.slice(0, 8)}; a PR is opened but nothing merges. Your delegator replies with what to do next.`);
-      return out(r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. Stay available for follow-up messages.` : 'Reported (no commits ahead of base, nothing pushed).');
+      const warn = r.warning ? `\n${r.warning}` : '';
+      return out((r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. Stay available for follow-up messages.` : 'Reported (no commits ahead of base, nothing pushed).') + warn);
     }
     case 'review': {
       const [sub, agent] = args._;

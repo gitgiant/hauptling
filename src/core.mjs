@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import * as A from './agents.mjs';
-import { createClone, hostAdapter, repoAdapter } from './clone.mjs';
+import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
 import { createLanding, mergeTargets } from './landing.mjs';
 import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
@@ -420,18 +420,42 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   }
 
   /**
-   * Report checks before an automatic merge: `noul` questions on the report and its diff stat. A calibrated "yes" holds
-   * it (`[held]`, "report check: …"), mails the worker once and, from the second hold, wakes the delegator. Cached per
-   * head and report text (kv `report-check:<id>` = {sig, sha, fired}; a new report clears it). `hauptling merge` skips it.
-   * → true when held.
+   * Report checks before an automatic merge (PRD "Decision models", ip_db3752): first the deterministic check for
+   * new `src/` code with zero net added test cases, then the calibrated `noul` checks on the report and diff stat.
+   * Cached per head and report text (kv `report-check:<id>` = {sig, sha, fired}; a new report clears it).
+   * `hauptling merge` skips it. → true when held.
    */
+  async function holdReport(a, { sig, fired, words, mailText, data = {} }) {
+    kvSet(db, `report-check:${a.id}`, JSON.stringify({ sig, sha: a.sha, fired }));
+    const n = Number(kvGet(db, `report-holds:${a.id}`) || 0) + 1;
+    kvSet(db, `report-holds:${a.id}`, String(n));
+    emit(a.delegator, a.id, 'held', n > 1
+      ? `${a.id}: merge held again, report check: ${words} (held ${n}×). Look at it: \`hauptling merge ${a.id}\` merges anyway, or reply with what to finish`
+      : `${a.id}: merge held, report check: ${words}; the worker was asked about it (\`hauptling merge ${a.id}\` merges anyway)`,
+    now(), { reason: `report check: ${words}`, ...data, holds: n, sha: a.sha, ...(n > 1 ? { wake: true } : {}) });
+    if (n === 1) await sendMail('hauptling', a.id, mailText.slice(0, MAIL_MAX), { hold: false });
+    return true;
+  }
   async function reportHeld(a) {
-    if (typeof local?.decide !== 'function' || satellite || !a.report) return false;
+    if (satellite || !a.report) return false;
     const sig = bd.reportSig(a.sha, a.report);
     let c = null;
     try { c = JSON.parse(kvGet(db, `report-check:${a.id}`) || 'null'); } catch {}
     if (c?.sig === sig) return Boolean(c.fired);
-    const stat = (() => { try { const s = JSON.parse(kvGet(db, `report-stat:${a.id}`) || 'null'); return s?.sha === a.sha ? s.stat : ''; } catch { return ''; } })();
+    const meta = (() => { try { const s = JSON.parse(kvGet(db, `report-stat:${a.id}`) || 'null'); return s?.sha === a.sha ? s : {}; } catch { return {}; } })();
+    if (meta.untestedSrc?.length) {
+      const files = formatFiles(meta.untestedSrc);
+      const shortFiles = files.length > 80 ? `${files.slice(0, 77)}...` : files;
+      return holdReport(a, {
+        sig,
+        fired: 'no-new-tests',
+        words: `changed ${files} with no new test cases`,
+        mailText: `Not merged: ${shortFiles} changed with no new test cases. Add a behaviour test for the new logic, run it, commit, and report again (or report again if existing tests already cover it).`,
+        data: { check: 'no-new-tests', files: meta.untestedSrc },
+      });
+    }
+    if (typeof local?.decide !== 'function') return false;
+    const stat = meta.stat || '';
     const ids = Object.keys(bd.REPORT_CHECKS);
     const ask = () => brokerDecide({ state: bd.reportState(a.report, stat), questions: Object.fromEntries(ids.map(q => [q, q])), subject: bd.reportSubject(a.id, a.sha), agent: a.id, timeoutMs: bd.TIMEOUT_MS.report });
     if (!ids.some(q => bd.calibrated(db, q))) { // advisory: logged in the background, the merge goes on now
@@ -441,19 +465,22 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     }
     const answers = await ask() || {};
     const fired = ids.find(q => bd.acts(answers[q]) && answers[q].answer === true) || null;
-    kvSet(db, `report-check:${a.id}`, JSON.stringify({ sig, sha: a.sha, fired }));
-    if (!fired) return false;
-    const n = Number(kvGet(db, `report-holds:${a.id}`) || 0) + 1;
-    kvSet(db, `report-holds:${a.id}`, String(n));
+    if (!fired) { kvSet(db, `report-check:${a.id}`, JSON.stringify({ sig, sha: a.sha, fired: null })); return false; }
     const words = bd.REPORT_CHECKS[fired];
-    emit(a.delegator, a.id, 'held', n > 1
-      ? `${a.id}: merge held again, report check: ${words} (held ${n}×). Look at it: \`hauptling merge ${a.id}\` merges anyway, or reply with what to finish`
-      : `${a.id}: merge held, report check: ${words}; the worker was asked about it (\`hauptling merge ${a.id}\` merges anyway)`,
-    now(), { reason: `report check: ${words}`, question: fired, call: answers[fired].id ?? null, p: answers[fired].p ?? null, holds: n, sha: a.sha, ...(n > 1 ? { wake: true } : {}) });
-    if (n === 1) {
-      await sendMail('hauptling', a.id, `Not merged: a check says your report ${words} ("${String(a.report).slice(0, 90)}"). Unfinished? Finish it, commit, report again, or report --status partial. Done after all? Report again saying what you did and ran.`.slice(0, MAIL_MAX), { hold: false });
-    }
-    return true;
+    return holdReport(a, {
+      sig,
+      fired,
+      words,
+      mailText: `Not merged: a check says your report ${words} ("${String(a.report).slice(0, 90)}"). Unfinished? Finish it, commit, report again, or report --status partial. Done after all? Report again saying what you did and ran.`,
+      data: { question: fired, call: answers[fired].id ?? null, p: answers[fired].p ?? null },
+    });
+  }
+  const formatFiles = (xs) => `${xs.slice(0, 5).join(', ')}${xs.length > 5 ? ` and ${xs.length - 5} more` : ''}`;
+  async function untestedSrcCheck(a) {
+    const diff = await clone.diff(a, changeRange(a), { context: 0 });
+    const files = bd.untestedSrcFiles(diff);
+    if (!files.length) return [];
+    return bd.hasTestFiles(await clone.lsFiles(a)) ? files : [];
   }
   /**
    * A new report labels the last report's checks: partial, or other work after a hold or being brought back → yes.
@@ -653,7 +680,7 @@ Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch}; do not push.
-- Run the tests for what you change. ${delegatorRow(a.delegator)?.gate ? 'Not the whole suite: your report runs it, and a failure comes back to you as a message.' : ''}
+- Write new tests for new or changed behaviour (updating old assertions is not enough), and run the tests for what you change. ${delegatorRow(a.delegator)?.gate ? 'Not the whole suite: your report runs it, and a failure comes back to you as a message.' : ''}
 - When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.
 - Messages from Hauptling (mail, test results, review notes) arrive later as new prompts: act on them.`;
   }
@@ -2514,17 +2541,23 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       await cleanup(a, 'handed-off');
       return { sha, pushed: true, branch: a.branch, committed, note: 'Spec tests handed to the implementer. You are done; this session will close.' };
     }
-    reportCheckLabels(a, { partial: fields.status === 'partial', sha });
-    if (ahead && a.role === 'impl') kvSet(db, `report-stat:${a.id}`, JSON.stringify({ sha, stat: (await clone.stat(a).catch(() => '')).slice(-4000) }));
+    const partial = fields.status === 'partial';
+    reportCheckLabels(a, { partial, sha });
+    const cur = agentRow(a.id);
+    let untestedSrc = [];
+    if (ahead && a.role === 'impl') {
+      const stat = (await clone.stat(cur).catch(() => '')).slice(-4000);
+      untestedSrc = partial ? [] : await untestedSrcCheck(cur).catch(e => { log(`untested-src ${a.id}: ${e.message}`); return []; });
+      kvSet(db, `report-stat:${a.id}`, JSON.stringify({ sha, stat, ...(untestedSrc.length ? { untestedSrc: untestedSrc.slice(0, 50) } : {}) }));
+    }
     landing.store.set(a.id, { held: null, gated: null }); // reported again: gate and merge start afresh on this head
     kvDel(db, `peer-woken:${a.id}`);
     kvDel(db, `question:${a.id}`);
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
-    const outside = ahead ? await outsidePaths(agentRow(a.id)).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
-    const guarded = ahead && a.role === 'impl' ? await checkProtected({ ...agentRow(a.id), sha }).catch(e => { log(`protect ${a.id}: ${e.message}`); return null; }) : null;
+    const outside = ahead ? await outsidePaths(cur).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
+    const guarded = ahead && a.role === 'impl' ? await checkProtected({ ...cur, sha }).catch(e => { log(`protect ${a.id}: ${e.message}`); return null; }) : null;
     if (!guarded) update(a.id, { protected: null });
-    const partial = fields.status === 'partial';
     agents.report(a.id, { report: body, sha, idle: 0, gate: !ahead ? 'none' : partial ? 'partial' : null, report_status: fields.status, followups: fields.followups.length ? JSON.stringify(fields.followups) : null, questions: null });
     setStatus(a.id, `${partial ? 'partial' : 'done'}: ${a.title}`.slice(0, STATUS_MAX));
     const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}: ${body}`, `  spent: ${spend(a)}`];
@@ -2532,11 +2565,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);
     if (guarded) lines.push(`  needs your OK to merge: ${protectWhy(guarded)}`);
-    emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
+    if (untestedSrc.length) lines.push(`  warning: changed ${formatFiles(untestedSrc)} with no new test cases`);
+    emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}), ...(untestedSrc.length ? { untestedSrc: untestedSrc.slice(0, 50) } : {}) });
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else if (ahead) landing.advance(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
-    return { sha, pushed: Boolean(ahead), branch: a.branch, committed, status: fields.status, ...(fixNote ? { fix: fixNote } : {}) };
+    const warning = untestedSrc.length ? `Warning: changed ${formatFiles(untestedSrc)} with no new test cases. Auto-merge will hold until you add a behaviour test and report again.` : null;
+    return { sha, pushed: Boolean(ahead), branch: a.branch, committed, status: fields.status, ...(fixNote ? { fix: fixNote } : {}), ...(warning ? { warning } : {}) };
   }
 
   /**

@@ -164,6 +164,8 @@ export function createClone(io) {
     },
     /** Files changed in `range` (default: the agent's own change). */
     async files(a, range = changeRange(a)) { return lines(await git(a, ['diff', '--name-only', range])); },
+    /** All tracked files in the clone. */
+    async lsFiles(a) { return lines(await git(a, ['ls-files'])); },
     /** Lines inserted plus deleted in `range`. */
     async size(a, range = changeRange(a)) {
       const stat = await git(a, ['diff', '--shortstat', range]);
@@ -171,8 +173,8 @@ export function createClone(io) {
     },
     /** `git diff --stat` of the change since base. */
     async stat(a) { return git(a, ['diff', '--stat', `origin/${a.base}...HEAD`]); },
-    /** The patch of `range`; `context` lines around each change (git's default when null). */
-    async diff(a, range, { context = null } = {}) {
+    /** The patch of `range` (default: the agent's own change); `context` lines around each change (git's default when null). */
+    async diff(a, range = changeRange(a), { context = null } = {}) {
       return git(a, ['diff', ...(context == null ? [] : [`-U${context}`]), range]);
     },
     /**
