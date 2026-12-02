@@ -2,7 +2,7 @@
 import { readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/util.mjs';
-import { cliArgs, raiseBudget } from '../src/cliargs.mjs';
+import { cliArgs, raiseBudget, onOff } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
 import { trendsText } from '../src/trends.mjs';
 import { spawnSync } from 'node:child_process';
@@ -41,12 +41,13 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
 Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
-  goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--budget B] [--planner-model M]
+  goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--approve-amendments] [--budget B] [--planner-model M]
                                            B: $20 or 5M / 500k tokens (API keys; a bare number is refused), or usage-window points per vendor:
                                            claude:30pt/5h,codex:20pt/week,claude:200pt/total (a vendor at a cap
                                            gets no new tasks: they go to another; all capped: pause or block)
   goal list | goal status [ID] [--spec]    state, tasks, budget, planner, blocks
-  goal approve ID | goal revise ID <text>  the plan (or amendment) waiting with --approve-plan
+  goal approve ID | goal revise ID <text>  the waiting plan (--approve-plan) or amendment (--approve-amendments)
+  goal set ID --approve-amendments on|off  amendments wait for you (small ones don't); off applies a waiting one
   goal ask ID <text>                       a note to the planner (wakes it)
   goal raise ID [BUDGET | --budget B] [--max N] [--amendments N] [--retries N]   more room (a budget needs a unit
                                            and must be above what is used; point caps given replace those of the
@@ -917,6 +918,7 @@ async function goalCmd(call, args) {
   ]);
   const status = (s) => [
     `Goal ${s.id} (${s.title}) on ${s.repo}: ${s.state}${s.paused ? ' (paused)' : ''}; ${s.merged}/${s.tasks.length} tasks merged; amendments ${s.amendments}/${s.amend_limit}${s.budget ? `; budget ${money(s.budget)}` : ''}`,
+    ...(s.approve_amend ? ['  approve amendments: on'] : []),
     ...(s.estimate ? [`  last plan ${s.estimate}`] : []),
     ...(s.planner ? [`  planner ${s.planner.id} (${s.planner.model}): ${s.planner.state}${s.planner.warmMinutes != null ? `, warm ${s.planner.warmMinutes} min more` : ''}`] : []),
     ...s.blocks.map(b => `  BLOCKED (${b.kind}): ${b.text}`),
@@ -955,14 +957,14 @@ async function goalCmd(call, args) {
   const rest = () => more.slice(1).join(' ');
   switch (sub) {
     case 'start': {
-      if (!args.spec && !args.issue) throw new Error('goal start --spec FILE | --issue N [--repo R] [--max 3] [--approve-plan] [--budget $20|5M|claude:30pt/5h,…]');
+      if (!args.spec && !args.issue) throw new Error('goal start --spec FILE | --issue N [--repo R] [--max 3] [--approve-plan] [--approve-amendments] [--budget $20|5M|claude:30pt/5h,…]');
       const repo = args.repo ? normalizeRepo(args.repo) : repoNames('.').at(-1);
-      const r = await call('goal.start', { spec: args.spec ? readFileSync(args.spec, 'utf8') : undefined, issue: args.issue ? Number(args.issue) : undefined, repo, base: args.base, title: args.title, max: args.max ? Number(args.max) : 3, approvePlan: Boolean(args.approvePlan), budget: args.budget, plannerModel: args.plannerModel });
+      const r = await call('goal.start', { spec: args.spec ? readFileSync(args.spec, 'utf8') : undefined, issue: args.issue ? Number(args.issue) : undefined, repo, base: args.base, title: args.title, max: args.max ? Number(args.max) : 3, approvePlan: Boolean(args.approvePlan), approveAmendments: Boolean(args.approveAmendments), budget: args.budget, plannerModel: args.plannerModel });
       return out(`Goal ${r.goal} (${r.title}) started: planner ${r.planner} (claude ${r.model}) reads the spec. \`hauptling goal status ${r.goal}\` or the dashboard follow it.`);
     }
     case 'list': case undefined: {
       const rows = await call('goal.list');
-      return out(rows.length ? rows.map(g => `${g.id}  ${g.state.padEnd(9)} ${g.merged}/${g.tasks} merged${g.blocks ? `  BLOCKED x${g.blocks}` : ''}${g.budget ? `  ${money(g.budget)}` : ''}  ${g.title}`).join('\n') : 'No goals.');
+      return out(rows.length ? rows.map(g => `${g.id}  ${g.state.padEnd(9)} ${g.merged}/${g.tasks} merged${g.blocks ? `  BLOCKED x${g.blocks}` : ''}${g.budget ? `  ${money(g.budget)}` : ''}${g.approveAmendments ? '  approve amendments: on' : ''}  ${g.title}`).join('\n') : 'No goals.');
     }
     case 'status': { const s = await call('goal.status', { goal: id }); return out(args.spec ? s.spec : status(s)); }
     case 'approve': { const r = await call('goal.approve', { goal: id }); return out(`Goal ${r.goal}: approved; plan ${r.plan} runs.`); }
@@ -974,6 +976,11 @@ async function goalCmd(call, args) {
       return out(`Goal ${r.goal}: ${r.blocks.length ? `still blocked: ${r.blocks.map(b => b.kind).join(', ')}` : 'no blocks'}${r.budget ? `; budget ${money(r.budget)}` : ''}.`);
     }
     case 'spec': { if (!args.file) throw new Error('goal spec ID --file F'); const r = await call('goal.spec', { goal: id, spec: readFileSync(args.file, 'utf8') }); return out(`Goal ${r.goal}: spec changed; the planner ${r.planner} replans.`); }
+    case 'set': {
+      if (!id || args.approveAmendments === undefined) throw new Error('goal set ID --approve-amendments on|off');
+      const r = await call('goal.set', { goal: id, approveAmendments: onOff(args.approveAmendments) });
+      return out(`Goal ${r.goal}: approve amendments ${r.approveAmendments ? 'on' : 'off'}${r.released ? '; the waiting amendment is applied' : ''}.`);
+    }
     case 'pause': case 'unpause': { const r = await call('goal.pause', { goal: id, paused: sub === 'pause' }); return out(`Goal ${r.goal} ${r.paused ? 'paused: nothing new starts' : 'unpaused'}.`); }
     case 'adopt': { const r = await call('goal.adopt', { goal: id }); return out(`Goal ${r.goal} adopted. ${r.note}`); }
     case 'release': { const r = await call('goal.release', { goal: id }); return out(`Goal ${r.goal} released: ${r.state}.`); }
@@ -985,6 +992,6 @@ async function goalCmd(call, args) {
       return out(`Goal ${id}: ${action} on ${task} done.`);
     }
     case 'again': { const r = await call('goal.again', { goal: id }); return out(`Goal ${r.goal} (${r.title}) started from ${id}: planner ${r.planner}.`); }
-    default: throw new Error('goal start | list | status | approve | revise | ask | raise | spec | task | again | pause | unpause | adopt | release | kill');
+    default: throw new Error('goal start | list | status | approve | revise | set | ask | raise | spec | task | again | pause | unpause | adopt | release | kill');
   }
 }

@@ -411,6 +411,7 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .goal-budget .label { position: relative; padding: 0 .4rem; line-height: 1.1rem; }
 .goal-facts { margin: 0; color: var(--muted); font-size: .85rem; }
 .goal-controls { display: flex; flex-wrap: wrap; gap: .3rem; }
+.goal-controls button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .goal-graph-wrap { overflow-x: auto; }
 .goal-graph .edge { fill: none; stroke: var(--muted); stroke-width: 1.2; }
 .goal-graph .node rect { fill: color-mix(in srgb, var(--idle) 25%, transparent); stroke: var(--idle); }

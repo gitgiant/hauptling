@@ -86,6 +86,8 @@ export function goalPanel(h, g, { act, select, selected }) {
     p && g.state !== 'adopted' ? h('button', { type: 'button', title: 'A note for the planner (wakes it)', onclick: () => ask('goal.ask', 'Note for the planner:') }, 'Ask planner') : null,
     p ? h('button', { type: 'button', title: 'The planner\'s terminal', onclick: () => select(p.id) }, 'Planner') : null,
     h('button', { type: 'button', onclick: () => act('goal.pause', { goal: g.id, paused: !g.paused }, `Goal ${g.id} ${g.paused ? 'unpaused' : 'paused'}`) }, g.paused ? 'Unpause' : 'Pause'),
+    h('button', { type: 'button', 'aria-pressed': String(Boolean(g.approve_amend)), title: g.approve_amend ? 'Amendments wait for your approval (small ones don\'t): click to apply them at once, a waiting one too' : 'Amendments apply at once: click to have them wait for your approval (small ones don\'t)',
+      onclick: () => act('goal.set', { goal: g.id, approveAmendments: !g.approve_amend }, `Goal ${g.id}: approve amendments ${g.approve_amend ? 'off' : 'on'}`) }, `Approve amendments: ${g.approve_amend ? 'on' : 'off'}`),
     g.state === 'adopted'
       ? h('button', { type: 'button', onclick: () => act('goal.release', { goal: g.id }, `Goal ${g.id} released`) }, 'Release')
       : h('button', { type: 'button', title: 'Drive it from a delegator session: `hauptling resume --delegator ' + g.id + '`', onclick: () => act('goal.adopt', { goal: g.id }, (r) => r?.note || `Goal ${g.id} adopted`) }, 'Adopt'),

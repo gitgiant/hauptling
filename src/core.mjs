@@ -3619,7 +3619,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /** `hauptling goal start`: the goal's delegator, its row, and its planner. */
-  async function goalStart({ spec, issue, repo, base = '', title, max = 3, approvePlan = false, budget = null, plannerModel: want = null }) {
+  async function goalStart({ spec, issue, repo, base = '', title, max = 3, approvePlan = false, approveAmendments = false, budget = null, plannerModel: want = null }) {
     if (satellite) throw new Error('This broker is a satellite: start goals on the hub');
     if (!repo) throw new Error('--repo is required (GitHub owner/name or URL, or a local path)');
     checkHost('hub', repo);
@@ -3647,11 +3647,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     title = String(title || spec.match(/^#+\s*(.+)$/m)?.[1] || spec.trim().split('\n')[0]).slice(0, 100);
     allOrNothing(() => {
       db.prepare("INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds, rules, kind) VALUES (?, NULL, ?, ?, 1, 1, ?, 'hub', 1, 'after-gate', 3, 1, 'goal')").run(id, repo, Number(max), now());
-      db.prepare('INSERT INTO goals (id, title, repo, base, spec, issue, state, approve_plan, budget_usd, budget_tokens, budget_points, planner_model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, title, repo, base || '', spec, issue, 'planning', approvePlan ? 1 : 0, b?.usd ?? null, b?.tokens ?? null, b?.points ? JSON.stringify(b.points) : null, pm.id, now(), now());
+      db.prepare('INSERT INTO goals (id, title, repo, base, spec, issue, state, approve_plan, approve_amend, budget_usd, budget_tokens, budget_points, planner_model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, title, repo, base || '', spec, issue, 'planning', approvePlan ? 1 : 0, approveAmendments ? 1 : 0, b?.usd ?? null, b?.tokens ?? null, b?.points ? JSON.stringify(b.points) : null, pm.id, now(), now());
     });
     const p = spawnPlanner(goalRow(id));
-    emit(id, null, 'goal-started', `goal ${id} (${title}) on ${repo}: planner ${p.id} (claude ${p.model}) reads the spec${approvePlan ? '; its plan waits for your approval' : ''}${b ? `; budget ${goals.budgetText(goalRow(id))}` : ''}`, now(), { goal: id });
+    emit(id, null, 'goal-started', `goal ${id} (${title}) on ${repo}: planner ${p.id} (claude ${p.model}) reads the spec${approvePlan ? '; its plan waits for your approval' : ''}${approveAmendments ? '; its amendments wait for your approval' : ''}${b ? `; budget ${goals.budgetText(goalRow(id))}` : ''}`, now(), { goal: id });
     await startQueued(id);
     return { goal: id, title, planner: p.id, model: p.model, state: 'planning' };
   }
@@ -3688,7 +3688,7 @@ You plan and steer an unattended goal: the spec below becomes merged PRs, writte
    - "difficulty": easy | normal | hard (picks the model; "model" overrides),
    - "checks" (optional): up to 5 test commands, each a list of strings, that the gate runs beside the repo's tests. Each must fail on the task's start point and pass on its head, so name the tests the task adds.
    - "map" (optional), for the same change over many items (files, endpoints, records): {"items": ["…", …], "brief": "what to do to each item"}, or {"itemsFrom": ["git", "ls-files", "src/*.js"], "brief": "…"} (its output lines are the items, listed when the task starts), plus optional "batch" (items per worker; default by difficulty: easy 20, normal 10, hard 5). The task fans out into one worker task per batch, named TASK.1, TASK.2, …; tasks depending on it start once every batch merged. Each batch gets the task's paths and checks, so checks must pass per batch. For a change a script can make with no judgment (a rename, a codemod, a generated file per item), {"script": "export default async function ({ map, sh, items }) { … }"} instead of "brief" runs it as a Flow with no model and no tokens (\`hauptling flow help\` shows the API; "items"/"itemsFrom" arrive as \`items\`): on a sample of 5 items first, then on all; its changes become the task's PR. A sample that isn't clean comes back to you: fix the script and resubmit it alone with \`hauptling goal map-script TASK FILE\`. Items a script map or a batch leaves (failed, need a look) go to one follow-up worker on the same task by rule; you hear only if that follow-up is lost twice. Dependents get the map's digest at .hauptling/maps/TASK/digest.txt. A script map costs no tokens; an item map is estimated per batch.
-3. Submit it: \`hauptling goal submit .hauptling/plan.json\`. Problems come back at once: fix the file and submit again.${g.approve_plan ? ' The user approves the plan before it starts (you may get a revision request by mail).' : ''}
+3. Submit it: \`hauptling goal submit .hauptling/plan.json\`. Problems come back at once: fix the file and submit again.${g.approve_plan ? ' The user approves the plan before it starts (you may get a revision request by mail).' : ''}${g.approve_amend ? ' Amendments wait for the user\'s approval before they apply, unless small (you may get a revision request by mail).' : ''}
 4. Write .hauptling/notes.md: what you decided and why, for a planner that may take over from you later. Then end your turn.
 
 You are woken by mail when the goal needs judgment: a worker's question, a task stuck or lost twice, a review that won't approve, a partial report, the final review's gaps. \`hauptling goal status\` shows the whole state. Act, update notes.md, end your turn. Your verbs (this goal's tasks only):
@@ -3893,15 +3893,24 @@ ${footer}`;
     goalSet(g.id, { estimate: { ...est, amend } });
     const overlap = goalOverlaps(g, order);
     const warn = overlap.length ? `; may overlap other goals' unmerged tasks: ${overlap.join(', ')}` : '';
-    if (g.approve_plan) {
+    // The first plan waits on approve_plan; an amendment on approve_amend, unless it is small.
+    const small = amend && g.approve_amend && isSmall(g, est) && before.every(t => order.some(n => n.name === t.name)) && sameRequirements(g, order.requirements);
+    if (amend ? g.approve_amend && !small : g.approve_plan) {
       goalSet(g.id, { pending: JSON.stringify({ ...input, amend, estimate: est }), state: 'approval', prior_state: amend ? 'running' : 'planning' });
       emit(g.id, r.id, 'plan-ready', `goal ${g.id}: ${amend ? 'amended plan' : 'plan'} with ${order.length} tasks waits for your approval (${estNote}${warn}). \`hauptling goal approve ${g.id}\` or \`hauptling goal revise ${g.id} "what to change"\`.`, now(), { goal: g.id, tasks: order.length, amend, estimate: est });
       goalBlock(goalRow(g.id), 'approval', `${amend ? 'an amended plan' : 'the plan'} (${order.length} tasks, ${estNote}) waits for your approval`);
       return { status: 'approval', note: 'The plan waits for the user\'s approval. Write .hauptling/notes.md, then end your turn; a revision request would come as mail.' };
     }
-    const res = await applyGoalPlan(goalRow(g.id), input, { amend, note: `${estNote}${warn}`, estimate: est });
-    return { status: amend ? 'amended' : 'started', ...res, note: `${amend ? 'Amendment applied' : 'Plan started'} (${estNote}). Write .hauptling/notes.md, then end your turn; you are woken when the goal needs you.` };
+    const passed = small ? `small amendment (${smallText(g, est)}): no approval needed` : '';
+    const res = await applyGoalPlan(goalRow(g.id), input, { amend, note: `${estNote}${warn}${passed ? `; ${passed}` : ''}`, estimate: est });
+    goalUnblock(g, 'approval'); // a small amendment supersedes one that was waiting
+    return { status: amend ? 'amended' : 'started', ...res, note: `${amend ? 'Amendment applied' : 'Plan started'} (${estNote}${passed ? `; ${passed}` : ''}). Write .hauptling/notes.md, then end your turn; you are woken when the goal needs you.` };
   }
+
+  /** A small fix: its estimate is known and under `smallFixPoints` (a points budget), else `smallFixUsd`. */
+  const isSmall = (g, est) => Boolean(est) && (goals.pointCaps(g) ? goals.smallFixPoints(est.points, smallFixPoints()) : goals.smallFix(est, smallFixUsd()));
+  const smallText = (g, est) => (goals.pointCaps(g) ? `estimate ${goals.fiveHourPoints(est.points)} 5h points, under ${smallFixPoints()}` : `estimate $${est.usd.toFixed(2)}, under $${smallFixUsd().toFixed(2)}`);
+  const sameRequirements = (g, reqs) => JSON.stringify(reqs) === JSON.stringify(goalJson(g.requirements, []));
 
   /** A checked goal plan goes live: the first one through `planSubmit`, an amendment through `planAmend`. */
   async function applyGoalPlan(g, input, { amend, note = '', estimate = null }) {
@@ -3919,17 +3928,15 @@ ${footer}`;
     // review; the next final review is incremental while every such amendment was small and only added tasks.
     const rv = goalJson(g.review, null);
     const answers = Boolean(rv?.gaps?.length);
-    // With a points budget it is judged in points.
-    const inPoints = Boolean(goals.pointCaps(g));
-    const small = answers && Boolean(estimate) && (inPoints ? goals.smallFixPoints(estimate.points, smallFixPoints()) : goals.smallFix(estimate, smallFixUsd()));
+    const small = answers && isSmall(g, estimate);
     let review = {};
     if (answers) {
-      const sameReqs = JSON.stringify(r.requirements) === JSON.stringify(goalJson(g.requirements, []));
+      const sameReqs = sameRequirements(g, r.requirements);
       review = { review: JSON.stringify({ ...rv, small: rv.small !== false && small && !r.replaced.length && !r.dropped.length && sameReqs }) };
       if (small) for (const name of [...r.added, ...r.replaced]) { const a = taskAgent(g.plan, name); if (a && !ENDED.includes(a.state)) update(a.id, { review: 0 }); }
     }
     goalSet(g.id, { requirements: JSON.stringify(r.requirements), amendments: g.amendments + (free ? 0 : 1), state: 'running', pending: null, prior_state: null, final: null, ...review });
-    const fix = !small ? '' : `; small fix (estimate ${inPoints ? `${goals.fiveHourPoints(estimate.points)} 5h points, under ${smallFixPoints()}` : `$${estimate.usd.toFixed(2)}, under $${smallFixUsd().toFixed(2)}`}): no task review`;
+    const fix = !small ? '' : `; small fix (${smallText(g, estimate)}): no task review`;
     emit(g.id, null, 'goal-amended', `goal ${g.id}: amendment ${goalRow(g.id).amendments}/${g.amend_limit}: ${r.added.length} new, ${r.replaced.length} replaced, ${r.dropped.length} dropped${note ? ` (${note})` : ''}${fix}`, now(), { goal: g.id, ...r, requirements: undefined, small });
     if (r.allMerged) later(`goal ${g.id}: final gate`, () => goalFinalGate(goalRow(g.id)));
     return { plan: g.plan, added: r.added, replaced: r.replaced, dropped: r.dropped };
@@ -4054,17 +4061,30 @@ ${footer}`;
     if (goals.engineDrives(g) || g.state === 'adopted') throw new Error(`Goal ${g.id} is still ${g.state}`);
     const max = db.prepare('SELECT max_agents FROM delegators WHERE id = ?').get(g.id)?.max_agents || 3;
     const budget = goals.budgetSpec(g);
-    return goalStart({ spec: g.spec, repo: g.repo, base: g.base, title: g.title, max, approvePlan: Boolean(g.approve_plan), budget, plannerModel: g.planner_model });
+    return goalStart({ spec: g.spec, repo: g.repo, base: g.base, title: g.title, max, approvePlan: Boolean(g.approve_plan), approveAmendments: Boolean(g.approve_amend), budget, plannerModel: g.planner_model });
   }
 
   /** `hauptling goal approve`: the waiting plan or amendment goes live. */
   async function goalApprove({ goal }) {
     const g = mustGoal(goal);
     if (g.state !== 'approval' || !g.pending) throw new Error(`Goal ${g.id} has no plan waiting for approval`);
+    return { goal: g.id, approved: true, ...(await applyPending(g, 'approved')) };
+  }
+  async function applyPending(g, note) {
     const input = JSON.parse(g.pending);
     goalUnblock(g, 'approval');
-    const res = await applyGoalPlan(g, input, { amend: Boolean(input.amend), note: 'approved', estimate: input.estimate || null });
-    return { goal: g.id, approved: true, ...res };
+    return applyGoalPlan(g, input, { amend: Boolean(input.amend), note, estimate: input.estimate || null });
+  }
+  /** `hauptling goal set`: settings of a live goal. Turning approve-amendments off applies a waiting amendment. */
+  async function goalSettings({ goal, approveAmendments }) {
+    const g = mustGoal(goal);
+    if (['done', 'killed'].includes(g.state)) throw new Error(`Goal ${g.id} is ${g.state}`);
+    if (typeof approveAmendments !== 'boolean') throw new Error('goal set: approve-amendments is on or off');
+    goalSet(g.id, { approve_amend: approveAmendments ? 1 : 0 });
+    emit(g.id, null, 'goal-set', `goal ${g.id}: approve amendments ${approveAmendments ? 'on' : 'off'}`, now(), { goal: g.id, approveAmendments });
+    const released = !approveAmendments && g.state === 'approval' && Boolean(g.pending) && Boolean(JSON.parse(g.pending).amend);
+    if (released) await applyPending(goalRow(g.id), 'released: approve-amendments off');
+    return { goal: g.id, approveAmendments, released };
   }
   /** `hauptling goal revise "text"`: back to the planner, which submits again (not an amendment). */
   async function goalRevise({ goal, text }) {
@@ -4417,7 +4437,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
   const goalList = () => db.prepare('SELECT id FROM goals ORDER BY created_at DESC LIMIT 50').all().map(({ id }) => {
     const s = goalStatus({ goal: id });
-    return { id, title: s.title, state: s.state, repo: s.repo, merged: s.merged, tasks: s.tasks.length, blocks: s.blocks.length, budget: s.budget };
+    return { id, title: s.title, state: s.state, repo: s.repo, merged: s.merged, tasks: s.tasks.length, blocks: s.blocks.length, budget: s.budget, approveAmendments: Boolean(s.approve_amend) };
   });
 
   /** `hauptling goal adopt`: a delegator session drives it; the engine and planner go idle, caps and budget stop. */
@@ -6878,7 +6898,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'improve.submit': (a, who) => { if (who.role !== 'agent') throw new Error('improve submit is for Score workers'); return improveSubmit(who, a); },
     // Goals (PRD "Software Factory" part 4): the user's verbs, then the planner's and the final reviewer's.
     'goal.start': goalStart, 'goal.list': goalList, 'goal.approve': goalApprove, 'goal.revise': goalRevise, 'goal.adopt': goalAdopt,
-    'goal.task': goalTask, 'goal.again': goalAgain, 'goal.release': goalRelease, 'goal.kill': goalKill, 'goal.raise': goalRaise, 'goal.ask': goalAsk, 'goal.spec': goalSpec, 'goal.pause': goalPause,
+    'goal.task': goalTask, 'goal.again': goalAgain, 'goal.release': goalRelease, 'goal.kill': goalKill, 'goal.raise': goalRaise, 'goal.ask': goalAsk, 'goal.spec': goalSpec, 'goal.pause': goalPause, 'goal.set': goalSettings,
     'goal.status': (a, who) => goalStatus(a, who),
     'goal.submit': (a, who) => { if (who.role !== 'agent') throw new Error('goal submit is for a goal\'s planner'); return goalSubmit(who, a); },
     'goal.mail': (a, who) => { if (who.role !== 'agent') throw new Error('goal mail is for a goal\'s planner (you: `hauptling goal ask`)'); return goalMail(who, a); },
