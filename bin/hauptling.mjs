@@ -979,14 +979,16 @@ async function stuckReport(call) {
 /** Hook entry: never breaks the agent. Errors go to stderr; exit code stays 0. */
 async function hook(vendor, event, call) {
   try {
-    const { hookInput, hookOutput } = await import('../src/vendors.mjs');
+    const { hookInput, hookOutput, sizeHint } = await import('../src/vendors.mjs');
     const raw = JSON.parse(readFileSync(0, 'utf8') || '{}');
     event ||= raw.hook_event_name;
     const input = hookInput(vendor, raw);
     if (input.subagent) return;
     // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
     const r = await call('hook', { vendor, event, ...input, ...(process.env.HAUPTLING_DELEGATOR_SESSION ? { tmux: process.env.HAUPTLING_DELEGATOR_SESSION } : {}) });
-    const o = hookOutput(vendor, event, r || {});
+    // A big tool result is hinted beside any mail (the broker answers with mail or nothing).
+    const hint = sizeHint(vendor, event, raw);
+    const o = hookOutput(vendor, event, hint ? { ...r, context: [r?.context, hint].filter(Boolean).join('\n\n') } : r || {});
     if (o) out(JSON.stringify(o));
     else if (vendor === 'agy' && event === 'PostToolUse') out('{}');
   } catch (e) {

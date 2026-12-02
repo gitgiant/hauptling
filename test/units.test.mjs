@@ -10,7 +10,7 @@ import { checkTier, effortFor, launchArgv, loadModels, nextVendor, pick, setPref
 import { spendLine } from '../src/usage.mjs';
 import { detect, fill } from '../src/detect.mjs';
 import { parseJunit } from '../src/junit.mjs';
-import { hookOutput, managedFiles, prepare } from '../src/vendors.mjs';
+import { hookOutput, managedFiles, prepare, sizeHint } from '../src/vendors.mjs';
 import { toastXml } from '../src/platform/toast.mjs';
 import { collectArtifacts, execTests, heartbeat } from '../src/runner.mjs';
 
@@ -78,6 +78,16 @@ test('detect + fill + junit', () => {
   assert.deepEqual([j.passed, j.failed, j.skipped], [1, 1, 1]);
   assert.equal(j.failures[0].message, 'expected 1 & got 2');
   assert.equal(j.failures[0].loc, 'a.js:3');
+});
+
+test('vendors: a big tool result gets a hint on paid workers\' PostToolUse only', () => {
+  const big = { tool_response: { stdout: 'x'.repeat(13000) } };
+  assert.match(sizeHint('claude', 'PostToolUse', big), /\d+ chars\. Next time use grep -n/);
+  assert.match(sizeHint('codex', 'PostToolUse', big), /grep -n/);
+  assert.equal(sizeHint('claude', 'PostToolUse', { tool_response: 'x'.repeat(100) }), null);
+  assert.equal(sizeHint('claude', 'Stop', big), null);
+  assert.equal(sizeHint('agy', 'PostToolUse', big), null);
+  assert.equal(sizeHint('local', 'PostToolUse', big), null);
 });
 
 test('vendors: hook output shapes and prepare is idempotent', (t) => {

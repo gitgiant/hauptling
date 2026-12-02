@@ -242,6 +242,21 @@ export function hookOutput(vendor, event, { context, block }) {
   return { hookSpecificOutput: { hookEventName: event, additionalContext: context } };
 }
 
+/** A tool result this long (JSON chars) makes a paid worker's PostToolUse hook say how to read less (PRD "Decided while building", tool-result hint). */
+export const BIG_RESULT = 12000;
+
+/**
+ * Hook context for a paid worker whose last tool result was over BIG_RESULT chars (Claude and Codex PostToolUse
+ * carry `tool_response`); null otherwise. The local and agy workers have their own guards.
+ * @returns {string|null}
+ */
+export function sizeHint(vendor, event, raw) {
+  if (event !== 'PostToolUse' || (vendor !== 'claude' && vendor !== 'codex')) return null;
+  const chars = JSON.stringify(raw?.tool_response ?? '').length;
+  if (chars <= BIG_RESULT) return null;
+  return `Your last tool output was ${chars} chars. Next time use grep -n to find lines, then sed -n a,bp or tail/head with a small range.`;
+}
+
 /** Events at which a vendor can receive injected text (mail is only claimed there). */
 export function canInject(vendor, event) {
   if (event === 'Stop') return true;
