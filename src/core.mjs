@@ -5806,7 +5806,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       if (fresh || !db.prepare('SELECT 1 FROM agent_metrics WHERE agent = ?').get(id)) { if (await measureAgent(id)) measured++; }
       await new Promise(r => setImmediate(r));
     }
-    return { agents: ended.length, kept, measured };
+    return { agents: ended.length, kept, measured, filled: improve.backfillTurns(db, loadKept) };
   }
 
   // ---------- self-improvement loop, part B (PRD "Self-improvement loop"; src/judge.mjs) ----------

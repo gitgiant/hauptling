@@ -124,9 +124,9 @@ test('improve backfill: ended agents whose transcripts are still in some slot', 
   db.prepare('DELETE FROM agent_metrics').run();
   db.prepare('DELETE FROM transcripts').run();
   const r = await core.call('improve.backfill', {});
-  assert.deepEqual(r, { agents: 1, kept: 1, measured: 1 });
+  assert.deepEqual(r, { agents: 1, kept: 1, measured: 1, filled: 0 });
   assert.ok(existsSync(join(root, 'transcripts', a, 'claude/projects/-work/sess-old-1.jsonl')));
   assert.equal(db.prepare('SELECT tool_calls FROM agent_metrics WHERE agent = ?').get(a).tool_calls, 8);
-  assert.deepEqual(await core.call('improve.backfill', {}), { agents: 1, kept: 0, measured: 0 }, 'nothing twice');
+  assert.deepEqual(await core.call('improve.backfill', {}), { agents: 1, kept: 0, measured: 0, filled: 0 }, 'nothing twice');
   assert.equal(row(a).state, 'merged');
 });
