@@ -85,7 +85,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['test-rounds', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
+const QUIET_KINDS = new Set(['test-rounds', 'flaky', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -1669,7 +1669,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `held-gate:${id}`);
     kvDel(db, `held-land:${id}`);
     kvDel(db, `peer-woken:${id}`);
-    cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose = 'gate' AND state IN ('queued', 'running')").all(id), 'worker brought back');
+    cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')").all(id), 'worker brought back');
     if (!refused && merging.has(id)) return; // too late to stop: the merge wins (it is pinned to the reported commit)
     if (refused) emit(a.delegator, a.id, 'merge-failed', `${a.id} not merged: ${why}. The worker was told to report again.`);
     else emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
@@ -3479,6 +3479,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     kvDel(db, `gpu:wait:${id}`);
     kvDel(db, `test:progress:${id}`);
     bus.emit(`test:${id}`);
+    if (t.purpose === 'rerun' && t.agent) {
+      await rerunResult(t, report).catch(e => log(`rerun ${id}: ${e.stack || e.message}`));
+    }
     if (t.purpose === 'gate' && t.agent) {
       // The job is done and can't be reported again: a gate that breaks here would leave the worker waiting with no one told.
       await gateResult(agentRow(t.agent), t, report).catch(e => {
@@ -3522,6 +3525,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (!reportStands(a)) return; // back at work (a sibling job failed the gate first)
     const round = gateRound(a.id, t.sha);
     const failed = round.find(x => x.id === t.id && x.report && x.report.status !== 'pass') || round.find(x => x.report && x.report.status !== 'pass');
+    // A failed container job reruns its failing tests once first (PRD "Software Factory" part 3, flaky tests).
+    if (failed && await flakyRerun(a, failed)) return;
     if (failed) {
       const pending = round.filter(x => !x.report);
       if (pending.length) cancelTests(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
@@ -3553,6 +3558,64 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     if (await awaitReview(a)) { setStatus(a.id, 'gate passed: waiting for the review'); return; }
     return gatePassed(a);
+  }
+
+  // ---------- flaky tests (PRD "Software Factory" part 3) ----------
+  /**
+   * A failed container gate job (status fail, not error or timeout) gets one rerun job of its failing test files
+   * (every failure must name its file; else the whole suite). True while that rerun is queued or running, or just
+   * queued; false once it is done (the job then fails the gate as usual) or for jobs that aren't rerun.
+   */
+  async function flakyRerun(a, failed) {
+    if (failed.gpu || failed.on_host || failed.report.status !== 'fail' || failed.report.flaky) return false;
+    if (host.flakyRerun?.() === false) return false; // config.json "flakyRerun": false turns reruns off
+    const prior = kvGet(db, `rerun-of:${failed.id}`);
+    if (prior) return ['queued', 'running'].includes(db.prepare('SELECT state FROM tests WHERE id = ?').get(prior)?.state);
+    const fails = failed.report.failures || [];
+    const files = fails.map(f => String(f.loc || '').replace(/:\d+(:\d+)?$/, '')).filter(Boolean);
+    const selector = fails.length && files.length === fails.length ? [...new Set(files)].join(' ') : '';
+    const job = requestTest({ agent: a.id, requester: 'hauptling', sha: failed.report.sha || a.sha, purpose: 'rerun', selector });
+    kvSet(db, `rerun-of:${failed.id}`, job.id);
+    kvSet(db, `rerun:${job.id}`, failed.id);
+    setStatus(a.id, `gate: rerunning ${selector ? 'the failing tests' : 'the suite'} once`.slice(0, STATUS_MAX));
+    log(`gate ${a.id}: ${failed.id} failed; rerun ${job.id}${selector ? ` (${selector})` : ' (whole suite)'}`);
+    return true;
+  }
+  /** Known flaky: 3 or more hits in the last 14 days. */
+  const FLAKY_DAYS = 14, FLAKY_HITS = 3;
+  const recentHits = (hits, at = Date.now()) => hits.filter(h => at - Date.parse(h) < FLAKY_DAYS * 864e5).length;
+  /** A rerun job ended: passing turns its original job into a pass (its failures recorded as flaky); either way the gate goes on. */
+  async function rerunResult(t, report) {
+    const origId = kvGet(db, `rerun:${t.id}`);
+    const orig = origId && db.prepare('SELECT * FROM tests WHERE id = ?').get(origId);
+    if (!orig?.report) return;
+    let r = JSON.parse(orig.report);
+    if (report.status === 'pass') {
+      const ids = (r.failures || []).map(f => f.test_id).filter(Boolean);
+      const known = [];
+      for (const id of ids) {
+        const row = db.prepare('SELECT hits FROM flaky WHERE repo = ? AND test_id = ?').get(orig.repo, id);
+        const hits = [...(row ? JSON.parse(row.hits) : []), now()].slice(-20);
+        db.prepare('INSERT INTO flaky (repo, test_id, hits, last_at) VALUES (?, ?, ?, ?) ON CONFLICT (repo, test_id) DO UPDATE SET hits = excluded.hits, last_at = excluded.last_at').run(orig.repo, id, JSON.stringify(hits), now());
+        if (recentHits(hits) >= FLAKY_HITS) known.push(id);
+      }
+      r = { ...r, status: 'pass', flaky: ids, notes: `failed, then passed when rerun (${t.id}): ${ids.length ? ids.slice(0, 5).join('; ') : 'whole suite'}`.slice(0, 300) };
+      db.prepare('UPDATE tests SET report = ? WHERE id = ?').run(JSON.stringify(r), orig.id);
+      testSynced(orig.id);
+      const a = agentRow(orig.agent);
+      if (a) emit(a.delegator, a.id, 'flaky', `${a.id}: ${ids.length || 'the'} test(s) failed, then passed when rerun: ${ids.slice(0, 5).join('; ') || 'whole suite'}${known.length ? ` (known flaky: ${known.slice(0, 5).join('; ')})` : ''}`, now(), { job: orig.id, rerun: t.id, tests: ids, known });
+    }
+    const a = agentRow(orig.agent);
+    if (a) await gateResult(a, orig, r);
+  }
+  function flakyList({ repo } = {}) {
+    const rows = db.prepare(`SELECT * FROM flaky ${repo ? 'WHERE repo = ?' : ''} ORDER BY last_at DESC`).all(...(repo ? [repo] : []));
+    return rows.map(r => { const hits = JSON.parse(r.hits); return { repo: r.repo, test: r.test_id, hits: hits.length, recent: recentHits(hits), known: recentHits(hits) >= FLAKY_HITS, last: r.last_at }; });
+  }
+  function flakyClear({ repo, test } = {}) {
+    const where = [repo && 'repo = ?', test && 'test_id = ?'].filter(Boolean);
+    const r = db.prepare(`DELETE FROM flaky${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`).run(...[repo, test].filter(Boolean));
+    return { cleared: Number(r.changes) };
   }
 
   /** Every gate job of the report passed (and its review approved, when on): merge, or stop at [ready]. */
@@ -4166,7 +4229,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (gate === false) {
       const waiting = db.prepare("SELECT DISTINCT a.id FROM agents a JOIN tests t ON t.agent = a.id WHERE a.delegator = ? AND a.host = 'hub' AND a.state IN ('done', 'parked') AND t.purpose = 'gate' AND t.state IN ('queued', 'running') AND t.sha = a.sha").all(d);
       for (const { id } of waiting) {
-        cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose = 'gate' AND state IN ('queued', 'running')").all(id), 'merge gate turned off');
+        cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')").all(id), 'merge gate turned off');
         update(id, { gate: 'off' });
         await land(agentRow(id)).catch(e => emit(d, id, 'gate-error', `${id}: ${e.message}`));
       }
@@ -4433,6 +4496,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
     'review.show': (a, who) => reviewShow(a, who),
+    'flaky.list': flakyList, 'flaky.clear': flakyClear,
     'plan.submit': planSubmit, 'plan.show': planShow, 'plan.retry': planRetry, 'plan.detach': planDetach, 'plan.cancel': planCancel,
     'usage.host': ({ vendor, payload, session }) => {
       if (!isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);

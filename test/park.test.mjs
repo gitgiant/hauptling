@@ -19,6 +19,7 @@ function fakeHost() {
   return {
     calls, typed, starts, sessions, state,
     workRoot: '/hl/work',
+    flakyRerun: () => false, // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
     async run(slot, argv, opts = {}) {
       calls.push([slot, ...argv]);
       const g = argv[0] === 'git' ? argv.slice(3) : null;

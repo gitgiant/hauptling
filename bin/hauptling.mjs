@@ -48,6 +48,8 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   unstick AGENT                            check one agent (start, fields, CLI, screen), repair what it can, say what it did
   test request --sha S [--selector X] [--gpu|--host] [--timeout S] | test wait ID | test get ID | test report ID FILE
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
+  flaky list [--repo R] | flaky clear [--repo R] [--test T]   gate tests that failed, then passed when rerun (known flaky:
+                                           3+ times in 14 days; still rerun, never skipped)
   test scale                               what the host has free and what each repo's test jobs are counted as
   test times                               where test time goes per repo: queue, setup, install, tests (medians)
   dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link; --host: link via H, e.g. your Tailscale name)
@@ -222,6 +224,13 @@ async function main() {
       // --json: one JSON object per line ({kind, agent, text, at, data}), for scripts that read the typed fields.
       if (args.json) return out(r.events.map(e => JSON.stringify(e)).join('\n'));
       return out(r.events.length ? r.events.map(e => `[${e.kind}] ${e.text}`).join('\n') : 'No events yet (timed out). Run `hauptling wait` again.');
+    }
+    case 'flaky': {
+      const sub = args._[0] || 'list';
+      if (sub === 'clear') { const r = await call('flaky.clear', { repo: args.repo, test: args.test }); return out(`Cleared ${r.cleared} flaky test record(s).`); }
+      if (sub !== 'list') throw new Error('flaky list [--repo R] | flaky clear [--repo R] [--test T]');
+      const rows = await call('flaky.list', { repo: args.repo });
+      return out(rows.length ? rows.map(r => `${r.known ? 'known flaky' : '           '}  ${String(r.recent).padStart(2)} in 14 d (${r.hits} total)  ${r.repo}  ${r.test}  last ${r.last}`).join('\n') : 'No flaky tests recorded.');
     }
     case 'status': {
       const one = args._[0] && await target(args._[0]);

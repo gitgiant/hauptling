@@ -29,6 +29,7 @@ function fakeHost() {
       return { stdout: '' };
     },
     workRoot: '/hl/work',
+    flakyRerun: () => false, // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
     async startWorker({ slot, id, dir, argv, env, mcp, codegraphCache }) { calls.push(['tmux', slot, id, dir, argv, env]); state.mcp = mcp; state.codegraphCache = codegraphCache; },
     async tmuxType(user, session, text) { typed.push([session, text]); },
     async stopWorker(user, session) { calls.push(['kill', session]); },

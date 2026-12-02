@@ -1076,6 +1076,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     },
     maxWorkers: () => config().maxWorkers,
     testRoundAsk: () => config().testRoundAsk,
+    flakyRerun: () => config().flakyRerun,
 
     /**
      * Asks the vendor's CLI for its usage, in a throwaway container with the slot's credentials for that vendor
