@@ -1013,6 +1013,14 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - An unknown key is warned about and dropped; `config()` returns schema keys only. A file that doesn't parse keeps the last good values (it threw before). Numeric strings still count.
   - `reviewContextK` (added on main meanwhile, "Lean review rounds") joined the schema: a number above 0, default 100.
   - A satellite's `maxWorkers` capability is checked on the hub as before (remote data, not this host's settings).
+- **Landing divergences** (asked before unifying; picks pending the delegator's answer). The five copies (`gate`, `land`, `gatePassed`, `resumeMerge`, `reviewPassed`) disagree:
+  - D1. A review approval on a CI-gated PR (`reviewPassed`) arms GitHub's auto-merge without checking deps or protect holds; `gate` and `allow` check them. Pick: holds always apply.
+  - D2. Paused or restarting: `land` and a gate result wait for the unpause; a review approval, `allow` and every CI-gated step merge (or arm auto-merge) anyway. Pick: every automatic step waits for the unpause. (`hauptling merge` already refuses a paused agent.)
+  - D3. `allow` on a CI-gated PR, or after a passed gate (`resumeMerge` → `gatePassed`), doesn't recheck the review approval; `land` and a gate result do. Pick: review approval checked on every path (`hauptling merge` still skips it).
+  - D4. Turning the gate off while a pushToMain agent's gate job runs sets its gate to `off`, so its merge then takes the PR path (it has no PR: the merge fails). Pick: it stays `push` and pushes to base.
+  - D5. Local repo, auto-merge on: gate off merges at once; a passed gate only emits `[gate-passed]` and the rules' merge merges it (rules off: never). Pick: keep.
+  - D6. A CI-gated plan task is never marked cleared (its dependents wait for its merge); the other paths clear on gate and review passed. Pick: keep (no pass signal before GitHub merges).
+  - D7. `[ready]` says "", "(gate tests passed)" or "(review approved)" by path. Pick: keep, taken from the step that just finished.
 - **Unverified live (Settings):** needs `hauptling broker restart`. Then: editing `~/.hauptling/config.json` (say `maxWorkers`) applies without a restart; a bad value logs one `config.json:` line in `broker.log`.
 
 ## Questions never sit unseen (2026-12-02)
