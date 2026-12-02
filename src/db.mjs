@@ -214,20 +214,32 @@ export function openDb(path) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
   ensureColumns(db);
-  // Recover end times even on stores that already had the nullable column.
-  // Completion events usually carry a plan ID in data; legacy and cancellation events fall back to the message prefix.
-  // The event kind must match the stored state: a cancelled plan whose task later merged also has a newer plan-done event.
+  // Recover end times even on stores that already had the nullable column, and repair rows where
+  // the earlier backfill (66db53a) stored a mismatched event's timestamp (e.g. a later plan-done
+  // on a cancelled plan). Completion events usually carry a plan ID in data; legacy and
+  // cancellation events fall back to the message prefix.
+  const planEventMatch = `
+    e.delegator = plans.delegator
+    AND COALESCE(
+      (CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.plan') END) = plans.id,
+      substr(e.text, 1, length(plans.id) + 6) IN ('plan ' || plans.id || ' ', 'plan ' || plans.id || ':')
+    )
+  `;
+  const matchingKind = "((plans.state = 'done' AND e.kind = 'plan-done') OR (plans.state = 'cancelled' AND e.kind = 'plan-cancelled'))";
+  const wrongKind = "((plans.state = 'done' AND e.kind = 'plan-cancelled') OR (plans.state = 'cancelled' AND e.kind = 'plan-done'))";
   db.exec(`
     UPDATE plans SET ended_at = (
       SELECT MAX(e.at) FROM events e
-      WHERE e.delegator = plans.delegator
-        AND ((plans.state = 'done' AND e.kind = 'plan-done') OR (plans.state = 'cancelled' AND e.kind = 'plan-cancelled'))
-        AND COALESCE(
-          (CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.plan') END) = plans.id,
-          substr(e.text, 1, length(plans.id) + 6) IN ('plan ' || plans.id || ' ', 'plan ' || plans.id || ':')
-        )
+      WHERE ${planEventMatch} AND ${matchingKind}
     )
-    WHERE ended_at IS NULL AND state IN ('done', 'cancelled')
+    WHERE state IN ('done', 'cancelled')
+      AND (
+        ended_at IS NULL
+        OR (
+          EXISTS (SELECT 1 FROM events e WHERE ${planEventMatch} AND ${wrongKind} AND e.at = plans.ended_at)
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE ${planEventMatch} AND ${matchingKind} AND e.at = plans.ended_at)
+        )
+      )
   `);
   return db;
 }

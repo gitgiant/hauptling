@@ -861,8 +861,16 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         }
         const m = /^\/dash\/do\/([\w.]+)$/.exec(p);
         if (m && ACTIONS.has(m[1])) {
-          if (m[1].startsWith('plan.') && db.prepare('SELECT 1 FROM goals WHERE plan = ?').get(String(body.plan || ''))) {
-            throw new Error('Use goal.task for a goal plan');
+          if (m[1].startsWith('plan.')) {
+            const planId = String(body.plan || '');
+            const isGoalPlan = db.prepare(`
+              SELECT 1 FROM goals WHERE plan = ?
+              UNION ALL
+              SELECT 1 FROM plans p JOIN delegators d ON d.id = p.delegator
+              WHERE p.id = ? AND d.kind = 'goal'
+              LIMIT 1
+            `).get(planId, planId);
+            if (isGoalPlan) throw new Error('Use goal.task for a goal plan');
           }
           const result = await core.call(m[1], body);
           gpuCache.at = 0;
