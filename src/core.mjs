@@ -23,6 +23,7 @@ import * as improve from './improve.mjs';
 import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
 import { decide } from './decide.mjs';
+import { brokerAsk } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
@@ -68,7 +69,7 @@ const UNPARK_PROMPT = 'You were parked after your report and are back because ne
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'flow.decide', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript', 'improve.submit']);
+const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'flow.decide', 'decision.ask', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript', 'improve.submit']);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
 const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit', 'goal.submit', 'goal.verdict', 'improve.submit']);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
@@ -7367,6 +7368,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'usage.report': (a, who) => usageReport(who, a),
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
     'flow.decide': (a, who) => decide(local, a, { agent: flowWorker(who).id }),
+    'decision.ask': (a, who) => brokerAsk(local, a, { agent: who.role === 'agent' ? agentRow(who.agent).id : null }),
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
     'review.show': (a, who) => reviewShow(a, who),
     'review.facts': (a, who) => reviewFactsGet(who, a),

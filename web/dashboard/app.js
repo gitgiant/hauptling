@@ -1362,9 +1362,12 @@ function renderUsageBar(u) {
       h('span', { class: 'vname', text: 'API' }), `$${Math.round(b.spent)}/$${b.usd}${v.up_to ? ` ≤${v.up_to.name}` : ''}`));
   }
   // Local model endpoints (PRD "Local models"): up, down or paused; local calls cost nothing, so no bars.
+  // Decision model calls per question, last 24 h (PRD "Decision models"): advisory until calibrated, else the threshold.
+  const decided = (u.decisions || []).map(d => `\n${d.question} v${d.version} (${d.model || '?'}): ${d.calls} call${d.calls === 1 ? '' : 's'}, ${d.advisory ? 'advisory' : d.threshold == null ? 'never sure' : `threshold ${d.threshold}`}`).join('');
   for (const e of u.local || []) {
-    const tip = e.state === 'up' ? `up; loaded: ${e.models.join(', ') || 'none'}${e.busy ? ` · busy, ${e.queued} queued` : ''}`
-      : e.state === 'down' ? `down${e.error ? ` (${e.error})` : ''}: jobs take their fallback` : e.state === 'paused' ? 'paused: jobs take their fallback. Resume: hauptling local unpause' : 'not checked yet';
+    const tip = (e.state === 'up' ? `up; loaded: ${e.models.join(', ') || 'none'}${e.busy ? ` · busy, ${e.queued} queued` : ''}`
+      : e.state === 'down' ? `down${e.error ? ` (${e.error})` : ''}: jobs take their fallback` : e.state === 'paused' ? 'paused: jobs take their fallback. Resume: hauptling local unpause' : 'not checked yet')
+      + (decided ? `\nDecisions, last 24 h:${decided}` : '');
     chips.push(h('span', { class: `uchip local ${e.state === 'down' ? 'full' : ''}${e.state === 'paused' ? ' off' : ''}`, title: `local endpoint ${e.name}: ${tip}` },
       h('span', { class: 'vname', text: e.name }), h('span', { class: 'vnone', text: e.state })));
   }

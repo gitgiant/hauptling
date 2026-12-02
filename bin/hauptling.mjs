@@ -67,7 +67,9 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   models prefer [cheap|balanced|best]      show or set the highest tier workers may use (spawn --allow-tier overrides)
   local add NAME URL | local rm NAME       a llama.cpp endpoint (OpenAI-compatible; e.g. desktop http://desktop:9931)
   local list | local test [ENDPOINT]       endpoints (up/down/paused), models with context and loaded state; a tiny call's latency
-  local pause|unpause [ENDPOINT] | local set JOB on|off   paused/off: jobs take their fallback (JOB: triage, summary, decide, digest, worker)
+  local pause|unpause [ENDPOINT] | local set JOB on|off   paused/off: jobs take their fallback (JOB: triage, summary, decide, decision, digest, worker)
+  local decisions | local calibrate [--question Q] [--target 0.9]   decision questions: calls, labels, threshold or advisory; fit thresholds
+  local label ID yes|no|OPTION|LEVEL       ground truth for a logged decision answer (its id from decide's output)
   vendor disable VENDOR | vendor enable VENDOR   no new workers on that vendor (running and explicitly queued ones keep going)
   pause AGENT | unpause AGENT | restart AGENT   (a queued agent too: it is skipped until unpaused)
   queue [--delegator ID]                   queued agents in the order they start
@@ -106,6 +108,7 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
   test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
+  decide --noul|--choice|--score "Q" … [TEXT | --file F | --each F.jsonl]   a local decision model's answer (decide --help); exit 3: needs a look
   review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show   (reviewers;
                                            facts: what Hauptling checked for this head before you, no model)
   goal submit PLAN.json | goal status | goal mail TASK <text> | goal retry TASK [--model M] [--brief F]
@@ -187,7 +190,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = cliArgs(cmd, rest);
+  const args = cmd === 'decide' ? { _: [] } : cliArgs(cmd, rest); // decide's flags are ordered: it parses its own
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -408,7 +411,20 @@ async function main() {
         const r = await call('local.set', { job: a, on: b === 'on' });
         return out(`${r.job}: ${r.on ? 'on (asks a local model)' : 'off (takes its fallback)'}${r.resumed ? '; it escalates to the judge again' : ''}`);
       }
-      throw new Error('local add NAME URL | local rm NAME | local list | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off');
+      if (sub === 'decisions') {
+        const { summaryText } = await import('../src/decisions.mjs');
+        return out(summaryText(await call('local.decisions')));
+      }
+      if (sub === 'calibrate') {
+        const { calibrateText } = await import('../src/decisions.mjs');
+        return out(calibrateText(await call('local.calibrate', { question: [].concat(args.question ?? [])[0], target: args.target })));
+      }
+      if (sub === 'label') {
+        if (!a || b === undefined) throw new Error('local label ID TRUTH (noul: yes|no; choice: the option; score: the level or its index)');
+        const r = await call('local.label', { id: Number(a), truth: b });
+        return out(`${r.question} v${r.version} #${r.id}: answered ${r.answer}, labelled ${r.truth}.`);
+      }
+      throw new Error('local add NAME URL | local rm NAME | local list | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
     }
     case 'vendor': {
       const [what, vendor] = args._;
@@ -449,6 +465,50 @@ async function main() {
     }
 
     // ----- worker -----
+    case 'decide': {
+      // PRD "Decision models": through the broker (worker token), which picks the endpoint and model and logs the answer.
+      const D = await import('../src/decisions.mjs');
+      const o = D.parseDecideArgs(rest);
+      if (o.help) return out(D.DECIDE_HELP);
+      const base = { questions: D.decideQuestions(o), model: o.model, ...(o.timeout ? { timeoutMs: Number(o.timeout) * 1000 } : {}) };
+      let items;
+      if (o.each) {
+        items = readFileSync(o.each, 'utf8').split('\n').map((l, i) => [l, i + 1]).filter(([l]) => l.trim()).map(([l, n]) => {
+          let j;
+          try { j = JSON.parse(l); } catch { throw new Error(`${o.each}:${n}: not JSON`); }
+          if (typeof j === 'string') return { state: j, subject: o.subject };
+          if (j && (typeof j.state === 'string' || Array.isArray(j.state))) return { state: j.state, subject: j.subject ?? o.subject };
+          throw new Error(`${o.each}:${n}: a JSON string or {"state", "subject"}`);
+        });
+        if (!items.length) throw new Error(`${o.each}: no states`);
+      } else {
+        let state = o.state ?? (o.file ? readFileSync(o.file, 'utf8') : o.text || null);
+        if (state == null) {
+          if (process.stdin.isTTY) throw new Error(`decide: no state (text, --state, --file or stdin)\n${D.DECIDE_HELP}`);
+          state = '';
+          for await (const c of process.stdin) state += c;
+        }
+        items = [{ state, subject: o.subject }];
+      }
+      let look = false;
+      for (let i = 0; i < items.length; i += D.ASK_ITEMS_MAX) {
+        const chunk = items.slice(i, i + D.ASK_ITEMS_MAX);
+        let r;
+        try { r = await call('decision.ask', { ...base, items: chunk }); } catch (e) {
+          if (!/Broker unreachable|No broker is running|restarting|has not answered/.test(e.message)) throw e;
+          console.error(`needs a look: no decision model (${e.message})`);
+          process.exitCode = 3;
+          return;
+        }
+        r.results.forEach((answers, k) => {
+          out(JSON.stringify(answers));
+          for (const l of D.lookLines(answers, items.length > 1 ? `line ${i + k + 1}: ` : '')) console.error(l);
+          if (Object.values(answers).some(a => a.fallback)) look = true;
+        });
+      }
+      if (look) process.exitCode = 3;
+      return;
+    }
     case 'usage': {
       if (args._[0] === 'refresh') {
         const { vendors } = await call('usage.refresh');

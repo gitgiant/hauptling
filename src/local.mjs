@@ -3,6 +3,7 @@ import { request as httpsRequest } from 'node:https';
 import { kvDel, kvGet, kvSet } from './db.mjs';
 import * as triage from './triage.mjs';
 import { PI_LAUNCH } from './pi/worker.mjs';
+import * as decisions from './decisions.mjs';
 
 /**
  * Local model endpoints (PRD "Local models"): llama.cpp servers or routers on the tailnet, OpenAI-compatible.
@@ -12,12 +13,18 @@ import { PI_LAUNCH } from './pi/worker.mjs';
  */
 
 /** Jobs and their queue priority: lower goes first. `test` is `hauptling local test`. */
-export const PRIORITY = { test: 0, decide: 0, digest: 0, summary: 1, triage: 2, worker: 3 };
-export const JOBS = ['triage', 'summary', 'decide', 'digest', 'worker'];
+export const PRIORITY = { test: 0, decide: 0, decision: 0, digest: 0, summary: 1, triage: 2, worker: 3 };
+export const JOBS = ['triage', 'summary', 'decide', 'decision', 'digest', 'worker'];
 /** Extra tokens a call that lets the model think gets on top of its answer's. */
 export const THINK_TOKENS = 4096;
 
 const trimUrl = (u) => String(u || '').replace(/\/+$/, '');
+
+/**
+ * Whether a job may use a model on an endpoint: its `jobs` list, else by kind. Without a list, the `decision` job takes
+ * decision models (`/v1/systemone`, see `decisions.isDecisionModel`) and every other job the rest.
+ */
+export const jobAllows = (ep, job, id) => (Array.isArray(ep.jobs[job]) ? ep.jobs[job].includes(id) : (job === 'decision') === decisions.isDecisionModel(id, ep));
 
 /**
  * `local` from models.json, normalised. Shape: `{endpoints: [{name, url, api: "openai", key?, models?: {<id>: {tier?,
@@ -37,16 +44,15 @@ export const DEFAULT_WORKER_CTX = WORKER_MIN_CTX;
 
 /**
  * The `local` worker vendor as a models.json vendor entry (it isn't one: `local` is a top-level key): every endpoint's
- * models its `jobs.worker` allows (default all), discovered (`discovered`, from `createLocal().discovered()`) or
+ * models its `jobs.worker` allows (default: all but decision models), discovered (`discovered`, from `createLocal().discovered()`) or
  * configured, tier 0 unless set, price 0. A model on several endpoints belongs to the first.
  */
 export function localVendor(cfg, discovered = null) {
   const models = [], seen = new Set();
   for (const ep of localConfig(cfg).endpoints) {
     const found = discovered?.endpoints?.find(e => e.name === ep.name)?.models || [];
-    const allowed = Array.isArray(ep.jobs.worker) ? ep.jobs.worker : null;
     for (const id of [...found.map(m => m.id), ...Object.keys(ep.models)]) {
-      if (seen.has(id) || (allowed && !allowed.includes(id))) continue;
+      if (seen.has(id) || !jobAllows(ep, 'worker', id)) continue;
       seen.add(id);
       const m = found.find(x => x.id === id) || {}, c = ep.models[id] || {};
       models.push({ id, model: id, tier: Number.isInteger(c.tier) ? c.tier : 0, endpoint: ep.name, ctx: m.ctx ?? c.ctx ?? null, loaded: m.loaded ?? null,
@@ -110,7 +116,7 @@ function usageOf(j, into) {
  * @param {() => object} o.config  models.json (the `local` part is read on every check and call)
  * @param {typeof fetch} [o.fetch]
  */
-export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000 }) {
+export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000, catalogueDir = decisions.CATALOGUE_DIR }) {
   /** name → {up, checkedAt, error, models, busy, waiters, ctx} */
   const states = new Map();
   let seq = 0, timer = null;
@@ -219,7 +225,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   function usable(ep, job) {
     const st = stateOf(ep.name);
     const ids = st.models.map(m => m.id);
-    const prefs = Array.isArray(ep.jobs[job]) ? ep.jobs[job].filter(id => ids.includes(id)) : ids;
+    const kind = ids.filter(id => jobAllows(ep, job, id));
+    const prefs = Array.isArray(ep.jobs[job]) ? ep.jobs[job].filter(id => ids.includes(id)) : job === 'decision' ? decisions.decisionOrder(kind) : kind;
     return prefs.map(id => st.models.find(m => m.id === id)).filter(m => m.loaded || ep.models[m.id]?.load === true);
   }
 
@@ -252,8 +259,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     return { reason: first || `no local endpoint has ${model}` };
   }
 
-  /** Endpoint and model for a job, or the fallback reason of the first endpoint. */
-  async function choose(job, only) {
+  /** Endpoint and model for a job, or the fallback reason of the first endpoint. `pick` chooses among the usable models. */
+  async function choose(job, only, pick = (l) => l[0]) {
     const eps = endpoints().filter(e => !only || e.name === only);
     if (!eps.length) return { fallback: 'no endpoint' };
     let first = null;
@@ -264,9 +271,9 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       else {
         if (st.up === null) await check(ep); // never checked yet (the broker just started)
         if (!st.up) reason = 'down';
-        else if (!usable(ep, job).length) reason = 'no model';
+        else if (!pick(usable(ep, job))) reason = 'no model';
       }
-      if (!reason) return { ep, model: usable(ep, job)[0].id };
+      if (!reason) return { ep, model: pick(usable(ep, job)).id };
       first ||= reason;
     }
     return { fallback: first };
@@ -354,6 +361,64 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       slot.release();
     }
   }
+
+  /**
+   * A decision model's answer (job `decision`): `POST <endpoint>/v1/systemone` with `body` and the chosen model. The job's
+   * first usable model, or its second for `hard` questions (the first when there is no second); `model` asks for one.
+   * Never throws for the endpoint's state: `{json, model, endpoint, ms, gpuMs}` or `{fallback, detail?}` as `call`.
+   */
+  async function systemone({ body, hard = false, model: want = null, timeoutMs = 60e3, agent = null, endpoint = null }) {
+    const job = 'decision', t0 = now();
+    const fb = (fallback, extra = {}) => { record({ job, agent, outcome: fallback, ms: now() - t0, ...extra }); return { fallback, ...(extra.detail ? { detail: extra.detail } : {}) }; };
+    if (!jobOn(job)) return fb('off');
+    const pick = await choose(job, endpoint, (l) => (want ? l.find(m => m.id === want) : hard ? l[1] || l[0] : l[0]));
+    if (pick.fallback) return fb(pick.fallback, { endpoint, detail: want && pick.fallback === 'no model' ? `${want} isn't a usable decision model` : undefined });
+    const { ep, model } = pick;
+    const slot = await acquire(ep.name, PRIORITY[job], timeoutMs - (now() - t0));
+    if (!slot.ok) return fb(slot.reason, { endpoint: ep.name, model });
+    const ctl = new AbortController();
+    let timer = null;
+    try {
+      const unready = await load(ep, model, t0 + timeoutMs);
+      if (unready) return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail });
+      const left = timeoutMs - (now() - t0);
+      if (left <= 0) return fb('busy', { endpoint: ep.name, model });
+      timer = setTimeout(() => ctl.abort(), left);
+      const sent = now();
+      let r, j;
+      try {
+        r = await get(`${ep.url}/v1/systemone`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify({ ...body, model }), signal: ctl.signal });
+        j = await r.json();
+      } catch (e) {
+        if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
+        if (r) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: not JSON` });
+        const st = stateOf(ep.name);
+        Object.assign(st, { up: false, error: e.cause?.code || e.message, checkedAt: now() });
+        return fb('down', { endpoint: ep.name, model, detail: st.error });
+      }
+      if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || j?.error || '').slice(0, 200)}` });
+      const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
+      const ms = now() - sent;
+      const got = { endpoint: ep.name, model: j?.model || model, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms };
+      record({ job, agent, outcome: 'ok', ms, ...got });
+      return { json: j, ...got, ms };
+    } finally {
+      clearTimeout(timer);
+      slot.release();
+    }
+  }
+
+  let catalogue = null;
+  /** decisions/*.json, loaded once; a bad catalogue is logged and leaves only inline questions. */
+  const questions = () => {
+    if (!catalogue) try { catalogue = decisions.loadCatalogue(catalogueDir); } catch (e) { log(`local: ${e.message}`); catalogue = new Map(); }
+    return catalogue;
+  };
+  /** `local.decide({state, questions, model?, subject?, agent?, timeoutMs?})`: see `decisions.ask`. */
+  const decide = (a) => decisions.ask({ db, now, catalogue: questions(), post: (o) => systemone({ ...o, endpoint: a.endpoint ?? null }), ...a });
+  /** For the dashboard: decision calls per question in the last 24 h (count, advisory or threshold). */
+  const decisionChips = () => decisions.summary(db, questions(), { since: new Date(now() - 86400e3).toISOString() }).filter(r => r.recent)
+    .map(r => ({ question: r.question, version: r.version, model: r.model, calls: r.recent, advisory: r.advisory, threshold: r.threshold }));
 
   /**
    * The worker proxy: `/local/<endpoint>/v1/...` passed through to the endpoint (streaming included), in the same
@@ -468,7 +533,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
         return {
           name: ep.name, url: ep.url, up: st.up, paused: paused(ep.name), checked_at: st.checkedAt ? new Date(st.checkedAt).toISOString() : null,
           error: st.error, busy: st.busy, queued: st.waiters.length, worker: workersOf()[ep.name] ?? null,
-          models: st.models.map(m => ({ ...m, tier: Number.isInteger(ep.models[m.id]?.tier) ? ep.models[m.id].tier : 0, load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => !Array.isArray(ep.jobs[j]) || ep.jobs[j].includes(m.id)) })),
+          models: st.models.map(m => ({ ...m, tier: Number.isInteger(ep.models[m.id]?.tier) ? ep.models[m.id].tier : 0, load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => jobAllows(ep, j, m.id)) })),
         };
       }),
       off: JOBS.filter(j => !jobOn(j)),
@@ -500,11 +565,14 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       case 'local.test': return test(args.endpoint);
       case 'local.pause': return { endpoints: setPaused(args.endpoint, args.paused !== false) };
       case 'local.set': return setJob(args.job, args.on !== false);
+      case 'local.decisions': return decisions.summary(db, questions());
+      case 'local.calibrate': return decisions.calibrate(db, { question: args.question || null, ...(args.target != null ? { target: Number(args.target) } : {}), at: new Date(now()).toISOString() });
+      case 'local.label': return decisions.labelDecision(db, Number(args.id), args.truth, { at: new Date(now()).toISOString(), catalogue: questions() });
       default: throw new Error(`Unknown call ${name}`);
     }
   }
 
-  return { start, stop, refresh, check, call, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
+  return { start, stop, refresh, check, call, systemone, decide, decisionChips, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
 }
 
 /** `hauptling local list` as text. */

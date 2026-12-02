@@ -51,15 +51,58 @@ function question({ kind, input, means, options, range } = {}) {
   return q;
 }
 
+/** A score range a decision model can take as levels: whole numbers, 2–10 of them. */
+const levelsOf = ([min, max]) => (Number.isInteger(min) && Number.isInteger(max) && max - min >= 1 && max - min <= 9 ? Array.from({ length: max - min + 1 }, (_, i) => min + i) : null);
+
 /**
- * One judgment: {answer, p, model} or {fallback}. A too long input is not cut (the part left out may be what counts):
- * it falls back.
+ * A flow question as a decision model question (PRD "Decision models", uses: flows): yesno → noul, choice → choice
+ * (plus "none" unless an option has that name), score → score over the range's whole numbers. Null when it can't be one
+ * (a score range of more than 10 or fractional steps, more than 25 options): the chat model takes it.
+ */
+export function systemOneQuestion(q) {
+  if (q.kind === 'yesno') return { type: 'noul', instructions: 'Is this true of the input?', criteria: q.means || '(no definition)' };
+  if (q.kind === 'choice') {
+    const opts = Object.fromEntries(q.options.map(o => [o.name, o.means || o.name]));
+    if (!Object.hasOwn(opts, 'none')) opts.none = 'None of the other options fits the input.';
+    return Object.keys(opts).length <= 26 ? { type: 'choice', instructions: 'Which option fits the input? Go by each option\'s definition, not by its name.', criteria: opts } : null;
+  }
+  const levels = levelsOf(q.range);
+  return levels ? { type: 'score', instructions: `Score the input from ${q.range[0]} (lowest) to ${q.range[1]} (highest):\n${q.means}`, criteria: levels.map(String) } : null;
+}
+
+/** A decision model's answer as a flow's {answer, p, model, threshold?}, or {fallback}. */
+function fromSystemOne(q, r) {
+  if (!r || r.fallback) return { fallback: r?.fallback || 'empty' };
+  let answer = r.answer;
+  if (q.kind === 'choice' && answer === 'none' && !q.options.some(o => o.name === 'none')) return { fallback: 'no option fits' };
+  if (q.kind === 'score') answer = q.range[0] + r.answer;
+  // Calibrated: the question's own threshold (none reached: never sure); advisory: the flow's.
+  return { answer, p: r.p, model: r.model, ...(r.advisory ? {} : { threshold: r.threshold ?? 2 }) };
+}
+
+/**
+ * One judgment: {answer, p, model, threshold?} or {fallback}. A decision model (`local.decide`, job `decision`) is asked
+ * first; when it has none to offer (no model, off, down, an error) the chat model is (job `decide`). A too long input is
+ * not cut (the part left out may be what counts): it falls back.
  */
 export async function decide(local, args, { agent = null } = {}) {
   const q = question(args);
   if (!local) return { fallback: 'no endpoint' };
   if (q.input.length > DECIDE_INPUT_MAX) return { fallback: 'input too long' };
   const timeoutMs = Math.min(DECIDE_TIMEOUT_MS, Math.max(1000, Number(args.timeoutMs) || DECIDE_TIMEOUT_MS));
+  const sq = typeof local.decide === 'function' ? systemOneQuestion(q) : null;
+  if (sq) {
+    const t0 = Date.now();
+    const r = (await local.decide({ state: q.input, questions: { q: sq }, agent, timeoutMs }))?.q;
+    if (r && (!r.fallback || ['timeout', 'busy', 'paused'].includes(r.fallback))) return fromSystemOne(q, r);
+    const left = timeoutMs - (Date.now() - t0);
+    if (left < 1000) return { fallback: r?.fallback || 'timeout' };
+    return chat(local, q, left, agent);
+  }
+  return chat(local, q, timeoutMs, agent);
+}
+
+async function chat(local, q, timeoutMs, agent) {
   const r = await local.call('decide', { messages: decideMessages(q), json: true, maxTokens: 100, timeoutMs, agent });
   if (r.fallback) return { fallback: r.fallback };
   const d = parseDecision(q, r.text);
