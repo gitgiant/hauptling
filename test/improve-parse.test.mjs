@@ -93,3 +93,33 @@ test('shell reads, edits and test commands', () => {
   assert.equal(toolKind('claude', 'Glob'), 'search');
   assert.equal(toolKind('claude', 'Whatever'), 'other');
 });
+
+test('pi (local) session: messages, tool calls with results, a turn per request with its context, usage', async () => {
+  const { parsePi, turnCount, loadTranscript } = await import('../src/improve.mjs');
+  const text = fixture('pi-session.jsonl');
+  const t = parsePi(text);
+  assert.equal(t.vendor, 'local');
+  assert.equal(t.sessionId, '01a236c4-8ef8-7322-a50e-07f9274ed3b2');
+  assert.equal(t.model, 'Qwen3.6-35B-A3B');
+  assert.equal(t.cwd, '/work');
+  assert.deepEqual(t.messages.map(m => [m.role, m.text]), [['user', 'Read your brief'], ['assistant', 'All done.']], 'injected Hauptling messages left out');
+  assert.deepEqual(t.tools.map(c => [c.name, c.kind, c.turn, c.error]), [['bash', 'shell', 0, false], ['read', 'read', 1, false]]);
+  assert.equal(t.tools[0].command, 'seq 1 3000');
+  assert.deepEqual(t.tools[1].read, { path: 'a.txt', whole: true });
+  assert.equal(t.tools[1].result, 'hello\n', 'mail appended to a tool result is not its output');
+  assert.deepEqual(t.turns.map(u => u.ctx), [1000, 2000, 3000]);
+  assert.deepEqual(t.usage, { in: 6000, out: 150, cached: 600 });
+  assert.deepEqual(parseTranscript('local', text), t);
+  assert.equal(toolKind('local', 'grep'), 'search');
+  assert.equal(turnCount(new URL('./fixtures/transcripts/pi-session.jsonl', import.meta.url).pathname), 3, 'told apart from Claude by its header');
+  const m = transcriptMetrics(t);
+  assert.equal(m.tool_calls, 2);
+  // A kept transcript dir: the slot-relative layout parking and copyTranscript write.
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'hl-kept-'));
+  mkdirSync(join(dir, 'pi', 'sessions'), { recursive: true });
+  writeFileSync(join(dir, 'pi', 'sessions', `2026-12-02T12-39-41-049Z_${t.sessionId}.jsonl`), text);
+  assert.deepEqual(loadTranscript(dir, 'local').usage, t.usage);
+});

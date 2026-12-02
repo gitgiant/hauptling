@@ -1430,3 +1430,43 @@ test('faster test loop stage 3: a slow full suite is sharded by free cores; a wo
   assert.equal(run(picked.id).job.shards, undefined, 'a selector is not the full suite');
   assert.equal(run(picked.id).job.select, undefined, 'and needs no selection');
 });
+
+test('spawn --vendor local starts a pi worker on the local endpoint\'s model; restart resumes its session', async () => {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const local = { endpoints: [{ name: 'desktop', url: 'http://desktop:9931', models: { 'Qwen3.6-35B-A3B': { ctx: 65536 }, 'gemma4-12b': { ctx: 8192 } } }] };
+  const core = createCore({ db, host, github: fakeGithub(), keys: { ...keyStore, getBudget: () => null }, models: () => ({ ...loadModels(join(tmpdir(), 'none.json')), local }), workerUrl: 'http://hauptling-egress:47800', runnerToken: 'RUN' });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  await assert.rejects(core.call('spawn', { brief: 'task', vendor: 'local', model: 'gemma4-12b' }), /8192 tokens of context; a worker needs at least 49152/);
+  await assert.rejects(core.call('spawn', { brief: 'task', vendor: 'locals', model: 'x' }), /claude, codex, agy or local/);
+  const r = await core.call('spawn', { brief: '# Fix the parser\nDo it.', vendor: 'local', model: 'Qwen3.6-35B-A3B' });
+  assert.match(r.id, /^local_qwen3\.6-35b-a3b_[0-9a-f]{5}$/);
+  assert.equal(r.billing, 'plan');
+  await settle();
+  const [, , id, , argv, env] = host.calls.find(c => c[0] === 'tmux');
+  assert.equal(id, r.id);
+  assert.deepEqual(argv.slice(0, 5), ['pi', '--provider', 'hauptling-local', '--model', 'Qwen3.6-35B-A3B']);
+  assert.match(argv.at(-1), /brief/);
+  assert.deepEqual(JSON.parse(env.HAUPTLING_LOCAL), { endpoint: 'desktop', models: [{ id: 'Qwen3.6-35B-A3B', ctx: 65536, reasoning: true }, { id: 'gemma4-12b', ctx: 8192, reasoning: false }] });
+  assert.equal(env.HAUPTLING_BROKER, 'http://hauptling-egress:47800');
+  // A lean brief: the task and the rules it can't do without (the rest is its skill and appended prompt).
+  assert.match(host.state.input, /^# Fix the parser/);
+  assert.match(host.state.input, /hauptling report/);
+  assert.doesNotMatch(host.state.input, /Token budget|subagent/);
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(r.id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  const start = await core.call('hook', { vendor: 'local', event: 'SessionStart', sessionId: 'pi-sess-1', model: 'Qwen3.6-35B-A3B', cwd: '/work' }, who);
+  assert.match(start.context, new RegExp(`identity: ${r.id}`));
+  const u = await core.call('usage.report', { vendor: 'local', payload: { session_id: 'pi-sess-1', tokens_in: 3000, tokens_out: 100, context_pct: 85 } }, who);
+  assert.equal(typeof u.text, 'string');
+  const usage = JSON.parse(db.prepare('SELECT usage FROM agents WHERE id = ?').get(r.id).usage);
+  assert.equal(usage.tokens_in, 3000);
+  assert.equal(usage.cost_usd, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM kv WHERE key LIKE 'rotate-worker:%'").get().n, 0, 'pi compacts its own context: no rotation');
+  let options;
+  host.restartWorker = async (o) => { options = o; return true; };
+  await core.call('restart', { agent: r.id });
+  assert.deepEqual(options.resumeArgv.slice(-3, -1), ['--session', 'pi-sess-1']);
+  assert.equal(options.resumeArgv[0], 'pi');
+  db.close();
+});

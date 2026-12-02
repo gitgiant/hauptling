@@ -90,6 +90,17 @@ function codex(p, price, api) {
   return withCost(u, null, price, { api });
 }
 
+/**
+ * A pi worker's usage (src/pi/hauptling.mjs): session token totals summed from its assistant messages, the last
+ * request's context. A local model costs nothing and has no limit windows.
+ */
+function local(p, price, api) {
+  const ctx = num(p.context_pct) ?? (num(p.context_tokens) != null && num(p.context_window) > 0 ? (p.context_tokens / p.context_window) * 100 : null);
+  const u = { model: typeof p.model === 'string' ? p.model : null, tokens_in: num(p.tokens_in), tokens_out: num(p.tokens_out),
+    ...(num(p.cache_read) != null ? { cache_read_tokens: num(p.cache_read) } : {}), context_pct: pct(ctx), limits: [] };
+  return withCost(u, null, price || { usd_in: 0, usd_out: 0, usd_cache: 0 }, { api });
+}
+
 /** The cost the vendor itself put in its payload, or null. */
 export function reportedCost(vendor, payload) {
   return num(vendor === 'claude' ? payload?.cost?.total_cost_usd : vendor === 'agy' ? payload?.cost?.total_usd : null);
@@ -104,6 +115,7 @@ export function normalizeUsage(vendor, payload, price = null, { api = false } = 
   if (vendor === 'claude') return claude(payload, price, api);
   if (vendor === 'agy') return agy(payload, price, api);
   if (vendor === 'codex') return codex(payload, price, api);
+  if (vendor === 'local') return local(payload, price, api);
   throw new Error(`Unknown vendor ${vendor}`);
 }
 

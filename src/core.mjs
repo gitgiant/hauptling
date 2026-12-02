@@ -13,7 +13,8 @@ import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
 import { SESSION_RE } from './delegators.mjs';
-import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, now, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
+import { WORKER_MIN_CTX, withLocalVendor, workerLocalEnv } from './local.mjs';
+import { MAIL_MAX, STATUS_MAX, bounded, githubSlug, hex, isFamily, isWorkerVendor, now, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
 import { DONE_WORDS, ruleFor } from './rules.mjs';
@@ -132,7 +133,7 @@ const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
 
-export function createCore({ db, host, github, notify = () => false, models = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
   const changing = new Set();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
   const launching = new Set();
@@ -143,6 +144,8 @@ export function createCore({ db, host, github, notify = () => false, models = lo
   bus.setMaxListeners(0);
   const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const { getKey, getBudget, getUpTo, periodStart, periodEnd, STOP_AT } = keys;
+  /** models.json plus the `local` worker vendor: the local endpoints' models (PRD "Local models" phase 2). */
+  const models = () => withLocalVendor(baseModels(), local?.discovered?.() ?? null);
   /** vendor → slots signed in to its plan, for keys with a ceiling (read before placing; unknown = all). */
   const planSlots = new Map();
   const mustAgent = (id) => { const a = agentRow(id) || agentRow(mail.resolve(db, id)); if (!a) throw new Error(`No agent ${id}`); return a; };
@@ -409,6 +412,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Do not push.
 ${common}`;
     }
+    if (a.vendor === 'local') return localBrief(a);
     return `${WORKER_RULES}
 
 ---
@@ -421,6 +425,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Write and fix your own tests. ${delegatorRow(a.delegator)?.gate ? 'While you iterate, run only the tests for what you changed, with your usual commands. Don\'t run the whole suite before you report: your report runs it (the merge gate), and a failure comes back to you as a message.' : 'Run them with your usual commands.'} \`hauptling test request --selector "<tests>"\` runs them on a clean checkout of your HEAD: it returns at once and the result arrives as a message, so keep working or end your turn (don't wait or poll). GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself. Suites hauptling.json lists under "host" (they can't run in a container): \`--host\` runs them on the host, as the merge gate does, if the user allows that repo.${a.start_from ? `
 - Spec tests from a test writer are already committed on your branch (files/suites named "spec"). Make them pass; do not weaken or delete them. If one contradicts the spec, \`hauptling ask\` the user.` : ''}
 ${common} Keep the session open afterwards: CI failures and review notes arrive as messages.`;
+  }
+
+  /**
+   * A pi worker's brief: a small model's context is tight, so the task and the few rules it can't do without. The rest
+   * (asking, test requests, flows) is in its `hauptling-worker` skill and appended system prompt (src/pi/).
+   */
+  function localBrief(a) {
+    return `${a.brief.trim()}${buildsOn(a)}
+
+---
+Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
+- Work only in this clone. Commit your work on ${a.branch}; do not push.
+- Run the tests for what you change. ${delegatorRow(a.delegator)?.gate ? 'Not the whole suite: your report runs it, and a failure comes back to you as a message.' : ''}
+- When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.
+- Messages from Hauptling (mail, test results, review notes) arrive later as new prompts: act on them.`;
   }
 
   async function spawn(opts) {
@@ -453,7 +472,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const wantHost = checkHost(pin, repo);
     checkHost(wantHost ?? drow.host, repo);
     const cfg = models();
-    if (vendor && !isFamily(vendor)) throw new Error(`Vendor must be claude, codex or agy, got "${vendor}"`);
+    if (vendor && !isWorkerVendor(vendor)) throw new Error(`Vendor must be claude, codex, agy or local, got "${vendor}"`);
     refuseDisabled(cfg, vendor, model);
     if (testWriter) refuseDisabled(cfg, testWriter.vendor, testWriter.model);
     if (reviewVendor && !isFamily(reviewVendor)) throw new Error(`Review vendor must be claude, codex or agy, got "${reviewVendor}"`);
@@ -471,6 +490,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     vendor ||= rotate(cfg, v => picked(v, model));
     const entry = checkTier(cfg, vendor, model ? findModel(cfg, vendor, model) : pick(cfg, vendor, mode, difficulty), allowTier);
     const eff = effortFor(cfg, vendor, entry, effort);
+    if (vendor === 'local' && entry.ctx != null && entry.ctx < WORKER_MIN_CTX) throw new Error(`local ${entry.id} has ${entry.ctx} tokens of context; a worker needs at least ${WORKER_MIN_CTX} (raise --ctx-size on ${entry.endpoint})`);
     if (!brief?.trim()) throw new Error('Brief is empty');
     // A satellite has its own keys, so only a spawn that can't run anywhere else is refused here.
     const elsewhere = Boolean(hub) && (wantHost ?? drow.host) !== 'hub' && Boolean(githubSlug(repo)) && Boolean(db.prepare('SELECT 1 FROM hosts WHERE key_hash IS NOT NULL').get());
@@ -1055,7 +1075,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   // Workers: one mail asks for a progress note; once idle with a note newer than the mail, a fresh restart.
   const rotateKey = (id) => `rotate-worker:${id}`;
   async function workerContext(a, pct) {
-    if (pct == null || a.vendor === 'agy' || a.host !== 'hub') return;
+    // pi (local) compacts its own context early (its settings), so it isn't rotated either.
+    if (pct == null || a.vendor === 'agy' || a.vendor === 'local' || a.host !== 'hub') return;
     const key = rotateKey(a.id);
     if (kvGet(db, key)) {
       if (pct < contextPct() / 2) kvDel(db, key); // a fresh session already
@@ -1469,11 +1490,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       const again = unpark?.paused ? UNPAUSE_PREAMBLE : unpark?.mail ? UNPARK_PROMPT : RESUME_PROMPT;
       if (a.vendor === 'claude') resumeArgv = [...args, '--resume', a.session_id, again];
       if (a.vendor === 'codex') resumeArgv = [args[0], 'resume', ...args.slice(1), a.session_id, again];
+      if (a.vendor === 'local') resumeArgv = [...args, '--session', a.session_id, again];
     }
     return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text), beforeLaunch,
       mcp, codegraphCache: cg ? codegraph.cacheDir(a.repo) : null,
       env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl,
         ...(process.env.HAUPTLING_MACHINE ? { HAUPTLING_MACHINE: process.env.HAUPTLING_MACHINE } : {}), // its status line's first field
+        // A pi worker's endpoint and models, for its models.json (written by `hauptling prepare local`).
+        ...(a.vendor === 'local' ? { HAUPTLING_LOCAL: workerLocalEnv(cfg.vendors.local, a.model) } : {}),
         // A goal's planner keeps its prompt cache an hour, so a wake within goals.WARM_MS resumes warm (PRD "Software Factory" part 4).
         // Claude Code's own default is 1 h on a subscription within its limits but 5 min on an API key.
         ...(a.role === 'plan' && a.vendor === 'claude' ? { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' } : {}) } };

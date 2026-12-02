@@ -7,8 +7,11 @@ import { dirname, join, relative, sep } from 'node:path';
  * named by the session id, under each vendor's session root. Never credentials or other slot files.
  */
 
-/** Session roots inside a slot dir (`~/.hauptling/slots/<slot>/`), per vendor. agy: none known, so it unparks fresh. */
-export const SESSION_ROOTS = { claude: ['claude/projects'], codex: ['codex/sessions', 'codex-key/sessions'], agy: [] };
+/**
+ * Session roots inside a slot dir (`~/.hauptling/slots/<slot>/`), per vendor. agy: none known, so it unparks fresh.
+ * local (pi): `pi/sessions/--<cwd>--/<time>_<id>.jsonl` (`--session-dir`, src/local.mjs PI_SESSIONS).
+ */
+export const SESSION_ROOTS = { claude: ['claude/projects'], codex: ['codex/sessions', 'codex-key/sessions'], agy: [], local: ['pi/sessions'] };
 
 const ID = /^[A-Za-z0-9_-]{4,128}$/;
 
@@ -26,7 +29,7 @@ function files(dir, out = []) {
 
 /**
  * Transcript files of `sessionId` in a slot dir, as slot-relative paths. Claude: `projects/<cwd>/<id>.jsonl` and
- * everything under `projects/<cwd>/<id>/` (subagent transcripts, tool results). Codex: rollout files whose name
+ * everything under `projects/<cwd>/<id>/` (subagent transcripts, tool results). Codex and pi: .jsonl files whose name
  * contains the id, anywhere under `sessions/`.
  */
 export function sessionFiles(slotRoot, vendor, sessionId) {

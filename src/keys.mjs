@@ -29,6 +29,7 @@ const file = (vendor) => {
 };
 
 export function getKey(vendor) {
+  if (!KEY_ENV[vendor]) return null; // a vendor without API keys (local: pi workers on a local endpoint)
   const f = file(vendor);
   return existsSync(f) ? readFileSync(f, 'utf8').trim() || null : null;
 }
