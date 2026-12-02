@@ -50,12 +50,15 @@ function withCost(u, reported, price, { api = false, estimatedFlag = false } = {
   return { ...u, cost_usd: estimateCost(price, u.tokens_in, u.tokens_out, u.cache_read_tokens), cost_estimated: true };
 }
 
+/** The size of the context window `context_pct` is of, when the vendor says. */
+const windowSize = (size) => (num(size) > 0 ? { context_window: size } : {});
+
 function claude(j, price, api) {
   const cw = j.context_window || {};
   const limits = [['5h', j.rate_limits?.five_hour], ['week', j.rate_limits?.seven_day]]
     .filter(([, l]) => l && num(l.used_percentage) != null)
     .map(([window, l]) => ({ window, used_pct: pct(l.used_percentage), resets_at: iso(l.resets_at) }));
-  const u = { model: j.model?.id || null, tokens_in: num(cw.total_input_tokens), tokens_out: num(cw.total_output_tokens), context_pct: pct(cw.used_percentage), limits };
+  const u = { model: j.model?.id || null, tokens_in: num(cw.total_input_tokens), tokens_out: num(cw.total_output_tokens), context_pct: pct(cw.used_percentage), ...windowSize(cw.context_window_size), limits };
   return withCost(u, reportedCost('claude', j), price, { api });
 }
 
@@ -74,7 +77,7 @@ function agy(j, price, api) {
     const resets = /^\d{4}-/.test(q.reset_time) && Date.parse(q.reset_time) > 0 ? q.reset_time : num(q.reset_in_seconds) > 0 ? new Date(Date.now() + q.reset_in_seconds * 1000).toISOString() : null;
     if (!byWindow[window] || used > byWindow[window].used_pct) byWindow[window] = { window, used_pct: used, resets_at: resets };
   }
-  const u = { model: j.model?.id || null, tokens_in: num(cw.total_input_tokens), tokens_out: num(cw.total_output_tokens), context_pct: pct(cw.used_percentage), limits: Object.values(byWindow) };
+  const u = { model: j.model?.id || null, tokens_in: num(cw.total_input_tokens), tokens_out: num(cw.total_output_tokens), context_pct: pct(cw.used_percentage), ...windowSize(cw.context_window_size), limits: Object.values(byWindow) };
   return withCost(u, reportedCost('agy', j), price, { api, estimatedFlag: j.cost?.estimated });
 }
 
@@ -86,7 +89,7 @@ function codex(p, price, api) {
   const limits = ['primary', 'secondary'].map(k => p.rate_limits?.[k]).filter(l => l && num(l.used_percent) != null)
     .map(l => ({ window: windowName(l.window_minutes), used_pct: pct(l.used_percent), resets_at: iso(l.resets_at) }));
   // input_tokens includes the cached ones, which cost less and weigh less in a goal's token budget (PRD "Software Factory" part 4).
-  const u = { model: null, tokens_in: num(total.input_tokens), tokens_out: num(total.output_tokens), ...(num(total.cached_input_tokens) != null ? { cache_read_tokens: num(total.cached_input_tokens) } : {}), context_pct: pct(ctx), limits };
+  const u = { model: null, tokens_in: num(total.input_tokens), tokens_out: num(total.output_tokens), ...(num(total.cached_input_tokens) != null ? { cache_read_tokens: num(total.cached_input_tokens) } : {}), context_pct: pct(ctx), ...(num(last.total_tokens) != null ? { context_tokens: last.total_tokens } : {}), limits };
   return withCost(u, null, price, { api });
 }
 
@@ -97,7 +100,8 @@ function codex(p, price, api) {
 function local(p, price, api) {
   const ctx = num(p.context_pct) ?? (num(p.context_tokens) != null && num(p.context_window) > 0 ? (p.context_tokens / p.context_window) * 100 : null);
   const u = { model: typeof p.model === 'string' ? p.model : null, tokens_in: num(p.tokens_in), tokens_out: num(p.tokens_out),
-    ...(num(p.cache_read) != null ? { cache_read_tokens: num(p.cache_read) } : {}), context_pct: pct(ctx), limits: [] };
+    ...(num(p.cache_read) != null ? { cache_read_tokens: num(p.cache_read) } : {}), context_pct: pct(ctx),
+    ...(num(p.context_tokens) != null ? { context_tokens: p.context_tokens } : {}), limits: [] };
   return withCost(u, null, price || { usd_in: 0, usd_out: 0, usd_cache: 0 }, { api });
 }
 

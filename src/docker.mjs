@@ -1145,6 +1145,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     smallFixPoints: () => config().smallFixPoints,
     /** A PR or final reviewer is mailed to give its verdict after this many turns of a round (default 15). */
     reviewTurns: () => config().reviewTurns,
+    /** ...and once its context passes this many thousand tokens (default 100). */
+    reviewContextK: () => config().reviewContextK,
     localTurns: () => config().localTurns,
     testRoundAsk: () => config().testRoundAsk,
     flakyRerun: () => config().flakyRerun,

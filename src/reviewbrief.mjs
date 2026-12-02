@@ -1,5 +1,5 @@
 // Reviewer briefs up front (PRD "Fewer, smaller turns" items 1, 2 and 4): the diff as it goes into a PR or final
-// reviewer's brief and round file, capped, and the few lines on gathering in batches. Pure: no git, no I/O.
+// reviewer's brief, capped, and the few lines on gathering in batches. Pure: no git, no I/O.
 
 /** The diff a brief carries in full up to this many characters; over it: a stat and the largest hunks. */
 export const DIFF_CAP = 60000;

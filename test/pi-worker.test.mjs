@@ -189,7 +189,7 @@ test('usage: a pi worker\'s payload normalises to tokens and context, costs noth
   assert.deepEqual(p, { session_id: 's', model: 'm', tokens_in: 200, tokens_out: 25, cache_read: 90, context_tokens: 6553.6, context_window: 65536, context_pct: 10 });
   assert.deepEqual(usagePayload([]).tokens_in, null);
   const u = normalizeUsage('local', p, { usd_in: 0, usd_out: 0 });
-  assert.deepEqual(u, { model: 'm', tokens_in: 200, tokens_out: 25, cache_read_tokens: 90, context_pct: 10, limits: [], cost_usd: 0, cost_estimated: true });
+  assert.deepEqual(u, { model: 'm', tokens_in: 200, tokens_out: 25, cache_read_tokens: 90, context_pct: 10, context_tokens: 6553.6, limits: [], cost_usd: 0, cost_estimated: true });
   assert.equal(normalizeUsage('local', {}).context_pct, null);
   assert.match(statusLine('local', p), /\S/);
 });

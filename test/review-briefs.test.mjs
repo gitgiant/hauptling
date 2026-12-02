@@ -121,20 +121,50 @@ test('reviewer brief when the facts are not ready by launch: it says so and poin
   assert.match(b, /```diff\ndiff --git a\/src\/x\.mjs/, 'the diff is there all the same');
 });
 
-test('round 2: the mail points to a round file with the diff since the last verdict and fresh facts', async () => {
-  const { db, host, core, row, as, id, rid, passGate } = await reviewed();
+test('round 2: the reviewer starts with no resume; its brief has the last sha, the findings, the report and the new diff', async () => {
+  const { db, host, core, row, as, id, rid, brief, passGate } = await reviewed();
+  const starts = [];
+  const start = host.startWorker;
+  host.startWorker = async (o) => { starts.push(o); return start(o); };
+  await core.call('hook', { vendor: row(rid).vendor, event: 'SessionStart', sessionId: 'sess-old' }, as(rid));
   await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid)); await settle();
   host.state.head = 'bbbb2222';
   host.state.diffs['aaaa1111..HEAD'] = fileDiff('src/x.mjs', [1]).replace('+line', '+fixed line');
-  await core.call('report', { text: 'fixed' }, as(id)); await settle();
+  await core.call('report', { text: 'fixed the bound' }, as(id)); await settle();
   await passGate(); await settle();
-  const mail = db.prepare('SELECT text FROM mail WHERE recipient = ? ORDER BY id DESC').get(rid).text;
-  assert.match(mail, /Review round 2:.*\.hauptling\/round-2\.md/);
-  const round = host.files.get(`${row(rid).dir}/.hauptling/round-2.md`);
-  assert.ok(round, 'round file written');
-  assert.match(round, /since your last verdict \(on aaaa1111\)/);
-  assert.match(round, /## The change \(`git diff aaaa1111\.\.HEAD`\)\n\n```diff[\s\S]*\+fixed line/);
-  assert.match(round, /Facts for \S+ at bbbb2222[\s\S]*lint clean/, 'facts for the new head');
+  assert.equal(row(id).reviewer, rid, 'the same reviewer row');
+  const [o, ...more] = starts.filter(s => s.id === rid);
+  assert.equal(more.length, 0);
+  assert.ok(o, 'started again');
+  assert.equal(o.resumeArgv, undefined);
+  assert.equal(row(rid).state, 'working');
+  const b = brief();
+  assert.match(b, /^# Review round 2/, 'no restart preamble');
+  assert.match(b, /Review only `git diff aaaa1111\.\.HEAD`/);
+  assert.match(b, /## Task brief\n\n# Add thing/);
+  assert.match(b, /1\. high `src\/x\.mjs:1`: Off by one/);
+  assert.match(b, /## The implementer's report since\n\nfixed the bound/);
+  assert.match(b, /## The change \(`git diff aaaa1111\.\.HEAD`\)\n\n```diff[\s\S]*\+fixed line/);
+  assert.match(b, /Facts for \S+ at bbbb2222[\s\S]*lint clean/, 'facts for the new head');
+  assert.match(b, /Start with `git diff --stat`/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ?').get(rid).n, 0, 'the brief says it all');
+});
+
+test('context budget: a reviewer past reviewContextK is mailed once per round', async () => {
+  const { db, host, core, row, as, rid } = await reviewed();
+  db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run('claude', rid);
+  await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'sess-ctx' }, as(rid));
+  const read = (pct) => core.call('usage.report', { vendor: 'claude', payload: { session_id: 'sess-ctx', context_window: { used_percentage: pct, context_window_size: 200000 } } }, as(rid));
+  const mails = () => db.prepare("SELECT text FROM mail WHERE recipient = ? AND text LIKE 'Context budget%'").all(rid);
+  host.reviewContextK = () => undefined;
+  await read(49); await core.poll();
+  assert.equal(mails().length, 0, 'under the default of 100k');
+  await read(60); await core.poll();
+  await read(70); await core.poll();
+  assert.equal(mails().length, 1);
+  assert.match(mails()[0].text, /120k tokens of context on this review round \(budget 100k\)\. Give your verdict now/);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE kind = 'review-turns'").get().n, 1);
+  assert.equal(row(rid).state, 'working');
 });
 
 /** Claude transcript lines: `n` assistant turns from `at` on, a second apart. */
@@ -170,9 +200,11 @@ test('turn budget: the reviewer is mailed once at reviewTurns turns; a new round
   // Round 2: the count starts again from the round's start.
   await core.call('review.submit', { verdict: 'changes', summary: 'x', findings: [{ file: 'a', severity: 'low', text: 'y' }] }, as(rid)); await settle();
   host.state.head = 'cccc3333';
+  db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run(vendor, rid); // it starts again as what it is
   await core.call('report', { text: 'fixed' }, as(id)); await settle();
   await passGate(); await settle();
-  db.prepare("UPDATE agents SET state = 'working' WHERE id = ?").run(rid);
+  db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run('claude', rid);
+  await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'sess-1234' }, as(rid));
   await new Promise(r => setTimeout(r, 1100));
   turns(file, 3, Date.now());
   await core.poll();
