@@ -25,13 +25,19 @@ export const LINTS_DIR = fileURLToPath(new URL('../transcript-lints/', import.me
 
 /**
  * Numeric columns of `agent_metrics`, one per measure. Token counts follow src/usage.mjs: `tokens_in` includes the
- * cached ones. `test_runs`: test commands in its transcript; `test_rounds`: its `hauptling test request` jobs.
+ * cached ones. `turns`: model requests; `ctx_avg`/`ctx_max`: input tokens
+ * per turn, cache reads included; `parallel_share`: of the turns with tool calls, those with more than one; `big_outputs`:
+ * tool results over BIG_OUTPUT chars. `test_runs`: test commands in its transcript; `test_rounds`: its `hauptling test request` jobs.
  */
 export const METRICS = ['duration_s', 'tokens_in', 'tokens_out', 'tokens_cached', 'cost_usd', 'points_5h', 'points_week',
   'tool_calls', 'tool_errors', 'repeated_reads', 'repeated_commands', 'test_runs', 'test_rounds', 'gate_failures',
-  'ci_failures', 'review_rounds', 'mail_in', 'mail_out'];
+  'ci_failures', 'review_rounds', 'mail_in', 'mail_out', 'turns', 'ctx_avg', 'ctx_max', 'parallel_share', 'big_outputs'];
 /** The measures compared with the group's history for the outlier flag (counts and sizes where more is worse). */
-export const OUTLIER_METRICS = ['duration_s', 'tokens_in', 'tokens_out', 'cost_usd', 'tool_calls', 'repeated_reads', 'repeated_commands', 'test_runs'];
+export const OUTLIER_METRICS = ['duration_s', 'tokens_in', 'tokens_out', 'cost_usd', 'tool_calls', 'repeated_reads', 'repeated_commands', 'test_runs', 'turns', 'ctx_avg'];
+/** The METRICS that came with per-turn measuring (`backfillTurns` fills them for agents measured before). */
+export const TURN_METRICS = ['turns', 'ctx_avg', 'ctx_max', 'parallel_share', 'big_outputs'];
+/** A tool result longer than this (chars) counts as a big output. */
+export const BIG_OUTPUT = 10000;
 
 // ---------- the normalized transcript ----------
 
@@ -55,6 +61,12 @@ export const OUTLIER_METRICS = ['duration_s', 'tokens_in', 'tokens_out', 'cost_u
  * @property {string} result      its output, cut to 400 chars
  * @property {number} resultChars its output's full length
  * @property {boolean} error      the vendor marked it failed (or a non-zero exit code)
+ * @property {number|null} turn   index into `turns` of the model request that made it (null: unknown)
+ *
+ * @typedef {object} Turn   one model request
+ * @property {string|null} id     Claude: the message id
+ * @property {string|null} at     ISO time (Claude: its first line; Codex: its token_count event)
+ * @property {number|null} ctx    input tokens, cache reads included
  *
  * @typedef {object} Transcript
  * @property {'claude'|'codex'} vendor
@@ -65,6 +77,7 @@ export const OUTLIER_METRICS = ['duration_s', 'tokens_in', 'tokens_out', 'cost_u
  * @property {string|null} end         last timestamp
  * @property {Message[]} messages      user and assistant text (meta and injected context left out)
  * @property {ToolCall[]} tools
+ * @property {Turn[]} turns          in order; Codex: only those a token_count event closed
  * @property {{in: number, out: number, cached: number}|null} usage   token totals, when the transcript has them
  */
 
@@ -77,7 +90,7 @@ const clipArgs = (v, depth = 0) => {
   if (v && typeof v === 'object') return depth > 4 ? '{…}' : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clipArgs(x, depth + 1)]));
   return v ?? null;
 };
-const empty = (vendor) => ({ vendor, sessionId: null, model: null, cwd: null, start: null, end: null, messages: [], tools: [], usage: null });
+const empty = (vendor) => ({ vendor, sessionId: null, model: null, cwd: null, start: null, end: null, messages: [], tools: [], turns: [], usage: null });
 const jsonLines = (text) => String(text || '').split('\n').flatMap((l) => { if (!l.trim()) return []; try { const j = JSON.parse(l); return j && typeof j === 'object' ? [j] : []; } catch { return []; } });
 const stamp = (t, at) => {
   if (typeof at !== 'string' || Number.isNaN(Date.parse(at))) return null;
@@ -149,7 +162,7 @@ function derive(t, call) {
   }
   return call;
 }
-const newCall = (t, seq, at, id, name, args) => derive(t, { i: seq, at, id: id ?? null, name: String(name || 'unknown'), kind: toolKind(t.vendor, name), args: clipArgs(args ?? {}), command: null, read: null, edits: null, result: '', resultChars: 0, error: false });
+const newCall = (t, seq, at, id, name, args) => derive(t, { i: seq, at, id: id ?? null, name: String(name || 'unknown'), kind: toolKind(t.vendor, name), args: clipArgs(args ?? {}), command: null, read: null, edits: null, result: '', resultChars: 0, error: false, turn: null });
 const setResult = (call, text, error) => { const s = String(text ?? ''); call.result = cut(s, RESULT_MAX); call.resultChars = s.length; call.error = Boolean(error); };
 
 const textOf = (content) => (typeof content === 'string' ? content : Array.isArray(content)
@@ -160,6 +173,8 @@ export function parseClaude(text) {
   const t = empty('claude');
   const pending = new Map();
   const usage = new Map(); // message id → usage (one assistant message is split over several lines, each with it)
+  const turns = new Map(); // message id → index in t.turns
+  const ctxOf = (u) => ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'].reduce((s, k) => s + (Number.isFinite(u[k]) ? u[k] : 0), 0);
   let seq = 0;
   for (const j of jsonLines(text)) {
     if (j.isSidechain) continue;
@@ -171,9 +186,16 @@ export function parseClaude(text) {
     if (j.type === 'assistant') {
       if (typeof m.model === 'string' && !m.model.startsWith('<')) t.model = m.model;
       if (m.usage && typeof m.usage === 'object') usage.set(m.id || `line${seq}`, m.usage);
+      let turn = null;
+      if (!String(m.model || '').startsWith('<')) { // `<synthetic>`: written by the CLI, no model request
+        const key = m.id || `line${seq}:${t.turns.length}`;
+        if (!turns.has(key)) { turns.set(key, t.turns.length); t.turns.push({ id: m.id || null, at, ctx: null }); }
+        turn = turns.get(key);
+        if (m.usage && typeof m.usage === 'object') t.turns[turn].ctx = ctxOf(m.usage) || null;
+      }
       for (const c of Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }]) {
         if (c?.type === 'text' && c.text?.trim()) t.messages.push({ i: seq++, at, role: 'assistant', text: c.text });
-        else if (c?.type === 'tool_use') { const call = newCall(t, seq++, at, c.id, c.name, c.input); t.tools.push(call); if (c.id) pending.set(c.id, call); }
+        else if (c?.type === 'tool_use') { const call = newCall(t, seq++, at, c.id, c.name, c.input); call.turn = turn; t.tools.push(call); if (c.id) pending.set(c.id, call); }
       }
     } else if (j.type === 'user') {
       if (typeof m.content === 'string') { if (!j.isMeta && m.content.trim()) t.messages.push({ i: seq++, at, role: 'user', text: m.content }); continue; }
@@ -216,6 +238,8 @@ export function parseCodex(text) {
   const t = empty('codex');
   const pending = new Map();
   let seq = 0;
+  let open = []; // tool calls since the last model request ended
+  let seen = null, seenIn = 0; // the last token_count's totals
   for (const j of jsonLines(text)) {
     const at = stamp(t, j.timestamp);
     const p = j.payload && typeof j.payload === 'object' ? j.payload : {};
@@ -223,7 +247,17 @@ export function parseCodex(text) {
     if (j.type === 'turn_context') { if (typeof p.model === 'string') t.model = p.model; t.cwd ||= typeof p.cwd === 'string' ? p.cwd : null; continue; }
     if (j.type === 'event_msg') {
       const u = p.type === 'token_count' ? p.info?.total_token_usage : null;
-      if (u) t.usage = { in: Number(u.input_tokens) || 0, out: Number(u.output_tokens) || 0, cached: Number(u.cached_input_tokens) || 0 };
+      if (u) {
+        t.usage = { in: Number(u.input_tokens) || 0, out: Number(u.output_tokens) || 0, cached: Number(u.cached_input_tokens) || 0 };
+        const totals = JSON.stringify(u);
+        if (totals !== seen) { // unchanged totals: the same request reported again (rate limits)
+          const last = p.info.last_token_usage?.input_tokens;
+          const ctx = Number.isFinite(last) ? last : t.usage.in - seenIn;
+          for (const c of open) c.turn = t.turns.length;
+          t.turns.push({ id: null, at, ctx: ctx > 0 ? ctx : null });
+          open = []; seen = totals; seenIn = t.usage.in;
+        }
+      }
       continue;
     }
     if (j.type !== 'response_item') continue;
@@ -240,6 +274,7 @@ export function parseCodex(text) {
       const call = newCall(t, seq++, at, p.call_id ?? p.id, name, args);
       if (call.kind === 'edit' && !call.edits?.length) call.edits = patchFiles(args.input ?? '', t.cwd);
       t.tools.push(call);
+      open.push(call);
       if (call.id) pending.set(call.id, call);
     } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output' || p.type === 'local_shell_call_output') {
       const call = pending.get(p.call_id);
@@ -257,12 +292,18 @@ export function mergeTranscripts(vendor, list) {
   if (parts.length === 1) return parts[0];
   const t = empty(vendor);
   const all = [];
-  for (const p of parts) {
+  const ids = new Map(); // turn id → index (a resumed session can repeat the earlier one's messages)
+  for (const p of [...parts].sort((a, b) => ((a.start || '') < (b.start || '') ? -1 : (a.start || '') > (b.start || '') ? 1 : 0))) {
+    const at = (p.turns || []).map((u) => {
+      if (u.id && ids.has(u.id)) return ids.get(u.id);
+      if (u.id) ids.set(u.id, t.turns.length);
+      return t.turns.push({ ...u }) - 1;
+    });
     t.sessionId ||= p.sessionId; t.cwd ||= p.cwd; t.model = p.model || t.model;
     if (p.start) stamp(t, p.start);
     if (p.end) stamp(t, p.end);
     for (const m of p.messages) all.push({ ...m, _t: p.start || '', _m: true });
-    for (const c of p.tools) all.push({ ...c, _t: p.start || '' });
+    for (const c of p.tools) all.push({ ...c, turn: c.turn == null ? null : at[c.turn], _t: p.start || '' });
     if (p.usage) t.usage = { in: (t.usage?.in || 0) + p.usage.in, out: (t.usage?.out || 0) + p.usage.out, cached: (t.usage?.cached || 0) + p.usage.cached };
   }
   all.sort((a, b) => (a._t < b._t ? -1 : a._t > b._t ? 1 : a.i - b.i));
@@ -345,6 +386,51 @@ export function loadTranscript(dir, vendor) {
 
 // ---------- metrics ----------
 
+/** The tool calls of each of a transcript's turns: [ToolCall[]], parallel to `t.turns`. */
+export function callsByTurn(t) {
+  const out = (t.turns || []).map(() => []);
+  for (const c of t.tools) if (c.turn != null) out[c.turn]?.push(c);
+  return out;
+}
+
+/** Per-turn measures; all null when the transcript has no usage data (but `big_outputs`, which needs none). */
+function turnMetrics(t) {
+  const big = t.tools.filter(c => c.resultChars > BIG_OUTPUT).length;
+  const ctx = (t.turns || []).map(u => u.ctx).filter(v => v != null);
+  if (!ctx.length) return { turns: null, ctx_avg: null, ctx_max: null, parallel_share: null, big_outputs: big };
+  const busy = callsByTurn(t).filter(c => c.length);
+  return {
+    turns: t.turns.length,
+    ctx_avg: Math.round(ctx.reduce((s, v) => s + v, 0) / ctx.length),
+    ctx_max: ctx.reduce((m, v) => Math.max(m, v), 0),
+    parallel_share: busy.length ? Math.round((busy.filter(c => c.length > 1).length / busy.length) * 1000) / 1000 : null,
+    big_outputs: big,
+  };
+}
+
+/**
+ * The assistant turns (model requests) of a session so far; works on a transcript still being written (a partial last
+ * line is skipped). Claude: distinct assistant messages, subagents' left out. Codex: requests closed by a token_count
+ * event, so one in progress isn't counted yet.
+ * @param {string|Transcript} source   a session .jsonl file (Claude or Codex, told apart by content) or a parsed Transcript
+ * @param {{since?: string|number|null}} [opts]   count only turns at or after this ISO time or epoch ms (Claude: when the
+ *   turn's first line was written; Codex: when it ended)
+ * @returns {number|null}   null when the file can't be read
+ */
+export function turnCount(source, { since = null } = {}) {
+  let t = source;
+  if (typeof source === 'string') {
+    let text;
+    try { text = readFileSync(source, 'utf8'); } catch { return null; }
+    const codex = jsonLines(text.slice(0, text.indexOf('\n') + 1 || text.length)).some(j => j.payload && /^(?:session_meta|turn_context|event_msg|response_item)$/.test(j.type));
+    t = parseTranscript(codex ? 'codex' : 'claude', text);
+  }
+  if (!t) return null;
+  if (since == null) return t.turns.length;
+  const from = typeof since === 'number' ? since : Date.parse(since);
+  return t.turns.filter(u => Date.parse(u.at) >= from).length;
+}
+
 /**
  * Measures from a transcript alone: tool calls by kind, errors, re-reads (a file read again with no edit to it in
  * between), repeated commands (the same command line again with no edit anywhere in between), test commands, duration.
@@ -374,6 +460,7 @@ export function transcriptMetrics(t) {
   return {
     tool_calls: t.tools.length, tool_errors: errors, tools, repeated_reads: rereads, repeated_commands: repeats, test_runs: tests,
     duration_s: span,
+    ...turnMetrics(t),
     ...(t.usage ? { tokens_in: t.usage.in, tokens_out: t.usage.out, tokens_cached: t.usage.cached } : {}),
   };
 }
@@ -511,6 +598,7 @@ export function measure(db, a, t, { lints = [], facts = null, at = new Date().to
     points_5h: n(a.points_5h), points_week: n(a.points_week),
     tool_calls: t ? tm.tool_calls : null, tool_errors: t ? tm.tool_errors : null,
     repeated_reads: t ? tm.repeated_reads : null, repeated_commands: t ? tm.repeated_commands : null, test_runs: t ? tm.test_runs : null,
+    ...Object.fromEntries(TURN_METRICS.map(k => [k, tm[k] ?? null])),
     ...f,
     tools: JSON.stringify(tm.tools || {}),
     has_transcript: t ? 1 : 0,
@@ -532,6 +620,24 @@ export function measure(db, a, t, { lints = [], facts = null, at = new Date().to
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return { ...row, tools: tm.tools || {}, outliers: out, hits };
+}
+
+/**
+ * Fills TURN_METRICS of agents measured without them, from their kept transcripts; nothing else of their rows changes.
+ * `load(agent, vendor)` → Transcript or null. Returns how many rows were filled.
+ */
+export function backfillTurns(db, load) {
+  const rows = db.prepare('SELECT agent, vendor FROM agent_metrics WHERE has_transcript = 1 AND big_outputs IS NULL').all();
+  const set = db.prepare(`UPDATE agent_metrics SET ${TURN_METRICS.map(k => `${k} = ?`).join(', ')} WHERE agent = ?`);
+  let filled = 0;
+  for (const r of rows) {
+    const t = load(r.agent, r.vendor);
+    if (!t) continue;
+    const m = turnMetrics(t);
+    set.run(...TURN_METRICS.map(k => m[k]), r.agent);
+    filled++;
+  }
+  return filled;
 }
 
 export const lintHits = (db, agent) => db.prepare('SELECT lint, at, note FROM lint_hits WHERE agent = ? ORDER BY id').all(agent);
@@ -573,7 +679,7 @@ export function stats(db, { repo, role, since } = {}) {
       const [g, model] = k.split('\t');
       return {
         role: g, model, agents: list.length, flagged: list.filter(r => r.flagged).length,
-        median: Object.fromEntries(['duration_s', 'tokens_in', 'tokens_out', 'cost_usd', 'tool_calls', 'repeated_reads', 'repeated_commands', 'test_runs'].map(m => [m, median(list, m)])),
+        median: Object.fromEntries(['duration_s', 'tokens_in', 'tokens_out', 'cost_usd', 'tool_calls', 'repeated_reads', 'repeated_commands', 'test_runs', 'turns', 'ctx_avg', 'parallel_share'].map(m => [m, median(list, m)])),
         cost_usd: Math.round(sum(list, 'cost_usd') * 100) / 100,
       };
     }),

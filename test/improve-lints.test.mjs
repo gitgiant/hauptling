@@ -19,7 +19,7 @@ const byId = async () => Object.fromEntries((await loadLints()).map(l => [l.id, 
 
 test('the shipped lints load, each with an id, a description and detect', async () => {
   const lints = await loadLints();
-  assert.deepEqual(lints.map(l => l.id).sort(), ['long-command-output', 'repeated-failing-command', 'reread-whole-file', 'test-rerun-no-edit']);
+  assert.deepEqual(lints.map(l => l.id).sort(), ['long-command-output', 'repeated-failing-command', 'reread-whole-file', 'serial-reads', 'test-rerun-no-edit']);
   for (const l of lints) assert.ok(l.description && typeof l.detect === 'function', l.id);
 });
 

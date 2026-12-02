@@ -244,6 +244,8 @@ const ADDED_COLUMNS = [
   ['goals', ['approve_amend INTEGER NOT NULL DEFAULT 0']],
   // Planner notes: .hauptling/notes.md copied onto the goal before the planner parks or closes (capped at 16 KiB).
   ['goals', ['notes TEXT', 'notes_at TEXT', 'notes_by TEXT']],
+  // Fewer, smaller turns: per-turn measures of an agent's transcript (src/improve.mjs TURN_METRICS).
+  ['agent_metrics', ['turns INTEGER', 'ctx_avg INTEGER', 'ctx_max INTEGER', 'parallel_share REAL', 'big_outputs INTEGER']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

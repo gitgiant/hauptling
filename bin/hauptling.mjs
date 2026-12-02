@@ -135,13 +135,14 @@ Internal: hook VENDOR EVENT, prepare VENDOR DIR, usage VENDOR (status line), egr
 const out = (v) => console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2));
 const num = (v) => (v == null ? '-' : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${Math.round(v / 1e3)}k` : String(Math.round(v * 100) / 100));
 const mins = (s) => (s == null ? '-' : s >= 3600 ? `${(s / 3600).toFixed(1)}h` : `${Math.round(s / 60)}m`);
+const pct = (v) => (v == null ? '-' : `${Math.round(v * 100)}%`);
 /** `improve stats` as text: one line per role × model (medians), then lint hits. */
 function improveStatsText(r) {
   if (!r.agents) return 'No ended agents measured yet (`hauptling improve backfill` measures earlier ones).';
   const lines = [`${r.agents} agent(s) measured, ${r.flagged} flagged (a lint hit or an outlier). Medians per role × model:`];
   for (const g of r.groups) {
     const m = g.median;
-    lines.push(`  ${g.role.padEnd(9)} ${String(g.model).padEnd(22)} ${String(g.agents).padStart(4)} agents ${String(g.flagged).padStart(3)} flagged  ${mins(m.duration_s)}  in ${num(m.tokens_in)} out ${num(m.tokens_out)}  $${num(m.cost_usd)} (total $${g.cost_usd})  tools ${num(m.tool_calls)}  re-reads ${num(m.repeated_reads)}  repeats ${num(m.repeated_commands)}  tests ${num(m.test_runs)}`);
+    lines.push(`  ${g.role.padEnd(9)} ${String(g.model).padEnd(22)} ${String(g.agents).padStart(4)} agents ${String(g.flagged).padStart(3)} flagged  ${mins(m.duration_s)}  in ${num(m.tokens_in)} out ${num(m.tokens_out)}  $${num(m.cost_usd)} (total $${g.cost_usd})  tools ${num(m.tool_calls)}  re-reads ${num(m.repeated_reads)}  repeats ${num(m.repeated_commands)}  tests ${num(m.test_runs)}  turns ${num(m.turns)}  ctx ${num(m.ctx_avg)}  parallel ${pct(m.parallel_share)}`);
   }
   lines.push(r.lints.length ? 'Transcript lint hits:' : 'No transcript lint hits.');
   for (const l of r.lints) lines.push(`  ${l.lint.padEnd(26)} ${String(l.hits).padStart(4)} hit(s) in ${l.agents} agent(s)`);
@@ -166,6 +167,7 @@ function improveShowText(r) {
     lines.push(`  duration ${mins(m.duration_s)}  tokens in ${num(m.tokens_in)} (cached ${num(m.tokens_cached)}) out ${num(m.tokens_out)}  cost $${num(m.cost_usd)}  points 5h ${num(m.points_5h)} week ${num(m.points_week)}`);
     lines.push(`  tool calls ${num(m.tool_calls)} (${Object.entries(m.tools || {}).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}), ${num(m.tool_errors)} failed`);
     lines.push(`  re-reads ${num(m.repeated_reads)}  repeated commands ${num(m.repeated_commands)}  test runs ${num(m.test_runs)}  test rounds ${num(m.test_rounds)}  gate failures ${num(m.gate_failures)}  CI failures ${num(m.ci_failures)}  review rounds ${num(m.review_rounds)}  mail in ${num(m.mail_in)} out ${num(m.mail_out)}`);
+    lines.push(`  turns ${num(m.turns)}  context per turn avg ${num(m.ctx_avg)} max ${num(m.ctx_max)}  parallel turns ${pct(m.parallel_share)}  big outputs ${num(m.big_outputs)}`);
     for (const o of m.outliers || []) lines.push(`  outlier: ${o.metric} ${num(o.value)} > p90 ${num(o.p90)} of its role × model`);
   } else lines.push(`${r.agent}: not measured yet`);
   lines.push(r.hits.length ? 'Lint hits:' : 'No lint hits.');
@@ -317,7 +319,7 @@ async function main() {
     }
     case 'improve': {
       const sub = args._[0] || 'stats';
-      if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured.`); }
+      if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured, turn measures filled for ${r.filled}.`); }
       if (sub === 'show') {
         if (!args._[1]) throw new Error('improve show AGENT|PROPOSAL');
         if (/^ip_/.test(args._[1])) { const p = await call('improve.proposal', { proposal: args._[1] }); return out(args.json ? p : proposalText(p)); }

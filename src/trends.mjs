@@ -38,6 +38,9 @@ export const METRIC_TRENDS = {
   test_rounds: { label: 'Test rounds per agent', value: (r) => r.test_rounds },
   gate_failures: { label: 'Gate failures per agent', value: (r) => r.gate_failures },
   lint_hits: { label: 'Lint hits per agent', value: (r) => r.lint_hits },
+  turns: { label: 'Turns per agent', value: (r) => r.turns },
+  ctx_avg: { label: 'Context per turn (tokens)', value: (r) => r.ctx_avg },
+  parallel_share: { label: 'Share of parallel turns', value: (r) => r.parallel_share },
 };
 
 /**

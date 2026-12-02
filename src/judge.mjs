@@ -195,6 +195,7 @@ export function condense(t, meta, { max = 40000 } = {}) {
     `# ${meta.agent}`,
     `role ${meta.role || '?'}, ${meta.vendor || '?'} ${meta.model || '?'}, repo ${meta.repo || '?'}, ended ${meta.state || '?'}${meta.title ? `: ${meta.title}` : ''}`,
     `measures: ${num('duration_s')} s, tokens in ${num('tokens_in')} / out ${num('tokens_out')}, tool calls ${num('tool_calls')} (errors ${num('tool_errors')}), re-reads ${num('repeated_reads')}, repeated commands ${num('repeated_commands')}, test runs ${num('test_runs')}, test rounds ${num('test_rounds')}, gate failures ${num('gate_failures')}, CI failures ${num('ci_failures')}, review rounds ${num('review_rounds')}, mail in ${num('mail_in')} / out ${num('mail_out')}`,
+    `turns ${num('turns')}, context per turn avg ${num('ctx_avg')} / max ${num('ctx_max')} tokens, tool-using turns with parallel calls ${m.parallel_share == null ? '?' : `${Math.round(m.parallel_share * 100)}%`}, tool results over 10k chars ${num('big_outputs')}`,
     ...(parse(m.outliers, m.outliers || []) || []).map(o => `outlier: ${o.metric} ${o.value} (p90 of its role × model: ${o.p90})`),
     ...(meta.hits || []).map(h => `lint ${h.lint}: ${h.note}`),
     '',

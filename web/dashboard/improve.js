@@ -48,7 +48,7 @@ export function chartLayout(points, fixes, { from, to, bucket = 'day', width = 3
 }
 
 export const RUBRIC_NAMES = { efficiency: 'Efficiency', tests: 'Test quality', code: 'Code quality and brief fit', procedure: 'Verbosity and procedure' };
-export const METRIC_NAMES = { tokens_per_merged: 'Tokens per merged task', test_rounds: 'Test rounds per agent', gate_failures: 'Gate failures per agent', lint_hits: 'Lint hits per agent' };
+export const METRIC_NAMES = { tokens_per_merged: 'Tokens per merged task', test_rounds: 'Test rounds per agent', gate_failures: 'Gate failures per agent', lint_hits: 'Lint hits per agent', turns: 'Turns per agent', ctx_avg: 'Context per turn (tokens)', parallel_share: 'Share of parallel turns' };
 
 export const shortValue = (v) => (v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${Math.round(v / 1e3)}k` : String(Math.round(v * 100) / 100));
 
@@ -92,7 +92,7 @@ export function trendsView(h, t, filters, onFilter) {
     h('h3', { text: t.judge ? `Average rubric score (judge ${t.judge})` : 'Rubric scores: none yet' }),
     t.judge ? h('div', { class: 'imp-charts' }, Object.entries(t.rubrics).map(([k, p]) => chart(h, RUBRIC_NAMES[k] || k, p, t.fixes.filter(f => f.rubric === k), t, 1))) : null,
     h('h3', { text: 'Metrics' }),
-    h('div', { class: 'imp-charts' }, Object.entries(t.metrics).map(([k, p]) => chart(h, METRIC_NAMES[k] || k, p, t.fixes, t))),
+    h('div', { class: 'imp-charts' }, Object.entries(t.metrics).map(([k, p]) => chart(h, METRIC_NAMES[k] || k, p, t.fixes, t, k === 'parallel_share' ? 1 : null))),
   ];
 }
 
