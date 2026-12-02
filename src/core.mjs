@@ -2742,14 +2742,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * task (so dependents wait for it), on the source's branch; the source is handed off and its partial PR closed.
    * `leftovers-lost` (or a `plan retry` of a lost follow-up, `retry`) spawns a lost follow-up again with its brief.
    */
-  async function spawnFollowup(src, rule, { retry = false, vendor, model, brief: newBrief } = {}) {
+  async function spawnFollowup(src, rule, { retry = false, dry = false, vendor, model, brief: newBrief } = {}) {
     src = src && agentRow(src.id);
     const p = src?.plan && planRow(src.plan);
     if (!p || p.state !== 'active' || taskAgent(p.id, src.task)?.id !== src.id) return null; // cancelled, or replaced already
     const prev = followupOf(src.id);
     let brief, from, gen, mapName;
     if (prev) {
-      if (!TASK_LOST.includes(src.state)) return null; // brought back meanwhile
+      if (!TASK_LOST.includes(src.state) && !(dry && src.state === 'exited')) return null; // brought back meanwhile
       ({ from, map: mapName } = prev);
       brief = newBrief != null ? bounded(newBrief, 100000, 'Brief') : src.brief;
       gen = prev.gen + 1;
@@ -2765,13 +2765,15 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (model) { spec.model = model; if (!vendor) delete spec.vendor; }
     if (vendor) spec.vendor = vendor;
     await readPlanSlots();
-    const made = allOrNothing(() => {
+    const rows = () => {
       const r = spawnRows(taskSpawn(p.delegator, p.id, spec, false, planReqs(p)));
       if (from) update(r.id, { start_from: from });
       kvSet(db, `leftovers:${r.id}`, JSON.stringify({ plan: p.id, task: src.task, map: mapName, gen: retry ? 1 : gen, from, source: prev?.source || src.id }));
       if (mapName === src.task) { const rec = planMaps(p)[mapName]; if (rec) setMap(p.id, mapName, { ...rec, followup: r.id }); }
       return r;
-    });
+    };
+    const made = retry ? retryRows(p.id, src.task, src, dry, rows) : allOrNothing(rows);
+    if (dry) return { dry };
     if (!prev) { // the source hands its task to the follow-up; its partial PR is carried by the follow-up's
       await cleanup(src, 'handed-off', { resumeQueue: false });
       setStatus(src.id, `handed-off: its leftovers went to ${made.id}`.slice(0, STATUS_MAX));
@@ -3242,38 +3244,47 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /** `hauptling plan retry P TASK`: a killed, failed, closed or exited task is spawned again; its dependents follow the task name. */
-  async function planRetry({ plan, task, vendor, model, brief }) {
+  async function planRetry(args) {
+    const a = taskAgent(mustPlan(args.plan).id, args.task);
+    if (a?.state !== 'exited') return retryLost(args);
+    // Giving up an exited worker drops its clone: first make sure its replacement would be accepted.
+    await retryLost(args, true);
+    await giveUpExited(a);
+    return retryLost(args);
+  }
+  /** `dry`: every check, the replacement's spawn included, then rolled back; an exited worker passes. */
+  async function retryLost({ plan, task, vendor, model, brief }, dry = false) {
     const p = mustPlan(plan);
     if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
     const tasks = planTasks(p);
     const t = taskSpecOf(p, task);
     if (!t) throw new Error(`Plan ${p.id} has no task ${task} (has: ${tasks.map(x => x.name).join(', ')})`);
-    let cur = taskAgent(p.id, task);
-    if (cur && cur.state !== 'exited' && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed, closed or exited task`);
-    if (brief != null && !String(brief).trim()) throw new Error('Brief is empty'); // before an exited worker is given up
-    if (brief != null && t.map?.script && !followupOf(cur?.id)) throw new Error(`${task} is a script map: amend the plan to change it`);
-    if (cur?.state === 'exited') cur = await giveUpExited(cur);
+    const cur = taskAgent(p.id, task);
+    if (cur && !(dry && cur.state === 'exited') && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed, closed or exited task`);
     if (cur && followupOf(cur.id)) { // a lost leftovers follow-up: spawned again, its brief and start kept
-      const r = await spawnFollowup(cur, 'leftovers-lost', { retry: true, vendor, model, brief });
+      if (brief != null && !String(brief).trim()) throw new Error('Brief is empty');
+      const r = await spawnFollowup(cur, 'leftovers-lost', { retry: true, dry, vendor, model, brief });
       if (!r) throw new Error(`${task}'s follow-up ${cur.id} can't be spawned again now`);
       return r;
     }
     const mapName = mapOfBatch(p, task);
-    if (mapName) return batchRetry(p, mapName, task, cur, { vendor, model, brief });
+    if (mapName) return batchRetry(p, mapName, task, cur, { vendor, model, brief, dry });
     const spec = { ...t };
     if (model) { spec.model = model; if (!vendor) delete spec.vendor; }
     if (vendor) spec.vendor = vendor;
     if (brief != null) {
+      if (!String(brief).trim()) throw new Error('Brief is empty');
       // A map task's --brief is its batches' brief.
-      if (spec.map) spec.map = { ...spec.map, brief: String(brief) };
+      if (spec.map) { if (spec.map.script) throw new Error(`${task} is a script map: amend the plan to change it`); spec.map = { ...spec.map, brief: String(brief) }; }
       else { spec.brief = String(brief); delete spec.goal; delete spec.acceptance; delete spec.notes; }
     }
     await readPlanSlots();
-    const made = allOrNothing(() => {
+    const made = retryRows(p.id, task, cur, dry, () => {
       const r = spawnRows(taskSpawn(p.delegator, p.id, spec, t.dependsOn.length > 0, planReqs(p)));
-      db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(tasks.map(x => (x.name === task ? spec : x))), p.id);
+      db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(planTasks(planRow(p.id)).map(x => (x.name === task ? spec : x))), p.id);
       return r;
     });
+    if (dry) return null;
     if (cur) kvDel(db, `dep-lost:${cur.id}`);
     if (t.dependsOn.length) setStatus(made.tw?.id || made.id, `waiting: for ${t.dependsOn.join(', ')}`.slice(0, STATUS_MAX));
     releasePlan(p.id);
@@ -3281,7 +3292,28 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const now_ = agentRow(mail.resolve(db, made.id));
     return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: now_.state };
   }
-  /** An exited worker still holds its slot: it is killed (on its host) before its task is retried. Its row after. */
+  /**
+   * A retry's replacement rows, made in one transaction that rechecks the plan and task: both may have changed
+   * while the retry waited (a cancel, another retry). `dry` rolls it all back and returns null.
+   */
+  function retryRows(planId, task, cur, dry, make) {
+    const rollback = Symbol('dry run');
+    try {
+      return allOrNothing(() => {
+        const p = planRow(planId);
+        if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
+        const now_ = taskAgent(planId, task);
+        if (!taskSpecOf(p, task) || now_?.id !== cur?.id || (now_ && !TASK_LOST.includes(now_.state) && !(dry && now_.state === 'exited'))) throw new Error(`${task} changed meanwhile: not retried`);
+        const out = make();
+        if (dry) throw rollback;
+        return out;
+      });
+    } catch (e) {
+      if (e === rollback) return null;
+      throw e;
+    }
+  }
+  /** An exited worker still holds its slot: it is killed (on its host) before its task is retried. */
   async function giveUpExited(a) {
     if (a.host !== 'hub' && hub) {
       await onItsHost('kill', kill)({ agent: a.id });
@@ -3293,12 +3325,12 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         await cleanup(x, 'killed', { resumeQueue: false });
       });
     }
-    return agentRow(a.id);
   }
   /** A lost batch of a map task, spawned again (its `--vendor/--model/--brief` kept for later retries of it). */
-  async function batchRetry(p, mapName, task, cur, { vendor, model, brief }) {
+  async function batchRetry(p, mapName, task, cur, { vendor, model, brief, dry }) {
     const rec = mapRec(p, mapName);
     if (!rec?.batches?.length) throw new Error(`Map task ${mapName} has no batches now: retry ${mapName} itself`);
+    if (brief != null && !String(brief).trim()) throw new Error('Brief is empty');
     const batches = rec.batches.map(b => {
       if (b.name !== task) return b;
       const nb = { ...b };
@@ -3309,10 +3341,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     });
     const t = planTasks(p).find(x => x.name === mapName);
     await readPlanSlots();
-    const made = allOrNothing(() => {
-      setMap(p.id, mapName, { ...rec, batches });
+    const made = retryRows(p.id, task, cur, dry, () => {
+      setMap(p.id, mapName, { ...mapRec(planRow(p.id), mapName), batches });
       return spawnRows(taskSpawn(p.delegator, p.id, batchSpec(t, batches.find(b => b.name === task), batches.length), false, planReqs(p)));
     });
+    if (dry) return null;
     if (cur) kvDel(db, `dep-lost:${cur.id}`);
     await startQueued(p.delegator);
     const now_ = agentRow(mail.resolve(db, made.id));

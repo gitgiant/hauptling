@@ -86,7 +86,7 @@ async function setup(t) {
     assert.equal(await dash.handle(req, res, url), true);
     return res;
   }
-  return { db, core, dash, d, submit, mergeTask, goalPlan, post };
+  return { db, core, dash, host, d, submit, mergeTask, goalPlan, post };
 }
 
 test('the board shows interactive plan tasks and map batches and keeps their older agents selectable', async (t) => {
@@ -176,6 +176,41 @@ test('dashboard plan.retry takes an exited task: its worker is killed, freeing t
   assert.equal(old.state, 'killed');
   const now = db.prepare('SELECT slot FROM agents WHERE id = ?').get(retried.json.result.id);
   assert.equal(now.slot, old.slot, 'the freed slot is used again');
+});
+
+async function exitedTask(t) {
+  const s = await setup(t);
+  const { plan, tasks } = await s.submit([task('api'), task('ui', { dependsOn: ['api'] })]);
+  const api = tasks.find(row => row.task === 'api').id;
+  s.db.prepare("UPDATE agents SET state = 'exited' WHERE id = ?").run(api);
+  const rows = () => s.db.prepare("SELECT id, state FROM agents WHERE plan = ? AND task = 'api'").all(plan).map(r => ({ ...r }));
+  const stopped = [];
+  s.host.stopWorker = async (_slot, id) => { stopped.push(id); };
+  return { ...s, plan, api, rows, stopped };
+}
+
+test('a rejected plan.retry leaves an exited worker as it was', async (t) => {
+  const { plan, api, rows, stopped, post } = await exitedTask(t);
+  for (const bad of [{ model: 'no-such-model' }, { vendor: 'nobody' }, { brief: ' ' }]) {
+    assert.equal((await post('plan.retry', { plan, task: 'api', ...bad })).code, 400, JSON.stringify(bad));
+    assert.deepEqual(rows(), [{ id: api, state: 'exited' }]);
+  }
+  assert.deepEqual(stopped, []);
+});
+
+test('plan.cancel while a retry gives up the exited worker: no replacement starts', async (t) => {
+  const { plan, api, rows, host, post } = await exitedTask(t);
+  let release, held;
+  const holding = new Promise(r => { held = r; });
+  host.stopWorker = async (_slot, id) => { if (id === api) { held(); await new Promise(r => { release = r; }); } };
+  const retry = post('plan.retry', { plan, task: 'api' });
+  await holding;
+  assert.equal((await post('plan.cancel', { plan })).code, 200);
+  release();
+  const res = await retry;
+  assert.equal(res.code, 400);
+  assert.match(res.json.error, /cancelled/);
+  assert.deepEqual(rows(), [{ id: api, state: 'killed' }]);
 });
 
 test('dashboard plan actions require the header and goal plans use goal.task', async (t) => {
