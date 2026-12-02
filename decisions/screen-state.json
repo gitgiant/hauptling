@@ -1,0 +1,12 @@
+{
+  "id": "screen-state",
+  "type": "choice",
+  "version": 1,
+  "instructions": "The state is the visible text of a coding agent's terminal screen. What is the agent doing?",
+  "criteria": {
+    "prompt": "A dialog, menu or question from the CLI itself that waits for a key press or a choice: permission, trust, login, update, rate limit.",
+    "waiting": "Idle at its input box, waiting for a typed message; nothing is running.",
+    "working": "Busy: a spinner, a running tool or command, or output still streaming.",
+    "error": "Stopped on an error message (crash, network or API error) with no prompt to answer."
+  }
+}

@@ -103,8 +103,9 @@ export function fail(message) { throw new FlowFail(String(message || 'failed'));
  * Typed judgments (PRD "Flows", Judgment). A test is a RegExp or a function of the input, decided by code (probability
  * 1), or `{ when: test, means: 'definition' }`: when the code test doesn't settle it (a RegExp that doesn't match, a
  * function returning undefined or null, no option matching, no `when`), `ask` gets a local model's answer from the
- * definition (PRD "Local models"). An answer under the threshold, or none, becomes "needs a look".
- * `ask(question)` → {answer, p, model} or {fallback}; without it there is no model.
+ * definition (PRD "Local models"; a decision model first, PRD "Decision models"). An answer under the threshold (a
+ * calibrated question's own, else the flow's), or none, becomes "needs a look".
+ * `ask(question)` → {answer, p, model, threshold?} or {fallback}; without it there is no model.
  */
 export function createDecide({ threshold = DEFAULTS.threshold, ask = null } = {}) {
   const spec = (t) => (t && typeof t === 'object' && !(t instanceof RegExp) ? t : { when: t });
@@ -113,7 +114,7 @@ export function createDecide({ threshold = DEFAULTS.threshold, ask = null } = {}
     if (typeof test === 'function') return test(input);
     throw new Error('decide needs a RegExp or a function to test with, or { means: \'definition\' } for a local model');
   };
-  const settle = (r) => { if (!(r.p >= threshold)) throw new NeedsLook(`unsure (p ${r.p})`); return r; };
+  const settle = (r, need = threshold) => { if (!(r.p >= need)) throw new NeedsLook(`unsure (p ${r.p}${need !== threshold ? `, calibrated threshold ${need > 1 ? 'never reached' : need}` : ''})`); return r; };
   async function model(input, question) {
     if (!ask) throw new NeedsLook('no local model here');
     const left = (scope.getStore()?.deadline ?? Infinity) - Date.now() - 2000; // answer before the item times out
@@ -122,7 +123,7 @@ export function createDecide({ threshold = DEFAULTS.threshold, ask = null } = {}
       r = await ask({ ...question, input: typeof input === 'string' ? input : JSON.stringify(input) ?? String(input), ...(Number.isFinite(left) ? { timeoutMs: Math.max(1000, left) } : {}) });
     } catch (e) { throw new NeedsLook(`no local answer (${lastLine(e.message)})`); }
     if (!r || r.fallback) throw new NeedsLook(`no local answer (${r?.fallback || 'empty'})`);
-    return settle({ answer: r.answer, p: r.p, model: r.model });
+    return settle({ answer: r.answer, p: r.p, model: r.model }, typeof r.threshold === 'number' ? r.threshold : threshold);
   }
   return {
     async yesno(input, test) {

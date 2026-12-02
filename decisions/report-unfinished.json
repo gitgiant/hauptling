@@ -1,0 +1,7 @@
+{
+  "id": "report-unfinished",
+  "type": "noul",
+  "version": 1,
+  "instructions": "The state is a worker's final report on a coding task and the diff stat of its branch. Does the report admit that part of the task is not done?",
+  "criteria": "Yes when the report says something asked for is not done, skipped, stubbed, left for later, only partly working, or blocked. No when it describes the task as done, even with follow-up ideas outside the task."
+}

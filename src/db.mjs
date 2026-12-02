@@ -169,6 +169,17 @@ CREATE TABLE IF NOT EXISTS local_calls (
   tokens_in INTEGER, tokens_out INTEGER, gpu_ms INTEGER, ms INTEGER, outcome TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS local_calls_at ON local_calls (at);
+-- Decision model answers (src/decisions.mjs, PRD "Decision models"): p is the probability of the given answer; truth is
+-- the label a caller adds later (noul yes|no, choice the option, score the level index); thresholds fitted from them.
+CREATE TABLE IF NOT EXISTS decision_calls (
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, question TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL, model TEXT,
+  p REAL NOT NULL, answer TEXT NOT NULL, subject TEXT, agent TEXT, truth TEXT, labelled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS decision_calls_q ON decision_calls (question, version, model);
+CREATE TABLE IF NOT EXISTS decision_thresholds (
+  question TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, threshold REAL, precision REAL, support INTEGER,
+  labelled INTEGER NOT NULL, target REAL NOT NULL, at TEXT NOT NULL, PRIMARY KEY (question, version, model)
+);
 `;
 
 /**
