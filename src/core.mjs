@@ -6,7 +6,7 @@ import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, isDis
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel } from './usage.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
@@ -18,6 +18,7 @@ import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
 import { DONE_WORDS, ruleFor } from './rules.mjs';
 import * as goals from './goals.mjs';
+import * as improve from './improve.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -49,6 +50,8 @@ const ENDED = ['merged', 'killed', 'closed', 'handed-off'];
 const TASK_LOST = ['killed', 'failed', 'closed'];
 /** Event kinds of an agent lost (its state one of TASK_LOST). */
 const LOST_KINDS = ['killed', 'failed', 'closed'];
+/** An agent in one of these states has ended (for now): its transcript is kept and it is measured (src/improve.mjs). */
+const IMPROVE_END = new Set([...ENDED, 'failed', 'exited']);
 /** Reported and waiting on its gate or PR: `done` still has its container, `parked` gave it up (PRD "Parking"). */
 const REPORTED = ['done', 'parked'];
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
@@ -139,6 +142,8 @@ export function createCore({ db, host, github, notify = () => false, models = lo
       const r = agentRow(id);
       if (r?.plan && r.role === 'impl') Promise.resolve().then(() => planChanged(r.plan, id, fields.state)).catch(e => log(`plan ${r.plan}: ${id} ${fields.state}: ${e.message}`));
     }
+    // Self-improvement loop: an agent that ended is measured (its transcript kept first, if cleanup hasn't yet).
+    if (IMPROVE_END.has(fields.state)) Promise.resolve().then(() => measureAgent(id)).catch(e => log(`measure ${id}: ${e.message}`));
   };
   /** The step a starting agent is at (PRD "Start progress"); ignored once it is no longer starting. */
   const step = (id, text) => {
@@ -1642,6 +1647,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       await host.stopWorker(a.slot, a.id, { paused: a.state === 'paused' && !isHeld(a) });
       await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
     }
+    keepTranscript(agentRow(a.id) || a); // before a parked agent's saved session is dropped
     await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));
     kvCleanAgent(db, a.id);
     screens.delete(a.id);
@@ -1864,7 +1870,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   // ---------- worker calls ----------
-  function hook(who, { vendor, event, sessionId, model, cwd }) {
+  function hook(who, { vendor, event, sessionId, model, cwd, tmux }) {
     let identity;
     if (who.agent) {
       identity = who.agent;
@@ -1912,6 +1918,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     } else {
       if (!sessionId) return {};
       identity = mail.register(db, vendor, sessionId, model, cwd ? cwd.split(/[\\/]/).pop() : null);
+      delegatorSessionSeen(tmux, { vendor, sessionId, identity });
       if (event === 'SessionStart') mail.prune(db);
       if (event === 'Stop') return mail.unread(db, identity) ? { block: `Mail arrived: ${mail.take(db, identity).join(' | ')}` } : {};
     }
@@ -5654,6 +5661,99 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return gatePassed(a);
   }
 
+  // ---------- self-improvement loop, part A (PRD "Self-improvement loop") ----------
+  const measuring = new Set();
+  const transcriptsRoot = () => host.transcriptsRoot?.() || null;
+  /**
+   * Copies an agent's vendor transcript into the transcripts store (src/improve.mjs copyTranscript: the newest copy of
+   * each file wins, so a parked agent's saved session isn't replaced by an older one left in its slot). Agents on a
+   * satellite keep theirs there. `where`: 'slot' (its slot and parked copy), 'all' (every slot: backfill), 'host'.
+   * Returns the kept files, or null. Never throws.
+   */
+  function keepTranscript(a, { where = 'slot', kind = 'agent', sessionIds = a?.session_id ? [a.session_id] : [] } = {}) {
+    const root = transcriptsRoot();
+    if (!a || !root || !sessionIds.length || (a.host && a.host !== 'hub') || !host.transcriptSources) return null;
+    try {
+      const vendor = a.vendor;
+      const r = improve.copyTranscript({ sources: host.transcriptSources({ slot: a.slot, vendor, id: a.id, where }), dest: join(root, improve.safeName(a.id)), vendor, sessionIds });
+      if (!r.files.length) return null;
+      improve.saveTranscriptRow(db, { agent: a.id, kind, vendor, sessionIds, files: r.files, bytes: r.bytes });
+      return r;
+    } catch (e) { log(`keep transcript ${a.id}: ${e.message}`); return null; }
+  }
+  const IMPROVE_PRUNE_MS = 3600e3;
+  function pruneTranscripts() {
+    const root = transcriptsRoot();
+    const last = Number(kvGet(db, 'improve:pruned-at')) || 0;
+    if (!root || Date.now() - last < IMPROVE_PRUNE_MS) return;
+    kvSet(db, 'improve:pruned-at', Date.now());
+    const n = improve.pruneTranscripts(db, root);
+    if (n) log(`transcripts: pruned ${n} older than ${improve.KEEP_DAYS} days`);
+  }
+  const loadKept = (id, vendor) => { const root = transcriptsRoot(); return root && improve.transcriptRow(db, id) ? improve.loadTranscript(join(root, improve.safeName(id)), vendor) : null; };
+  /** An ended agent: transcript kept, measured, linted (src/improve.mjs measure). Again when it ends again after a restart. */
+  async function measureAgent(id, { where = 'slot' } = {}) {
+    if (measuring.has(id)) return null;
+    measuring.add(id);
+    try {
+      const a = agentRow(id);
+      if (!a || !IMPROVE_END.has(a.state) || (a.host && a.host !== 'hub')) return null;
+      keepTranscript(a, { where });
+      const lints = await improve.loadLints(improve.LINTS_DIR, log);
+      const cur = agentRow(id);
+      if (!cur || !IMPROVE_END.has(cur.state)) return null; // brought back meanwhile
+      const r = improve.measure(db, cur, loadKept(id, cur.vendor), { lints, log });
+      pruneTranscripts();
+      return r;
+    } finally { measuring.delete(id); }
+  }
+  /**
+   * A `delegator run` CLI's hook calls carry its tmux session: its vendor session ids are recorded on the active
+   * delegator paired with that session (kv `dlg-sessions:<id>`, the latest 20), so its transcript can be kept at its end.
+   */
+  function delegatorSessionSeen(tmux, s) {
+    if (typeof tmux !== 'string' || !SESSION_RE.test(tmux) || !s.sessionId) return;
+    const d = db.prepare('SELECT id FROM delegators WHERE tmux = ? AND active = 1').get(tmux)?.id;
+    if (!d) return;
+    const key = `dlg-sessions:${d}`;
+    let list = [];
+    try { list = JSON.parse(kvGet(db, key) || '[]'); } catch {}
+    if (list.some(x => x.sessionId === String(s.sessionId))) return;
+    kvSet(db, key, JSON.stringify([...list, { vendor: s.vendor, sessionId: String(s.sessionId), identity: s.identity }].slice(-20)));
+  }
+  /** `delegator end`: its CLI's transcript (from the host's own session dirs) kept and measured like an agent's. */
+  async function measureDelegator(d) {
+    const drow = delegatorRow(d);
+    let list = [];
+    try { list = JSON.parse(kvGet(db, `dlg-sessions:${d}`) || '[]'); } catch {}
+    if (!drow || !list.length) return null;
+    const vendor = list.at(-1).vendor;
+    const sessions = list.filter(x => x.vendor === vendor);
+    const identities = sessions.map(x => x.identity);
+    const model = identities.length ? db.prepare('SELECT model FROM identities WHERE identity = ?').get(identities.at(-1))?.model : null;
+    const a = { id: d, kind: 'delegator', role: 'delegator', vendor, model: model || null, repo: drow.repo, delegator: d, state: 'ended', created_at: drow.created_at, host: 'hub' };
+    keepTranscript(a, { where: 'host', kind: 'delegator', sessionIds: sessions.map(x => x.sessionId) });
+    const lints = await improve.loadLints(improve.LINTS_DIR, log);
+    const facts = { ...improve.agentFacts(db, a, identities), test_rounds: 0, gate_failures: 0, ci_failures: 0, review_rounds: 0 };
+    return improve.measure(db, a, loadKept(d, vendor), { lints, facts, log });
+  }
+  /**
+   * `hauptling improve backfill`: ended agents on this host with no kept transcript get theirs from whichever slot
+   * still holds it, and every ended agent not measured yet is measured. One at a time, yielding between them.
+   */
+  async function improveBackfill() {
+    const ended = db.prepare(`SELECT id, session_id FROM agents WHERE host = 'hub' AND state IN (${[...IMPROVE_END].map(() => '?').join(',')}) ORDER BY created_at`).all(...IMPROVE_END);
+    let kept = 0, measured = 0;
+    for (const { id, session_id: sid } of ended) {
+      const had = improve.transcriptRow(db, id);
+      const fresh = !had && sid ? Boolean(keepTranscript(agentRow(id), { where: 'all' })) : false;
+      if (fresh) kept++;
+      if (fresh || !db.prepare('SELECT 1 FROM agent_metrics WHERE agent = ?').get(id)) { if (await measureAgent(id)) measured++; }
+      await new Promise(r => setImmediate(r));
+    }
+    return { agents: ended.length, kept, measured };
+  }
+
   // ---------- flaky tests (PRD "Software Factory" part 3) ----------
   /**
    * A failed container gate job (status fail, not error or timeout) gets one rerun job of its failing test files
@@ -6357,6 +6457,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const live = db.prepare(`SELECT id FROM agents WHERE delegator = ? AND state IN (${[...ACTIVE, 'parked', 'queued', 'waiting'].map(x => `'${x}'`).join(',')})`).all(d).map(r => r.id);
     if (live.length) throw new Error(`${d} still has agents: ${live.join(', ')}. Wait for them, or \`hauptling kill\` them first.`);
     db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(d);
+    later(`measure ${d}`, () => measureDelegator(d));
     // Its tmux session closes once the CLI exits (it runs this command, so not now).
     const sid = delegatorRow(d).tmux;
     if (sid && sessions) sessions.endAfterExit(sid).catch(e => log(`delegator session ${sid}: ${e.message}`));
@@ -6622,6 +6723,10 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'review.show': (a, who) => reviewShow(a, who),
     'review.facts': (a, who) => reviewFactsGet(who, a),
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
+    // Self-improvement loop, part A: metrics and lint hits of ended agents.
+    'improve.stats': (a) => improve.stats(db, { repo: a.repo, role: a.role, since: a.since }),
+    'improve.show': ({ agent }) => { let id = String(agent); if (!agentRow(id)) { try { id = mail.resolve(db, id) || id; } catch {} } const r = improve.show(db, id); if (!r) throw new Error(`Nothing measured for ${agent} (it hasn't ended, or ended before this was built: \`hauptling improve backfill\`)`); return r; },
+    'improve.backfill': () => improveBackfill(),
     // Goals (PRD "Software Factory" part 4): the user's verbs, then the planner's and the final reviewer's.
     'goal.start': goalStart, 'goal.list': goalList, 'goal.approve': goalApprove, 'goal.revise': goalRevise, 'goal.adopt': goalAdopt,
     'goal.task': goalTask, 'goal.again': goalAgain, 'goal.release': goalRelease, 'goal.kill': goalKill, 'goal.raise': goalRaise, 'goal.ask': goalAsk, 'goal.spec': goalSpec, 'goal.pause': goalPause,

@@ -30,18 +30,27 @@ function files(dir, out = []) {
  * contains the id, anywhere under `sessions/`.
  */
 export function sessionFiles(slotRoot, vendor, sessionId) {
-  if (!sessionId || !ID.test(sessionId)) return [];
   const out = [];
   for (const root of SESSION_ROOTS[vendor] || []) {
     const base = join(slotRoot, root);
-    if (!existsSync(base) || lstatSync(base).isSymbolicLink()) continue;
-    for (const f of files(base)) {
-      const rel = relative(base, f).split(sep);
-      const ok = vendor === 'claude'
-        ? rel.length >= 2 && (rel[1] === `${sessionId}.jsonl` || (rel.length >= 3 && rel[1] === sessionId))
-        : rel.at(-1).includes(sessionId) && rel.at(-1).endsWith('.jsonl');
-      if (ok) out.push(join(root, ...rel));
-    }
+    if (existsSync(base) && !lstatSync(base).isSymbolicLink()) out.push(...sessionFilesIn(base, vendor, sessionId).map(rel => join(root, rel)));
+  }
+  return out.sort();
+}
+
+/**
+ * The same allowlist inside one session root (a Claude `projects` or a Codex `sessions` dir, e.g. the host's own
+ * `~/.claude/projects`): paths relative to `base`.
+ */
+export function sessionFilesIn(base, vendor, sessionId) {
+  if (!sessionId || !ID.test(sessionId)) return [];
+  const out = [];
+  for (const f of files(base)) {
+    const rel = relative(base, f).split(sep);
+    const ok = vendor === 'claude'
+      ? rel.length >= 2 && (rel[1] === `${sessionId}.jsonl` || (rel.length >= 3 && rel[1] === sessionId))
+      : rel.at(-1).includes(sessionId) && rel.at(-1).endsWith('.jsonl');
+    if (ok) out.push(join(...rel));
   }
   return out.sort();
 }
