@@ -11,6 +11,18 @@ export function goalLine(g) {
   return `${st}${g.paused ? ' · paused' : ''} · ${g.merged}/${g.tasks.length} merged · amendments ${g.amendments}/${g.amend_limit}`;
 }
 
+/**
+ * Minor gaps of the final review (PRD part 4, "Faster goal endings"): carried to the end while the goal runs, then
+ * left to one follow-up task (or listed only, with no budget left). Empty without any.
+ */
+export function followupLine(g) {
+  const minor = g.minor || [];
+  if (!minor.length) return '';
+  const f = g.followup;
+  const what = g.state !== 'done' || !f ? 'kept for a follow-up after the goal' : f.agent ? `follow-up task ${f.state || 'queued'}:` : f.budget ? `follow-up task not started${f.error ? ` (${f.error})` : ''}` : 'listed only: no budget left for a follow-up';
+  return `${minor.length} minor gap(s) (${minor.map(x => x.id).join(', ')}), ${what}`;
+}
+
 /** Goals whose delegator has left the board (done, killed): their history, newest first. */
 export function endedGoals(goals, active) {
   return goals.filter(g => !active.has(g.id));
@@ -98,10 +110,12 @@ export function goalPanel(h, g, { act, select, selected }) {
     g.requirements.length ? h('ul', {}, g.requirements.map(r => h('li', { text: `${r.id}: ${r.text}` }))) : null,
     h('pre', { text: g.spec || '' }),
     live && g.state !== 'adopted' ? h('button', { type: 'button', title: 'Counts as an amendment; the planner replans', onclick: (e) => editSpec(h, e.currentTarget, g, act) }, 'Edit spec') : null);
-  const verdict = g.verdict ? h('ul', { class: 'goal-verdict' }, g.requirements.map(r => { const v = g.verdict.find(x => x.id === r.id); return h('li', { class: v?.met ? 'met' : 'gap', text: `${r.id} ${v?.met ? '✓' : '✗'} ${r.text}${v && !v.met ? ` — ${v.reason}` : ''}` }); })) : null;
+  const verdict = g.verdict ? h('ul', { class: 'goal-verdict' }, g.requirements.map(r => { const v = g.verdict.find(x => x.id === r.id); const minor = v && !v.met && v.severity === 'minor'; return h('li', { class: v?.met ? 'met' : minor ? 'minor' : 'gap', text: `${r.id} ${v?.met ? '✓' : minor ? '~' : '✗'} ${r.text}${v && !v.met ? ` — ${minor ? 'minor: ' : ''}${v.reason}` : ''}` }); })) : null;
+  const follow = followupLine(g);
+  const followBox = follow ? h('p', { class: 'goal-followup' }, follow, g.followup?.agent ? [' ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); select(g.followup.agent); }, text: g.followup.agent })] : null, g.followup?.pr ? [' ', h('a', { href: g.followup.pr, target: '_blank', rel: 'noopener', text: 'PR' })] : null) : null;
   return h('div', { class: `goal-panel g-${g.state}`, 'data-goal': g.id },
     h('p', { class: 'goal-line' }, h('strong', { text: g.title }), ' · ', h('span', { text: goalLine(g) })),
-    blocks, bar, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, controls, specBox);
+    blocks, bar, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, followBox, controls, specBox);
 }
 
 /** Swaps in a textarea with Save/Cancel under the spec (the board re-renders on the next snapshot anyway). */

@@ -278,22 +278,69 @@ export function bisectNext(commits, results) {
   return { test: commits[Math.floor((good + bad) / 2)] };
 }
 
-/** The final reviewer's verdict → [{id, met, reason}], one per requirement. */
-export function checkVerdict(input, requirements) {
+/** Gap severities (PRD part 4, "Faster goal endings"): only blocking gaps send the goal back to the planner. */
+export const SEVERITIES = ['blocking', 'minor'];
+/** A verdict entry's severity: null when met; a stored gap without one (written before severities) is blocking. */
+export const severityOf = (v) => (!v || v.met ? null : v.severity === 'minor' ? 'minor' : 'blocking');
+
+/**
+ * The final reviewer's verdict → [{id, met, severity, reason}] (severity on gaps only). `need`: the requirement ids
+ * it must cover (default: every one); an incremental review needs only the previous gaps, others are optional.
+ */
+export function checkVerdict(input, requirements, need = null) {
   const list = Array.isArray(input) ? input : input?.requirements;
-  if (!Array.isArray(list)) throw new Error('The verdict must be a JSON list [{"id": "R1", "met": true|false, "reason": "…"}] (or {"requirements": [...]})');
+  if (!Array.isArray(list)) throw new Error('The verdict must be a JSON list [{"id": "R1", "met": true|false, "severity": "blocking"|"minor", "reason": "…"}] (or {"requirements": [...]})');
   const ids = new Set(requirements.map(r => r.id));
   const out = [];
   for (const [i, v] of list.entries()) {
     if (!v || typeof v !== 'object' || !ids.has(v.id)) throw new Error(`Verdict ${i + 1}: "id" must be one of ${[...ids].join(', ')}`);
     if (typeof v.met !== 'boolean') throw new Error(`Verdict ${v.id}: "met" must be true or false`);
     if (!v.met && (typeof v.reason !== 'string' || !v.reason.trim())) throw new Error(`Verdict ${v.id}: a gap needs a "reason"`);
+    if (!v.met && !SEVERITIES.includes(v.severity)) throw new Error(`Verdict ${v.id}: a gap needs a "severity": "blocking" (a requirement not met, a regression, data loss, a security problem) or "minor" (an unlikely edge case, polish, a legacy-data corner case, a missing extra test)`);
     if (out.some(x => x.id === v.id)) throw new Error(`Verdict ${v.id}: given twice`);
-    out.push({ id: v.id, met: v.met, reason: String(v.reason || '').trim().slice(0, 1000) });
+    out.push({ id: v.id, met: v.met, ...(v.met ? {} : { severity: v.severity }), reason: String(v.reason || '').trim().slice(0, 1000) });
   }
-  const missing = [...ids].filter(id => !out.some(x => x.id === id));
-  if (missing.length) throw new Error(`The verdict misses ${missing.join(', ')}: give one per requirement`);
+  const missing = [...(need || ids)].filter(id => ids.has(id) && !out.some(x => x.id === id));
+  if (missing.length) throw new Error(`The verdict misses ${missing.join(', ')}: give one ${need ? 'for each gap of the previous review' : 'per requirement'}`);
   return out;
+}
+
+/** An incremental verdict laid over the previous one: listed requirements take the new entry, the rest keep theirs. */
+export function mergeVerdict(prev, list, requirements) {
+  const byId = new Map([...(prev || []), ...list].map(v => [v.id, v]));
+  return requirements.map(r => byId.get(r.id)).filter(Boolean);
+}
+
+/**
+ * Minor gaps carried to the goal's end, [{id, reason}]: this verdict's minor gaps replace or add to the carried ones;
+ * a requirement it marks met or blocking drops its carried one.
+ */
+export function carryMinor(carried, list) {
+  const out = new Map((carried || []).map(m => [m.id, m]));
+  for (const v of list) {
+    if (severityOf(v) === 'minor') out.set(v.id, { id: v.id, reason: v.reason });
+    else out.delete(v.id);
+  }
+  return [...out.values()];
+}
+
+/**
+ * Whether an amendment answering a final review is a small fix: every new or changed task has a cost estimate
+ * (`est` from estimatePlan) and the total is under `maxUsd`. No new task (a retry, a detach) is small too.
+ */
+export const smallFix = (est, maxUsd) => !est.unknown.length && est.usd < maxUsd;
+
+/** The brief of a done goal's follow-up task: its minor gaps. */
+export function followupBrief(goal, gaps) {
+  return `# Follow-ups of goal ${goal.id}: ${goal.title}
+
+Goal ${goal.id} is done: every requirement is met. Its final review left these minor gaps (edge cases, polish, missing extra tests). Close them with small, safe changes; skip one only if closing it would be risky, and say why in your report.
+
+${gaps.map(x => `- ${x.id}: ${x.reason}`).join('\n')}
+
+## The goal's spec
+
+${String(goal.spec || '').trim().slice(0, 20000)}`;
 }
 
 /**

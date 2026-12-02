@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS plans (
 -- delegator's id (kind 'goal'). state: planning | approval | running | final | verifying | done | killed | adopted.
 -- pending: a plan (JSON) waiting for "goal approve"; retries: JSON {task: n}; requirements: JSON [{id, text}];
 -- blocks: JSON [{kind, text, agent?, at}] (open blocks: banner, toast); final: JSON, the end stage (gate, bisect, fix);
--- verdict: the final reviewer's JSON [{id, met, reason}].
+-- verdict: the final reviewer's JSON [{id, met, severity, reason}] (severity on gaps: blocking | minor; none = blocking).
 CREATE TABLE IF NOT EXISTS goals (
   id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', repo TEXT NOT NULL, base TEXT NOT NULL DEFAULT '', spec TEXT NOT NULL,
   issue INTEGER, state TEXT NOT NULL, prior_state TEXT, plan TEXT, pending TEXT, planner TEXT, planner_model TEXT,
@@ -187,6 +187,8 @@ const ADDED_COLUMNS = [
   ['plans', ['ended_at TEXT']],
   // Goal budgets in points: goals.budget_points = JSON [{vendor, per: '5h'|'week'|'total', pt}] (charges: goal_points).
   ['goals', ['budget_points TEXT']],
+  // Faster goal endings: goals.review = JSON {sha, gaps, minor, small, followup} (PRD part 4, "Faster goal endings").
+  ['goals', ['review TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

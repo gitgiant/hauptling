@@ -425,6 +425,8 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .goal-graph .node.s-failed rect, .goal-graph .node.s-exited rect, .goal-graph .node.s-killed rect, .goal-graph .node.s-closed rect { stroke: var(--bad); fill: color-mix(in srgb, var(--bad) 15%, transparent); }
 .goal-verdict { margin: 0; padding-left: 1.1rem; font-size: .85rem; }
 .goal-verdict .gap { color: var(--bad); }
+.goal-verdict .minor { color: var(--warn); }
+.goal-followup { margin: .3rem 0; font-size: .85rem; }
 .goal-spec pre { white-space: pre-wrap; max-height: 16rem; overflow: auto; font-size: .8rem; }
 .goal-tasks table { border-collapse: collapse; font-size: .85rem; }
 .goal-tasks td { padding: .15rem .5rem .15rem 0; }

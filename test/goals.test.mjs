@@ -130,7 +130,7 @@ test('pure helpers: budgets, estimates, bisect, verdicts', () => {
   const reqs = [{ id: 'R1', text: 'x' }, { id: 'R2', text: 'y' }];
   assert.throws(() => goals.checkVerdict([{ id: 'R1', met: true }], reqs), /misses R2/);
   assert.throws(() => goals.checkVerdict([{ id: 'R1', met: true }, { id: 'R2', met: false }], reqs), /needs a "reason"/);
-  assert.equal(goals.checkVerdict({ requirements: [{ id: 'R1', met: true }, { id: 'R2', met: false, reason: 'no UI' }] }, reqs).length, 2);
+  assert.equal(goals.checkVerdict({ requirements: [{ id: 'R1', met: true }, { id: 'R2', met: false, severity: 'blocking', reason: 'no UI' }] }, reqs).length, 2);
   const est = goals.estimatePlan([{ name: 'a', model: 'm', difficulty: 'easy' }, { name: 'b', model: 'n' }], [{ model: 'm', difficulty: 'easy', usd: 1, tokens: 100 }, { model: 'm', difficulty: 'easy', usd: 3, tokens: 300 }]);
   assert.deepEqual(est, { usd: 1, tokens: 100, known: 1, unknown: ['b'] });
   // Map tasks: a script map costs nothing; an item map one task per batch; itemsFrom (batch count unknown) has no estimate.
@@ -413,7 +413,7 @@ test('final review gaps go to the planner as an amendment; adopt and release; ki
   await t.core.poll(); await settle();
   await t.runTests();
   const v = JSON.parse(t.goal(r.goal).final).verifier;
-  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, reason: 'answers 500 on empty input' }] }, t.as(v)); await settle();
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }] }, t.as(v)); await settle();
   assert.equal(t.goal(r.goal).state, 'running');
   assert.match(t.mailTo(t.goal(r.goal).planner).at(-1), /gaps: R1: answers 500 on empty input/);
   // Adopted: a delegator session drives it; its events are left for that session's `wait`.
@@ -787,4 +787,170 @@ test('goal raise arguments: a lone positional is the budget; anything else is re
   assert.equal(raiseBudget(['$20'], undefined), '$20');
   assert.throws(() => raiseBudget(['$20'], '5M'), /unexpected "\$20"/);
   assert.throws(() => raiseBudget(['budget', '$20'], undefined), /unexpected "budget \$20"/);
+});
+
+// ---------- faster goal endings (PRD part 4, "Faster goal endings") ----------
+
+test('verdict severities: a gap needs one; old gaps without one are blocking; incremental verdicts, merging, carrying', () => {
+  const reqs = [{ id: 'R1', text: 'a' }, { id: 'R2', text: 'b' }, { id: 'R3', text: 'c' }];
+  assert.throws(() => goals.checkVerdict([{ id: 'R1', met: true }, { id: 'R2', met: false, reason: 'no UI' }, { id: 'R3', met: true }], reqs), /R2: a gap needs a "severity": "blocking" .* or "minor"/);
+  assert.throws(() => goals.checkVerdict([{ id: 'R1', met: true }, { id: 'R2', met: false, severity: 'major', reason: 'x' }, { id: 'R3', met: true }], reqs), /needs a "severity"/);
+  const full = goals.checkVerdict([{ id: 'R1', met: true, severity: 'minor' }, { id: 'R2', met: false, severity: 'blocking', reason: 'no UI' }, { id: 'R3', met: false, severity: 'minor', reason: 'odd wording' }], reqs);
+  assert.deepEqual(full.map(v => [v.id, v.severity ?? null]), [['R1', null], ['R2', 'blocking'], ['R3', 'minor']], 'a met entry carries no severity');
+  assert.equal(goals.severityOf({ id: 'R2', met: false, reason: 'stored before severities' }), 'blocking');
+  assert.equal(goals.severityOf({ id: 'R2', met: true }), null);
+  // Incremental: the previous gaps are needed, the rest optional.
+  assert.throws(() => goals.checkVerdict([{ id: 'R1', met: true }], reqs, ['R2']), /misses R2: give one for each gap of the previous review/);
+  const inc = goals.checkVerdict([{ id: 'R2', met: true, reason: 'fixed' }], reqs, ['R2']);
+  const merged = goals.mergeVerdict(full, inc, reqs);
+  assert.deepEqual(merged.map(v => [v.id, v.met]), [['R1', true], ['R2', true], ['R3', false]]);
+  // Carried minor gaps: a later minor replaces, a later met or blocking drops it, an unlisted one stays.
+  let carried = goals.carryMinor([], full);
+  assert.deepEqual(carried, [{ id: 'R3', reason: 'odd wording' }]);
+  carried = goals.carryMinor(carried, [{ id: 'R1', met: false, severity: 'minor', reason: 'polish' }]);
+  assert.deepEqual(carried.map(x => x.id), ['R3', 'R1']);
+  carried = goals.carryMinor(carried, [{ id: 'R3', met: true, reason: '' }, { id: 'R1', met: false, severity: 'blocking', reason: 'worse' }]);
+  assert.deepEqual(carried, []);
+  // Small: every task estimated and under the threshold.
+  assert.equal(goals.smallFix({ usd: 0.05, unknown: [] }, 0.2), true);
+  assert.equal(goals.smallFix({ usd: 0.25, unknown: [] }, 0.2), false);
+  assert.equal(goals.smallFix({ usd: 0.01, unknown: ['fix'] }, 0.2), false);
+  assert.match(goals.followupBrief({ id: 'g_1', title: 'Thing', spec: '# Thing' }, [{ id: 'R3', reason: 'odd wording' }]), /minor gaps[\s\S]*- R3: odd wording[\s\S]*# Thing/);
+});
+
+/** Every working task of the plan reports, passes its gate, is approved if it has a reviewer and merges; then the final gate runs. */
+async function mergeAll(t, planId) {
+  for (let round = 0; round < 5; round++) {
+    const working = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND role = 'impl' AND state = 'working'").all(planId);
+    if (!working.length) break;
+    for (const { id } of working) {
+      await t.core.call('report', { text: 'done' }, t.as(id)); await settle();
+      await t.runTests();
+      const rv = t.row(id).reviewer;
+      if (rv) { await t.core.call('review.submit', { verdict: 'approve' }, t.as(rv)); await settle(); }
+      await t.core.poll(); await settle();
+    }
+  }
+  await t.runTests();
+}
+const verifierOf = (t, goal) => JSON.parse(t.goal(goal).final).verifier;
+const reviewOf = (t, goal) => JSON.parse(t.goal(goal).review || 'null');
+
+test('all gaps minor: the goal is done, one follow-up task starts under it and never reopens it', async () => {
+  const t = await setup();
+  const r = await planned(t, plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] }), { issue: 7 });
+  await t.stop(r.planner);
+  await mergeAll(t, t.goal(r.goal).plan);
+  assert.equal(t.goal(r.goal).state, 'verifying');
+  const out = await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'minor', reason: 'a record from v1 has no id' }] }, t.as(verifierOf(t, r.goal))); await settle();
+  assert.match(out.note, /No blocking gap: the goal is done/);
+  const g = t.goal(r.goal);
+  assert.equal(g.state, 'done');
+  const f = reviewOf(t, r.goal).followup;
+  assert.deepEqual(f.gaps, [{ id: 'R1', reason: 'a record from v1 has no id' }]);
+  assert.ok(f.agent, 'one follow-up task');
+  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM agents WHERE delegator = ? AND role = 'impl' AND plan IS NULL").get(r.goal).n, 1);
+  assert.equal(t.row(f.agent).state, 'working', 'a done goal lets its follow-up start');
+  assert.match(t.row(f.agent).brief, /R1: a record from v1 has no id/);
+  assert.match(t.events('goal-done')[0], /every requirement met but for minor gaps.*1 minor gap\(s\) left \(follow-up task .*\): R1: a record from v1 has no id/);
+  assert.match(t.gh.log.find(l => l[0] === 'issue-comment' && /goal done/.test(l[2]))[2], /Minor gaps left by the final review \(follow-up task [^)]+\):\n- R1: a record from v1 has no id/);
+  const s = await t.core.call('goal.status', { goal: r.goal });
+  assert.deepEqual([s.minor.length, s.followup.agent, s.followup.state], [1, f.agent, 'working']);
+  const { followupLine } = await import('../web/dashboard/goals.js');
+  assert.equal(followupLine(s), '1 minor gap(s) (R1), follow-up task working:');
+  // Its outcome doesn't touch the goal.
+  await t.core.call('kill', { agent: f.agent }); await settle();
+  assert.equal(t.goal(r.goal).state, 'done');
+});
+
+test('all gaps minor with the budget spent: the gaps are listed only, nothing spawns', async () => {
+  const t = await setup();
+  const r = await planned(t, plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] }), { budget: '$1' });
+  await t.stop(r.planner);
+  await mergeAll(t, t.goal(r.goal).plan);
+  t.db.prepare("UPDATE agents SET usage = ? WHERE delegator = ? AND role = 'impl'").run(JSON.stringify({ cost_usd: 1.5 }), r.goal);
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'minor', reason: 'polish' }] }, t.as(verifierOf(t, r.goal))); await settle();
+  assert.equal(t.goal(r.goal).state, 'done');
+  const f = reviewOf(t, r.goal).followup;
+  assert.deepEqual([f.agent, f.budget], [null, false]);
+  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM agents WHERE delegator = ? AND role = 'impl' AND plan IS NULL").get(r.goal).n, 0);
+  assert.match(t.events('goal-done')[0], /no budget left for a follow-up: listed only/);
+  const s = await t.core.call('goal.status', { goal: r.goal });
+  const { followupLine } = await import('../web/dashboard/goals.js');
+  assert.equal(followupLine(s), '1 minor gap(s) (R1), listed only: no budget left for a follow-up');
+});
+
+test('blocking + minor: the planner amends for the blocking gap; a small fix skips task review and the next final review is incremental', async () => {
+  const t = await setup();
+  const r = await planned(t);
+  await t.stop(r.planner);
+  const planId = t.goal(r.goal).plan;
+  await mergeAll(t, planId);
+  // Cost history: the merged tasks cost $0.05 each, so a like task is estimated at $0.05.
+  t.db.prepare("UPDATE agents SET usage = ? WHERE plan = ? AND role = 'impl'").run(JSON.stringify({ cost_usd: 0.05, tokens_in: 1000, tokens_out: 100 }), planId);
+  const gateSha = JSON.parse(t.goal(r.goal).final).sha;
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }, { id: 'R2', met: false, severity: 'minor', reason: 'the label is cut on narrow screens' }] }, t.as(verifierOf(t, r.goal))); await settle();
+  assert.equal(t.goal(r.goal).state, 'running');
+  const planner = t.goal(r.goal).planner;
+  const woke = t.mailTo(planner).at(-1);
+  assert.match(woke, /blocking gaps: R1: answers 500 on empty input/);
+  assert.match(woke, /minor ones, R2, go to a follow-up/);
+  assert.match(t.events('goal-final').at(-1), /1 blocking gap\(s\): R1: .*; 1 minor, kept for the end: R2: the label is cut/);
+  assert.deepEqual(reviewOf(t, r.goal), { sha: gateSha, gaps: [{ id: 'R1', reason: 'answers 500 on empty input' }], minor: [{ id: 'R2', reason: 'the label is cut on narrow screens' }], small: null });
+  // The amendment: one easy task like `api` → $0.05, under $0.20.
+  const p = plan();
+  p.tasks.push({ name: 'empty', goal: 'Answer 400 on empty input', paths: ['src/api/**'], dependsOn: ['api'], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });
+  const res = await t.core.call('goal.submit', { plan: p }, t.as(planner)); await settle();
+  assert.equal(res.status, 'amended');
+  assert.match(t.events('goal-amended').at(-1), /small fix \(estimate \$0\.05, under \$0\.20\): no task review/);
+  assert.equal(reviewOf(t, r.goal).small, true);
+  const fix = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'empty'").get(planId).id;
+  assert.equal(t.row(fix).review, 0);
+  t.host.state.base = 'd'.repeat(40); // base moved: the fix merged
+  await mergeAll(t, planId);
+  assert.equal(t.row(fix).reviewer, null, 'no task review in a small-fix round');
+  assert.equal(t.row(fix).state, 'merged', 'the gate still ran and it merged');
+  const fin = JSON.parse(t.goal(r.goal).final);
+  assert.deepEqual(fin.incremental, { from: gateSha, to: 'd'.repeat(40), gaps: [{ id: 'R1', reason: 'answers 500 on empty input' }] });
+  assert.match(t.events('goal-final').at(-1), /checks the previous gap\(s\) R1 and the diff since .* \(incremental\)/);
+  const brief = t.host.inputs.filter(x => x.includes('# Final review of goal')).at(-1);
+  assert.match(brief, /\(incremental\)/);
+  assert.match(brief, /- R1 \(The API answers\): answers 500 on empty input/);
+  assert.ok(brief.includes(`git diff ${gateSha.slice(0, 12)}..${'d'.repeat(12)}`), 'the diff range since the previous final review');
+  assert.doesNotMatch(brief, /## Spec/);
+  const v = verifierOf(t, r.goal);
+  await assert.rejects(t.core.call('goal.verdict', { verdict: [{ id: 'R2', met: true }] }, t.as(v)), /misses R1: give one for each gap of the previous review/);
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: true, reason: 'answers 400 now' }] }, t.as(v)); await settle();
+  const g = t.goal(r.goal);
+  assert.equal(g.state, 'done');
+  assert.deepEqual(JSON.parse(g.verdict).map(x => [x.id, x.met, x.severity ?? null]), [['R1', true, null], ['R2', false, 'minor']], 'unlisted requirements keep their verdict');
+  const f = reviewOf(t, r.goal).followup;
+  assert.deepEqual(f.gaps.map(x => x.id), ['R2'], 'the minor gap was carried to the end');
+  assert.ok(f.agent);
+});
+
+test('a large amendment answering a final review: its tasks are reviewed and the next final review is full', async () => {
+  const t = await setup();
+  const r = await planned(t, plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] }));
+  await t.stop(r.planner);
+  const planId = t.goal(r.goal).plan;
+  await mergeAll(t, planId);
+  t.db.prepare("UPDATE agents SET usage = ? WHERE plan = ? AND role = 'impl'").run(JSON.stringify({ cost_usd: 0.9 }), planId);
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }] }, t.as(verifierOf(t, r.goal))); await settle();
+  const p = plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] });
+  p.tasks.push({ name: 'empty', goal: 'Answer 400 on empty input', paths: ['src/api/**'], dependsOn: ['api'], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });
+  await t.core.call('goal.submit', { plan: p }, t.as(t.goal(r.goal).planner)); await settle();
+  assert.doesNotMatch(t.events('goal-amended').at(-1), /small fix/);
+  assert.equal(reviewOf(t, r.goal).small, false);
+  const fix = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'empty'").get(planId).id;
+  assert.notEqual(t.row(fix).review, 0);
+  t.host.state.base = 'e'.repeat(40);
+  await mergeAll(t, planId);
+  assert.ok(t.row(fix).reviewer, 'reviewed as usual');
+  assert.equal(JSON.parse(t.goal(r.goal).final).incremental, null);
+  const brief = t.host.inputs.filter(x => x.includes('# Final review of goal')).at(-1);
+  assert.doesNotMatch(brief, /\(incremental\)/);
+  assert.match(brief, /one entry per requirement/);
+  assert.match(brief, /"severity": "blocking"[\s\S]*- "minor": an edge case unlikely in practice/);
+  await assert.rejects(t.core.call('goal.verdict', { verdict: [] }, t.as(verifierOf(t, r.goal))), /misses R1: give one per requirement/);
 });
