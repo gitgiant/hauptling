@@ -214,10 +214,12 @@ export function openDb(path) {
   ensureColumns(db);
   // Recover end times even on stores that already had the nullable column.
   // Completion events usually carry a plan ID in data; legacy and cancellation events fall back to the message prefix.
+  // The event kind must match the stored state: a cancelled plan whose task later merged also has a newer plan-done event.
   db.exec(`
     UPDATE plans SET ended_at = (
       SELECT MAX(e.at) FROM events e
-      WHERE e.delegator = plans.delegator AND e.kind IN ('plan-done', 'plan-cancelled')
+      WHERE e.delegator = plans.delegator
+        AND ((plans.state = 'done' AND e.kind = 'plan-done') OR (plans.state = 'cancelled' AND e.kind = 'plan-cancelled'))
         AND COALESCE(
           (CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.plan') END) = plans.id,
           substr(e.text, 1, length(plans.id) + 6) IN ('plan ' || plans.id || ' ', 'plan ' || plans.id || ':')
