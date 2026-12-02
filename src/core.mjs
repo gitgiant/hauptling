@@ -104,9 +104,10 @@ const HEADROOM_PCT = 80;
 const CONTEXT_PCT = 60;
 /**
  * A goal's amendment answering a final review is a small fix under this estimate (PRD part 4, "Faster goal endings"):
- * its tasks skip review and the next final review is incremental. `smallFixPoints` waits for point estimates.
+ * its tasks skip review and the next final review is incremental. $, or 5h window points with a points budget.
  */
 const SMALL_FIX_USD = 0.2;
+const SMALL_FIX_POINTS = 2;
 /** The pane must stay unchanged this long after the handoff before the CLI is restarted. */
 export const ROTATE_QUIET_MS = 20e3;
 const ROTATE_CHECK_MS = 5e3;
@@ -646,6 +647,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   const headroomPct = () => Math.min(100, Number(host.headroomPct?.() ?? HEADROOM_PCT) || HEADROOM_PCT);
   /** An amendment answering a final review estimated under this many $ is a small fix (`smallFixUsd` in config.json). */
   const smallFixUsd = () => { const n = Number(host.smallFixUsd?.() ?? SMALL_FIX_USD); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_USD; };
+  /** The same for a goal with a points budget: estimated 5h window points (`smallFixPoints`). */
+  const smallFixPoints = () => { const n = Number(host.smallFixPoints?.() ?? SMALL_FIX_POINTS); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_POINTS; };
   const headroom = (vendor, model) => !over(vendor, model, headroomPct()).length;
   /** May the rotation give this vendor a worker (running `model`) now? API billing ignores the windows. */
   const roomy = (vendor, model) => !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model)));
@@ -1075,7 +1078,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
    * Goal budgets in points (PRD "Software Factory" part 4, Budget): a reading of one window of a sign-in (slot ×
    * vendor, shared by the slots signed in with it) is split among this host's plan-billed workers on that sign-in
    * by token cost since the last split (`goals.attribute`; the mark is kv `points:mark:SIGNIN:VENDOR:WINDOW`), and
-   * each goal is charged its workers' shares (`goal_points`). Workers of other delegators take their share uncharged.
+   * each worker's share is added to its row (`agents.points_5h` / `points_week`, the history estimates use) and, for a
+   * goal's worker, to the goal (`goal_points`).
    */
   function chargePoints(slot, vendor, l) {
     if (l.used_pct == null || !Number.isFinite(Number(l.used_pct))) return;
@@ -1092,6 +1096,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       // Ended workers leave the mark once their share is taken.
       r.mark.tokens = Object.fromEntries(Object.entries(r.mark.tokens).filter(([id]) => ACTIVE.includes(rows.find(a => a.id === id)?.state)));
       kvSet(db, key, JSON.stringify(r.mark));
+    }
+    const period = goals.windowPeriod(l.window);
+    if (period) {
+      const column = period === 'week' ? 'points_week' : 'points_5h';
+      for (const id of r.seen) db.prepare(`UPDATE agents SET ${column} = COALESCE(${column}, 0) + ? WHERE id = ?`).run(r.charges[id] || 0, id);
     }
     const charged = new Set();
     for (const [id, points] of Object.entries(r.charges)) {
@@ -3752,7 +3761,7 @@ ${footer}`;
     const p = g.plan && planRow(g.plan);
     const retries = goalJson(g.retries, {});
     const tasks = p ? planTasks(p).map(t => { const a = taskAgent(p.id, t.name); return { name: t.name, state: a?.state, agent: a?.id, dependsOn: t.dependsOn, pr: a?.pr_url, covers: t.covers, retries: retries[t.name] || 0, report: a?.report }; }) : [];
-    return goals.plannerDigest({ goal: g, requirements: goalJson(g.requirements, []), tasks, notes, event, budget: goalBudget(g) });
+    return goals.plannerDigest({ goal: g, requirements: goalJson(g.requirements, []), tasks, notes, event, budget: goalBudget(g), estimate: goalEstimate(g) });
   }
 
   /**
@@ -3782,11 +3791,40 @@ ${footer}`;
     return fresh.id;
   }
 
-  /** Known spend per model and difficulty from past implementers (for estimates): [{model, difficulty, usd, tokens}]. */
+  const historyRow = (r) => { const s = goals.agentSpend(goalJson(r.usage, null)); return { vendor: r.vendor, model: r.model, difficulty: r.difficulty, usd: s.usd || null, tokens: s.tokens || null, p5: r.points_5h, pw: r.points_week }; };
+  /** Known spend and window points per model and difficulty from past implementers (for estimates). */
   function spendHistory() {
-    return db.prepare("SELECT model, difficulty, usage FROM agents WHERE role = 'impl' AND state = 'merged' AND usage IS NOT NULL ORDER BY updated_at DESC LIMIT 500").all()
-      .map(r => { const s = goals.agentSpend(goalJson(r.usage, null)); return { model: r.model, difficulty: r.difficulty, usd: s.usd || null, tokens: s.tokens || null }; });
+    return db.prepare("SELECT vendor, model, difficulty, usage, points_5h, points_week FROM agents WHERE role = 'impl' AND state = 'merged' AND usage IS NOT NULL ORDER BY updated_at DESC LIMIT 500").all().map(historyRow);
   }
+  /** Each vendor's measured window points per $, from any worker with both. */
+  const pointsPerUsd = () => goals.pointRates(db.prepare('SELECT vendor, model, difficulty, usage, points_5h, points_week FROM agents WHERE usage IS NOT NULL AND (points_5h IS NOT NULL OR points_week IS NOT NULL) ORDER BY updated_at DESC LIMIT 500').all().map(historyRow));
+  /**
+   * The vendor and model each task of a goal would start on, as spawn picks them; a task naming neither follows the
+   * rotation from its last vendor, over the vendors the goal's point caps leave room on (without advancing it).
+   */
+  function taskTargets(g, tasks) {
+    const cfg = models();
+    const room = goalRoom(g)?.room;
+    let last = kvGet(db, 'rr_vendor');
+    return new Map(tasks.map(t => {
+      const model = (v) => { try { return (t.model ? findModel(cfg, v, t.model) : pick(cfg, v, t.mode || (t.difficulty ? 'rule' : 'suggest'), t.difficulty || 'normal')).id; } catch { return null; } };
+      let vendor = t.vendor || (t.model && impliedVendor(cfg, t.model));
+      if (!vendor) {
+        const next = vendorsAfter(cfg, last);
+        vendor = next.find(v => (!room || room.includes(v)) && roomy(v, model(v))) || next[0];
+        last = vendor;
+      }
+      return [t, vendor ? { vendor, model: model(vendor) } : null];
+    }));
+  }
+  /** A plan's new tasks estimated in $ and tokens (estimatePlan), with `points` per vendor beside them. */
+  function planEstimate(g, tasks) {
+    const history = spendHistory();
+    const targets = taskTargets(g, tasks.filter(t => !t.map?.script));
+    return { ...goals.estimatePlan(tasks, history, undefined, mapBatches), points: goals.estimatePoints(tasks, history, pointsPerUsd(), t => targets.get(t), mapBatches) };
+  }
+  /** The last submitted plan's estimate, worded against the goal's budget now ('' before any). */
+  const goalEstimate = (g) => { const e = goalJson(g.estimate, null); return e ? goals.estimateText(e, g) : ''; };
   /** Other live goals' unmerged tasks whose paths may overlap this plan's: a warning, not a refusal. */
   function goalOverlaps(g, order) {
     const out = [];
@@ -3820,11 +3858,22 @@ ${footer}`;
       goalBlock(g, 'amendments', `the planner wants a ${g.amendments + 1}th amendment; the limit is ${g.amend_limit}. Raise it (\`hauptling goal raise ${g.id} --amendments N\`), adopt the goal, or kill it.`);
       throw new Error(`Amendments are used up (${g.amend_limit}); the user decides now. End your turn.`);
     }
-    const est = goals.estimatePlan(order.filter(t => !amend || !taskAgent(g.plan, t.name)), spendHistory(), undefined, mapBatches);
+    // An amendment's new tasks, unstarted ones it changes and lost ones it starts again are estimated.
+    const before = amend ? planTasks(planRow(g.plan)) : [];
+    const isNew = (t) => {
+      const a = amend && taskAgent(g.plan, t.name);
+      return !a || TASK_LOST.includes(a.state) || (['queued', 'waiting'].includes(a.state) && !a.dir && !mapStarted(a) && JSON.stringify(before.find(o => o.name === t.name)) !== JSON.stringify(t));
+    };
+    const est = planEstimate(g, order.filter(isNew));
     const left = (() => { const b = goalBudget(g); return b && b.unit !== 'points' ? b.cap - b.used : null; })();
     const cost = g.budget_usd != null ? est.usd : est.tokens;
     if (left != null && est.known && cost > left) throw new Error(`The plan is estimated at ${g.budget_usd != null ? `$${est.usd.toFixed(2)}` : goals.kfmt(est.tokens)} from past tasks, over the ${g.budget_usd != null ? `$${left.toFixed(2)}` : goals.kfmt(left)} left of the budget: make it smaller, or ask the user (\`hauptling ask\`) to raise the budget.`);
-    const estNote = est.known ? `estimate ${g.budget_usd != null || !est.tokens ? `$${est.usd.toFixed(2)}` : goals.kfmt(est.tokens)}${est.unknown.length ? ` (no history for ${est.unknown.length} task(s))` : ''}` : 'no cost history yet: no estimate';
+    // Point caps: only `/total` refuses; rate caps are shown in the note.
+    const caps = goals.pointCaps(g);
+    const tooBig = caps ? goals.overTotal(est.points, goals.pointsUse(caps, goalPointRows(g))) : [];
+    if (tooBig.length) throw new Error(`The plan is estimated from past tasks at ${tooBig.map(x => `≈ ${x.est} ${x.vendor} points, over the ${x.left} left of its ${x.cap}pt total`).join('; ')}: make it smaller, or ask the user (\`hauptling ask\`) to raise the budget.`);
+    const estNote = goals.estimateText(est, g);
+    goalSet(g.id, { estimate: { ...est, amend } });
     const overlap = goalOverlaps(g, order);
     const warn = overlap.length ? `; may overlap other goals' unmerged tasks: ${overlap.join(', ')}` : '';
     if (g.approve_plan) {
@@ -3853,7 +3902,9 @@ ${footer}`;
     // review; the next final review is incremental while every such amendment was small and only added tasks.
     const rv = goalJson(g.review, null);
     const answers = Boolean(rv?.gaps?.length);
-    const small = answers && Boolean(estimate) && goals.smallFix(estimate, smallFixUsd());
+    // With a points budget it is judged in points.
+    const inPoints = Boolean(goals.pointCaps(g));
+    const small = answers && Boolean(estimate) && (inPoints ? goals.smallFixPoints(estimate.points, smallFixPoints()) : goals.smallFix(estimate, smallFixUsd()));
     let review = {};
     if (answers) {
       const sameReqs = JSON.stringify(r.requirements) === JSON.stringify(goalJson(g.requirements, []));
@@ -3861,7 +3912,7 @@ ${footer}`;
       if (small) for (const name of [...r.added, ...r.replaced]) { const a = taskAgent(g.plan, name); if (a && !ENDED.includes(a.state)) update(a.id, { review: 0 }); }
     }
     goalSet(g.id, { requirements: JSON.stringify(r.requirements), amendments: g.amendments + (free ? 0 : 1), state: 'running', pending: null, prior_state: null, final: null, ...review });
-    const fix = !answers ? '' : small ? `; small fix (estimate $${estimate.usd.toFixed(2)}, under $${smallFixUsd().toFixed(2)}): no task review` : '';
+    const fix = !small ? '' : `; small fix (estimate ${inPoints ? `${goals.fiveHourPoints(estimate.points)} 5h points, under ${smallFixPoints()}` : `$${estimate.usd.toFixed(2)}, under $${smallFixUsd().toFixed(2)}`}): no task review`;
     emit(g.id, null, 'goal-amended', `goal ${g.id}: amendment ${goalRow(g.id).amendments}/${g.amend_limit}: ${r.added.length} new, ${r.replaced.length} replaced, ${r.dropped.length} dropped${note ? ` (${note})` : ''}${fix}`, now(), { goal: g.id, ...r, requirements: undefined, small });
     if (r.allMerged) later(`goal ${g.id}: final gate`, () => goalFinalGate(goalRow(g.id)));
     return { plan: g.plan, added: r.added, replaced: r.replaced, dropped: r.dropped };
@@ -4342,7 +4393,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return {
       ...row, spec, byRole, max_agents: db.prepare('SELECT max_agents FROM delegators WHERE id = ?').get(g.id)?.max_agents ?? null, requirements: goalJson(g.requirements, []), blocks: blocksOf(g), final: goalJson(g.final, null), verdict: goalJson(g.verdict, null), retries,
       review: rv, minor: rv?.minor || [], followup,
-      pending: g.pending ? JSON.parse(g.pending) : null, budget: goalBudget(g), spent: goalSpend(g), tasks,
+      pending: g.pending ? JSON.parse(g.pending) : null, budget: goalBudget(g), estimate: goalEstimate(g), spent: goalSpend(g), tasks,
       merged: tasks.filter(t => t.state === 'merged').length,
       planner: planner ? { id: planner.id, state: planner.state, model: planner.model, warmMinutes: warmLeft } : null,
     };

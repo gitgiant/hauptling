@@ -1125,6 +1125,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     maxWorkers: () => config().maxWorkers,
     /** A goal's amendment answering a final review is a small fix under this estimate (default $0.20; PRD part 4). */
     smallFixUsd: () => config().smallFixUsd,
+    /** The same threshold in estimated 5h window points, for a goal with a points budget (default 2). */
+    smallFixPoints: () => config().smallFixPoints,
     testRoundAsk: () => config().testRoundAsk,
     flakyRerun: () => config().flakyRerun,
 

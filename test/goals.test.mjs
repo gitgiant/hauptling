@@ -954,3 +954,86 @@ test('a large amendment answering a final review: its tasks are reviewed and the
   assert.match(brief, /"severity": "blocking"[\s\S]*- "minor": an edge case unlikely in practice/);
   await assert.rejects(t.core.call('goal.verdict', { verdict: [] }, t.as(verifierOf(t, r.goal))), /misses R1: give one per requirement/);
 });
+
+test('point estimates: medians per model and difficulty per vendor, the $ fallback, total caps and wording', () => {
+  const history = [
+    { vendor: 'claude', model: 'm', difficulty: 'easy', usd: 1, p5: 4, pw: 1 }, { vendor: 'claude', model: 'm', difficulty: 'easy', usd: 1, p5: 6, pw: 1 }, { vendor: 'claude', model: 'm', difficulty: 'easy', usd: 1, p5: 20, pw: 3 },
+    { vendor: 'claude', model: 'm', difficulty: 'hard', usd: 5, p5: 30, pw: 6 }, { vendor: 'claude', model: 'm', difficulty: 'easy', usd: 1, p5: null, pw: null },
+    { vendor: 'codex', model: 'c', difficulty: 'normal', usd: 2, p5: null, pw: null },
+  ];
+  const rates = goals.pointRates([{ vendor: 'codex', usd: 1, p5: 3, pw: null }, { vendor: 'codex', usd: 3, p5: 5, pw: 0 }, { vendor: 'claude', usd: null, p5: 9, pw: 9 }]);
+  assert.deepEqual(rates, { codex: { '5h': 2 } });
+  const targets = { a: { vendor: 'claude', model: 'm' }, b: { vendor: 'claude', model: 'm' }, c: { vendor: 'codex', model: 'c' }, d: { vendor: 'agy', model: 'g' } };
+  const of = (t) => targets[t.name];
+  const est = goals.estimatePoints([{ name: 'a', difficulty: 'easy' }, { name: 'b', difficulty: 'normal' }, { name: 'c' }, { name: 'd' }], history, rates, of);
+  // a: the median of the easy rows (6, 1); b: no normal rows, so the model's own (6, 1); c: $2 × 2 pt/$; d: codex-only rates.
+  assert.deepEqual(est, { vendors: { claude: { '5h': 12, week: 2 }, codex: { '5h': 4 } }, known: 3, unknown: ['d'], missing: { '5h': ['d'], week: ['c', 'd'] } });
+  const map = goals.estimatePoints([{ name: 'a', difficulty: 'easy', map: { brief: 'b' } }, { name: 's', map: { script: 'x' } }], history, rates, of, () => 3);
+  assert.deepEqual([map.vendors, map.known], [{ claude: { '5h': 18, week: 3 } }, 2]);
+  const use = goals.pointsUse(goals.parseBudget('claude:30pt/5h,claude:20pt/total,codex:5pt/total').points, [{ vendor: 'claude', window: '5h', points: 10, expires_at: '2026-01-01T00:00:00Z' }]);
+  assert.deepEqual(goals.overTotal(est, use), [{ vendor: 'claude', est: 12, left: 10, cap: 20 }]);
+  const big = { usd: 3, tokens: 100, known: 1, unknown: [], points: { vendors: { claude: { '5h': 45, week: 5 } }, known: 1, unknown: [], missing: { '5h': [], week: [] } } };
+  const g = (budget) => ({ budget_points: JSON.stringify(goals.parseBudget(budget).points) });
+  assert.equal(goals.estimateText(big, g('claude:30pt/5h')), 'estimate ≈ 45 claude 5h points (~2 windows at 30pt/5h)');
+  assert.equal(goals.estimateText(big, g('claude:200pt/total,claude:10pt/week')), 'estimate ≈ 45 claude 5h points (200pt total), ≈ 5 claude week points (~1 window at 10pt/week)');
+  assert.equal(goals.estimateText(big, {}), 'estimate ≈ 45 claude 5h points, ≈ 5 claude week points');
+  assert.equal(goals.estimateText(big, { budget_usd: 10 }), 'estimate $3.00');
+  assert.equal(goals.estimateText({ ...big, points: undefined }, {}), 'estimate $3.00');
+  assert.equal(goals.smallFixPoints({ vendors: { claude: { '5h': 1 }, codex: { '5h': 0.5 } }, missing: { '5h': [] } }, 2), true);
+  assert.equal(goals.smallFixPoints({ vendors: { claude: { '5h': 1.5 }, codex: { '5h': 0.5 } }, missing: { '5h': [] } }, 2), false);
+  assert.equal(goals.smallFixPoints({ vendors: {}, missing: { '5h': ['x'] } }, 2), false);
+});
+
+test('points: every worker is charged, a non-goal one included; two on one sign-in split by tokens', async () => {
+  const t = await setup({ models: noAgy });
+  t.host.signinSlot = () => 'hl-w1';
+  const { id: d } = await t.core.call('delegator.start', { repo: 'gitgiant/demo', max: 4 });
+  const spawn = (brief) => t.core.call('spawn', { delegator: d, brief, vendor: 'claude', model: 'haiku-5-5' });
+  const a = (await spawn('one')).id, b = (await spawn('two')).id;
+  await settle();
+  const resets = Math.floor(Date.now() / 1000) + 3 * 3600;
+  const reading = (id, tokens, used, week) => t.core.recordUsage(t.row(id), { context_window: { total_input_tokens: tokens, total_output_tokens: 0 }, rate_limits: { five_hour: { used_percentage: used, resets_at: resets }, seven_day: { used_percentage: week, resets_at: resets + 86400 } } });
+  t.db.prepare('UPDATE agents SET usage = NULL').run();
+  reading(a, 1000, 40, 10);
+  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 1000, tokens_out: 0 }), b);
+  reading(a, 4000, 48, 12);
+  const points = (id) => [t.row(id).points_5h, t.row(id).points_week];
+  assert.deepEqual(points(a), [6, 1.5]);
+  assert.deepEqual(points(b), [2, 0.5]);
+  assert.equal(t.db.prepare('SELECT COUNT(*) n FROM goal_points').get().n, 0);
+});
+
+test('points budget at submit: a total cap refuses, a rate cap only informs; smallFixPoints decides small fixes', async () => {
+  const history = (t) => {
+    const { id } = t.db.prepare("SELECT id FROM agents ORDER BY created_at LIMIT 1").get();
+    for (const [n, model] of [['h1', 'haiku-5-5'], ['h2', 'sonnet-5-5']]) {
+      t.db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, difficulty, usage, points_5h, points_week)
+        SELECT ?, delegator, 'claude', ?, repo, base, branch, brief, title, 0, 'merged', ?, created_at, updated_at, 'impl', 'easy', ?, 40, 4 FROM agents WHERE id = ?`).run(n, model, `tok-${n}`, JSON.stringify({ cost_usd: 1, tokens_in: 100, tokens_out: 10 }), id);
+    }
+  };
+  const t = await setup({ models: noAgy });
+  const only = plan({ tasks: [{ ...plan().tasks[0], covers: ['R1', 'R2'], vendor: 'claude', model: 'haiku-5-5' }] });
+  const r = await t.core.call('goal.start', { spec: '# Thing\n\nBuild it', repo: 'gitgiant/demo', budget: 'claude:30pt/total' });
+  await settle();
+  history(t);
+  await assert.rejects(t.core.call('goal.submit', { plan: only }, t.as(r.planner)), /≈ 40 claude points, over the 30 left of its 30pt total/);
+  assert.equal(t.goal(r.goal).plan, null);
+  await t.core.call('goal.raise', { goal: r.goal, budget: 'claude:100pt/total,claude:30pt/5h' });
+  await t.core.call('goal.submit', { plan: only }, t.as(r.planner)); await settle();
+  assert.match(t.events('goal-planned').at(-1), /estimate ≈ 40 claude 5h points \(100pt total, ~2 windows at 30pt\/5h\)/);
+  assert.match((await t.core.call('goal.status', { goal: r.goal })).estimate, /≈ 40 claude 5h points/);
+
+  // A small fix: the amendment answering a final review is judged by its 5h points.
+  const amended = async (max) => {
+    t.host.smallFixPoints = () => max;
+    t.db.prepare('UPDATE goals SET review = ? WHERE id = ?').run(JSON.stringify({ sha: 'a'.repeat(40), gaps: [{ id: 'R1', reason: 'x' }], minor: [], small: null }), r.goal);
+    const p = structuredClone(only);
+    p.tasks.push({ name: `fix${max}`, goal: 'Fix', paths: [`src/f${max}/**`], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });
+    only.tasks = p.tasks;
+    await t.core.call('goal.submit', { plan: p }, t.as(t.goal(r.goal).planner)); await settle();
+    return JSON.parse(t.goal(r.goal).review).small;
+  };
+  assert.equal(await amended(50), true);
+  assert.match(t.events('goal-amended').at(-1), /small fix \(estimate 40 5h points, under 50\)/);
+  assert.equal(await amended(10), false);
+});
