@@ -1,7 +1,7 @@
 import { parseArgs } from './util.mjs';
 
 const REPEAT = ['choice', 'artifacts', 'followup', 'question'];
-const BOOL = ['approve-plan', 'test-writer', 'allow-tier', 'until-event', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'];
+const BOOL = ['approve-plan', 'approve-amendments', 'test-writer', 'allow-tier', 'until-event', 'all', 'gpu', 'force', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'];
 /** Commands where `--host` is a bare switch (`test request --host`, `usage VENDOR --host`); elsewhere it names a host. */
 const BARE_HOST = ['test', 'usage'];
 
@@ -12,7 +12,16 @@ export function raiseBudget(rest, budget) {
   throw new Error(`goal raise: unexpected "${rest.join(' ')}"; goal raise ID [BUDGET | --budget B] [--max N] [--amendments N] [--retries N]`);
 }
 
+/** `goal set ID --approve-amendments on|off`: the value as a boolean. */
+export function onOff(value, flag = 'approve-amendments') {
+  if (value === 'on' || value === 'off') return value === 'on';
+  throw new Error(`--${flag} takes on or off${value === undefined ? '' : `, not "${value}"`}`);
+}
+
 /** The `hauptling <cmd> …` arguments after the command, parsed. */
 export function cliArgs(cmd, argv) {
-  return parseArgs(argv, { repeat: REPEAT, bool: BARE_HOST.includes(cmd) ? [...BOOL, 'host'] : BOOL });
+  let bool = BARE_HOST.includes(cmd) ? [...BOOL, 'host'] : BOOL;
+  // `goal set ID --approve-amendments on|off` takes a value; on `goal start` it is a switch.
+  if (cmd === 'goal' && argv.find(a => !a.startsWith('--')) === 'set') bool = bool.filter(k => k !== 'approve-amendments');
+  return parseArgs(argv, { repeat: REPEAT, bool });
 }

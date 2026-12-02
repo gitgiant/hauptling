@@ -240,6 +240,8 @@ const ADDED_COLUMNS = [
   // JSON, the last submitted plan's estimate (goals.estimatePlan + points) with `amend`.
   ['agents', ['points_5h REAL', 'points_week REAL']],
   ['goals', ['estimate TEXT']],
+  // Approve amendments: amendments wait for the user's approval (approve_plan covers the first plan only).
+  ['goals', ['approve_amend INTEGER NOT NULL DEFAULT 0']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
@@ -250,6 +252,8 @@ function ensureColumns(db) {
       const name = def.split(' ')[0];
       if (have.has(name)) continue;
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${def}`);
+      // Goals from before the column keep what they did: approve_plan made amendments wait too.
+      if (table === 'goals' && name === 'approve_amend') db.exec('UPDATE goals SET approve_amend = approve_plan');
       if (table === 'agents' && name === 'priority') {
         db.exec(`UPDATE agents SET priority = (SELECT COUNT(*) FROM agents b WHERE b.delegator = agents.delegator
           AND (b.created_at < agents.created_at OR (b.created_at = agents.created_at AND b.rowid <= agents.rowid)))`);
