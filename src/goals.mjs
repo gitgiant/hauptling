@@ -31,7 +31,8 @@ export function parseBudget(text, vendors = ['claude', 'codex', 'agy']) {
   const s = raw.replace(/[,_]/g, '');
   let m = /^\$(\d+(?:\.\d+)?)$/.exec(s) || /^(\d+(?:\.\d+)?)(?:\$|usd)$/.exec(s);
   if (m) { const usd = Number(m[1]); if (usd > 0) return { usd }; }
-  m = /^(\d+(?:\.\d+)?)([km]?)(?:tok(?:ens)?)?$/.exec(s);
+  // A bare number is refused: "30" meant as dollars would be a 30-token budget.
+  m = /^(\d+(?:\.\d+)?)(?:([km])(?:tok(?:ens)?)?|tok(?:ens)?)$/.exec(s);
   if (m) { const tokens = Math.round(Number(m[1]) * (m[2] === 'm' ? 1e6 : m[2] === 'k' ? 1e3 : 1)); if (tokens > 0) return { tokens }; }
   throw new Error(`--budget is dollars ("$20"), tokens ("5M", "500k") or usage-window points ("claude:30pt/5h,codex:20pt/week,claude:200pt/total"); got "${text}"`);
 }
@@ -69,7 +70,7 @@ export function pointCaps(g) {
 export function budgetSpec(g) {
   const caps = pointCaps(g);
   if (caps) return pointsSpec(caps);
-  return g.budget_usd != null ? `$${g.budget_usd}` : g.budget_tokens != null ? String(g.budget_tokens) : null;
+  return g.budget_usd != null ? `$${g.budget_usd}` : g.budget_tokens != null ? `${g.budget_tokens}tok` : null;
 }
 export const budgetText = (g) => (pointCaps(g) ? pointsSpec(pointCaps(g)).replace(/,/g, ', ') : g.budget_usd != null ? `$${Number(g.budget_usd).toFixed(2)}` : g.budget_tokens != null ? `${kfmt(g.budget_tokens)} tokens` : 'none');
 export const kfmt = (n) => (n == null ? '?' : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n)));

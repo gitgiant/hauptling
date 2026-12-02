@@ -1,3 +1,4 @@
+import { raiseBudget } from '../src/cliargs.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -758,4 +759,31 @@ test('points: total caps on every vendor block the goal until goal raise', async
   assert.deepEqual(res.blocks, []);
   assert.deepEqual(JSON.parse(t.goal(r.goal).budget_points), [{ vendor: 'codex', per: 'total', pt: 5 }, { vendor: 'claude', per: 'total', pt: 20 }]);
   assert.deepEqual(res.budget.caps.map(u => [u.vendor, u.used, u.pt, u.over]), [['codex', 5, 5, true], ['claude', 5, 20, false]]);
+});
+
+test('budget: a bare number is refused with the forms; "Run again" keeps a token budget readable', () => {
+  for (const bare of ['30', '5000000', '1.5', 30]) assert.throws(() => goals.parseBudget(bare), /dollars \("\$20"\), tokens .*points/);
+  assert.deepEqual(goals.parseBudget('30tok'), { tokens: 30 });
+  assert.deepEqual(goals.parseBudget(goals.budgetSpec({ budget_tokens: 5e6 })), { tokens: 5e6 });
+});
+
+test('goal raise: a budget not above what is used is refused and changes nothing', async () => {
+  const t = await setup();
+  const r = await planned(t, plan(), { budget: '5M', max: 1 });
+  const api = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(t.goal(r.goal).plan).id;
+  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 990e3, tokens_out: 20e3, cost_usd: 40 }), api);
+  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '30' }), /--budget is dollars/);
+  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '500k' }), /already used \(1\.0M tokens are used\)/);
+  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '$30' }), /already used \(\$40\.00 is used\)/);
+  assert.equal(t.goal(r.goal).budget_tokens, 5e6);
+  await t.core.call('goal.raise', { goal: r.goal, budget: '$50' });
+  assert.equal(t.goal(r.goal).budget_usd, 50);
+});
+
+test('goal raise arguments: a lone positional is the budget; anything else is refused', () => {
+  assert.equal(raiseBudget([], undefined), undefined);
+  assert.equal(raiseBudget([], '5M'), '5M');
+  assert.equal(raiseBudget(['$20'], undefined), '$20');
+  assert.throws(() => raiseBudget(['$20'], '5M'), /unexpected "\$20"/);
+  assert.throws(() => raiseBudget(['budget', '$20'], undefined), /unexpected "budget \$20"/);
 });

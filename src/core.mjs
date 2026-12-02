@@ -326,7 +326,7 @@ export function createCore({ db, host, github, notify = () => false, models = lo
     if (a.role === 'plan') return plannerBrief(a);
     if (a.role === 'verify') return verifierBrief(a);
     const common = `- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn; the answer arrives as your next message.
-- When finished: run \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
+- When finished: run \`hauptling report "<what you did, ≤300 chars>"\` (a hard limit: a longer report, followup, question or mail is refused) as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
 - The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
 - This clone has a CodeGraph index: find code with the codegraph_explore and codegraph_node tools (in a shell: \`codegraph explore "<what you look for>"\`, \`codegraph node <symbol or file>\`) before grep or reading whole files, and tell any subagent you start to use them too.` : ''}`;
     if (a.role === 'review') {
@@ -2873,6 +2873,30 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     return out;
   }
+  /**
+   * Broker start: a restart between a partial map or batch report and its rule's action lost the follow-up, with the
+   * rule already counted: it is spawned now. One whose action failed isn't tried again (its delegator heard).
+   */
+  async function recoverLeftovers() {
+    const out = [];
+    if (satellite) return out;
+    for (const a of db.prepare(`SELECT * FROM agents WHERE host = 'hub' AND report_status = 'partial' AND plan IS NOT NULL AND state IN (${REPORTED.map(() => '?').join(',')})`).all(...REPORTED)) {
+      if (!leftoversMap(a) || !ruleCounts(a.id).leftovers || !rulesOn(a.delegator)) continue;
+      const p = planRow(a.plan);
+      if (p?.state !== 'active' || taskAgent(p.id, a.task)?.id !== a.id) continue; // cancelled, or the follow-up exists
+      const failed = `(rules: ${DONE_WORDS.followup} failed:`;
+      if (db.prepare("SELECT 1 FROM events WHERE agent = ? AND kind = 'report' AND instr(text, ?) > 0").get(a.id, failed)) continue;
+      try {
+        const made = await spawnFollowup(a, 'leftovers');
+        if (made) { log(`recovering ${a.id}: its leftovers went to ${made.id}`); out.push(a.id); }
+      } catch (e) {
+        log(`recovering ${a.id}: leftovers: ${e.message}`);
+        const line = `${a.id} (partial: not merging): ${a.report}`.slice(0, 400);
+        emit(a.delegator, a.id, 'report', `${line} ${failed} ${shortError(e.message)})`, now(), { status: 'partial', noRule: true, ruleFailed: 'leftovers', plan: a.plan, task: a.task });
+      }
+    }
+    return out;
+  }
   /** Lifecycle verbs that would start a CLI refuse a script map's row. */
   function noScriptMap(a, verb) {
     const m = scriptMapOf(a);
@@ -3629,7 +3653,7 @@ You plan and steer an unattended goal: the spec below becomes merged PRs, writte
 4. Write .hauptling/notes.md: what you decided and why, for a planner that may take over from you later. Then end your turn.
 
 You are woken by mail when the goal needs judgment: a worker's question, a task stuck or lost twice, a review that won't approve, a partial report, the final review's gaps. \`hauptling goal status\` shows the whole state. Act, update notes.md, end your turn. Your verbs (this goal's tasks only):
-- \`hauptling goal mail TASK "text"\` tells a task's worker something (it answers its question).
+- \`hauptling goal mail TASK "text"\` tells a task's worker something (it answers its question; at most 300 characters, longer is refused).
 - \`hauptling goal retry TASK [--model M] [--brief FILE]\` redoes a lost task (at most ${g.retry_limit} retries per task); \`hauptling goal detach TASK\` lets it go on without its dependencies; \`hauptling goal cancel-task TASK\` drops an unstarted task.
 - \`hauptling goal submit FILE\` with the whole changed plan is an amendment (${g.amend_limit} per goal): keep the names of tasks that started; new and unstarted tasks take the new version.
 You can't merge, kill running work or change settings. Blocked on something only the user can decide: \`hauptling ask "…" --choice "A" --choice "B"\`, then end your turn.
@@ -4276,6 +4300,11 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (budget != null) {
       const b = goals.parseBudget(budget, Object.keys(models().vendors));
       if (b?.usd && unpricedVendors().length) throw new Error(`A dollar budget can't count ${unpricedVendors().join(', ')} (no prices in models.json): give tokens`);
+      // A cap at or under what is already used would block at once, which is never meant.
+      const spent = b?.points ? goals.pointsUse(b.points, goalPointRows(g)).filter(u => u.over).map(u => `${u.vendor} /${u.per} has used ${Math.round(u.used * 10) / 10} pt`)
+        : b?.usd ? [goalSpend(g).usd].filter(u => u >= b.usd).map(u => `$${u.toFixed(2)} is used`)
+          : b?.tokens ? [goalSpend(g).tokens].filter(u => u >= b.tokens).map(u => `${goals.kfmt(u)} tokens are used`) : [];
+      if (spent.length) throw new Error(`--budget ${budget} is not above what goal ${g.id} has already used (${spent.join(', ')}): it would block at once; give more`);
       // Points: the caps given replace those of the same vendor and period, the others stay.
       const points = b?.points ? goals.mergePoints(goals.pointCaps(g), b.points) : null;
       Object.assign(f, { budget_usd: b?.usd ?? null, budget_tokens: b?.tokens ?? null, budget_points: points, warned: 0 });
@@ -5188,6 +5217,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   async function recover() {
     const starts = await recoverStarts();
     const maps = await recoverMaps();
+    const followups = await recoverLeftovers();
     const over = [...ENDED, 'failed', 'exited'];
     const agents = db.prepare(`SELECT DISTINCT a.id, a.state FROM agents a JOIN tests t ON t.agent = a.id
       WHERE a.host = 'hub' AND a.state IN (${over.map(() => '?').join(',')}) AND t.state IN ('queued', 'running')`).all(...over);
@@ -5211,7 +5241,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const run = ({ job, collect }) => runJob(job, collect).catch(e => log(`test run ${job.id}: ${e.message}`));
     for (const x of adopted.filter(x => !x.job.gpu)) run(x);
     if (gpu.length) Promise.all(gpu.map(run)).then(() => { pumping.gpu = false; return pump(); }).catch(e => log(`test pump: ${e.message}`));
-    return { requeued, ...(adopted.length ? { adopted: adopted.length } : {}), ...(starts.length ? { starts } : {}), ...(maps.length ? { maps } : {}) };
+    return { requeued, ...(adopted.length ? { adopted: adopted.length } : {}), ...(starts.length ? { starts } : {}), ...(maps.length ? { maps } : {}), ...(followups.length ? { followups } : {}) };
   }
 
   async function agentTestRequest(who, args) {

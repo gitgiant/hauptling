@@ -305,3 +305,47 @@ test('the board\'s map field: a map task\'s agents carry its progress; others no
   assert.equal(fp.batches.find(b => b.task === 'm.1').followup, true);
   assert.equal(t.core.mapPanel(t.row(solo)), null);
 });
+
+/** A batch's partial report whose follow-up never came: the broker stopped before the rule's action ran. */
+async function lostAction(t) {
+  const r = await t.submit([mapTask('m', { brief: 'Fix each.', items: ['x', 'y'], batch: 2 })]);
+  const [b1] = (await t.core.call('plan.show', { plan: r.plan })).tasks[0].map.batches.map(b => b.agent);
+  await t.core.call('report', { text: 'did x', status: 'partial' }, t.as(b1)); // no settle: the rule's timer hasn't fired
+  const before = t.current(r.plan, 'm.1').length;
+  return { r, b1, before };
+}
+
+test('broker start: a partial report whose follow-up was lost in a restart gets one, once', async () => {
+  const t = await setup();
+  const realTimeout = globalThis.setTimeout;
+  let lost;
+  // The rule's timer dies with the old broker.
+  globalThis.setTimeout = (fn, ms, ...a) => (ms === 0 ? { unref() {} } : realTimeout(fn, ms, ...a));
+  try { lost = await lostAction(t); } finally { globalThis.setTimeout = realTimeout; }
+  const { r, b1, before } = lost;
+  await settle();
+  assert.equal(before, 1);
+  assert.equal(t.current(r.plan, 'm.1').length, 1, 'nothing spawned: the counter is spent');
+  const core = makeCore(t.db, t.host, t.gh);
+  assert.deepEqual((await core.recover()).followups, [b1]);
+  await settle();
+  assert.equal(t.current(r.plan, 'm.1').length, 2);
+  assert.equal(t.row(b1).state, 'handed-off');
+  assert.equal((await core.recover()).followups, undefined);
+  assert.equal(t.current(r.plan, 'm.1').length, 2);
+});
+
+test('broker start: rules off, or a follow-up whose action failed, spawns nothing', async () => {
+  const off = await setup({ rules: false });
+  const a = await lostAction(off);
+  assert.equal((await off.core.recover()).followups, undefined);
+  assert.equal(off.current(a.r.plan, 'm.1').length, 1);
+  const t = await setup();
+  const realTimeout = globalThis.setTimeout;
+  let b;
+  globalThis.setTimeout = (fn, ms, ...x) => (ms === 0 ? { unref() {} } : realTimeout(fn, ms, ...x));
+  try { b = await lostAction(t); } finally { globalThis.setTimeout = realTimeout; }
+  t.db.prepare("INSERT INTO events (delegator, agent, kind, text, at, quiet) VALUES (?, ?, 'report', 'x (rules: a follow-up takes the leftovers failed: boom)', ?, 0)").run(t.d, b.b1, new Date().toISOString());
+  assert.equal((await t.core.recover()).followups, undefined);
+  assert.equal(t.current(b.r.plan, 'm.1').length, 1);
+});
