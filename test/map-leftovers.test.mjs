@@ -258,7 +258,8 @@ test('a lost follow-up is spawned again once; lost twice, the delegator hears; p
 test('dashboard: a map task\'s progress in one line and the detail block (digest, counts, ledger, batches)', async () => {
   const { mapLine, mapShort, mapBlock, countsText } = await import('../web/dashboard/maps.js');
   assert.equal(countsText({ ok: 9, failed: 1, look: 0, pending: 2 }), '9 ok, 1 failed, 2 not attempted');
-  const items = { kind: 'items', items: 5, batch: 2, batches: [{ task: 'm.1', agent: 'a1', state: 'merged', items: 2 }, { task: 'm.2', agent: 'a2', state: 'killed', items: 2 }, { task: 'm.3', agent: 'a3', state: 'working', items: 1, followup: true }] };
+  const { flags } = await import('../src/agents.mjs');
+  const items = { kind: 'items', items: 5, batch: 2, batches: [{ task: 'm.1', agent: 'a1', state: 'merged', items: 2 }, { task: 'm.2', agent: 'a2', state: 'killed', items: 2 }, { task: 'm.3', agent: 'a3', state: 'working', items: 1, followup: true }].map(b => ({ ...b, is: flags(b) })) };
   assert.equal(mapLine(items), 'item map · 1/3 batches merged · 1 lost · 1 on leftovers · 5 items');
   assert.equal(mapShort(items), '1/3 batches');
   assert.equal(mapLine({ kind: 'items', items: null, itemsFrom: ['git', 'ls-files'], batches: [] }), 'item map · items from `git ls-files` · not fanned out');
@@ -290,6 +291,7 @@ test('the board\'s map field: a map task\'s agents carry its progress; others no
   assert.equal(own.task, 'm');
   assert.equal(own.kind, 'items');
   assert.equal(own.batches.length, 2);
+  assert.deepEqual(own.batches.map(b => b.is.working), [true, true], 'batches carry Agents\' flags');
   const batch = t.core.mapPanel(t.row(b1));
   assert.equal(batch.batchTask, 'm.1');
   await t.report(b1, { status: 'partial', text: 'half' });

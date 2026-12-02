@@ -42,7 +42,7 @@ test('taskGraph draws nodes, edges, state classes, selection, and click/Enter ha
     { task: 'api', agent: 'a_api', state: 'merged', dependsOn: [], status: 'PR #4' },
     { task: 'db', agent: 'a_db', state: 'working', dependsOn: [], covers: ['R1', 'R2'], retries: 1 },
     { task: 'ui', agent: null, state: null, dependsOn: ['api', 'db', 'missing'] },
-    { task: 'map-items-very-long-name', agent: 'a_map', state: 'working', dependsOn: ['api'], map: { kind: 'items', items: 4, batches: [{ task: 'm.1', state: 'merged' }, { task: 'm.2', state: 'working' }] } },
+    { task: 'map-items-very-long-name', agent: 'a_map', state: 'working', dependsOn: ['api'], map: { kind: 'items', items: 4, batches: [{ task: 'm.1', state: 'merged', is: { merged: true } }, { task: 'm.2', state: 'working', is: {} }] } },
   ];
 
   const wrap = taskGraph(mk, tasks, {

@@ -475,19 +475,14 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       catch (e) { return { stat: '', files: [], note: offline(e) ? `${a.host} is offline; the diff is on that host` : e.message }; }
     }
     if (!a.dir || !a.slot || noClone(a)) return { stat: '', files: [], note: `No clone (${A.shown(a)})` };
-    const g = async (args) => (await host.run(a.slot, ['git', '-C', a.dir, ...args], { timeout: 30e3 })).stdout;
-    const base = await g(['merge-base', `origin/${a.base}`, 'HEAD']).then(s => s.trim(), () => `origin/${a.base}`);
-    // base → working tree: committed and uncommitted changes together (untracked files listed separately).
-    const [stat, patch, untracked] = await Promise.all([
-      g(['diff', '--stat=120', base]), g(['diff', '--no-color', '--no-ext-diff', base]), g(['ls-files', '--others', '--exclude-standard']),
-    ]);
+    const { base, stat, patch, untracked } = await core.clone.changes(a);
     const files = [];
     for (const chunk of patch.split(/^(?=diff --git )/m).filter(Boolean)) {
       const m = /^diff --git a\/(.+?) b\/(.+)$/m.exec(chunk);
       files.push({ path: m ? m[2] : '?', patch: chunk.length > 200e3 ? `${chunk.slice(0, 200e3)}\n… (truncated)` : chunk });
       if (files.length >= 200) break;
     }
-    return { base: base.slice(0, 12), stat, files, untracked: untracked.split('\n').filter(Boolean).slice(0, 100) };
+    return { base: base.slice(0, 12), stat, files, untracked: untracked.slice(0, 100) };
   }
 
   function timeline(a) {

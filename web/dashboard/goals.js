@@ -37,11 +37,11 @@ export function roleCosts(byRole) {
 
 /** What a person may do to one task from the panel. */
 export function taskActions(t) {
-  const lost = ['killed', 'failed', 'closed', 'exited'].includes(t.state);
-  const unstarted = !t.agent || ['queued', 'waiting'].includes(t.state);
+  const lost = Boolean(t.is?.lostOrExited);
+  const unstarted = !t.agent || Boolean(t.is?.unstarted);
   return [
     ...(lost ? ['retry'] : []),
-    ...(t.dependsOn.length && t.state !== 'merged' ? ['detach'] : []),
+    ...(t.dependsOn.length && !t.is?.merged ? ['detach'] : []),
     ...(unstarted || lost ? ['cancel'] : []),
   ];
 }

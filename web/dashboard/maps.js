@@ -4,7 +4,6 @@
 
 /** Where a script map's run is, in words. */
 const SCRIPT_STATES = { queued: 'queued', sample: 'sample run', full: 'full run', 'sample-failed': 'sample not clean', reported: 'reported' };
-const LOST = ['killed', 'failed', 'closed'];
 
 /** A flow's counts: "12 ok, 1 failed, 2 need a look, 3 not attempted" (zeros left out, ok always). */
 export function countsText(c) {
@@ -16,9 +15,9 @@ export function countsText(c) {
 export function batchCounts(batches = []) {
   const out = { total: batches.length, merged: 0, lost: 0, leftovers: 0 };
   for (const b of batches) {
-    if (b.state === 'merged') out.merged++;
-    else if (LOST.includes(b.state)) out.lost++;
-    if (b.followup && b.state !== 'merged') out.leftovers++;
+    if (b.is?.merged) out.merged++;
+    else if (b.is?.lost) out.lost++;
+    if (b.followup && !b.is?.merged) out.leftovers++;
   }
   return out;
 }

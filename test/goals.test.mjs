@@ -384,9 +384,13 @@ test('dashboard: the goal graph lays tasks out in columns by dependency depth', 
 test('dashboard helpers: cost per role, the task buttons a person gets, ended goals', async () => {
   const { roleCosts, taskActions, endedGoals } = await import('../web/dashboard/goals.js');
   assert.equal(roleCosts({ plan: { usd: 0.4, tokens: 1, n: 1 }, impl: { usd: 1.2, tokens: 1, n: 3 } }), 'tasks $1.20 (3) · planner $0.40');
-  assert.deepEqual(taskActions({ state: 'killed', agent: 'x', dependsOn: ['a'] }), ['retry', 'detach', 'cancel']);
-  assert.deepEqual(taskActions({ state: 'working', agent: 'x', dependsOn: [] }), []);
-  assert.deepEqual(taskActions({ state: 'waiting', agent: 'x', dependsOn: ['a'] }), ['detach', 'cancel']);
+  const { flags } = await import('../src/agents.mjs');
+  const row = (state, dependsOn) => ({ state, agent: 'x', dependsOn, is: flags({ state }) });
+  assert.deepEqual(taskActions(row('killed', ['a'])), ['retry', 'detach', 'cancel']);
+  assert.deepEqual(taskActions(row('exited', [])), ['retry', 'cancel']);
+  assert.deepEqual(taskActions(row('working', [])), []);
+  assert.deepEqual(taskActions(row('waiting', ['a'])), ['detach', 'cancel']);
+  assert.deepEqual(taskActions(row('merged', ['a'])), []);
   assert.deepEqual(endedGoals([{ id: 'g_1' }, { id: 'g_2' }], new Map([['g_1', {}]])).map(g => g.id), ['g_2']);
 });
 

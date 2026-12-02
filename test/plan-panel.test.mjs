@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { flags } from '../src/agents.mjs';
 import { planLine, planPanel } from '../web/dashboard/plans.js';
 
 const mk = (tag, attrs = {}, ...kids) => ({ tag, attrs, kids: kids.flat(Infinity).filter(k => k != null && k !== false) });
@@ -13,6 +14,9 @@ const all = (n, pred, out = []) => {
 const text = (n) => (typeof n === 'string' ? n : `${n.attrs.text ?? ''}${n.kids.map(text).join('')}`);
 const buttons = (n, label) => all(n, x => x.tag === 'button' && text(x) === label);
 
+/** A task or batch row as the snapshot sends it: `is`, from Agents. */
+const flagged = (t) => ({ ...t, is: flags(t.state ? { state: t.state } : null), ...(t.map ? { map: { ...t.map, batches: t.map.batches.map(flagged) } } : {}) });
+const withFlags = (p) => ({ ...p, tasks: p.tasks.map(flagged) });
 const plan = (over = {}) => ({
   plan: 'p_1', title: 'Panels', state: 'active', delegator: 'd_1', merged: 1,
   tasks: [
@@ -26,7 +30,7 @@ const plan = (over = {}) => ({
 });
 function render(p, { yes = true } = {}) {
   const calls = [], picked = [], asked = [];
-  const el = planPanel(mk, p, { act: (name, args) => calls.push([name, args]), select: (id) => picked.push(id), selected: null, svg: mk, confirm: (q) => { asked.push(q); return yes; } });
+  const el = planPanel(mk, withFlags(p), { act: (name, args) => calls.push([name, args]), select: (id) => picked.push(id), selected: null, svg: mk, confirm: (q) => { asked.push(q); return yes; } });
   return { el, calls, picked, asked };
 }
 

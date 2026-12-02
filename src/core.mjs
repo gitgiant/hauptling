@@ -3628,9 +3628,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       ORDER BY p.created_at DESC, p.rowid DESC
     `).all(since).map(({ id, ended_at }) => {
       const plan = planShow({ plan: id });
-      return { ...plan, ended_at, merged: plan.tasks.filter(t => A.merged(t)).length };
+      return { ...plan, tasks: plan.tasks.map(flagged), ended_at, merged: plan.tasks.filter(t => A.merged(t)).length };
     });
   }
+
+  /** A task or batch row as the dashboard gets it: `is`, Agents' checks of its agent (all false without one). */
+  const flagged = (row) => ({ ...row, is: A.flags(row.agent ? agentRow(row.agent) : null), ...(row.map ? { map: flaggedMap(row.map) } : {}) });
+  const flaggedMap = (map) => ({ ...map, batches: map.batches.map(flagged) });
 
   /** A map task in `plan show`: its kind, item count, batch size and batches (each with its agent). */
   function mapShow(p, t) {
@@ -3657,7 +3661,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const name = mapOfBatch(p, a.task) || a.task;
     const t = planTasks(p).find(x => x.name === name);
     if (!t?.map) return null;
-    return { task: name, ...(name !== a.task ? { batchTask: a.task } : {}), ...(followupOf(a.id) ? { isFollowup: true } : {}), ...mapShow(p, t) };
+    return { task: name, ...(name !== a.task ? { batchTask: a.task } : {}), ...(followupOf(a.id) ? { isFollowup: true } : {}), ...flaggedMap(mapShow(p, t)) };
   }
 
   /** `hauptling plan retry P TASK`: respawn a lost task, or an exited task of an interactive plan. Dependents follow the task name. */
@@ -4835,6 +4839,14 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       merged: tasks.filter(t => A.merged(t)).length,
       planner: planner ? { id: planner.id, state: A.shown(planner), model: planner.model, warmMinutes: warmLeft } : null,
     };
+  }
+  /** The dashboard's goals: live ones and those that ended in the last day, their task rows flagged. */
+  function goalPanel() {
+    const since = new Date(Date.now() - 24 * 3600e3).toISOString();
+    return db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(since).map(({ id }) => {
+      const s = goalStatus({ goal: id });
+      return { ...s, tasks: s.tasks.map(flagged) };
+    });
   }
   const goalList = () => db.prepare('SELECT id FROM goals ORDER BY created_at DESC LIMIT 50').all().map(({ id }) => {
     const s = goalStatus({ goal: id });
@@ -7536,5 +7548,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
+  return { call, authenticate, emit, clone, goalPanel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
 }

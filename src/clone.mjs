@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path';
  *   remove(a: CloneAgent): Promise<void>,
  *   lsRemote(a: CloneAgent, ref: string): Promise<string>,
  * }} CloneAdapter
- * `git` runs git in the clone and resolves its trimmed stdout (rejects on a non-zero exit); `fresh` replaces whatever
+ * `git` runs git in the clone and resolves its stdout, trimmed unless `opts.raw` (rejects on a non-zero exit); `fresh` replaces whatever
  * is at the clone's place with a new clone of its repo; `exists` says whether anything is there; `remove` deletes it;
  * `lsRemote` asks the repo's remote without a clone.
  */
@@ -175,6 +175,18 @@ export function createClone(io) {
     async diff(a, range, { context = null } = {}) {
       return git(a, ['diff', ...(context == null ? [] : [`-U${context}`]), range]);
     },
+    /**
+     * The change from where the clone left base to its working tree, committed and not: `base` (that commit, else
+     * `origin/<base>`), git's `stat` and `patch` as printed, and the `untracked` files (in neither).
+     */
+    async changes(a, { timeout = 30e3 } = {}) {
+      const base = await git(a, ['merge-base', `origin/${a.base}`, 'HEAD'], { timeout }).catch(() => `origin/${a.base}`);
+      const raw = (args) => git(a, args, { timeout, raw: true });
+      const [stat, patch, untracked] = await Promise.all([
+        raw(['diff', '--stat=120', base]), raw(['diff', '--no-color', '--no-ext-diff', base]), raw(['ls-files', '--others', '--exclude-standard']),
+      ]);
+      return { base, stat, patch, untracked: lines(untracked) };
+    },
     /** The commits in `range`, newest first. */
     async commits(a, range) { return lines(await git(a, ['rev-list', range])); },
     /** The remote's tip of `branch` without a clone (`a` names the repo and where to ask from). Null when absent. */
@@ -222,7 +234,10 @@ export function repoAdapter(hostGit) {
  */
 export function hostAdapter({ host, url, env }) {
   return {
-    async git(a, args, opts = {}) { return (await host.run(a.slot, ['git', '-C', a.dir, ...args], { ...opts, env: { ...(await env(a)), ...opts.env } })).stdout.trim(); },
+    async git(a, args, { raw = false, ...opts } = {}) {
+      const { stdout } = await host.run(a.slot, ['git', '-C', a.dir, ...args], { ...opts, env: { ...(await env(a)), ...opts.env } });
+      return raw ? stdout : stdout.trim();
+    },
     async fresh(a) {
       await host.run(a.slot, ['rm', '-rf', a.dir]);
       await host.run(a.slot, ['mkdir', '-p', host.workRoot]);
@@ -234,12 +249,12 @@ export function hostAdapter({ host, url, env }) {
   };
 }
 
-/** Runs git in `cwd` (null: anywhere); resolves trimmed stdout, rejects with stderr in the message. */
-export function runGit(cwd, args, { timeout = 60e3, input, env = {} } = {}) {
+/** Runs git in `cwd` (null: anywhere); resolves stdout (trimmed unless `raw`), rejects with stderr in the message. */
+export function runGit(cwd, args, { timeout = 60e3, input, env = {}, raw = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = execFile('git', cwd ? ['-C', cwd, ...args] : args, { timeout, maxBuffer: 32 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } }, (err, stdout, stderr) => {
       if (err) { err.message = `git ${args[0]}: ${(stderr || err.message).trim().slice(-800)}`; reject(err); }
-      else resolve(stdout.trim());
+      else resolve(raw ? stdout : stdout.trim());
     });
     if (input !== undefined) child.stdin.end(input);
   });
