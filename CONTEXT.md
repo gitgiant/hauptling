@@ -4,7 +4,8 @@ Names for the modules and concepts the code is organised around. Design and deci
 
 - **Agent**: a worker (implementer, test writer, reviewer, Score/Improve) with a row in `agents`. Its `state` is the lifecycle (queued, spawning, working, blocked, reported, merged, killed, failed, …).
 - **Container** (of an agent): `running`, `frozen` (paused) or `none` (parked: its slot is free; the session survives). Independent of state.
-- **Agents** (module): owns agent rows: create, transitions, checks (live, held, ended, lost, reported).
+- **Paused**: `paused_at` set by you; the state stays. **Parked**: reported with container `none`. Both are shown, not stored as states.
+- **Agents** (module, `src/agents.mjs`): owns agent rows: create, transitions, checks (live, held, ended, lost, reported) in JS and SQL.
 - **Landing**: everything from a report to a merge: gate, review, holds, protect, deps, merge. Advanced through one entry point; a pure decision picks the next step.
 - **Merge target**: where Landing merges: push to base, GitHub PR, or local branch.
 - **Hold**: a reason a passed agent waits before merging (deps, protect, report check, mail, review).

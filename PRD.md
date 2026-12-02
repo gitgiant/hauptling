@@ -980,6 +980,17 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
 - **Divergences:** where copies of the same rule disagree today, the worker asks (`[question]`, with its pick) before unifying them. The delegator answers, and brings it to the user when what users see changes.
 - **Tests:** replace, don't layer. The existing suite passes unchanged first. Each module then gets tests at its interface (Agents transitions, Clone on a temp repo, Settings schema, the Landing decision table), and broker-level tests that only re-check those rules move there or are deleted. A few end-to-end paths through `createCore` stay.
 - **Workers:** claude opus-5-5, with another vendor reviewing each PR before merge.
+- **Built** (2026-12-02, Agents): `src/agents.mjs`: `createAgents` (`create`, verbs `queue wait spawn restart work block report park merge kill end fail exit restore`, pause verbs `pause giveWay unpause`, `react`, `mirror`), named checks with SQL twins (`sql.*`), `shown`, `flags`, `rank`, `migrate`. Column `agents.container`. Core, db, dashboard, hub, terminal, reconcile and setup use it; the snapshot carries `shown`, `is` (flags) and `rank`; `app.js`, `wheel.js`, `strip.js` keep no state lists. Tests: `agents`.
+- Decided while building, Agents (asked: `unpark` and lost; the rest assumed):
+  - `unpark` stays: the start mode and reason of a queued row coming back from parked. Unpausing a worker that gave way unparks it with reason `unpaused` (mid-task preamble); a parked one reworked while paused carries `reworked while paused` until unpaused.
+  - Paused = `paused_at` set (no state). Parked = reported (`done`) with container `none`; `parked` stops being a state too. A transition clears a pause unless it carries `paused_at` (rework while paused, an answer while paused).
+  - Lost: `lost` = killed|failed|closed; `lostOrExited` where exited counted (goal kinds, plan view). Event names unchanged.
+  - Every lifecycle check excludes paused rows (as when paused was a state); `inQueue` includes paused queued ones. A row without `container` (hand-built, pre-migration) counts as having one.
+  - API and CLI `state` is `shown` (paused, parked, or the lifecycle); `agents` rows also carry `lifecycle`. Satellites mirror `container` and `paused_at` (no longer `paused_state`, `parked`); a satellite on older code mirrors states the hub no longer knows until it is updated.
+  - `pastStart` no longer counts a paused queued agent (it has no clone: no more `missing fields` flag for it).
+  - Columns `paused_state` and `parked` stay in the schema (cleared, unused).
+  - Not moved: plan/goal/map task lists in `plans.js`, `goals.js`, `maps.js` (task views, not agent rows); dependency words `merged`/`cleared` in core.
+- **Unverified live (Agents):** needs `hauptling broker restart` (broker code only). Then: an existing paused or parked worker shows the same in `status` and on the dashboard after the migration; pause, unpause, give way, park, unpark, restart and attach on real Docker; a satellite on the new code mirrors pause and park to the hub.
 
 ## Questions never sit unseen (2026-12-02)
 
