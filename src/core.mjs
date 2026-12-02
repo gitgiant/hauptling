@@ -56,7 +56,6 @@ const RESUME_PROMPT = 'Continue the task from the current state of the branch an
 export const PROGRESS_NOTE = '.hauptling/progress.md';
 const ROTATE_PREAMBLE = `You were restarted fresh to keep your context small. First read ${PROGRESS_NOTE}, your own note from before the restart, then continue from it and the current state of the branch and working tree.`;
 /** Event kinds of an agent lost (its state one of TASK_LOST). */
-const LOST_KINDS = ['killed', 'failed', 'closed'];
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
 const UNPAUSE_PREAMBLE = 'You were paused mid-task, and your container was removed to free its slot; you are unpaused now. Check your working tree for unfinished work (an interrupted command or edit) and continue. If you were waiting for an answer to a question, keep waiting: end your turn.';
 const UNPARK_PROMPT = 'You were parked after your report and are back because new mail arrived for you (it comes with this message). Continue from the current state of the branch and working tree.';
@@ -249,7 +248,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
       later(`escalate ${agent}`, () => escalate(agent, escalation));
     }
     // A leftovers follow-up lost (map tasks, part 5): the rules spawn it again once; lost twice, this event wakes.
-    let lostFollowup = agent && LOST_KINDS.includes(kind) && !data?.noRule ? followupOf(agent) : null;
+    let lostFollowup = agent && A.lostKind(kind) && !data?.noRule ? followupOf(agent) : null;
     if (lostFollowup && planRow(lostFollowup.plan)?.state !== 'active') lostFollowup = null; // a cancelled plan: just lost
     if (lostFollowup) data = { ...data, leftovers: true, followupGen: lostFollowup.gen };
     const r = agent ? takeRule(delegator, agent, kind, data) : null;
@@ -1515,7 +1514,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const key = `points:mark:${signin}:${vendor}:${l.window}`;
     const mark = goalJson(kvGet(db, key), null);
     const pool = windowPool(l.window);
-    const rows = db.prepare(`SELECT id, delegator, model, usage, state, billing FROM agents WHERE vendor = ? AND slot IN (${group.map(() => '?').join(', ')}) AND COALESCE(host, 'hub') = 'hub'`).all(vendor, ...group)
+    const rows = db.prepare(`SELECT id, delegator, model, usage, state, container, paused_at, billing FROM agents WHERE vendor = ? AND slot IN (${group.map(() => '?').join(', ')}) AND COALESCE(host, 'hub') = 'hub'`).all(vendor, ...group)
       .filter(a => a.billing !== 'api' && poolOf(vendor, a.model) === pool && (A.engaged(a) || mark?.tokens?.[a.id] != null));
     const costs = Object.fromEntries(rows.map(a => [a.id, goals.agentSpend(goalJson(a.usage, null)).tokens]));
     const r = goals.attribute(mark, { window: l.window, used_pct: Number(l.used_pct), resets_at: l.resets_at ?? null, at: now() }, costs);
@@ -4657,10 +4656,10 @@ ${footer}`;
     if (kind === 'plan-done') return goalFinalGate(g);
     if (a && fin.fix === a.id) {
       if (kind === 'merged') return goalFinalGate(g);
-      if (['killed', 'failed', 'closed', 'exited'].includes(kind)) return goalFixLost(g, a, kind, text);
+      if (A.lostOrExitedKind(kind)) return goalFixLost(g, a, kind, text);
     }
     if (a?.role === 'plan') {
-      if (['failed', 'exited', 'stuck'].includes(kind) && a.id === g.planner) {
+      if ((A.failedOrExitedKind(kind) || kind === 'stuck') && a.id === g.planner) {
         const n = Number(kvGet(db, `goal-planner-lost:${g.id}`) || 0);
         if (n >= 1 || kind === 'stuck') return goalBlock(g, 'planner', `the planner ${a.id} ${kind}: ${String(text).slice(0, 200)}. Look at it (\`hauptling attach ${a.id}\`), \`hauptling restart ${a.id}\`, adopt the goal, or kill it.`, a.id);
         kvSet(db, `goal-planner-lost:${g.id}`, String(n + 1));
@@ -4669,7 +4668,7 @@ ${footer}`;
       return;
     }
     if (a?.role === 'verify') {
-      if (['killed', 'failed', 'exited', 'closed'].includes(kind) && fin.verifier === a.id) {
+      if (A.lostOrExitedKind(kind) && fin.verifier === a.id) {
         if (fin.verifierLost) return goalBlock(g, 'verifier', `the final reviewer ${a.id} ${kind} twice: \`hauptling goal raise ${g.id}\` to try again, adopt the goal, or kill it.`, a.id);
         goalSet(g.id, { final: { ...fin, verifierLost: true } });
         return goalVerify(goalRow(g.id));
@@ -4679,8 +4678,8 @@ ${footer}`;
     }
     if (kind === 'protected') return goalBlock(g, 'protected', `${agent} passed but ${String(text).replace(/^.*its change /, '').slice(0, 200)} — \`hauptling allow ${agent}\` (or the dashboard's Allow) merges it`, agent);
     if (kind === 'failed' && (data.class === 'disk' || /no space left/i.test(text))) return goalBlock(g, 'disk', String(text).slice(0, 300), agent);
-    if (a?.plan && a.role === 'impl' && ['killed', 'failed', 'closed', 'exited'].includes(kind) && a.plan === g.plan) return goalTaskLost(g, a, kind, text);
-    if (a && ['killed', 'failed', 'closed', 'exited'].includes(kind) && a.role === 'tests') {
+    if (a?.plan && a.role === 'impl' && A.lostOrExitedKind(kind) && a.plan === g.plan) return goalTaskLost(g, a, kind, text);
+    if (a && A.lostOrExitedKind(kind) && a.role === 'tests') {
       const impl = db.prepare(`SELECT * FROM agents WHERE depends_on = ? AND ${A.sql.waiting()}`).get(a.id);
       if (impl) { await cleanup(impl, 'killed', { resumeQueue: false }).catch(() => {}); return goalTaskLost(g, agentRow(impl.id) || impl, kind, `its test writer ${a.id} ${kind}`); }
       return;
@@ -6113,13 +6112,13 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const short = (s) => (s.what === 'RAM' ? `short on RAM: needs ${s.need} MiB, ${s.have} MiB to spare` : `short on cores: needs ${s.need}, ${s.have} idle`);
     const external = 'waits for an external runner (`hauptling runner`)';
     for (const gpu of [0, 1]) {
-      const all = db.prepare(`SELECT q.*, a.base, (${A.sql.pausedOrRestarting('a')}) agent_waits FROM tests q LEFT JOIN agents a ON a.id = q.agent
+      const all = db.prepare(`SELECT q.*, a.base, (${A.sql.pausedOrRestarting('a')}) agent_waits, (${A.sql.paused('a')}) agent_paused FROM tests q LEFT JOIN agents a ON a.id = q.agent
         WHERE q.state = 'queued' AND q.gpu = ? AND q.host = 'hub' AND q.on_host = 0 ORDER BY q.created_at, q.rowid`).all(gpu);
       if (!all.length) continue;
       const t = all.find(q => !q.agent_waits);
       const first = t || all[0];
       let reason = null;
-      if (!t) reason = `its agent is ${first.agent_state}`;
+      if (!t) reason = `its agent is ${first.agent_paused ? 'paused' : 'restarting'}`;
       else if (!host.runTestJob) reason = external;
       else if (gpu) {
         const running = gpuRunning();
@@ -6963,7 +6962,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     await holdMerge(a.id, 'restart');
     if (A.parked(a) || (A.held(a) && (!A.pausedQueued(a) || a.unpark))) {
       // No container: unpark it (front of the queue, any free slot); its saved session resumes (mid-task if it gave way).
-      unpark(a, A.gaveWay(a) && !a.unpark ? A.UNPAUSED : 'restart');
+      unpark(a, a.unpark === A.UNPAUSED || (A.gaveWay(a) && !a.unpark) ? A.UNPAUSED : 'restart');
       await startQueued(a.delegator);
       if (A.paused(a)) await releaseHeldWork(a.id);
       return { restarted: a.id, state: A.shown(agentRow(a.id)) };
@@ -7452,8 +7451,10 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   function receive(name, a, kind, text, at, data = null) {
     const json = () => { try { return JSON.parse(text); } catch { throw new Error(`bad ${kind} payload`); } };
     if (kind === 'state') {
-      const { status, ...fields } = json();
-      if (A.ended(a)) delete fields.state;
+      const { status, ...raw } = json();
+      const fields = A.mirrorDelta(agentRow(a.id) || a, raw);
+      // The hub ended it: a satellite's late delta changes neither its lifecycle nor its pause or container.
+      if (A.ended(a)) for (const k of PLACE_FIELDS) delete fields[k];
       const cols = Object.keys(fields).filter(k => MIRROR_FIELDS.includes(k));
       if (cols.length) agents.mirror(a.id, Object.fromEntries(cols.map(k => [k, fields[k] ?? null])));
       if (typeof status === 'string' && status) mail.setStatus(db, a.id, status.slice(0, STATUS_MAX));

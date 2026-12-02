@@ -387,6 +387,26 @@ test('the longest-paused worker gives way to a queued agent; unpaused, it is que
   assert.deepEqual(s.events(b).map(e => e.kind), ['paused', 'parked', 'resumed', 'unparked']);
 });
 
+test('a worker that gave way, unpaused into a full queue and paused again: restart keeps its mid-task resume', async () => {
+  const s = await running();
+  const [a, b, c] = s.ids;
+  for (const id of [b, a, c]) { await s.pause(id); }
+  await s.spawn('needs a place');
+  const waiting = await s.spawn('also queued');
+  await s.spawn('queued behind');
+  await s.spawn('nothing left to park');
+  await s.core.call('unpause', { agent: b });
+  assert.deepEqual([s.row(b).state, s.row(b).unpark], ['queued', 'unpaused']);
+  await s.pause(b);
+  assert.equal(A.pausedQueued(s.row(b)), true);
+  await s.core.call('restart', { agent: b });
+  assert.deepEqual([s.row(b).state, s.row(b).unpark, A.paused(s.row(b))], ['queued', 'unpaused', false]);
+  await s.core.call('kill', { agent: waiting });
+  await settle();
+  assert.equal(s.row(b).state, 'working');
+  assert.match(s.host.starts.filter(o => o.id === b).at(-1).resumeArgv.at(-1), /paused mid-task/);
+});
+
 test('an already waiting agent gets the slot as soon as the worker is paused; parked ones hold no slot or maxWorkers place', async () => {
   const s = await running({ n: 1, max: 5, slots: ['hl-w1', 'hl-w2'], maxWorkers: 1 });
   const [a] = s.ids;

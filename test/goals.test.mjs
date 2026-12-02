@@ -897,6 +897,13 @@ test('points: every worker is charged, a non-goal one included; two on one sign-
   assert.deepEqual(points(a), [6, 1.5]);
   assert.deepEqual(points(b), [2, 0.5]);
   assert.equal(t.db.prepare('SELECT COUNT(*) n FROM goal_points').get().n, 0);
+  // A parked worker leaves the mark once its share is taken; a paused queued one keeps its place in it.
+  const marked = () => Object.keys(JSON.parse(t.db.prepare("SELECT value FROM kv WHERE key LIKE 'points:mark:%:claude:5h'").get().value).tokens).sort();
+  assert.deepEqual(marked(), [a, b].sort());
+  t.db.prepare("UPDATE agents SET state = 'done', container = 'none' WHERE id = ?").run(b);
+  t.db.prepare("UPDATE agents SET state = 'queued', container = 'none', paused_at = ? WHERE id = ?").run(new Date().toISOString(), a);
+  reading(a, 5000, 50, 13);
+  assert.deepEqual(marked(), [a]);
 });
 
 test('points budget at submit: a total cap refuses, a rate cap only informs; smallFixPoints decides small fixes', async () => {

@@ -1370,6 +1370,21 @@ test('host info: why the next queued test job of each queue waits', async () => 
   assert.equal(g.state(y.id).state, 'queued', 'asking changes nothing');
 });
 
+test('host info: a queue whose every job belongs to a paused or restarting agent says which', async () => {
+  const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
+  g.host.resources = () => ({ memFreeMB: 30000, memTotalMB: 32000, cores: 16, load1: 0 });
+  g.host.testLimits = () => ({ memMB: 2000, cpus: 2 });
+  g.host.testConcurrency = () => 1;
+  await g.core.call('test.request', {}, g.who);
+  const t = await g.core.call('test.request', {}, g.who);
+  await settle();
+  assert.equal(g.state(t.id).state, 'queued');
+  g.db.prepare('UPDATE agents SET paused_at = ? WHERE id = ?').run(new Date().toISOString(), g.who.agent);
+  assert.equal((await g.core.testWaits())[0].reason, 'its agent is paused');
+  g.db.prepare("UPDATE agents SET paused_at = NULL, state = 'restarting' WHERE id = ?").run(g.who.agent);
+  assert.equal((await g.core.testWaits())[0].reason, 'its agent is restarting');
+});
+
 test('gpu in parallel: a repo measured alone is counted by its VRAM peak; a second job starts only when it fits beside the first', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
   g.host.resources = () => ({ memFreeMB: 30000, memTotalMB: 32000, cores: 16, load1: 0 });

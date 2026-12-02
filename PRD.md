@@ -986,11 +986,14 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - Paused = `paused_at` set (no state). Parked = reported (`done`) with container `none`; `parked` stops being a state too. A transition clears a pause unless it carries `paused_at` (rework while paused, an answer while paused).
   - Lost: `lost` = killed|failed|closed; `lostOrExited` where exited counted (goal kinds, plan view). Event names unchanged.
   - Every lifecycle check excludes paused rows (as when paused was a state); `inQueue` includes paused queued ones. A row without `container` (hand-built, pre-migration) counts as having one.
-  - API and CLI `state` is `shown` (paused, parked, or the lifecycle); `agents` rows also carry `lifecycle`. Satellites mirror `container` and `paused_at` (no longer `paused_state`, `parked`); a satellite on older code mirrors states the hub no longer knows until it is updated.
+  - API, CLI and dashboard `state` (the board, `/dash/history`) is `shown` (paused, parked, or the lifecycle; the Claude mod's pause key reads it); they also carry `lifecycle`. Satellites mirror `container` and `paused_at`.
+  - A satellite on older code still works: the hub translates its `paused`/`parked` states and `paused_state`/`parked` fields on receipt (`mirrorDelta`), and clears `paused_at` when it resumes. Migration gives a queued row that gave way (`parked` 1) `unpark` `unpaused`; restart keeps that mode.
+  - A row the hub ended keeps its lifecycle, pause and container whatever a satellite's late delta says.
+  - Event-kind checks `lostKind`, `lostOrExitedKind`, `failedOrExitedKind` replace core's `LOST_KINDS` and goal kind lists.
   - `pastStart` no longer counts a paused queued agent (it has no clone: no more `missing fields` flag for it).
   - Columns `paused_state` and `parked` stay in the schema (cleared, unused).
   - Not moved: plan/goal/map task lists in `plans.js`, `goals.js`, `maps.js` (task views, not agent rows); dependency words `merged`/`cleared` in core.
-- **Unverified live (Agents):** needs `hauptling broker restart` (broker code only). Then: an existing paused or parked worker shows the same in `status` and on the dashboard after the migration; pause, unpause, give way, park, unpark, restart and attach on real Docker; a satellite on the new code mirrors pause and park to the hub.
+- **Unverified live (Agents):** needs `hauptling broker restart` (broker code only). Then: an existing paused or parked worker shows the same in `status` and on the dashboard after the migration; pause, unpause, give way, park, unpark, restart and attach on real Docker; a satellite on the new code mirrors pause and park to the hub, and one on old code until it is updated; the Claude mod's pause key unpauses.
 
 ## Questions never sit unseen (2026-12-02)
 

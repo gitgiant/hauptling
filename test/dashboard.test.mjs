@@ -108,6 +108,8 @@ test('dashboard lifecycle actions require POST and show the paused headline', as
     assert.equal((await s.req(path, { method: 'POST', headers: { 'x-hauptling': '1' }, body })).code, 200);
     const agent = (await s.req('/dash/board')).json.agents.find(a => a.id === s.id);
     assert.equal(agent.shown, action === 'pause' ? 'paused' : 'working');
+    // `state` is the one to show (the Claude mod's pause key reads it to choose pause or unpause), `lifecycle` the row's.
+    assert.deepEqual([agent.state, agent.lifecycle], [action === 'pause' ? 'paused' : 'working', 'working']);
     if (action === 'pause') assert.equal(agent.headline, 'Paused by you');
   }
   s.done();
@@ -134,7 +136,8 @@ test('dashboard board, detail and actions', async () => {
   assert.equal(ans.json.result.answered, 'SQLite');
   await s.req('/dash/do/kill', { method: 'POST', headers: { 'x-hauptling': '1' }, body: { agent: s.id } });
   assert.equal(s.db.prepare('SELECT state FROM agents WHERE id = ?').get(s.id).state, 'killed');
-  assert.equal((await s.req('/dash/history?q=')).json[0].id, s.id);
+  const [h] = (await s.req('/dash/history?q=')).json;
+  assert.deepEqual([h.id, h.shown, h.state, h.lifecycle, h.is.ended], [s.id, 'killed', 'killed', 'killed', true]);
   s.done();
 });
 

@@ -930,3 +930,41 @@ test('a paused satellite worker gives way: the hub asks its satellite to park it
   await hub.api('unpause', { agent: id });
   await waitFor(() => A.working(hubRow(id)), 'resumed on sat1');
 });
+
+test('satellite state deltas: an ended row keeps its lifecycle, pause and container; old satellites\' paused/parked deltas are translated', async (t) => {
+  const hub = await startBroker(t, 'hub');
+  const sat = await startBroker(t, 'sat');
+  const { config } = await joinAs(hub, sat);
+  const killed = await agentOn(hub, 'sat1');
+  const old = await agentOn(hub, 'sat1', 'claude_opus-5-5_ccccc');
+  hub.db.prepare("UPDATE agents SET state = 'killed', container = 'none' WHERE id = ?").run(killed.id);
+  let id = 0;
+  const post = (agent, delta) => fetch(`${hub.url}/hub/events`, { method: 'POST', headers: { authorization: `Bearer ${config.key}`, 'x-hauptling-host': 'sat1' },
+    body: JSON.stringify({ events: [{ id: ++id, agent, kind: 'state', text: JSON.stringify(delta) }] }) }).then(r => r.json());
+  const row = (a) => hub.db.prepare('SELECT * FROM agents WHERE id = ?').get(a.id);
+  const at = new Date().toISOString();
+
+  // A pause replayed after the hub killed the worker: no capacity held, nothing to park.
+  await post(killed.id, { state: 'working', container: 'frozen', paused_at: at, idle: 1 });
+  let r = row(killed);
+  assert.deepEqual([r.state, r.container, r.paused_at, r.idle], ['killed', 'none', null, 1], 'the rest of the delta still lands');
+  assert.equal(A.shown(r), 'killed');
+  assert.equal(A.active(r), false);
+
+  // An old satellite: paused from working (frozen), then gave way (parked=1), then parked after a report.
+  await post(old.id, { state: 'paused', paused_state: 'working', parked: 0, paused_at: at });
+  r = row(old);
+  assert.deepEqual([r.state, r.container, r.paused_at, A.shown(r)], ['working', 'frozen', at, 'paused']);
+  await post(old.id, { parked: 1 });
+  r = row(old);
+  assert.deepEqual([r.state, r.container, A.gaveWay(r), A.shown(r)], ['working', 'none', true, 'paused']);
+  await post(old.id, { state: 'working', paused_state: null, parked: 0 });
+  r = row(old);
+  assert.deepEqual([r.state, r.container, r.paused_at], ['working', 'running', null], 'resumed: the old satellite leaves paused_at, the hub clears it');
+  await post(old.id, { state: 'parked' });
+  r = row(old);
+  assert.deepEqual([r.state, r.container, r.paused_at, A.shown(r)], ['done', 'none', null, 'parked']);
+  // A current satellite's delta is taken as sent.
+  await post(old.id, { state: 'done', container: 'running', paused_at: null });
+  assert.equal(A.shown(row(old)), 'done');
+});

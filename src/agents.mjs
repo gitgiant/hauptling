@@ -110,6 +110,12 @@ export const settled = (a) => SETTLED.includes(a?.state);
 export const lost = (a) => LOST.includes(a?.state);
 /** Lost, or exited (goals and the plan view count an exited task with the lost ones). */
 export const lostOrExited = (a) => lost(a) || exited(a);
+/** An event of this kind says the agent was lost (`[killed]`, `[failed]`, `[closed]`): event names are its states' names. */
+export const lostKind = (kind) => LOST.includes(kind);
+/** An event of this kind says the agent was lost or its worker exited (`[exited]` too). */
+export const lostOrExitedKind = (kind) => lostKind(kind) || kind === EXITED;
+/** An event of this kind says its worker failed or exited (`[failed]`, `[exited]`). */
+export const failedOrExitedKind = (kind) => kind === FAILED || kind === EXITED;
 /** Paused or restarting: its test jobs wait, and its terminal answers nothing for now. */
 export const pausedOrRestarting = (a) => paused(a) || is(a, RESTARTING);
 
@@ -159,31 +165,63 @@ export const sql = {
   queueOrder: (t) => `${col(t)}unpark IS NULL, ${col(t)}priority, ${col(t)}created_at, ${col(t)}rowid`,
 };
 
-// ---------- migration ----------
+// ---------- before the pause model: migration, and old satellites' deltas ----------
+const OLD_PAUSED = 'paused', OLD_PARKED = 'parked', OLD_UNPARK = 'unpark';
 /**
- * Rows from before the pause model (PRD "Pause model"): `state` 'paused' goes back to the lifecycle it was paused
- * from (`paused_state`), 'parked' to reported; `container` says frozen, none or running; `paused_at` is kept only
- * on paused rows. `paused_state` and `parked` are cleared after. Rows with a `container` are left alone.
+ * The pause model's columns for an old row (PRD "Pause model"): `state` 'paused' goes back to the lifecycle it was
+ * paused from (`paused_state`), 'parked' to reported; `container` says frozen, none or running; `paused_at` is kept
+ * only on paused rows; a queued row that gave way while paused (`parked` 1) keeps its mid-task start mode.
  */
+function fromLegacy(r) {
+  const at = r.paused_at || r.updated_at || now();
+  const live = (state) => ([SPAWNING, RESTARTING, WORKING, BLOCKED, DONE].includes(state) ? RUNNING : NONE);
+  if (r.state === OLD_PAUSED) {
+    const from = r.paused_state;
+    if (from === QUEUED) return { state: QUEUED, container: NONE, paused_at: at, unpark: r.unpark ?? null };
+    if (from === OLD_PARKED) return { state: DONE, container: NONE, paused_at: at, unpark: r.unpark ?? null };
+    // Parked, then reworked while paused: unpausing unparks it, for that reason.
+    if (from === OLD_UNPARK) return { state: WORKING, container: NONE, paused_at: at, unpark: r.unpark || 'reworked while paused' };
+    if ([WORKING, BLOCKED, DONE].includes(from)) return { state: from, container: r.parked ? NONE : FROZEN, paused_at: at, unpark: r.unpark ?? null };
+    return { state: WORKING, container: FROZEN, paused_at: at, unpark: r.unpark ?? null };
+  }
+  if (r.state === OLD_PARKED) return { state: DONE, container: NONE, paused_at: null, unpark: r.unpark ?? null };
+  const midTaskUnpark = r.parked && r.unpark && [QUEUED, SPAWNING].includes(r.state);
+  return { state: r.state, container: live(r.state), paused_at: null, unpark: midTaskUnpark ? UNPAUSED : r.unpark ?? null };
+}
+/** A row as code from before the pause model kept it: the inverse of `fromLegacy`. */
+function toLegacy(a) {
+  if (!paused(a)) return { state: parked(a) ? OLD_PARKED : a.state, paused_state: null, parked: unparking(a) && a.unpark === UNPAUSED ? 1 : 0, unpark: a.unpark ?? null };
+  const from = is(a, QUEUED) ? QUEUED : pausedReported(a) && !frozen(a) ? OLD_PARKED : !frozen(a) && a.unpark ? OLD_UNPARK : a.state;
+  return { state: OLD_PAUSED, paused_state: from, parked: gaveWay(a) && !a.unpark ? 1 : 0, unpark: a.unpark ?? null, paused_at: a.paused_at };
+}
+
+/** Rows without a `container` are migrated; the rest are left alone. Returns how many were. */
 export function migrate(db) {
   if (!db.prepare('PRAGMA table_info(agents)').all().some(c => c.name === 'container')) db.exec('ALTER TABLE agents ADD COLUMN container TEXT');
   const rows = db.prepare('SELECT id, state, paused_state, parked, unpark, paused_at, updated_at FROM agents WHERE container IS NULL').all();
-  if (!rows.length) return 0;
   const set = db.prepare('UPDATE agents SET state = ?, container = ?, paused_at = ?, unpark = ?, paused_state = NULL, parked = 0 WHERE id = ?');
   for (const r of rows) {
-    if (r.state === 'paused') {
-      const at = r.paused_at || r.updated_at;
-      const from = r.paused_state;
-      if (from === QUEUED) set.run(QUEUED, NONE, at, r.unpark, r.id);
-      else if (from === 'parked') set.run(DONE, NONE, at, r.unpark, r.id);
-      // Parked, then reworked while paused: unpausing unparks it, for that reason.
-      else if (from === 'unpark') set.run(WORKING, NONE, at, r.unpark || 'reworked while paused', r.id);
-      else if ([WORKING, BLOCKED, DONE].includes(from)) set.run(from, r.parked ? NONE : FROZEN, at, r.unpark, r.id);
-      else set.run(WORKING, FROZEN, at, r.unpark, r.id);
-    } else if (r.state === 'parked') set.run(DONE, NONE, null, r.unpark, r.id);
-    else set.run(r.state, [SPAWNING, RESTARTING, WORKING, BLOCKED, DONE].includes(r.state) ? RUNNING : NONE, null, r.unpark, r.id);
+    const n = fromLegacy(r);
+    set.run(n.state, n.container, n.paused_at, n.unpark, r.id);
   }
   return rows.length;
+}
+
+/** Columns only satellites from before the pause model send. */
+export const LEGACY_FIELDS = ['paused_state', 'parked'];
+/**
+ * A satellite's mirrored delta for hub row `cur`, in the pause model's columns. A current satellite sends
+ * `container` and `paused_at` with every `state`; an older one sends `paused_state`/`parked` and states
+ * 'paused'/'parked' instead: its delta is applied to the old view of `cur` and translated back.
+ */
+export function mirrorDelta(cur, fields) {
+  const old = LEGACY_FIELDS.some(k => k in fields) || [OLD_PAUSED, OLD_PARKED].includes(fields.state) || ('state' in fields && !('container' in fields));
+  if (!old) return fields;
+  const rest = Object.fromEntries(Object.entries(fields).filter(([k]) => ![...LEGACY_FIELDS, 'state', 'unpark', 'container', 'paused_at'].includes(k)));
+  const view = { ...toLegacy(cur), updated_at: now() };
+  for (const k of ['state', 'unpark', 'paused_at', ...LEGACY_FIELDS]) if (k in fields) view[k] = fields[k];
+  if (view.state !== OLD_PAUSED) view.paused_at = null;
+  return { ...rest, ...fromLegacy(view) };
 }
 
 // ---------- rows: create, transitions, reactors ----------

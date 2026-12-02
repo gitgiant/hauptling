@@ -413,7 +413,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         ask: ask ? { id: ask.id, question: ask.question, choices: JSON.parse(ask.choices), at: ask.at } : null,
         ...(down.has(a.host) && A.live(a) ? { host_state: down.get(a.host) } : {}),
       };
-    }).map(a => ({ ...a, headline: headline(a) }));
+    // `state` is the one to show (paused, parked or the lifecycle; the Claude mod's pause key reads it), `lifecycle` the
+    // row's own: headline() reads the row's checks, so it runs before.
+    }).map(a => ({ ...a, headline: headline(a), state: A.shown(a), lifecycle: a.state }));
     // Delegator CLIs in the host tmux: `session` on the delegator paired with one; unpaired ones (still starting,
     // or their delegator ended) as `sessions`.
     const onTmux = sessions ? await sessions.list().catch(() => []) : [];
@@ -558,7 +560,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   function history(q = '') {
     const like = `%${q}%`;
     return db.prepare(`SELECT * FROM agents WHERE ${A.sql.ended()}
-      AND (id LIKE ? OR title LIKE ? OR repo LIKE ? OR branch LIKE ? OR IFNULL(report, '') LIKE ?) ORDER BY updated_at DESC LIMIT 200`).all(like, like, like, like, like).map(a => ({ ...pub(a), headline: headline(a) }));
+      AND (id LIKE ? OR title LIKE ? OR repo LIKE ? OR branch LIKE ? OR IFNULL(report, '') LIKE ?) ORDER BY updated_at DESC LIMIT 200`).all(like, like, like, like, like)
+      .map(a => ({ ...pub(a), headline: headline(a), shown: A.shown(a), is: A.flags(a), state: A.shown(a), lifecycle: a.state }));
   }
 
   // ---------- improve: the self-improvement loop (PRD "Self-improvement loop", part C) ----------

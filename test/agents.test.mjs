@@ -168,6 +168,10 @@ test('migration: paused and parked rows from before the pause model', () => {
     [['paused', 'done', 0, null], ['done', 'frozen', true, null]],
     [['parked', null, 0, null], ['done', 'none', false, null]],
     [['queued', null, 0, 'gate failed'], ['queued', 'none', false, 'gate failed']],
+    // Gave way, unpaused into the queue (`parked` 1 kept the mid-task resume), then restarted: it still resumes mid-task.
+    [['queued', null, 1, 'restart'], ['queued', 'none', false, 'unpaused']],
+    [['spawning', null, 1, 'unpaused'], ['spawning', 'running', false, 'unpaused']],
+    [['paused', 'queued', 1, 'unpaused'], ['queued', 'none', true, 'unpaused']],
     [['working', null, 0, null], ['working', 'running', false, null]],
     [['killed', null, 0, null], ['killed', 'none', false, null]],
   ];
@@ -185,5 +189,33 @@ test('migration: paused and parked rows from before the pause model', () => {
   });
   assert.equal(A.shown(row(ids[1])), 'paused');
   assert.equal(A.shown(row(ids[6])), 'parked');
+  assert.equal(A.unparking(row(ids[8])), true);
   assert.equal(A.migrate(db), 0, 'migrated rows are left alone');
+});
+
+test('an old satellite\'s delta: paused/parked states and paused_state/parked fields become the pause model\'s columns', () => {
+  const at = '2026-12-02T09:00:00.000Z';
+  const working = { state: 'working', container: 'running', paused_at: null, unpark: null };
+  const pick = (d) => [d.state, d.container, d.paused_at, d.unpark];
+  // A current satellite sends container and paused_at with every state: taken as sent.
+  const cur = { state: 'done', container: 'running', paused_at: null, idle: 1 };
+  assert.equal(A.mirrorDelta(working, cur), cur);
+  assert.deepEqual(A.mirrorDelta(working, { idle: 1 }), { idle: 1 });
+  // Old ones.
+  assert.deepEqual(pick(A.mirrorDelta(working, { state: 'paused', paused_state: 'working', paused_at: at })), ['working', 'frozen', at, null]);
+  const frozen = { state: 'working', container: 'frozen', paused_at: at, unpark: null };
+  assert.deepEqual(pick(A.mirrorDelta(frozen, { parked: 1, idle: 0 })), ['working', 'none', at, null], 'gave way');
+  assert.equal(A.mirrorDelta(frozen, { parked: 1, idle: 0 }).idle, 0, 'other fields pass through');
+  assert.deepEqual(pick(A.mirrorDelta(frozen, { state: 'working', paused_state: null })), ['working', 'running', null, null], 'resumed: paused_at cleared');
+  assert.deepEqual(pick(A.mirrorDelta(working, { state: 'parked' })), ['done', 'none', null, null]);
+  const parked = { state: 'done', container: 'none', paused_at: null, unpark: null };
+  assert.deepEqual(pick(A.mirrorDelta(parked, { state: 'paused', paused_state: 'parked', paused_at: at })), ['done', 'none', at, null]);
+  assert.deepEqual(pick(A.mirrorDelta(parked, { state: 'queued', unpark: 'gate failed' })), ['queued', 'none', null, 'gate failed']);
+  assert.deepEqual(pick(A.mirrorDelta(working, { state: 'killed' })), ['killed', 'none', null, null]);
+});
+
+test('event kinds: lost, lost or exited, failed or exited', () => {
+  assert.deepEqual(['killed', 'failed', 'closed', 'exited', 'merged', 'stuck'].map(A.lostKind), [true, true, true, false, false, false]);
+  assert.deepEqual(['killed', 'failed', 'closed', 'exited', 'merged'].map(A.lostOrExitedKind), [true, true, true, true, false]);
+  assert.deepEqual(['killed', 'failed', 'exited'].map(A.failedOrExitedKind), [false, true, true]);
 });
