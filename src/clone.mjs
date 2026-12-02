@@ -182,8 +182,37 @@ export function createClone(io) {
       const sha = (await io.lsRemote(a, `refs/heads/${branch}`)).trim().split(/\s/)[0];
       return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
     },
+
+    // A repo the user keeps on the host (local repos, through `repoAdapter`): Landing's local merge target, base reads.
+    /** The commit a local branch points at. */
+    async tip(a, branch) { return git(a, ['rev-parse', `refs/heads/${branch}`]); },
+    /** Uncommitted changes to tracked files. */
+    async dirty(a) { return Boolean(await git(a, ['status', '--porcelain', '--untracked-files=no'])); },
+    /** Commit `sha` merged into the checked-out branch with a merge commit; a merge that fails is aborted. */
+    async mergeCommit(a, sha, message) {
+      try { await git(a, ['merge', '--no-ff', '-m', message, sha]); }
+      catch (e) { await quiet(git(a, ['merge', '--abort'])); throw e; }
+    },
+    /** Branch `to` (not checked out) moved to commit `sha`, a fast-forward only. */
+    async fastForward(a, sha, to) { await git(a, ['fetch', '.', `${sha}:${to}`]); },
+    /** A file's text at `ref`. */
+    async show(a, ref, file) { return git(a, ['show', `${ref}:${file}`]); },
   };
   return clone;
+}
+
+/**
+ * A repo on the host itself (a local repo: `a.repo` is its path), through `hostGit(repo, args)` (the broker's git).
+ * Only the intents that read it or merge into it apply: it is never made, removed or asked remotely.
+ * @param {(repo: string, args: string[]) => Promise<string>} hostGit
+ * @returns {CloneAdapter}
+ */
+export function repoAdapter(hostGit) {
+  const no = (what) => async () => { throw new Error(`a host repo is not ${what}`); };
+  return {
+    git: (a, args) => hostGit(a.repo, args).then(s => String(s).trim()),
+    fresh: no('cloned'), exists: async (a) => existsSync(a.repo), remove: no('removed'), lsRemote: no('asked remotely'),
+  };
 }
 
 /**

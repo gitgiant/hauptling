@@ -1,10 +1,16 @@
 import { migrate as migrateAgents } from './agents.mjs';
+import { migrate as migrateLanding } from './landing.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+-- Landing (src/landing.mjs): one row per agent on its way from report to merge.
+CREATE TABLE IF NOT EXISTS landing (
+  agent TEXT PRIMARY KEY, held TEXT, held_gate TEXT, held_land TEXT, cleared TEXT, allowed TEXT,
+  protected_told TEXT, stack_wait TEXT, checks_told TEXT, rebased TEXT, gated TEXT, merging_since TEXT
+);
 -- Mailbox identities: spawned workers and hand-started sessions alike.
 CREATE TABLE IF NOT EXISTS identities (
   identity TEXT PRIMARY KEY, family TEXT NOT NULL, model TEXT NOT NULL,
@@ -258,7 +264,7 @@ const ADDED_COLUMNS = [
   // questions = JSON string arrays from the worker's report.
   ['agents', ['report_status TEXT', 'followups TEXT', 'questions TEXT']],
   // Protected paths: what in its reported change breaks the repo's `protect` globs or `maxDiffLines`, JSON
-  // {sha, files, lines, max}, or NULL; its merge waits for `hauptling allow` (kv allowed:<id> = that sha).
+  // {sha, files, lines, max}, or NULL; its merge waits for `hauptling allow` (landing.allowed = that sha).
   ['agents', ['protected TEXT']],
   // Software Factory part 4, goals: delegators.kind 'goal' (no CLI: the broker's goal engine takes its events);
   // agents.difficulty = the spawn's easy|normal|hard (cost estimates); plans.requirements = JSON [{id, text}].
@@ -312,9 +318,11 @@ export function openDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+  const landingNew = !db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'landing'").get();
   db.exec(SCHEMA);
   ensureColumns(db);
   migrateAgents(db);
+  migrateLanding(db, { created: landingNew });
   // Recover end times even on stores that already had the nullable column, and repair rows where
   // the earlier backfill (66db53a) stored a mismatched event's timestamp (e.g. a later plan-done
   // on a cancelled plan). Completion events usually carry a plan ID in data; legacy and
@@ -349,16 +357,18 @@ export const kvGet = (db, key) => db.prepare('SELECT value FROM kv WHERE key = ?
 export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run(key);
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
 
-/** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends. */
-export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait', 'rules', 'allowed', 'protected-told', 'rerun-of', 'review-facts', 'rebased', 'planner-digest', 'checks-told', 'local-worker', 'report-check', 'report-holds', 'report-stat', 'screen-ask', 'question', 'question-told'];
+/** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends (its landing row too). */
+export const AGENT_KV_PREFIXES = ['screen', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'dep-lost', 'rules', 'rerun-of', 'review-facts', 'planner-digest', 'local-worker', 'report-check', 'report-holds', 'report-stat', 'screen-ask', 'question', 'question-told'];
 export function kvCleanAgent(db, id) {
   const del = db.prepare('DELETE FROM kv WHERE key = ?');
   // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.
   for (const k of AGENT_KV_PREFIXES) if (k !== 'stuck') del.run(`${k}:${id}`);
+  db.prepare('DELETE FROM landing WHERE agent = ?').run(id);
 }
 export function kvRenameAgent(db, oldId, newId) {
   const up = db.prepare('UPDATE kv SET key = ? WHERE key = ?');
   for (const k of AGENT_KV_PREFIXES) up.run(`${k}:${newId}`, `${k}:${oldId}`);
+  db.prepare('UPDATE landing SET agent = ? WHERE agent = ?').run(newId, oldId);
 }
 
 export function tx(db, fn) {

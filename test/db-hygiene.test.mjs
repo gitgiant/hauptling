@@ -36,7 +36,7 @@ test('openDb adds missing columns to an old store, backfills priority, and opens
 
 test('kvCleanAgent drops an ended agent\'s keys but keeps stuck: for reconcile; kvRenameAgent moves them', () => {
   const db = openDb(':memory:');
-  for (const k of ['screen', 'held-merge', 'watch', 'nudged', 'stall', 'callfail', 'api-out', 'signin:lost', 'rotate-worker', 'stuck']) kvSet(db, `${k}:a1`, 'v');
+  for (const k of ['screen', 'question', 'watch', 'nudged', 'stall', 'callfail', 'api-out', 'signin:lost', 'rotate-worker', 'stuck']) kvSet(db, `${k}:a1`, 'v');
   kvSet(db, 'screen:a10', 'other');
   kvRenameAgent(db, 'a1', 'b1');
   assert.equal(kvGet(db, 'watch:a1'), null);

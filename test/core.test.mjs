@@ -420,6 +420,20 @@ test('pushToMain: no PR; passing gate test rebases and pushes to base', async ()
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state, 'merged');
 });
 
+test('pushToMain: turning the gate off while its gate job runs pushes it to base (it stays push)', async () => {
+  const g = await gpuSetup({ pushToMain: true });
+  await g.core.call('report', { text: 'done' }, g.who);
+  await settle();
+  const sha = g.db.prepare('SELECT sha FROM agents WHERE id = ?').get(g.id).sha;
+  assert.equal(g.host.gpu.runs.length, 1, 'its gate job runs');
+  await g.core.call('delegator.set', { gate: false });
+  await settle();
+  const a = g.db.prepare('SELECT state, gate FROM agents WHERE id = ?').get(g.id);
+  assert.deepEqual([a.state, a.gate], ['merged', 'push']);
+  assert.equal(g.clones.tip('main'), sha);
+  assert.equal(g.gh.log.length, 0, 'no PR');
+});
+
 test('test writer: runs first on the task branch; implementer starts from its commits', async () => {
   const { db, core, host, clones } = setup();
   await core.call('delegator.start', { repo: 'x/y' });

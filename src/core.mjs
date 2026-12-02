@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import * as A from './agents.mjs';
-import { createClone, hostAdapter } from './clone.mjs';
+import { createClone, hostAdapter, repoAdapter } from './clone.mjs';
+import { createLanding, mergeTargets } from './landing.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
@@ -131,13 +132,12 @@ const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
 
-export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
   const changing = new Set();
   /** Validated config.json values (src/settings.mjs): read as they are, never checked here. */
   const cfg = () => settings.get();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
   const launching = new Set();
-  const merging = new Set();
   /** Paused agents on satellites asked to park, until their state comes back. */
   const yielding = new Set();
   const bus = new EventEmitter();
@@ -474,11 +474,6 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     }
     return true;
   }
-  /** An automatic merge (auto-merge, the rules' merge): the report checks first. → null, or why it didn't merge. */
-  async function autoMerge(a) {
-    if (await reportHeld(a)) return 'held by a report check';
-    return mergeNow(agentRow(a.id) || a);
-  }
   /**
    * A new report labels the last report's checks: partial, or other work after a hold or being brought back → yes.
    * Then the cache goes, so this report is checked afresh.
@@ -534,6 +529,8 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const authEnv = async (a) => (isGithub(a) ? github.gitAuthEnv() : {});
   /** The worker's clone, in intents (PRD "Deepen core": Clone). */
   const clone = cloneOpt || createClone(hostAdapter({ host, url: cloneUrl, env: authEnv }));
+  /** Local repos on this host (Landing's local merge target, base reads): a Clone over the broker's own git. */
+  const repoClone = repoCloneOpt || createClone(repoAdapter((repo, args) => host.hostGit(repo, args)));
   /** Commits leftover changes for the worker (Codex's sandbox can't write .git). Returns true if it committed. */
   const commitFor = (a, message) => clone.commitAll(a, message);
   const pushBranch = (a) => clone.push(a);
@@ -871,7 +868,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function escalate(id, why, tries = 0) {
     const a0 = agentRow(id);
     if (!a0 || a0.vendor !== 'local' || a0.escalated || A.ended(a0) || localState(id).escalating) return null;
-    if (changing.has(id) || merging.has(id)) { // another lifecycle action first
+    if (changing.has(id) || landing.merging(id)) { // another lifecycle action first
       if (tries < 20) { const t = setTimeout(() => escalate(id, why, tries + 1).catch(e => log(`escalate ${id}: ${e.message}`)), 3000); t.unref?.(); }
       return null;
     }
@@ -1222,7 +1219,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function giveWay(d, hubGpu) {
     const chosen = tx(db, () => {
       const frozen = db.prepare(`SELECT * FROM agents WHERE ${A.sql.frozen()} AND slot IS NOT NULL ORDER BY COALESCE(paused_at, updated_at), rowid`).all()
-        .filter(c => !changing.has(c.id) && !merging.has(c.id) && !yielding.has(c.id) && (c.host === 'hub' || hub?.linked(c.host)));
+        .filter(c => !changing.has(c.id) && !landing.merging(c.id) && !yielding.has(c.id) && (c.host === 'hub' || hub?.linked(c.host)));
       if (!frozen.length) return null;
       const drow = delegatorRow(d);
       for (const q of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' ORDER BY ${A.sql.queueOrder()}`).all(d)) {
@@ -2065,10 +2062,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced,
-    busy: (id) => launching.has(id) || changing.has(id) || merging.has(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
+    busy: (id) => launching.has(id) || changing.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
     relaunch, fail: failAgent, startQueued, clone,
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
-    heldMerge: (id) => heldMerge(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
+    heldMerge: (id) => heldMerge(id), deferred: (id) => landing.store.deferred(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
     watched: (a) => watched(a),
   });
   /** A queued agent pinned to another host waits for it (placement). */
@@ -2149,7 +2146,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function park(id) {
     const a = agentRow(id);
     // Idle: its turn ended and no hook ran since (mail typed into it meanwhile means it is busy again).
-    if (!a || !A.reportedRunning(a) || !a.idle || !a.slot || a.host !== 'hub' || changing.has(id) || merging.has(id)) return false;
+    if (!a || !A.reportedRunning(a) || !a.idle || !a.slot || a.host !== 'hub' || changing.has(id) || landing.merging(id)) return false;
     changing.add(id);
     try {
       update(id, { idle: 0 }); // wake() types only into idle TUIs: mail arriving now waits for the unpark
@@ -2237,7 +2234,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- brought back after its report (PRD "Merge gate" → "Brought back after its report") ----------
-  const heldMerge = (id) => kvGet(db, `held-merge:${id}`);
+  const heldMerge = (id) => landing.held(id);
   /**
    * Set while a reported worker is up again for another worker's mail (what woke it): its report still stands in
    * whatever state that puts it. Cleared when its turn ends, and by anything that voids the report.
@@ -2256,12 +2253,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function holdMerge(id, why, refused) {
     const a = agentRow(id);
     if (!a || !awaitingMerge(a) || heldMerge(id)) return;
-    kvSet(db, `held-merge:${id}`, JSON.stringify({ sha: a.sha, why: String(why).slice(0, 160) }));
-    kvDel(db, `held-gate:${id}`);
-    kvDel(db, `held-land:${id}`);
+    landing.store.set(id, { held: JSON.stringify({ sha: a.sha, why: String(why).slice(0, 160) }), held_gate: null, held_land: null });
     kvDel(db, `peer-woken:${id}`);
     cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')").all(id), 'worker brought back');
-    if (!refused && merging.has(id)) return; // too late to stop: the merge wins (it is pinned to the reported commit)
+    if (!refused && landing.merging(id)) return; // too late to stop: the merge wins (it is pinned to the reported commit)
     if (refused) emit(a.delegator, a.id, 'merge-failed', `${a.id} not merged: ${why}. The worker was told to report again.`);
     else emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
     const slug = githubSlug(a.repo);
@@ -2487,7 +2482,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     reportCheckLabels(a, { partial: fields.status === 'partial', sha });
     if (ahead && a.role === 'impl') kvSet(db, `report-stat:${a.id}`, JSON.stringify({ sha, stat: (await clone.stat(a).catch(() => '')).slice(-4000) }));
-    kvDel(db, `held-merge:${a.id}`); // reported again: gate and merge start afresh on this head
+    landing.store.set(a.id, { held: null, gated: null }); // reported again: gate and merge start afresh on this head
     kvDel(db, `peer-woken:${a.id}`);
     kvDel(db, `question:${a.id}`);
     kvDel(db, `nudged:${a.id}`);
@@ -2505,7 +2500,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (guarded) lines.push(`  needs your OK to merge: ${protectWhy(guarded)}`);
     emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}) });
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
-    else if (ahead) gate(a.id).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
+    else if (ahead) landing.advance(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
     return { sha, pushed: Boolean(ahead), branch: a.branch, committed, status: fields.status, ...(fixNote ? { fix: fixNote } : {}) };
   }
@@ -2542,43 +2537,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   const delegatorRow = (id) => db.prepare('SELECT * FROM delegators WHERE id = ?').get(id);
 
-  async function gate(id) {
-    let a = agentRow(id);
-    const d = delegatorRow(a.delegator);
-    const slug = githubSlug(a.repo);
-    const pushToMain = slug && (await repoConfig(a)).pushToMain;
-    if (heldMerge(id)) return; // brought back meanwhile: its next report gates again
-    if (pushToMain) {
-      // Per-repo opt-in: no PR; a passing gate test pushes straight to the base branch.
-      update(id, { gate: 'push' });
-      if (await reviewFirst(agentRow(id))) return;
-      if (!d.gate) return land(agentRow(id));
-      await requestGate(agentRow(id));
-      return;
-    }
-    if (slug) {
-      let pr = a.pr_number ? { url: a.pr_url, number: a.pr_number } : await github.prFind(slug, a.branch);
-      if (!pr) pr = await github.prCreate(slug, a.branch, a.base, a.title, `${a.report}${stackedNote(a)}\n\nWorker: ${a.id} (hauptling)`);
-      update(id, { pr_url: pr.url, pr_number: pr.number });
-      if (await reviewFirst(agentRow(id))) return;
-      const checks = await github.requiredChecks(slug, a.base);
-      if (heldMerge(id)) return;
-      if (checks.length) {
-        update(id, { gate: 'ci' });
-        // GitHub runs the checks; a review runs beside them and arms the auto-merge once it approves.
-        if (await awaitReview(agentRow(id))) return;
-        if (awaitHolds(agentRow(id))) return; // stacked or protected: the auto-merge is armed after its dependencies merge and it moves onto base
-        if (d.automerge) await autoMerge(agentRow(id));
-        else emitReady(agentRow(id));
-        return;
-      }
-    } else if (await reviewFirst(agentRow(id))) return;
-    a = agentRow(id);
-    if (a.gate === 'push') return;
-    if (!delegatorRow(a.delegator).gate) { update(id, { gate: 'off' }); return land(agentRow(id)); }
-    update(id, { gate: 'tests' });
-    await requestGate(agentRow(id));
-  }
+  // ---------- landing (src/landing.mjs): report to merge, through one entry point ----------
+  const landing = createLanding({
+    db, log, now, emit, update, agentRow, A, github, publicUrl,
+    mailMax: MAIL_MAX, statusMax: STATUS_MAX,
+    toast: (id, o) => toast(id, o), setStatus: (id, text) => setStatus(id, text), sendMail: (...x) => sendMail(...x),
+    delegatorRow: (id) => delegatorRow(id), awaitingMerge: (a) => awaitingMerge(a), reportStands: (a) => reportStands(a),
+    slug: (a) => githubSlug(a.repo), repoConfig: (a) => repoConfig(a), stackedNote: (a) => stackedNote(a),
+    reviewOf: (a) => reviewOf(a), approved: (a) => approved(a), requestReview: (a) => requestReview(a),
+    gateRound: (id, sha) => gateRound(id, sha), requestGate: (a) => requestGate(a), openDeps: (a) => openDeps(a),
+    protectOf: (a) => protectOf(a), protectWhy: (p) => protectWhy(p), releasePlan: (plan) => releasePlan(plan),
+    reportHeld: (a) => reportHeld(a), headMoved: (a, head) => headMoved(a, head), unreadNote: (a) => unreadNote(a),
+    emitUnread: (a, note) => emitUnread(a, note), cleanup: (a, state) => cleanup(a, state), reworkAgent: (id, why) => reworkAgent(id, why),
+    rebaseReported: (a) => rebaseReported(a), gateResult: (a, t, r) => gateResult(a, t, r), testGet: (x) => testGet(x), poll: () => poll(),
+    targets: mergeTargets({ clone, repoClone, github, slug: (a) => githubSlug(a.repo) }),
+  });
 
   /**
    * The gate's test jobs for the agent's head: the container job, and a host job when the repo has a host suite
@@ -2643,99 +2616,6 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const hostRefusal = (a, why) => (why === 'satellite'
     ? 'Host tests run only for agents on the hub'
     : `Host tests aren't allowed for ${githubSlug(a.repo) || a.repo} on this host; the user can allow them with \`hauptling host-tests allow ${githubSlug(a.repo) || a.repo}\``);
-
-  const emitReady = (a, why = '') => emit(a.delegator, a.id, 'ready', `${a.id} ready to merge${why}${a.pr_url ? ` (${a.pr_url})` : ''}: run \`hauptling merge ${a.id}\` (or the dashboard's Merge button)`, now(), { sha: a.sha, pr: a.pr_number || null });
-
-  /** The gate is passed or off: merge now, or stop at [ready] when the delegator turned auto-merge off. */
-  async function land(a) {
-    if (heldMerge(a.id)) return;
-    if (A.paused(a) || A.restarting(a)) {
-      kvSet(db, `held-land:${a.id}`, a.sha);
-      return;
-    }
-    if (await awaitReview(a)) return;
-    markCleared(a);
-    if (awaitHolds(a)) return;
-    if (!delegatorRow(a.delegator).automerge) return emitReady(a);
-    if (await autoMerge(a)) return;
-    if (githubSlug(a.repo)) await poll();
-  }
-
-  /**
-   * Merges a reported agent's work, pinned to the reported commit (else `headMoved`): push to base (pushToMain), the GitHub PR, or the local branch. Emits `merged`
-   * (PRs: poll does). Returns null, or why the merge failed, after telling the delegator.
-   */
-  async function mergeNow(a) {
-    if (merging.has(a.id)) throw new Error(`${a.id} already has a merge in progress`);
-    merging.add(a.id);
-    try { return await mergeAgent(a); }
-    finally { merging.delete(a.id); }
-  }
-
-  async function mergeAgent(a) {
-    const slug = githubSlug(a.repo);
-    if (a.gate === 'push') {
-      const head = await clone.head(a);
-      if (head !== a.sha) return headMoved(a, head);
-      try { await clone.pushToBase(a); }
-      catch (e) {
-        reworkAgent(a.id, 'push to base failed');
-        emit(a.delegator, a.id, 'gate-failed', `${a.id} tests passed but pushing to ${a.base} failed: ${e.message.slice(0, 200)}`);
-        await sendMail('hauptling', a.id, `Tests passed, but your branch no longer applies on ${a.base}. Rebase onto origin/${a.base}, fix conflicts, commit, report again.`);
-        return `pushing to ${a.base} failed: ${e.message}`;
-      }
-      const note = unreadNote(a);
-      await cleanup(a, 'merged');
-      emit(a.delegator, a.id, 'merged', `${a.id} pushed to ${a.base} (pushToMain)`, now(), { sha: a.sha, base: a.base, ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
-      emitUnread(a, note);
-    } else if (slug) {
-      try {
-        if (a.gate === 'ci') await github.prAutoMerge(slug, a.pr_number, a.sha); // GitHub's required checks still apply
-        else await github.prMerge(slug, a.pr_number, a.sha); // the caller polls, which emits [merged]
-      } catch (e) {
-        // gh can fail after the merge went through (e.g. deleting the branch).
-        const pr = await github.prView(slug, a.pr_number).catch(() => null);
-        if (pr?.state !== 'MERGED') {
-          if (pr?.headRefOid && pr.headRefOid !== a.sha) return headMoved(a, pr.headRefOid);
-          return mergeFailed(a, e.message, { conflict: /conflict|not mergeable|dirty/i.test(e.message) || pr?.mergeable === 'CONFLICTING' });
-        }
-      }
-    } else {
-      const hostGit = (args) => host.hostGit(a.repo, args);
-      let checkedOut, head;
-      try {
-        checkedOut = await hostGit(['rev-parse', '--abbrev-ref', 'HEAD']) === a.base;
-        if (checkedOut && await hostGit(['status', '--porcelain', '--untracked-files=no'])) throw new Error(`${a.base} is checked out with uncommitted changes in ${a.repo}`);
-        head = await hostGit(['rev-parse', `refs/heads/${a.branch}`]);
-      } catch (e) { return mergeFailed(a, e.message, { rework: false }); }
-      if (head !== a.sha) return headMoved(a, head);
-      try {
-        // The commit, not the branch: it may move while this runs.
-        if (checkedOut) await hostGit(['merge', '--no-ff', '-m', `Merge ${a.branch}: ${a.title}`, a.sha]);
-        else await hostGit(['fetch', '.', `${a.sha}:${a.base}`]);
-      } catch (e) {
-        if (checkedOut) await hostGit(['merge', '--abort']).catch(() => {});
-        return mergeFailed(a, e.message);
-      }
-      const note = unreadNote(a);
-      await cleanup(a, 'merged');
-      emit(a.delegator, a.id, 'merged', `${a.id} merged into ${a.base}`, now(), { sha: a.sha, base: a.base, ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
-      emitUnread(a, note);
-    }
-    return null;
-  }
-
-  /** A refused merge: the delegator is told, and with `rework` the worker gets it back to rebase and report again. */
-  async function mergeFailed(a, message, { rework = true, conflict = false } = {}) {
-    emit(a.delegator, a.id, 'merge-failed', `${a.id} merging into ${a.base} failed: ${message.slice(0, 400)}`, now(), { sha: a.sha, error: message.slice(0, 400) });
-    if (rework && conflict && await rebaseReported(agentRow(a.id)).catch(e => { log(`rebase ${a.id}: ${e.message}`); return null; })) return message;
-    const current = agentRow(a.id);
-    if (rework && !A.ended(current)) {
-      reworkAgent(a.id, 'merge failed');
-      await sendMail('hauptling', a.id, `Merge failed: ${message.slice(0, 120)}. Rebase onto origin/${a.base}, resolve conflicts, test, then report again.`.slice(0, MAIL_MAX));
-    }
-    return message;
-  }
 
   // ---------- plans and stacking (PRD "Software Factory", part 2) ----------
   const PLAN_TASKS_MAX = 30;
@@ -2805,7 +2685,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const a = taskAgent(plan, task);
     if (!a || A.lost(a)) return 'lost';
     if (A.merged(a)) return 'merged';
-    if (A.reported(a) && a.sha && kvGet(db, `cleared:${a.id}`) === a.sha) return 'cleared';
+    if (A.reported(a) && a.sha && landing.cleared(a.id) === a.sha) return 'cleared';
     return 'pending';
   }
   const openDeps = (a) => depsOf(a).filter(n => depState(a.plan, n) !== 'merged');
@@ -3462,7 +3342,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         continue;
       }
       if (states.some(([, s]) => s !== 'merged' && s !== 'cleared')) continue;
-      if (kvGet(db, `stack-wait:${w.id}`) && states.some(([, s]) => s !== 'merged')) continue; // their heads conflicted: after they land
+      if (landing.store.get(w.id).stack_wait && states.some(([, s]) => s !== 'merged')) continue; // their heads conflicted: after they land
       let open = states.filter(([, s]) => s === 'cleared').map(([n]) => n);
       open = open.filter(n => !open.some(m => m !== n && anc.get(m).has(n)));
       const heads = open.map(n => taskAgent(planId, n));
@@ -3489,7 +3369,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   /** Its dependency heads conflicted: back to waiting, to start from base once they have all merged. */
   function stackWait(a, e) {
-    kvSet(db, `stack-wait:${a.id}`, now());
+    landing.store.set(a.id, { stack_wait: now() });
     agents.wait(a.id, { step: null, stack: null, stack_base: null, start_from: null });
     setStatus(a.id, `waiting: ${e.message}`.slice(0, STATUS_MAX));
     log(`${a.id}: ${e.message}`);
@@ -3545,22 +3425,6 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return depsOf(a).filter(n => { const st = depState(a.plan, n); return A.waiting(a) ? st !== 'merged' && st !== 'cleared' : st !== 'merged'; });
   }
 
-  /** A plan task passed gate and review on its reported head: tasks waiting on it may start from it. */
-  function markCleared(a) {
-    if (!a.plan || a.role !== 'impl' || !a.sha || kvGet(db, `cleared:${a.id}`) === a.sha) return;
-    kvSet(db, `cleared:${a.id}`, a.sha);
-    releasePlan(a.plan);
-  }
-  /** Before a plan task merges: true (and it waits) while a task it builds on hasn't merged. */
-  function awaitDeps(a) {
-    const open = openDeps(a);
-    if (!open.length) return false;
-    setStatus(a.id, `stacked: merges after ${open.join(', ')}`.slice(0, STATUS_MAX));
-    return true;
-  }
-  /** Before any merge: its plan dependencies, then protected paths. */
-  const awaitHolds = (a) => awaitDeps(a) || awaitProtect(a);
-
   // ---------- protected paths (PRD "Software Factory" part 3) ----------
   const PROTECT_DEFAULT = ['.github/**', '**/.env*'];
   /**
@@ -3586,33 +3450,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   const protectOf = (a) => { try { return a.protected ? JSON.parse(a.protected) : null; } catch { return null; } };
   const protectWhy = (p) => [p.files.length && `touches protected ${p.files.slice(0, 5).join(', ')}${p.files.length > 5 ? ` and ${p.files.length - 5} more` : ''}`, p.max && p.lines > p.max && `changes ${p.lines} lines (max ${p.max})`].filter(Boolean).join('; ');
-  /** True (and it waits, `[protected]` once per head) while its change breaks a protect rule nobody allowed. */
-  function awaitProtect(a) {
-    const p = protectOf(a);
-    if (!p || p.sha !== a.sha || kvGet(db, `allowed:${a.id}`) === a.sha) return false;
-    setStatus(a.id, `held: ${protectWhy(p)}`.slice(0, STATUS_MAX));
-    if (kvGet(db, `protected-told:${a.id}`) !== a.sha) {
-      kvSet(db, `protected-told:${a.id}`, a.sha);
-      emit(a.delegator, a.id, 'protected', `${a.id} passed, but its change ${protectWhy(p)}: not merging. \`hauptling allow ${a.id}\` (or the dashboard's Allow) merges it; or reply to it with what to change.`, now(), { sha: a.sha, files: p.files, lines: p.lines, max: p.max });
-      toast(a.id, { title: `${a.id} needs your OK to merge`, body: protectWhy(p), choices: [], links: null, dashboard: `${publicUrl}/` });
-    }
-    return true;
-  }
   /** `hauptling allow`: the held merge goes on (for this reported head only). */
   async function allow({ agent }) {
     const a = mustAgent(agent);
     const p = protectOf(a);
     if (!p || p.sha !== a.sha) throw new Error(`${a.id} is not held for protected paths`);
-    kvSet(db, `allowed:${a.id}`, a.sha);
-    if (awaitingMerge(a) && !heldMerge(a.id)) await resumeMerge(agentRow(a.id));
+    landing.store.set(a.id, { allowed: a.sha });
+    await landing.advance(a.id, 'allow');
     return { allowed: a.id, sha: a.sha };
-  }
-  /** A held merge goes on from where it waited: the CI path, a gate that is off, or a passed gate (else the gate's result merges). */
-  async function resumeMerge(a) {
-    if (a.gate === 'ci') return awaitHolds(a) ? null : delegatorRow(a.delegator).automerge ? autoMerge(a) : emitReady(a);
-    if (a.gate === 'off' || (a.gate === 'push' && !delegatorRow(a.delegator).gate)) return land(a);
-    const round = gateRound(a.id, a.sha);
-    if (round.length && round.every(x => x.report?.status === 'pass')) return gatePassed(a);
   }
 
   /**
@@ -3672,17 +3517,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    */
   async function rebaseReported(a) {
     if (!githubSlug(a.repo) || !A.reported(a) || a.stack_base || heldMerge(a.id)) return null;
-    if (kvGet(db, `rebased:${a.id}`) === a.sha) return null; // its own rebase didn't merge either: the worker takes over
+    if (landing.store.get(a.id).rebased === a.sha) return null; // its own rebase didn't merge either: the worker takes over
     await clone.fetch(a, a.base);
     if (await clone.head(a) !== a.sha) return null;
     if (await rebase(a) !== 'clean') return null;
     if (await clone.head(a) === a.sha) return null; // nothing moved: not a conflict a rebase fixes
     const sha = await pushBranch(a);
-    kvSet(db, `rebased:${a.id}`, sha);
+    landing.store.set(a.id, { rebased: sha });
     const keep = approved(a);
     update(a.id, { sha, gate: null, ...(keep ? { review_sha: sha } : {}) });
     emit(a.delegator, a.id, 'rebased', `${a.id}: its PR conflicted with ${a.base}; the broker rebased it (${sha.slice(0, 8)}), gate runs again${keep ? ', review approval kept' : ''}`, now(), { sha });
-    gate(a.id).catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
+    landing.advance(a.id, 'rebased').catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
     return sha;
   }
   const restackHow = (a, from) => `run \`git rebase --onto origin/${a.base} ${from.slice(0, 12)}\` (it keeps only your own commits), resolve the conflicts, test, then report again`;
@@ -3691,7 +3536,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const from = x.stack_base;
     const r = await restack(x);
     // Nothing to move (a local repo, which merges without squashing, or no stack): the held merge goes on, from the gate.
-    if (!r) return gate(x.id).catch(e => emit(x.delegator, x.id, 'gate-error', `${x.id}: ${e.message}`));
+    if (!r) return landing.advance(x.id, 'restack').catch(e => emit(x.delegator, x.id, 'gate-error', `${x.id}: ${e.message}`));
     if (r === 'conflict') {
       reworkAgent(x.id, 'restack conflict');
       emit(x.delegator, x.id, 'restack-conflict', `${x.id}: ${why}; moving its commits onto ${x.base} conflicts, so it rebases itself and reports again`);
@@ -3703,7 +3548,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const keep = approved(a);
     update(a.id, { sha, gate: null, ...(keep ? { review_sha: sha } : {}) });
     emit(a.delegator, a.id, 'restacked', `${a.id}: ${why}; moved onto ${a.base} (${sha.slice(0, 8)}), gate runs again${keep ? ', review approval kept' : ''}`);
-    gate(a.id).catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
+    landing.advance(a.id, 'restack').catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
   }
 
   /** A plan task merged or was lost (from `update`): its dependents restack, start or are held; the plan may be done. */
@@ -3921,7 +3766,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const dropped = t.dependsOn;
     db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(tasks.map(x => (x.name === task ? { ...x, dependsOn: [] } : x))), p.id);
     const a = taskAgent(p.id, task);
-    if (a) kvDel(db, `stack-wait:${a.id}`);
+    if (a) landing.store.set(a.id, { stack_wait: null });
     releasePlan(p.id);
     if (a && A.reported(a)) await restackReported(a, `detached from ${dropped.join(', ')}`);
     return { plan: p.id, task, dropped, agent: a?.id ?? null };
@@ -4736,7 +4581,7 @@ ${footer}`;
   /** The commit at the tip of the goal's base branch. */
   async function goalBaseHead(g) {
     const base = g.base || 'main';
-    if (!githubSlug(g.repo)) return (await host.hostGit(g.repo, ['rev-parse', `refs/heads/${base}`])).trim();
+    if (!githubSlug(g.repo)) return repoClone.tip({ repo: g.repo }, base);
     const sha = await clone.remoteHead({ ...g, slot: slots()[0] }, base);
     if (!sha) throw new Error(`${base} not found on ${g.repo}`);
     return sha;
@@ -5090,24 +4935,6 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
   const approved = (a) => a.review_state === 'approved' && a.review_sha === a.sha;
 
-  /** At the start of the gate: 'before-gate' reviews first (true: the gate waits); 'parallel' starts the review beside it. */
-  async function reviewFirst(a) {
-    const rv = reviewOf(a);
-    if (!rv || approved(a) || rv.order === 'after-gate') return false;
-    await requestReview(a);
-    if (rv.order === 'before-gate') { setStatus(a.id, 'review: waiting for it before the gate'); return true; }
-    return false;
-  }
-
-  /** Before a merge: true while the reported head still needs an approval (its review is requested if it isn't running). */
-  async function awaitReview(a) {
-    const rv = reviewOf(a);
-    if (!rv || approved(a)) return false;
-    if (a.review_state === 'stuck' && a.review_sha === a.sha) return true;
-    await requestReview(a);
-    return true;
-  }
-
   /**
    * Reviews the implementer's reported head: its reviewer (spawned on the first round, kept for later ones) is given
    * the round. A review already running on this head is left alone.
@@ -5348,17 +5175,6 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     await clone.checkout(r, a.branch);
   }
 
-  /** Approved: the merge goes on where the review held it (the gate first for 'before-gate'). */
-  async function reviewPassed(a) {
-    if (reviewOf(a)?.order === 'before-gate') return gate(a.id);
-    if (a.gate === 'ci') return delegatorRow(a.delegator).automerge ? autoMerge(a) : emitReady(a, ' (review approved)');
-    if (a.gate === 'off') return land(a);
-    if (a.gate === 'push' && !delegatorRow(a.delegator).gate) return land(a);
-    const round = gateRound(a.id, a.sha);
-    if (round.length && round.every(x => x.report?.status === 'pass')) return gatePassed(a);
-    // The gate is still running: its result merges.
-  }
-
   /** `findings` as the reviewer gave them → checked [{file, line, severity, text}]. */
   function checkFindings(findings) {
     if (findings == null) return [];
@@ -5410,7 +5226,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       update(a.id, { review_state: 'approved', review_fixes: 0 });
       emit(a.delegator, a.id, 'review-approved', `${a.id} approved by ${r.id} (round ${rev.round})${text ? `: ${text}` : ''}`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha });
       const cur = agentRow(a.id);
-      if (cur.sha === rev.sha && awaitingMerge(cur) && !heldMerge(a.id)) await reviewPassed(cur);
+      if (cur.sha === rev.sha) await landing.advance(a.id, 'review');
       return { recorded: 'approve', note: 'Approved. End your turn.' };
     }
     const fixes = (a.review_fixes || 0) + 1;
@@ -5446,7 +5262,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const a = agentRow(r.depends_on);
     if (!a || a.reviewer !== r.id || A.ended(a)) return;
     update(a.id, { reviewer: null, ...(a.review_state === 'reviewing' ? { review_state: null } : {}) });
-    if (a.review_state === 'reviewing' && awaitingMerge(a) && !heldMerge(a.id)) later(`review ${a.id}`, () => awaitReview(agentRow(a.id)));
+    if (a.review_state === 'reviewing' && awaitingMerge(a) && !heldMerge(a.id)) {
+      later(`review ${a.id}`, () => { const cur = agentRow(a.id); return reviewOf(cur) && !approved(cur) ? requestReview(cur) : null; });
+    }
   }
 
   /**
@@ -5778,7 +5596,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const slug = githubSlug(repo);
     let text;
     try {
-      text = slug ? await github.fileAt(slug, 'hauptling.json', base) : await host.hostGit(repo, ['show', `${base || 'HEAD'}:hauptling.json`]);
+      text = slug ? await github.fileAt(slug, 'hauptling.json', base) : await repoClone.show({ repo }, base || 'HEAD', 'hauptling.json');
     } catch (e) {
       if (/404|does not exist|exists on disk, but not in/i.test(e.message)) return null;
       throw e;
@@ -6078,7 +5896,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const cfg = args.gpu ? await repoConfig(a) : null;
     if (args.gpu) await checkGpu(cfg);
     // A reported worker's push would move the branch its merge is pinned to (PRD "Merge gate").
-    if (merging.has(a.id)) throw new Error('Your report is being merged right now; request the test after it');
+    if (landing.merging(a.id)) throw new Error('Your report is being merged right now; request the test after it');
     await commitFor(a, `wip: ${a.title}`);
     const local = await clone.head(a);
     const cur = agentRow(a.id);
@@ -6269,7 +6087,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   async function gateResult(a, t, r) {
     if (a.sha !== t.sha || A.ended(a) || heldMerge(a.id)) return;
     if (A.pausedOrRestarting(a)) {
-      kvSet(db, `held-gate:${a.id}`, t.id);
+      landing.store.set(a.id, { held_gate: t.id });
       return;
     }
     if (!reportStands(a)) return; // back at work (a sibling job failed the gate first)
@@ -6293,8 +6111,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       return;
     }
     const cpu = round.find(x => !x.gpu && !x.on_host);
-    if (cpu?.report?.checks_weak?.length && kvGet(db, `checks-told:${a.id}`) !== t.sha) {
-      kvSet(db, `checks-told:${a.id}`, t.sha);
+    if (cpu?.report?.checks_weak?.length && landing.store.get(a.id).checks_told !== t.sha) {
+      landing.store.set(a.id, { checks_told: t.sha });
       emit(a.delegator, a.id, 'checks-weak', `${a.id}: its checks prove nothing: ${cpu.report.checks_weak.join('; ')}`.slice(0, 600), now(), { sha: t.sha, job: cpu.id, weak: cpu.report.checks_weak, ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
     }
     if (cpu?.report?.status === 'pass' && !round.some(x => x.gpu)) {
@@ -6316,8 +6134,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       setStatus(a.id, `gate: waiting for ${[...new Set(pending.map(x => (x.on_host ? 'host tests' : x.gpu ? 'GPU' : 'tests')))].join(' and ')}`);
       return;
     }
-    if (await awaitReview(a)) { setStatus(a.id, 'gate passed: waiting for the review'); return; }
-    return gatePassed(a);
+    dropDigest(a.id);
+    await landing.advance(a.id, 'gate');
   }
 
   // ---------- self-improvement loop, part A (PRD "Self-improvement loop") ----------
@@ -6654,20 +6472,6 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return { cleared: Number(r.changes) };
   }
 
-  /** Every gate job of the report passed (and its review approved, when on): merge, or stop at [ready]. */
-  async function gatePassed(a) {
-    dropDigest(a.id);
-    markCleared(a);
-    if (awaitHolds(a)) return;
-    if (!delegatorRow(a.delegator).automerge) return emitReady(a, ' (gate tests passed)');
-    if (a.gate === 'push') return autoMerge(a);
-    if (githubSlug(a.repo)) {
-      if (await autoMerge(a)) return;
-      emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
-      await poll();
-    } else emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`, now(), { sha: a.sha, local: true });
-  }
-
   /**
    * Where test time goes, per repo and kind (PRD "Faster test loop"): medians over the last 20 jobs that ran to a
    * pass or fail. [{ repo, kind: 'cpu'|'gpu'|'host', runs, queue_s, setup_s, install_s, test_s }], slowest first.
@@ -6793,7 +6597,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
 
   async function lifecycle(agent, change) {
     const a = mustAgent(agent);
-    if (changing.has(a.id) || merging.has(a.id)) throw new Error(`${a.id} already has a lifecycle action in progress`);
+    if (changing.has(a.id) || landing.merging(a.id)) throw new Error(`${a.id} already has a lifecycle action in progress`);
     changing.add(a.id);
     try { return await change(a); }
     finally { changing.delete(a.id); }
@@ -6807,21 +6611,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     setStatus(a.id, `${agentRow(a.id).state}: ${a.title}`.slice(0, STATUS_MAX));
   }
 
+  /** Unpaused, or back from a restart: what waited for it (a gate result, a landing step) goes on. */
   async function releaseHeldWork(id) {
-    const key = `held-gate:${id}`;
-    const gateId = kvGet(db, key);
-    if (gateId) {
-      kvDel(db, key);
-      const t = testGet({ id: gateId });
-      await gateResult(agentRow(id), t, t.report).catch(e => log(`held gate ${id}: ${e.message}`));
-    }
-    const landKey = `held-land:${id}`;
-    const sha = kvGet(db, landKey);
-    if (sha) {
-      kvDel(db, landKey);
-      const a = agentRow(id);
-      if (a.sha === sha && !A.ended(a)) await land(a).catch(e => log(`held merge ${id}: ${e.message}`));
-    }
+    await landing.resume(id);
     bus.emit('tests');
     pump().catch(e => log(`test pump: ${e.message}`));
   }
@@ -7035,20 +6827,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** `hauptling merge` (and the dashboard's Merge): skips the report checks. `auto`: the rules' merge, which runs them. */
   async function merge({ agent, auto = false }) {
     const a = mustAgent(agent);
-    if (!reportStands(a) || A.paused(a)) throw new Error(`${a.id} is ${A.shown(a)}; merge works after it reports`);
-    if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
-    if (a.gate === 'partial') throw new Error(`${a.id} reported partial work; reply with what to finish (it reports again), or kill it`);
-    const open = openDeps(a);
-    if (open.length) throw new Error(`${a.id} is stacked on ${open.join(', ')}: it merges after them (\`hauptling plan detach ${a.plan} ${a.task}\` drops them)`);
-    if (githubSlug(a.repo) && !a.pr_number && a.gate !== 'push') throw new Error(`${a.id} has no PR yet`);
-    if (delegatorRow(a.delegator).gate && a.gate !== 'ci') {
-      const round = gateRound(a.id, a.sha);
-      if (!round.length || round.some(x => x.report?.status !== 'pass')) throw new Error('No passing gate test job for the reported sha (every gate job of the report, host tests included, must pass)');
-    }
-    if (auto && await reportHeld(a)) return { held: a.id };
-    const failed = await mergeNow(a);
-    if (failed) throw new Error(`Merge of ${a.id} failed: ${failed}`);
-    if (githubSlug(a.repo)) await poll();
+    const r = await landing.advance(a.id, auto ? 'rule' : 'merge');
+    if (r.step === 'held') return { held: a.id };
+    if (r.failed) throw new Error(`Merge of ${a.id} failed: ${r.failed}`);
     return { merged: a.id };
   }
 
@@ -7342,8 +7123,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const waiting = db.prepare(`SELECT DISTINCT a.id FROM agents a JOIN tests t ON t.agent = a.id WHERE a.delegator = ? AND a.host = 'hub' AND ${A.sql.reported('a')} AND t.purpose = 'gate' AND t.state IN ('queued', 'running') AND t.sha = a.sha`).all(d);
       for (const { id } of waiting) {
         cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')").all(id), 'merge gate turned off');
-        update(id, { gate: 'off' });
-        await land(agentRow(id)).catch(e => emit(d, id, 'gate-error', `${id}: ${e.message}`));
+        if (agentRow(id).gate === 'tests') update(id, { gate: 'off' }); // pushToMain stays push: it pushes to base
+        await landing.advance(id, 'gate-off').catch(e => emit(d, id, 'gate-error', `${id}: ${e.message}`));
       }
     }
     const row = delegatorRow(d);
@@ -7359,7 +7140,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       for (const a of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND host = 'hub' AND ${A.sql.reported()} AND review IS NULL AND review_state IN ('reviewing', 'changes', 'stuck') AND review_sha = sha`).all(d)) {
         if (!awaitingMerge(a) || heldMerge(a.id)) continue;
         update(a.id, { review_state: null });
-        await reviewPassed(agentRow(a.id)).catch(e => emit(d, a.id, 'gate-error', `${a.id}: ${e.message}`));
+        await landing.advance(a.id, 'review-off').catch(e => emit(d, a.id, 'gate-error', `${a.id}: ${e.message}`));
       }
     }
     return { delegator: d, gate: Boolean(row.gate), automerge: Boolean(row.automerge), nudge: Boolean(row.nudge), review: Boolean(row.review), reviewOrder: row.review_order, fixRounds: row.fix_rounds, rules: row.rules !== 0, ...(row.host ? { host: row.host } : {}) };
