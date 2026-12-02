@@ -431,7 +431,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     // GPU status is cached for 10 s; the running job's progress is read fresh.
     const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = db.prepare('SELECT repo, selector FROM tests WHERE id = ?').get(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
     const update = updater?.available();
-    // Goals (PRD "Software Factory" part 4): live ones, and those that ended in the last week (their history).
+    // Goals (PRD "Software Factory" part 4): live ones, and those that ended in the last 24 h (the board's Recent).
     const goals = core.goalPanel ? core.goalPanel() : [];
     return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length,
       ...(update ? { update } : {}),

@@ -13,6 +13,11 @@ export function planLine(p) {
   return `${p.state} · ${p.merged}/${p.tasks.length} merged`;
 }
 
+/** Plans that ended (done or cancelled), newest first: the board's Recent. A group shows only the others. */
+export function endedPlans(plans) {
+  return plans.filter(p => p.state !== 'active').sort((a, b) => String(b.ended_at).localeCompare(String(a.ended_at)));
+}
+
 /** One plan as a collapsible panel, open while the plan is active. `svg` and `confirm` are injectable for tests. */
 export function planPanel(h, p, { act, select, selected = null, svg, confirm = (text) => globalThis.confirm(text) }) {
   const live = p.state === 'active';

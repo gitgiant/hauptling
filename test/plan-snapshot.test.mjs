@@ -104,7 +104,7 @@ test('the board shows interactive plan tasks and map batches and keeps their old
   const { goal, plan: goalId } = await goalPlan();
 
   const board = await dash.snapshot();
-  assert.deepEqual(board.plans, [{ ...await show(), merged: 1 }]);
+  assert.deepEqual(board.plans, [{ ...await show(), ended_at: null, merged: 1 }]);
   assert.ok(board.goals.some(row => row.id === goal));
   assert.ok(board.plans.every(row => row.plan !== goalId));
   const [shown] = board.plans;

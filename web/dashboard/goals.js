@@ -25,7 +25,7 @@ export function followupLine(g) {
 
 /** Goals whose delegator has left the board (done, killed): their history, newest first. */
 export function endedGoals(goals, active) {
-  return goals.filter(g => !active.has(g.id));
+  return goals.filter(g => !active.has(g.id)).sort((a, b) => String(b.done_at).localeCompare(String(a.done_at)));
 }
 
 const ROLE_NAMES = { plan: 'planner', impl: 'tasks', fix: 'fix tasks', review: 'reviewers', tests: 'test writers', verify: 'final reviewer' };

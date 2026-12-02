@@ -3754,18 +3754,18 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     };
   }
 
-  /** The dashboard's plans for active interactive delegators, including those that ended in the last day. */
+  /** The dashboard's plans of interactive delegators: active ones of active delegators, and any that ended in the last day. */
   function planPanel() {
     const since = new Date(Date.now() - 24 * 3600e3).toISOString();
     return db.prepare(`
-      SELECT p.id FROM plans p JOIN delegators d ON d.id = p.delegator
-      WHERE d.active = 1 AND d.kind IS NOT 'goal'
+      SELECT p.id, p.ended_at FROM plans p JOIN delegators d ON d.id = p.delegator
+      WHERE d.kind IS NOT 'goal'
         AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.plan = p.id)
-        AND (p.state = 'active' OR (p.state IN ('done', 'cancelled') AND p.ended_at >= ?))
+        AND ((p.state = 'active' AND d.active = 1) OR (p.state IN ('done', 'cancelled') AND p.ended_at >= ?))
       ORDER BY p.created_at DESC, p.rowid DESC
-    `).all(since).map(({ id }) => {
+    `).all(since).map(({ id, ended_at }) => {
       const plan = planShow({ plan: id });
-      return { ...plan, merged: plan.tasks.filter(t => A.merged(t)).length };
+      return { ...plan, ended_at, merged: plan.tasks.filter(t => A.merged(t)).length };
     });
   }
 
@@ -7737,5 +7737,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
+  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };
 }

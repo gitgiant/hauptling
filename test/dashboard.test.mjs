@@ -527,3 +527,33 @@ test('headlines for part 3: a question to the delegator, a partial report, a mer
   assert.equal(headline({ state: 'done', gate: 'partial', pr_number: 7 }), 'Partial: PR #7 open, not merging; the delegator decides');
   assert.equal(headline({ state: 'done', gate: 'tests', status: 'held: touches protected .github/ci.yml' }), 'Passed; needs your OK to merge: touches protected .github/ci.yml');
 });
+
+test('Recent: the board sends ended goals and completed plans only from the last 24 h, with their end time', async () => {
+  const s = await setup();
+  const ago = (hours) => new Date(Date.now() - hours * 3600e3).toISOString();
+  const delegator = s.db.prepare('SELECT id FROM delegators').get().id;
+  const plan = s.db.prepare("INSERT INTO plans (id, delegator, tasks, state, created_at, ended_at) VALUES (?, ?, '[]', ?, ?, ?)");
+  plan.run('p_open', delegator, 'active', ago(100), null);
+  plan.run('p_done', delegator, 'done', ago(100), ago(23));
+  plan.run('p_cancelled', delegator, 'cancelled', ago(99), ago(1));
+  plan.run('p_old', delegator, 'done', ago(98), ago(25));
+  // A delegator that has ended: its recently completed plans still show, its unfinished and old ones don't.
+  s.db.prepare("INSERT INTO delegators (id, created_at, active) VALUES ('d_gone', ?, 0)").run(ago(100));
+  plan.run('p_gone_done', 'd_gone', 'done', ago(97), ago(2));
+  plan.run('p_gone_open', 'd_gone', 'active', ago(96), null);
+  plan.run('p_gone_old', 'd_gone', 'done', ago(95), ago(25));
+  const goal = s.db.prepare("INSERT INTO goals (id, title, spec, repo, state, created_at, updated_at, done_at) VALUES (?, ?, 'x', 'gitgiant/demo', ?, ?, ?, ?)");
+  goal.run('g_live', 'live', 'running', ago(100), ago(90), null);
+  goal.run('g_done', 'done', 'done', ago(100), ago(1), ago(23));
+  goal.run('g_old', 'old', 'killed', ago(100), ago(1), ago(25));
+  const board = (await s.req('/dash/board')).json;
+  assert.deepEqual(board.plans.map(p => p.plan).sort(), ['p_cancelled', 'p_done', 'p_gone_done', 'p_open']);
+  assert.equal(board.plans.find(p => p.plan === 'p_open').ended_at, null);
+  assert.ok(board.plans.find(p => p.plan === 'p_done').ended_at);
+  assert.deepEqual(board.goals.map(g => g.id).sort(), ['g_done', 'g_live']);
+  assert.ok(board.goals.find(g => g.id === 'g_done').done_at);
+
+  const { endedPlans } = await import('../web/dashboard/plans.js');
+  assert.deepEqual(endedPlans(board.plans).map(p => p.plan), ['p_cancelled', 'p_gone_done', 'p_done']);
+  s.done();
+});
