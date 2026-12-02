@@ -74,6 +74,12 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   improve stats [--repo R] [--role R] [--since D]   ended agents' metrics per role × model, flagged ones, lint hits
   improve show AGENT                       an ended agent's metrics, outlier flags and transcript lint hits
   improve backfill                         keep and measure ended agents whose transcripts are still in the slots
+  improve list [--state S|all]             fix proposals from judged transcripts, most seen first (default: not closed)
+  improve show PROPOSAL                    a proposal: failure, cause, suggested change, evidence, its fixing worker
+  improve approve PROPOSAL | reject PROPOSAL   approve: one \`Improve:\` worker on its target repo; reject: closed
+  improve set [--sample N] [--cap Npt] [--repo R]   judge N% of unflagged agents (20), ≤ N points per judge vendor a
+                                           day (10pt), Score workers' repo (gitgiant/hauptling); no options: show them
+  improve submit FILE                      (Score workers) the scores and proposals for your batch
   test scale                               what the host has free and what each repo's test jobs are counted as
   test times                               where test time goes per repo: queue, setup, install, tests (medians)
   dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link). The link uses your
@@ -136,6 +142,16 @@ function improveStatsText(r) {
   for (const l of r.lints) lines.push(`  ${l.lint.padEnd(26)} ${String(l.hits).padStart(4)} hit(s) in ${l.agents} agent(s)`);
   return lines.join('\n');
 }
+/** `improve list` as text. */
+function improveListText(list) {
+  if (!list.length) return 'No proposals.';
+  return list.map(p => `${p.id}  ${p.state.padEnd(9)} ${String(p.count).padStart(3)}×  ${p.rubric.padEnd(10)} ${p.difficulty.padEnd(6)} → ${p.target}${p.worker ? ` (${p.worker})` : ''}  ${p.title}`).join('\n');
+}
+/** `improve show PROPOSAL` as text. */
+function proposalText(p) {
+  return [`${p.id}: ${p.title}  [${p.state}, seen ${p.count}×]`, `  rubric ${p.rubric}, ${p.role || '?'} on ${p.repo || '?'}; fix → ${p.target} (${p.difficulty})${p.worker ? `, worker ${p.worker}` : ''}${p.merged_at ? `, merged ${p.merged_at}` : ''}`,
+    `  failure: ${p.failure_mode}`, `  cause: ${p.cause}`, `  suggested: ${p.suggested}`, 'Evidence:', ...p.evidence.map(e => `  ${e.agent}: ${e.excerpt}`)].join('\n');
+}
 /** `improve show` as text. */
 function improveShowText(r) {
   const m = r.metrics;
@@ -149,6 +165,8 @@ function improveShowText(r) {
   } else lines.push(`${r.agent}: not measured yet`);
   lines.push(r.hits.length ? 'Lint hits:' : 'No lint hits.');
   for (const h of r.hits) lines.push(`  ${h.lint}${h.at ? ` @ ${h.at}` : ''}: ${h.note}`);
+  if (r.queue && r.queue.outcome !== 'unpicked') lines.push(`Judging: ${r.queue.reason}${r.queue.outcome ? `, ${r.queue.outcome}` : r.queue.judge ? `, with ${r.queue.judge}` : ', waiting for a batch'}.`);
+  for (const x of r.scores || []) lines.push(`  ${x.rubric.padEnd(10)} ${x.label == null ? 'n/a' : x.label}  ${x.reason} (${x.judge_model || x.judge})`);
   const t = r.transcript;
   lines.push(!t ? 'No transcript kept.' : t.pruned_at ? `Transcript pruned ${t.pruned_at}.` : `Transcript: ${t.files.length} file(s), ${num(t.bytes)} bytes, kept ${t.saved_at}${t.pinned ? ' (pinned)' : ''}.`);
   return lines.join('\n');
@@ -296,11 +314,34 @@ async function main() {
       const sub = args._[0] || 'stats';
       if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured.`); }
       if (sub === 'show') {
-        if (!args._[1]) throw new Error('improve show AGENT');
+        if (!args._[1]) throw new Error('improve show AGENT|PROPOSAL');
+        if (/^ip_/.test(args._[1])) { const p = await call('improve.proposal', { proposal: args._[1] }); return out(args.json ? p : proposalText(p)); }
         const r = await call('improve.show', { agent: args._[1] });
         return out(args.json ? r : improveShowText(r));
       }
-      if (sub !== 'stats') throw new Error('improve stats [--repo R] [--role R] [--since D] | improve show AGENT | improve backfill');
+      if (sub === 'list') { const r = await call('improve.list', { state: args.state }); return out(args.json ? r : improveListText(r)); }
+      if (sub === 'approve') {
+        if (!args._[1]) throw new Error('improve approve PROPOSAL');
+        const r = await call('improve.approve', { proposal: args._[1] });
+        return out(`${r.proposal} approved: ${r.worker} (${r.vendor} ${r.model}) ${r.state}.`);
+      }
+      if (sub === 'reject') {
+        if (!args._[1]) throw new Error('improve reject PROPOSAL');
+        const r = await call('improve.reject', { proposal: args._[1] });
+        return out(`${r.proposal} rejected.`);
+      }
+      if (sub === 'set') {
+        const r = args.sample == null && args.cap == null && args.repo == null ? await call('improve.settings', {}) : await call('improve.set', { sample: args.sample, cap: args.cap, repo: args.repo });
+        return out(args.json ? r : `Judging ${r.sample}% of unflagged agents (every flagged one), ≤ ${r.cap} points per judge vendor a day; Score workers run on ${r.repo}.`);
+      }
+      if (sub === 'submit') {
+        if (!args._[1]) throw new Error('improve submit SCORES.json');
+        let scores;
+        try { scores = JSON.parse(readFileSync(args._[1], 'utf8')); } catch (e) { throw new Error(`${args._[1]}: not readable JSON (${e.message})`); }
+        const r = await call('improve.submit', { scores });
+        return out(`${r.recorded} score(s) recorded${r.proposals.length ? `; ${r.proposals.map(p => p.text).join('; ')}` : ''}. ${r.note}`);
+      }
+      if (sub !== 'stats') throw new Error('improve stats|show|list|approve|reject|set|submit|backfill (`hauptling help`)');
       if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
       const r = await call('improve.stats', { repo: args.repo && normalizeRepo(args.repo), role: args.role, since: args.since ? new Date(args.since).toISOString() : undefined });
       return out(args.json ? r : improveStatsText(r));

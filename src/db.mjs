@@ -134,6 +134,29 @@ CREATE TABLE IF NOT EXISTS lint_hits (
   id INTEGER PRIMARY KEY, agent TEXT NOT NULL, lint TEXT NOT NULL, at TEXT, note TEXT NOT NULL, found_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS lint_hits_agent ON lint_hits (agent);
+-- Self-improvement loop, part B (src/judge.mjs). judge_queue: every measured agent once (outcome 'unpicked' when the
+-- draw left it out); reason flagged|sample; judge = the Score worker holding it; done_at/outcome scored|dropped.
+CREATE TABLE IF NOT EXISTS judge_queue (
+  agent TEXT PRIMARY KEY, vendor TEXT, reason TEXT NOT NULL, queued_at TEXT NOT NULL, judge TEXT, assigned_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0, done_at TEXT, outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS judge_queue_judge ON judge_queue (judge);
+-- A judge's label per agent × rubric (label NULL = insufficient_evidence), with the judge's model.
+CREATE TABLE IF NOT EXISTS scores (
+  agent TEXT NOT NULL, rubric TEXT NOT NULL, label REAL, reason TEXT NOT NULL, judge TEXT NOT NULL, judge_vendor TEXT,
+  judge_model TEXT, at TEXT NOT NULL, PRIMARY KEY (agent, rubric, judge)
+);
+-- A fix proposal from failed scores: open → approved (worker) → watching (merged_at) → verified | reopened; or rejected.
+CREATE TABLE IF NOT EXISTS proposals (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, rubric TEXT NOT NULL, failure_mode TEXT NOT NULL, cause TEXT NOT NULL,
+  suggested TEXT NOT NULL, target TEXT NOT NULL, difficulty TEXT NOT NULL, role TEXT, repo TEXT, state TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 1, judge TEXT, worker TEXT, merged_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS proposal_evidence (
+  id INTEGER PRIMARY KEY, proposal TEXT NOT NULL, agent TEXT NOT NULL, rubric TEXT, excerpt TEXT NOT NULL, judge TEXT, at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proposal_evidence_p ON proposal_evidence (proposal);
+CREATE INDEX IF NOT EXISTS proposal_evidence_agent ON proposal_evidence (agent);
 `;
 
 /**
