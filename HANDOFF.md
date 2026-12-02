@@ -3,7 +3,7 @@
 ## State
 - `main` pushed; image `3b30f2bef404` built and broker restarted at `e0eee70` (2026-12-01). Satellites not.
 - Image and broker are current; skill changes wait for `setup --no-host --no-login`. Never run live: Flows v1, test loop 1, Leaner sessions A, C, Factory 1–4.
-- Pending: plain `setup` (host agy status line refresh), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
+- Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
 - Factory part 4 (goals) on `main`, pushed. Part 5 (map tasks) decided in `PRD.md`, next.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
