@@ -6,7 +6,7 @@ Design and every decision: `PRD.md`. Current state and open items: `HANDOFF.md` 
 
 - Plain ESM `.mjs`, JSDoc, `node:test` (`npm test`), no build step, no npm dependencies. The dashboard is vanilla JS in `web/dashboard/`.
 - Record decisions in `PRD.md` before building. Design interviews: one question per message, lettered options and a recommendation.
-- Work on a branch; fast-forward `main` when the user says "merge to main".
+- Work on a branch; when the work is done and `npm test` passes, fast-forward `main` and push it without asking.
 - Code that runs inside workers (`vendors.mjs` prepare, `runner.mjs`, the CLI) is baked into the worker image: after changing it, run `hauptling image`, then `hauptling broker restart`.
 - The egress proxy (`src/egress.mjs`) runs the worker image too, but is only replaced when no worker or test container runs. To roll it out now: `hauptling setup --no-host --no-login` (add `--slots N` if not 3); it rebuilds the image, replaces the proxy (open connections drop) and restarts the broker.
 
