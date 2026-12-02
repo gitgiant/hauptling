@@ -14,6 +14,7 @@ import * as depcache from './depcache.mjs';
 import { detect } from './detect.mjs';
 import { runHostJob } from './host-runner.mjs';
 import * as sessions from './sessions.mjs';
+import { hostSources, slotSources } from './improve.mjs';
 import { PROBE } from './usage-refresh.mjs';
 
 /*
@@ -906,6 +907,18 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     saveSession: ({ slot, vendor, id, sessionId }) => sessions.saveSession({ slotRoot: vendorRoot(slot, vendor), store: sessionStore(id), vendor, sessionId }),
     restoreSession: ({ slot, vendor, id, billing }) => sessions.restoreSession({ slotRoot: vendorRoot(slot, vendor), store: sessionStore(id), vendor, billing }),
     dropSession: (id) => sessions.dropSession(sessionStore(id)),
+    /** Self-improvement loop: where kept transcripts go (src/improve.mjs). */
+    transcriptsRoot: () => join(home(), 'transcripts'),
+    /**
+     * Where an agent's transcript may be: its parked copy and its slot ('slot'), every slot ('all': backfill), or the
+     * host's own session dirs ('host': a delegator's CLI). [{dir, prefix}] for improve.copyTranscript.
+     */
+    transcriptSources: ({ slot, vendor, id, where = 'slot' }) => {
+      if (where === 'host') return hostSources(vendor);
+      let slots = slot ? [vendorRoot(slot, vendor)] : [];
+      if (where === 'all') { try { slots = [...new Set([...slots, ...readdirSync(join(home(), 'slots')).map(s => join(home(), 'slots', s))])]; } catch {} }
+      return [...slotSources(join(sessionStore(id), 'files'), vendor), ...slots.flatMap(r => slotSources(r, vendor))];
+    },
 
     /**
      * Runs one test job: checkout on the host, tests in a fresh detached container; returns the report. A

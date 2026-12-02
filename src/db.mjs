@@ -110,6 +110,30 @@ CREATE TABLE IF NOT EXISTS flaky (
   repo TEXT NOT NULL, test_id TEXT NOT NULL, hits TEXT NOT NULL DEFAULT '[]', last_at TEXT NOT NULL,
   PRIMARY KEY (repo, test_id)
 );
+-- Self-improvement loop, part A (PRD "Self-improvement loop", src/improve.mjs). transcripts: an agent's (or delegator's)
+-- vendor transcript kept under ~/.hauptling/transcripts/<agent>/; files = JSON paths there; pinned = 1 keeps it past
+-- 30 days (an open proposal cites it); pruned_at: its files were deleted.
+CREATE TABLE IF NOT EXISTS transcripts (
+  agent TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'agent', vendor TEXT NOT NULL, session_ids TEXT NOT NULL DEFAULT '[]',
+  files TEXT NOT NULL DEFAULT '[]', bytes INTEGER NOT NULL DEFAULT 0, saved_at TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+  pruned_at TEXT
+);
+-- Measured at an agent's end (improve.METRICS names the numeric columns). tools: JSON {kind: calls}; outliers: JSON
+-- [{metric, value, p90}] vs. its role × model history; flagged = a lint hit or an outlier (part B judges it).
+CREATE TABLE IF NOT EXISTS agent_metrics (
+  agent TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'agent', role TEXT, vendor TEXT, model TEXT, repo TEXT, delegator TEXT,
+  state TEXT, ended_at TEXT NOT NULL, duration_s REAL, tokens_in INTEGER, tokens_out INTEGER, tokens_cached INTEGER,
+  cost_usd REAL, points_5h REAL, points_week REAL, tool_calls INTEGER, tool_errors INTEGER, tools TEXT NOT NULL DEFAULT '{}',
+  repeated_reads INTEGER, repeated_commands INTEGER, test_runs INTEGER, test_rounds INTEGER, gate_failures INTEGER,
+  ci_failures INTEGER, review_rounds INTEGER, mail_in INTEGER, mail_out INTEGER, has_transcript INTEGER NOT NULL DEFAULT 0,
+  outliers TEXT NOT NULL DEFAULT '[]', lint_hits INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS agent_metrics_group ON agent_metrics (role, model, ended_at);
+-- A transcript lint's finding (transcript-lints/<lint>.mjs) in an ended agent's transcript; at: where in it.
+CREATE TABLE IF NOT EXISTS lint_hits (
+  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, lint TEXT NOT NULL, at TEXT, note TEXT NOT NULL, found_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS lint_hits_agent ON lint_hits (agent);
 `;
 
 /**

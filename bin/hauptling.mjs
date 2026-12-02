@@ -71,6 +71,9 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
   flaky list [--repo R] | flaky clear [--repo R] [--test T]   gate tests that failed, then passed when rerun (known flaky:
                                            3+ times in 14 days; still rerun, never skipped)
+  improve stats [--repo R] [--role R] [--since D]   ended agents' metrics per role × model, flagged ones, lint hits
+  improve show AGENT                       an ended agent's metrics, outlier flags and transcript lint hits
+  improve backfill                         keep and measure ended agents whose transcripts are still in the slots
   test scale                               what the host has free and what each repo's test jobs are counted as
   test times                               where test time goes per repo: queue, setup, install, tests (medians)
   dashboard [--print] [--host H] [--new-token]  open the dashboard (--print: show the sign-in link). The link uses your
@@ -119,6 +122,37 @@ Setup:
 Internal: hook VENDOR EVENT, prepare VENDOR DIR, usage VENDOR (status line), egress, test-exec`;
 
 const out = (v) => console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2));
+const num = (v) => (v == null ? '-' : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${Math.round(v / 1e3)}k` : String(Math.round(v * 100) / 100));
+const mins = (s) => (s == null ? '-' : s >= 3600 ? `${(s / 3600).toFixed(1)}h` : `${Math.round(s / 60)}m`);
+/** `improve stats` as text: one line per role × model (medians), then lint hits. */
+function improveStatsText(r) {
+  if (!r.agents) return 'No ended agents measured yet (`hauptling improve backfill` measures earlier ones).';
+  const lines = [`${r.agents} agent(s) measured, ${r.flagged} flagged (a lint hit or an outlier). Medians per role × model:`];
+  for (const g of r.groups) {
+    const m = g.median;
+    lines.push(`  ${g.role.padEnd(9)} ${String(g.model).padEnd(22)} ${String(g.agents).padStart(4)} agents ${String(g.flagged).padStart(3)} flagged  ${mins(m.duration_s)}  in ${num(m.tokens_in)} out ${num(m.tokens_out)}  $${num(m.cost_usd)} (total $${g.cost_usd})  tools ${num(m.tool_calls)}  re-reads ${num(m.repeated_reads)}  repeats ${num(m.repeated_commands)}  tests ${num(m.test_runs)}`);
+  }
+  lines.push(r.lints.length ? 'Transcript lint hits:' : 'No transcript lint hits.');
+  for (const l of r.lints) lines.push(`  ${l.lint.padEnd(26)} ${String(l.hits).padStart(4)} hit(s) in ${l.agents} agent(s)`);
+  return lines.join('\n');
+}
+/** `improve show` as text. */
+function improveShowText(r) {
+  const m = r.metrics;
+  const lines = [];
+  if (m) {
+    lines.push(`${r.agent}: ${m.role || m.kind} ${m.vendor || ''} ${m.model || ''} ${m.repo || ''}, ${m.state} ${m.ended_at}${m.flagged ? '  [flagged]' : ''}`);
+    lines.push(`  duration ${mins(m.duration_s)}  tokens in ${num(m.tokens_in)} (cached ${num(m.tokens_cached)}) out ${num(m.tokens_out)}  cost $${num(m.cost_usd)}  points 5h ${num(m.points_5h)} week ${num(m.points_week)}`);
+    lines.push(`  tool calls ${num(m.tool_calls)} (${Object.entries(m.tools || {}).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}), ${num(m.tool_errors)} failed`);
+    lines.push(`  re-reads ${num(m.repeated_reads)}  repeated commands ${num(m.repeated_commands)}  test runs ${num(m.test_runs)}  test rounds ${num(m.test_rounds)}  gate failures ${num(m.gate_failures)}  CI failures ${num(m.ci_failures)}  review rounds ${num(m.review_rounds)}  mail in ${num(m.mail_in)} out ${num(m.mail_out)}`);
+    for (const o of m.outliers || []) lines.push(`  outlier: ${o.metric} ${num(o.value)} > p90 ${num(o.p90)} of its role × model`);
+  } else lines.push(`${r.agent}: not measured yet`);
+  lines.push(r.hits.length ? 'Lint hits:' : 'No lint hits.');
+  for (const h of r.hits) lines.push(`  ${h.lint}${h.at ? ` @ ${h.at}` : ''}: ${h.note}`);
+  const t = r.transcript;
+  lines.push(!t ? 'No transcript kept.' : t.pruned_at ? `Transcript pruned ${t.pruned_at}.` : `Transcript: ${t.files.length} file(s), ${num(t.bytes)} bytes, kept ${t.saved_at}${t.pinned ? ' (pinned)' : ''}.`);
+  return lines.join('\n');
+}
 const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
@@ -257,6 +291,19 @@ async function main() {
     case 'allow': {
       const r = await call('allow', { agent: await target(args._[0]) });
       return out(`${r.allowed}: allowed at ${String(r.sha).slice(0, 8)}; its merge goes on.`);
+    }
+    case 'improve': {
+      const sub = args._[0] || 'stats';
+      if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured.`); }
+      if (sub === 'show') {
+        if (!args._[1]) throw new Error('improve show AGENT');
+        const r = await call('improve.show', { agent: args._[1] });
+        return out(args.json ? r : improveShowText(r));
+      }
+      if (sub !== 'stats') throw new Error('improve stats [--repo R] [--role R] [--since D] | improve show AGENT | improve backfill');
+      if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
+      const r = await call('improve.stats', { repo: args.repo && normalizeRepo(args.repo), role: args.role, since: args.since ? new Date(args.since).toISOString() : undefined });
+      return out(args.json ? r : improveStatsText(r));
     }
     case 'flaky': {
       const sub = args._[0] || 'list';
@@ -780,7 +827,8 @@ async function hook(vendor, event, call) {
     event ||= raw.hook_event_name;
     const input = hookInput(vendor, raw);
     if (input.subagent) return;
-    const r = await call('hook', { vendor, event, ...input });
+    // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
+    const r = await call('hook', { vendor, event, ...input, ...(process.env.HAUPTLING_DELEGATOR_SESSION ? { tmux: process.env.HAUPTLING_DELEGATOR_SESSION } : {}) });
     const o = hookOutput(vendor, event, r || {});
     if (o) out(JSON.stringify(o));
     else if (vendor === 'agy' && event === 'PostToolUse') out('{}');
