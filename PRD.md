@@ -1086,6 +1086,7 @@ Asked for by the user, 2026-12-02 ("do it": the follow-ups and the next candidat
   - A gate job's plan-task checks are handed in with the request and stored before the queue moves. They were written after it, so a gate job that started at once ran without its checks; now it carries them (as PRD "Software Factory" part 4 says).
   - Not moved: `baseConfig` (core; host suites read it too, the queue gets it in ctx), `agentTestRequest` (commits and pushes the worker's clone), `gateResult`/`flakyRerun`/`rerunResult` (gate rules), the `landing` migration's read of `tests`, and `improve`'s `test_rounds` count.
   - The dashboard's queue views stay what they were: every host's jobs (the queue's own reads count the hub's only).
+- **Unverified live (test-job queue):** needs `hauptling broker restart` (broker code only). Then: a report's gate runs and merges, a worker's own job mails its result, `gpu pause --now` requeues, host info shows waits, and a plan task's gate job runs its checks.
 
 
 ## Balancing by headroom (2026-12-02)
