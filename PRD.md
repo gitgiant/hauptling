@@ -606,13 +606,16 @@ Decision (user, design interview 2026-12-01): add adversarial review, unattended
   - Merges are squash merges (`prMerge`/`prAutoMerge` in `src/github.mjs`); `poll()` notices a merged PR and calls `cleanup(a, 'merged')`, the natural hook for "a dependency landed" (restack its dependents there).
   - Part 1 left the hooks part 2 needs: every merge point goes through `land` / `gatePassed` / the CI path, each held by `awaitReview`; "passed gate and review" is the moment `reviewPassed` or `gatePassed` runs (or `land` with gate and review off). A dependent's start and the "merge only after its deps" hold belong beside `awaitReview`.
   - Plans should reuse `spawn()`'s checks per task rather than a second spawn path; `reviewOf()` already reads a per-task `review` flag.
-- **Open before building part 2** (put each to the user, one at a time):
-  - Restacking a reported dependent moves its head, which voids its gate and review. Re-gate and re-review, or re-gate only when the rebase was clean (same change on a new base)? Leaning: clean rebase → re-gate, keep the approval; a conflict → rework.
-  - Several dependencies: a table (`agent_deps(agent, depends_on)`) or a JSON column? Leaning: table; the test writer's single `depends_on` stays.
-  - Where a plan lives (a `plans` table with its JSON and task name → agent id map), so part 3's goals and amendments reuse it.
-  - Path overlap: globs without a dependency. Leaning: compare each glob's literal prefix (up to the first wildcard); overlap when one prefix contains the other. Conservative, never misses a real overlap.
-  - A dependency killed or failed: its dependents wait (blocked, `[stuck]`), are cancelled, or start from base?
-  - Plans on satellites: hub only at first, like review?
+- **Decided** (2026-12-01, grilled):
+  - Lifecycle: at submit every task becomes an agent: ready ones queue in plan order behind existing work, dependents sit in `waiting`; only running ones take slots and count toward `--max`. A `testWriter` task's test writer starts once its dependencies pass, its implementer after it.
+  - A dependent's brief gets a "Builds on" section: each dependency's task name, sha and report.
+  - Restack only when a dependency lands, and never under a live worker: a dependent still working is mailed that it landed and is rebased at its report; a reported one at once. The broker records the dependency sha each dependent started from, so `rebase --onto origin/<base> <that sha>` works however the dependency changed meanwhile. Clean rebase: re-gate, keep the review approval. Conflict: the rebase mail; gate and review run again after the next report.
+  - A dependent reporting before its dependencies land: its PR targets base, but its PR body and review brief use `git diff <dependency sha (or the broker's merge of several)>...HEAD`, its own change only, and the PR body says "stacked on #N; merges after it". Its gate tests the combined code.
+  - Paths: overlap at submit is checked on each glob's literal prefix (up to the first wildcard), refusing when one contains the other; the errors list the pairs. At report, files changed outside `paths` are noted in the `[report]` ("touched outside its paths: …"); the report still gates and merges.
+  - A dependency killed, failed or closed unmerged: its dependents are held (waiting ones wait; running ones go on but don't merge) and the delegator gets one `[dep-lost]` naming them. `plan retry <task> [--model M] [--brief F]` respawns that task as a new agent and the dependents follow the task name; `plan detach <task>` lets a dependent go on from base.
+  - Surfaces: `hauptling plan submit|show|retry|detach|cancel`; cards show "plan P · task · waits on X, Y"; events `[plan-started]`, `[dep-lost]`, `[plan-done]` (every task merged). A graph view waits for part 3. `plan cancel` kills queued and waiting tasks; `--all` also running ones; merged work is never touched.
+  - Hub only: plan tasks get `want_host hub`; a task needing a satellite's `--host`/`--gpu` is refused at submit.
+  - Storage (not asked): a `plans` table (JSON, delegator, task name → agent id) and `agent_deps(agent, depends_on, start_sha)`; the test writer's single `depends_on` stays as it is.
 
 **3. Goals** (unattended spec → merged PRs).
 - `hauptling goal start --spec spec.md [--repo R] [--max 3] [--approve-plan] [--budget $20|5M]`, `goal status|adopt|kill <id>`. A goal is a delegator of kind `goal`, with no CLI or tmux; its events go to the broker's goal engine instead of an LLM. Queue, `max_agents`, gate, automerge, review, pause, kill and the dashboard work as for any delegator; one small table holds spec, plan and state.

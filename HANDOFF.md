@@ -4,7 +4,7 @@
 - `main` pushed; image `b53ca09487dc` built, broker restarted after it; #70, #72 merged later (restart unconfirmed). Satellites not.
 - On `main`, not live (needs image + broker restart): Flows v1, test loop stage 1, Leaner long sessions A, C.
 - Pending: `hauptling setup --no-host --no-login` (egress, skill, mod; egress restarts stay 0), plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`.
-- Factory part 1 (review) on `main`, not live (image, restart, setup). Next: part 2, grill PRD's "Open before building part 2" first.
+- Factory part 1 (review) on `main`, not live (image, restart, setup). Next: build part 2 (decided in PRD).
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Header tidy-up, Start progress, favicon.
