@@ -581,3 +581,35 @@ Order: counters and quiet events, delegator rotation, worker rotation.
   - **Codex: yes** (reported 2026-11-24, not yet observed on a slot). Refreshing `auth.json` spends the old refresh token; a process or copy still holding it fails and needs a new sign-in. Restoring an old `auth.json` (backup, re-copy) has the same effect.
   - **agy: own Google sign-in unknown** (assumed yes). Its MCP OAuth tokens (`mcp_oauth_tokens.json`) do rotate, and concurrent agy processes sharing them collide: one rotates, the other reuses the old token, gets `invalid_grant`, and the file is cleared (reported 2026-11-24, from an Antigravity CLI issue).
   - Superseded 2026-11-27 by "Shared sign-ins" (one sign-in per vendor by default). Original design consequences: each slot signs in on its own; credentials are never copied between slots; the slot dir is mounted, not copied, into containers so a refresh writes back to the one real file; one worker per slot per vendor at a time, mounting only that vendor's dir. Not yet guarded: a "Sign in again" on a slot whose worker is running (two processes refreshing one file).
+
+## Software Factory (2026-12-01)
+
+Decision (user, design interview 2026-12-01): add adversarial review, unattended spec→merged-PR jobs, plans as validated data and a self-healing fix loop, as a layer over ordinary workers (TUI, hooks, mail, parking, gate, PR, automerge). No second orchestrator and no headless driver. Replaces a Gemini-built pipeline engine, reviewed and not merged: its stage branches `hl/pipe-<id>/<stage>` can't coexist with `hl/pipe-<id>`, nothing launched its stages, and its satellite and hub changes broke exactly-once commands. Its small fixes were taken (`--no-gate`/`--no-automerge` were never read: `parseArgs` camelCases; `/h move` groups; checked column migrations; per-agent kv helpers). Build order: review → plans and stacking → goals → map tasks; each part merges with its own "Unverified live:" note. Nothing built yet.
+
+**1. Adversarial review.**
+- Per-delegator setting beside gate and automerge: `review` on/off, `reviewOrder` `after-gate` (default) | `parallel` | `before-gate`, `fixRounds` (default 3). On by default for goals, off for interactive delegators. `delegator start --review`, the dashboard chip, `/h review on|off`; `spawn --review` asks for it on one task.
+- The reviewer is an ordinary worker (role `review`) on a clone of the PR branch. Vendor: an enabled one other than the implementer's with headroom, at its top tier; with none, the same vendor with a different model at the same or a higher tier, said in the event. Never waits. `spawn --review-vendor/--review-model` override.
+- It counts toward `max_agents` and vendor slots and queues ahead of new tasks, beside unparking agents. Between rounds it parks.
+- It ends with `hauptling review approve` or `hauptling review changes --file findings.json` (`[{file, line?, severity, text}]`, validated). The broker posts one PR comment per round (verdict, findings) and keeps them on the task (detail view, `status`).
+- Changes requested or gate failed: findings go by mail to the original implementer (unparked if parked), who fixes and reports again; gate and review run again, re-review by the same reviewer. After `fixRounds` the task is blocked with `[stuck] review: <summary>`.
+- Merge needs a passed gate and an approval when review is on.
+
+**2. Plans and stacking.**
+- A plan is a JSON task graph: per task `name`, `brief`, `dependsOn` (several), `paths` (globs it touches), and any `spawn` option (vendor, model, effort, testWriter, gpu, review), checked as a spawn would be. `hauptling plan submit [--delegator ID] plan.json` works for any delegator; the delegator skill suggests it for 3+ related tasks. Validation: names unique, no cycles, known roles, and no two tasks that may run in parallel (neither depends on the other) whose `paths` overlap. Errors go back to the submitter.
+- Stacking: a dependent starts once all its dependencies have passed gate and review, from their heads; several dependencies are merged by the broker, and if that merge conflicts the dependent waits for them to land on base. It merges only after all its dependencies have. Merges are squash merges, so after each dependency lands the broker rebases the dependent with `rebase --onto origin/<base> <dependency's reported sha>`; a conflict there sends the worker the existing rebase mail.
+- Today's single `depends_on` (test writer → implementer) becomes one case of this.
+
+**3. Goals** (unattended spec → merged PRs).
+- `hauptling goal start --spec spec.md [--repo R] [--max 3] [--approve-plan] [--budget $20|5M]`, `goal status|adopt|kill <id>`. A goal is a delegator of kind `goal`, with no CLI or tmux; its events go to the broker's goal engine instead of an LLM. Queue, `max_agents`, gate, automerge, review, pause, kill and the dashboard work as for any delegator; one small table holds spec, plan and state.
+- A planner worker (role `plan`) reads the spec and submits the plan. With `--approve-plan` a valid plan waits (`[plan-ready]`; approve, or reply with changes for the planner); otherwise it spawns at once.
+- Amendments: the planner stays parked. On a blocked task or `[stuck] review` it is unparked with the facts and may submit an amendment (add tasks, cancel or rewrite unstarted ones; running and merged tasks don't change), validated (and approved) like the plan. Three amendments, then the goal blocks.
+- End: after every task merged, the full gate on base, then a fresh reviewer (another vendor if possible) checks the spec against the goal's combined diff. Approve: `[goal-done]`. Gaps go to the planner as an amendment.
+- Budget (optional): cost or tokens from the goal's tasks' usage. 80%: dashboard warning. At the cap no new task or fix round starts, running workers finish their turn, and the goal blocks with "budget reached" until the cap is raised or the goal adopted.
+- Blocks (amendments spent, plan waiting, budget, failure): dashboard banner and Claude CLI mod toast, like `[stuck]`. `/delegator` or `hauptling goal adopt <id>` lets a live delegator session take the goal over: it gets the events and the goal engine steps back until it is handed back.
+
+**4. Map tasks** (Flows in plans).
+- `map` with a `script` (JS, in the plan, size-capped): the broker runs it as a Flow with no model, in a worker-image container on a clone and branch of its own. The ledger and digest are kept on the task; failed or needs-a-look items go to one spawned worker task.
+- `map` with `items` and a `brief`: fans out into worker tasks of up to 10 items each, for items that need judgment.
+- Either may commit, and commits go the normal way (PR, gate, review, stacking); a dependent's brief gets the digest path. With no commits it just completes. `src/flow.mjs` stays the engine; workers still run flows themselves.
+
+Assumed, not asked: a map script is embedded in the plan JSON (size-capped); a goal's `max_agents` defaults to 3.

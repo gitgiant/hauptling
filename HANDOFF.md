@@ -1,10 +1,10 @@
-# Handoff — 2026-11-30
+# Handoff — 2026-12-01
 
 ## State
-- `main` pushed; image `b53ca09487dc` built and broker restarted on this host after it; #70, #72 merged later (restart unconfirmed). Satellites not restarted.
-- Pending: `hauptling setup --no-host --no-login` (egress, skill, mod). Then check egress restarts stay 0.
-- On `main`, not live (needs image + broker restart): Flows v1, test loop stage 1, Leaner long sessions part A. Next: its part C.
-- Pending: `hauptling host-tests allow gitgiant/hauptling`; plain `hauptling setup` (host status lines).
+- `main` pushed; image `b53ca09487dc` built, broker restarted after it; #70, #72 merged later (restart unconfirmed). Satellites not.
+- On `main`, not live (needs image + broker restart): Flows v1, test loop stage 1, Leaner long sessions A, C.
+- Pending: `hauptling setup --no-host --no-login` (egress, skill, mod; egress restarts stay 0), plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`.
+- Next: Software Factory part 1, review (PRD). Gemini's zip is on local `gemini-zip`: never merge.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Header tidy-up, Start progress, favicon.
@@ -24,7 +24,7 @@
 
 ## This machine
 - Only `hl-w1` holds sign-ins (Claude set to 3; `hauptling signins claude 1` shares it). Console key spend includes another key's.
-- Stale tmux sessions `login-hl-w2-agy`, `login-hl-w3-agy` (`-L hauptling`) open.
-- `.wslconfig` `memory=10GB` waits for `wsl --shutdown` (stops all workers and the broker).
+- Stale tmux sessions `login-hl-w2-agy`, `login-hl-w3-agy` (`-L hauptling`).
+- `.wslconfig` `memory=10GB` waits for `wsl --shutdown` (stops workers and broker).
 - Tailscale serve: `https://old.tailff0f31.ts.net/`. GPU jobs wait for 6144 MiB free.
 - Host has `codegraph` (telemetry on unless `CODEGRAPH_TELEMETRY=0`), `uv`, `graphify`; hooks resync `.codegraph-wsl/`.
