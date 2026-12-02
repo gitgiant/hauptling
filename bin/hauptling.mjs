@@ -158,14 +158,15 @@ function improveStatsText(r) {
   for (const l of r.lints) lines.push(`  ${l.lint.padEnd(26)} ${String(l.hits).padStart(4)} hit(s) in ${l.agents} agent(s)`);
   return lines.join('\n');
 }
+const splitCount = (p) => (p.merged_at && p.before_fix != null && p.since_fix != null ? `${p.before_fix} before fix · ${p.since_fix} since fix` : null);
 /** `improve list` as text. */
-function improveListText(list) {
+export function improveListText(list) {
   if (!list.length) return 'No proposals.';
-  return list.map(p => `${p.id}  ${p.state.padEnd(9)} ${String(p.count).padStart(3)}×  ${p.rubric.padEnd(10)} ${p.difficulty.padEnd(6)} → ${p.target}${p.worker ? ` (${p.worker})` : ''}  ${p.title}`).join('\n');
+  return list.map(p => `${p.id}  ${p.state.padEnd(9)} ${splitCount(p) || `${String(p.count).padStart(3)}×`}  ${p.rubric.padEnd(10)} ${p.difficulty.padEnd(6)} → ${p.target}${p.worker ? ` (${p.worker})` : ''}  ${p.title}`).join('\n');
 }
 /** `improve show PROPOSAL` as text. */
-function proposalText(p) {
-  return [`${p.id}: ${p.title}  [${p.state}, seen ${p.count}×]`, `  rubric ${p.rubric}, ${p.role || '?'} on ${p.repo || '?'}; fix → ${p.target} (${p.difficulty})${p.worker ? `, worker ${p.worker}` : ''}${p.merged_at ? `, merged ${p.merged_at}` : ''}`,
+export function proposalText(p) {
+  return [`${p.id}: ${p.title}  [${p.state}, ${splitCount(p) || `seen ${p.count}×`}]`, `  rubric ${p.rubric}, ${p.role || '?'} on ${p.repo || '?'}; fix → ${p.target} (${p.difficulty})${p.worker ? `, worker ${p.worker}` : ''}${p.merged_at ? `, merged ${p.merged_at}` : ''}`,
     `  failure: ${p.failure_mode}`, `  cause: ${p.cause}`, `  suggested: ${p.suggested}`, 'Evidence:', ...p.evidence.map(e => `  ${e.agent}: ${e.excerpt}`)].join('\n');
 }
 /** `improve show` as text. */

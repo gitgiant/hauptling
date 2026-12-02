@@ -14,7 +14,7 @@ import { dotState, byDelegator, stripGroup } from './strip.js';
 import { goalPanel, endedGoals } from './goals.js';
 import { mapBlock } from './maps.js';
 import { planPanel, endedPlans } from './plans.js';
-import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, trendsView, triageView } from './improve.js';
+import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, countLabel, trendsView, triageView } from './improve.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
@@ -1515,7 +1515,7 @@ function renderProposals() {
     const shown = inbox(list, imp.filter);
     put($('#imp-proposals'), shown.length ? shown.map(p => h('li', { class: 'imp-proposal' },
       h('button', { type: 'button', class: 'imp-row', 'aria-expanded': String(imp.open === p.id), onclick: () => { imp.open = imp.open === p.id ? null : p.id; imp.detail = null; renderProposals(); loadImprove(); } },
-        h('b', { title: 'Times seen', text: `${p.count}×` }), h('span', { class: `chip imp-state s-${p.state}`, text: p.state }), h('span', { class: 'imp-title', text: p.title })),
+        h('b', { title: 'Times seen', text: countLabel(p) }), h('span', { class: `chip imp-state s-${p.state}`, text: p.state }), h('span', { class: 'imp-title', text: p.title })),
       imp.open === p.id && imp.detail?.id === p.id ? proposalDetail(h, imp.detail, { act: async (...x) => { await act(...x); loadImprove(); }, open: openAgent }) : null))
       : h('li', { class: 'empty', text: list.length ? 'No proposals in this state.' : 'No proposals yet: they come from judged transcripts.' }));
   });

@@ -435,10 +435,32 @@ export function recordSubmission(db, judge, { scores, proposals }, { newId, at =
 export const proposalRow = (db, id) => db.prepare('SELECT * FROM proposals WHERE id = ?').get(id) || null;
 const mustProposal = (db, id) => { const p = proposalRow(db, id); if (!p) throw new Error(`No proposal ${id} (\`hauptling improve list\`)`); return p; };
 
+/**
+ * Distinct evidence agents of a proposal, split at `merged_at` by each agent's start time (`agentStart`: before/at vs
+ * after, matching recurrence). Returns `{ before, since }` when `merged_at` is set, or `null` before a fix has merged.
+ */
+export function proposalCounts(db, proposal) {
+  const p = typeof proposal === 'string' ? proposalRow(db, proposal) : proposal;
+  if (!p?.merged_at) return null;
+  const merged = Date.parse(p.merged_at);
+  let before = 0, since = 0;
+  for (const { agent } of db.prepare('SELECT DISTINCT agent FROM proposal_evidence WHERE proposal = ?').all(p.id)) {
+    const start = agentStart(db, agent);
+    if (start && Date.parse(start) > merged) since++;
+    else before++;
+  }
+  return { before, since };
+}
+const withCounts = (db, p) => {
+  const c = proposalCounts(db, p);
+  return { ...p, before_fix: c ? c.before : null, since_fix: c ? c.since : null };
+};
+
 /** `improve list`: proposals by count, newest first among equals; `state`: one state, or 'all' (default: not closed). */
 export function listProposals(db, { state } = {}) {
   const where = state && state !== 'all' ? 'WHERE state = ?' : state === 'all' ? '' : "WHERE state NOT IN ('verified', 'rejected')";
-  return db.prepare(`SELECT id, title, rubric, state, count, target, difficulty, role, repo, worker, updated_at FROM proposals ${where} ORDER BY count DESC, updated_at DESC`).all(...(state && state !== 'all' ? [state] : []));
+  return db.prepare(`SELECT id, title, rubric, state, count, target, difficulty, role, repo, worker, merged_at, updated_at FROM proposals ${where} ORDER BY count DESC, updated_at DESC`).all(...(state && state !== 'all' ? [state] : []))
+    .map(p => withCounts(db, p));
 }
 /** The proposals a judge may match: every one but verified ones, most seen first (at most 60). */
 export const matchable = (db) => db.prepare("SELECT * FROM proposals WHERE state != 'verified' ORDER BY count DESC, updated_at DESC LIMIT 60").all();
@@ -446,7 +468,7 @@ export const matchable = (db) => db.prepare("SELECT * FROM proposals WHERE state
 /** `improve show <proposal>`: the proposal, its evidence and its fixing worker. */
 export function showProposal(db, id) {
   const p = mustProposal(db, id);
-  return { ...p, evidence: db.prepare('SELECT agent, rubric, excerpt, judge, at FROM proposal_evidence WHERE proposal = ? ORDER BY id').all(id) };
+  return { ...withCounts(db, p), evidence: db.prepare('SELECT agent, rubric, excerpt, judge, at FROM proposal_evidence WHERE proposal = ? ORDER BY id').all(id) };
 }
 
 /** The brief of the `Improve:` worker that carries a proposal out. */
