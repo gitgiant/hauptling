@@ -7317,7 +7317,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (automerge != null) db.prepare('UPDATE delegators SET automerge = ? WHERE id = ?').run(automerge ? 1 : 0, d);
     if (nudge != null) db.prepare('UPDATE delegators SET nudge = ? WHERE id = ?').run(nudge ? 1 : 0, d);
     if (gate === false) {
-      const waiting = db.prepare("SELECT DISTINCT a.id FROM agents a JOIN tests t ON t.agent = a.id WHERE a.delegator = ? AND a.host = 'hub' AND a.state IN ('done', 'parked') AND t.purpose = 'gate' AND t.state IN ('queued', 'running') AND t.sha = a.sha").all(d);
+      const waiting = db.prepare(`SELECT DISTINCT a.id FROM agents a JOIN tests t ON t.agent = a.id WHERE a.delegator = ? AND a.host = 'hub' AND ${A.sql.reported('a')} AND t.purpose = 'gate' AND t.state IN ('queued', 'running') AND t.sha = a.sha`).all(d);
       for (const { id } of waiting) {
         cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')").all(id), 'merge gate turned off');
         update(id, { gate: 'off' });
