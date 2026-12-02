@@ -83,14 +83,18 @@ export function triageRows(q) {
   return (q?.models || []).map(m => ({ model: m.model, agents: m.agents, misses: rate(m.miss_rate, m.missed, m.fine), alarms: rate(m.false_alarm_rate, m.false_alarms, m.alarms) }));
 }
 
-/** The triage panel's body. */
+/** The triage panel's body: the decision path (once it decides something) and the chat path. */
 export function triageView(h, q) {
-  const rows = triageRows(q);
-  return [
-    q.stopped ? h('p', { text: `Escalation is off since ${q.stopped.at.slice(0, 10)}: missed ${q.stopped.missed} of ${q.stopped.fine} called fine. Re-enable: hauptling local set triage on` }) : null,
-    rows.length ? h('ul', { class: 'imp-list' }, rows.map(r => h('li', {}, h('b', { text: r.model }), ` ${r.agents} sampled agent(s): misses ${r.misses}, false alarms ${r.alarms}`)))
-      : h('p', { class: 'empty', text: 'No sampled agent has been both triaged and judged yet.' }),
-  ];
+  const path = (title, p) => {
+    const rows = triageRows(p);
+    return [
+      title ? h('h4', { text: title }) : null,
+      p.stopped ? h('p', { text: `Escalation is off since ${p.stopped.at.slice(0, 10)}: missed ${p.stopped.missed} of ${p.stopped.fine} called fine. Re-enable: hauptling local set triage on` }) : null,
+      rows.length ? h('ul', { class: 'imp-list' }, rows.map(r => h('li', {}, h('b', { text: r.model }), ` ${r.agents} sampled agent(s): misses ${r.misses}, false alarms ${r.alarms}`)))
+        : h('p', { class: 'empty', text: 'No sampled agent has been both triaged and judged yet.' }),
+    ];
+  };
+  return q.decision ? [...path('Decision model (calibrated)', q.decision), ...path('Chat model', q)] : path(null, q);
 }
 
 /** The trends panel's body: filters (one judge model at a time) and the charts. */

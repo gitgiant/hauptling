@@ -152,3 +152,29 @@ test('an ended agent is triaged locally after its metrics: verdicts stored, like
   await settle();
   assert.equal(calls.length, 1);
 });
+
+test('lint candidates: at agent end, and `improve candidates --since` for ones not looked through', async () => {
+  const subjects = [];
+  const local = {
+    async call() { return { fallback: 'off' }; },
+    async decide({ questions, subject }) {
+      const lint = Array.isArray(questions);
+      if (lint) subjects.push(subject);
+      return Object.fromEntries(lint ? questions.map(q => [q, { p_yes: q === 'lint-big-output' ? 0.9 : 0.1, advisory: true, model: 'kev' }]) : []);
+    },
+  };
+  const { db, core, working } = await setup({ local });
+  const a = await working('sess-cand-1');
+  await core.call('kill', { agent: a });
+  for (let i = 0; i < 5; i++) await settle();
+  assert.ok(subjects.length && subjects.every(s => s.startsWith(`${a}#`)), subjects.join());
+  const list = await core.call('improve.candidates', {});
+  assert.deepEqual([list.queued, list.groups[0].question, list.groups[0].agents], [0, 'lint-big-output', 1]);
+  const since = '2000-01-01T00:00:00.000Z';
+  assert.equal((await core.call('improve.candidates', { since })).queued, 0, 'looked through already');
+  db.prepare("DELETE FROM kv WHERE key LIKE 'lint-candidates:%'").run();
+  const n = subjects.length;
+  assert.equal((await core.call('improve.candidates', { since })).queued, 1);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(subjects.length, 2 * n);
+});

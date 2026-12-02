@@ -271,11 +271,17 @@ export function rubricFiles(dir = RUBRICS_DIR) {
  * A Score worker's brief. `items`: [{agent, role, repo, file}] (files under .hauptling/score/); `proposals`: the
  * proposals a match may attach to; `hauptlingRepo`: where Hauptling-side fixes go.
  */
-export function scoreBrief({ items, proposals, hauptlingRepo = HAUPTLING_REPO }) {
+export function scoreBrief({ items, proposals, hauptlingRepo = HAUPTLING_REPO, candidates = [] }) {
   const list = items.map(x => `- ${x.agent} (${x.role || '?'}, repo ${x.repo || '?'}): .hauptling/score/${x.file}`).join('\n');
   const open = proposals.length
     ? proposals.map(p => `- ${p.id} [${p.state}, ${p.count}×, ${p.rubric}, ${p.role || '?'}]: ${p.title} — cause: ${cut(p.cause, 200)}`).join('\n')
     : '(none yet)';
+  const hints = candidates.length ? `\n## Lint candidates
+
+Turns a small model suspects of an anti-pattern, over all transcripts (examples: this batch only). Unverified hints, never a reason to score: judge from the transcript. A proposal may cite one you confirmed there; a recurring pattern may justify a new transcript lint (transcript-lints/, target \`${hauptlingRepo}\`).
+
+${candidates.map(g => [`- ${g.label}: ${g.turns} turn(s) in ${g.agents} agent(s)${g.advisory ? ' (uncalibrated)' : ''}`, ...g.examples.map(e => `  - ${e.agent}: ${cut(e.note, 200)}`)].join('\n')).join('\n')}
+` : '';
   return `# Score: judge ${items.length} agent transcript(s)
 
 You judge how other coding agents worked, from their condensed transcripts. You change no code: don't edit files, commit or push.
@@ -294,7 +300,7 @@ Every score below 0.5 needs a proposal: the failure mode, its cause, evidence ex
 
 Existing proposals:
 ${open}
-
+${hints}
 ## Submit
 
 Write .hauptling/scores.json:
