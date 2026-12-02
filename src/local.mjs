@@ -134,6 +134,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   const jobOn = (job) => kvGet(db, `local:off:${job}`) !== '1';
 
   const record = (r) => {
+    if (r.outcome === 'error') log(`local: ${r.endpoint} ${r.job} call failed (${r.model}): ${r.detail || 'no error text'}`);
     try {
       db.prepare('INSERT INTO local_calls (at, endpoint, model, job, agent, tokens_in, tokens_out, gpu_ms, ms, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(new Date(now()).toISOString(), r.endpoint ?? null, r.model ?? null, r.job, r.agent ?? null, r.tokensIn ?? null, r.tokensOut ?? null, r.gpuMs ?? null, r.ms ?? null, r.outcome);

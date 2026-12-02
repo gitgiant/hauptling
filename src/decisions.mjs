@@ -135,18 +135,22 @@ export function stateChars(state) {
 /** A state with an image part (OpenAI style `image_url` or `input_image`): it goes to the second model. */
 export const hasImage = (state) => Array.isArray(state) && state.some(m => Array.isArray(m?.content) && m.content.some(p => /image/.test(String(p?.type))));
 
+/** A level as the string sent for it (and as the answer's legend may name it): its name, with the definition if any. */
+const levelText = (l) => (l.means ? `${l.name}: ${l.means}` : l.name);
+
 /**
- * The `/v1/systemone` body for some questions (assumed wire format, see PRD "Decision models", decided while building):
- * `{state, questions: {<name>: {type, instructions, criteria | options: [{name, description}] | levels: [{name, description}]}}}`.
+ * The `/v1/systemone` body for some questions (wire format probed live, see PRD "Deepen core, part 2"):
+ * `{state, questions: {<name>: {type, instructions, criteria}}}`, where criteria is `{yes: text}` for noul,
+ * `{option: description}` for choice and a list of level strings, lowest first, for score.
  * The model is added by the endpoint client.
  */
 export function requestBody(state, items) {
   const questions = {};
   for (const { name, q } of items) {
-    questions[name] = { type: q.type, instructions: q.instructions,
-      ...(q.type === 'noul' ? { criteria: q.criteria } : {}),
-      ...(q.options ? { options: q.options.map(o => ({ name: o.name, description: o.means })) } : {}),
-      ...(q.levels ? { levels: q.levels.map(l => ({ name: l.name, description: l.means })) } : {}) };
+    const criteria = q.type === 'noul' ? { yes: q.criteria }
+      : q.type === 'choice' ? Object.fromEntries(q.options.map(o => [o.name, o.means || o.name]))
+      : q.levels.map(levelText);
+    questions[name] = { type: q.type, instructions: q.instructions, criteria };
   }
   return { state, questions };
 }
@@ -166,16 +170,18 @@ function entryOf(j, name) {
 
 /**
  * Probabilities over names (options or levels) from a map, a list of numbers (named by `legend`, else in order) or a
- * list of {name, p}. Names match ignoring case; a map with other keys but as many entries is taken in order.
+ * list of {name, p}. Names match ignoring case, also by their `aliases` ([other text, name]); a map with other keys but
+ * as many entries is taken in order.
  */
-function distribution(v, names, legend = null) {
+function distribution(v, names, legend = null, aliases = []) {
   if (Array.isArray(v) && v.length && v.every(x => num(x) != null)) {
     if (Array.isArray(legend) && legend.length === v.length) v = Object.fromEntries(legend.map((n, i) => [String(n?.name ?? n), v[i]]));
     else return v.length === names.length ? Object.fromEntries(names.map((n, i) => [n, num(v[i])])) : null;
   }
   if (Array.isArray(v)) v = Object.fromEntries(v.map(x => [String(x?.name ?? x?.option ?? x?.label ?? ''), x?.p ?? x?.probability]));
   if (!v || typeof v !== 'object') return null;
-  const lower = Object.fromEntries(Object.entries(v).map(([k, x]) => [k.toLowerCase(), num(x)]));
+  const other = new Map(aliases.map(([text, name]) => [text.toLowerCase(), name.toLowerCase()]));
+  const lower = Object.fromEntries(Object.entries(v).map(([k, x]) => [other.get(k.toLowerCase()) ?? k.toLowerCase(), num(x)]));
   const o = Object.fromEntries(names.map(n => [n, lower[String(n).toLowerCase()] ?? null]));
   if (names.every(n => o[n] != null)) return o;
   const vals = Object.values(v).map(num);
@@ -203,7 +209,7 @@ export function parseAnswer(q, r) {
     return { type: 'noul', answer, p: Math.max(y, 1 - y), p_yes: y, probabilities: { yes: y, no: 1 - y }, confidence: prob(r.confidence) ?? Math.max(y, 1 - y) };
   }
   const names = (q.options || q.levels).map(x => x.name);
-  const d = distribution(r.probabilities ?? r.distribution ?? r.scores, names, r.legend);
+  const d = distribution(r.probabilities ?? r.distribution ?? r.scores, names, r.legend, (q.levels || []).map(l => [levelText(l), l.name]));
   if (q.type === 'choice') {
     const answer = r.answer != null && names.includes(String(r.answer)) ? String(r.answer) : d ? top(d)[0] : null;
     if (answer == null) return null;
