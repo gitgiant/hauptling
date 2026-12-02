@@ -1062,3 +1062,13 @@ Decided by the user, 2026-12-02. Completed plans stayed inside their delegator's
 
 - **Built** (2026-12-02): `core.planPanel` rows carry `ended_at`; `core.goalPanel` sends ended goals for 24 h (was a week). `web/dashboard/app.js` renders Recent as completed plans, ended goals, then ended agents, newest first within each, counted together (`endedPlans`, `endedGoals`). Tests: `dashboard`.
 - Completed plans are sent whether or not their delegator has ended (the user, 2026-12-02); unfinished ones only while it is active.
+
+## Deepen core, part 2 (2026-12-02)
+
+Asked for by the user, 2026-12-02 ("do it": the follow-ups and the next candidates of the architecture review). The rules of "Deepen core" part 1 apply: the `reconcile.mjs` ctx pattern, replace-don't-layer tests (the existing suite passes unchanged first), questions to the delegator only for divergences users would see (otherwise the worker's pick, recorded), opus with a cross-vendor review.
+
+- **Decision wire format fix:** every live `decision` call failed (25 of 25 on 2026-12-02): the desktop router (b12887) answers 400 `"criteria" must be an object`. Probed live: `noul` takes `criteria` as an object (`{"yes": "<what yes means>"}`) and answers `{noul: p}`; `choice` takes `criteria: {option: description}` and answers `{choice, probabilities, confidence}`; `score` takes `criteria: ["level", …]` (2–10 strings, lowest first) and answers `{score, legend, probabilities, confidence}`. `options`/`levels` fields are refused. A failing call logs its error text, not only "error".
+- **Task flags for plans and goals:** plan and goal task rows in the dashboard snapshot carry computed flags (lost, unstarted, ended, …) from Agents; `web/dashboard/plans.js`, `goals.js` and `maps.js` keep no state lists.
+- **Dashboard diff through Clone:** `src/dashboard.mjs`'s diff view asks Clone instead of building git argv.
+- **Test-job queue** (`src/test-queue.mjs`): owns the `tests` table, the CPU/GPU/host pumps, sharding, GPU pause, the watchdog and runner-lost handling; core requests and cancels jobs and gets one result callback that feeds Landing; the dashboard reads queue views from it instead of SQL on `tests`.
+- **Goal engine and event reactors:** the goal engine moves from core into `src/goals.mjs` behind a small interface (react to an event, submit a plan, give a verdict, tick), with core supplying spawn, cleanup and mail. `emit`'s hard-coded reactions (satellite routing, local escalation, map leftovers, rules, goal routing) become reactors registered in order; the order stays as it is today.
