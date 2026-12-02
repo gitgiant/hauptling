@@ -461,7 +461,6 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .plan-panel .mb.selected { border-width: 2px; }
 .goal-spec-form { display: grid; gap: .3rem; justify-items: start; }
 .goal-spec-edit { width: 100%; box-sizing: border-box; font: inherit; font-size: .85rem; }
-.goals-ended .goal-panel { margin-top: .5rem; }
 /* Improve tab (PRD "Self-improvement loop") */
 .improve { display: grid; gap: 1rem; padding: 0 1rem 1rem; max-width: 80rem; margin-inline: auto; grid-template-columns: minmax(0, 1fr); }
 .improve[hidden] { display: none; }

@@ -13,7 +13,7 @@ import { newStuck, stuckLines } from './stuck.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
 import { goalPanel, endedGoals } from './goals.js';
 import { mapBlock } from './maps.js';
-import { planPanel } from './plans.js';
+import { planPanel, endedPlans } from './plans.js';
 import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, trendsView, triageView } from './improve.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
@@ -788,7 +788,7 @@ function renderBoard(b) {
     const rank = (a) => a.rank ?? 9; // computed by the broker (src/agents.mjs rank)
     list.sort((x, y) => rank(x) - rank(y) || (x.queue ?? 0) - (y.queue ?? 0) || (x.created_at < y.created_at ? -1 : 1));
     const shut = shutGroups.has(key);
-    const plans = delegator?.kind === 'goal' || planned.has(d) ? [] : (b.plans || []).filter(p => p.delegator === d);
+    const plans = delegator?.kind === 'goal' || planned.has(d) ? [] : (b.plans || []).filter(p => p.delegator === d && p.state === 'active');
     planned.add(d);
     const toggleTitle = idle
       ? (shut ? 'Show delegator status' : 'Hide delegator status')
@@ -803,7 +803,7 @@ function renderBoard(b) {
       delegator?.kind === 'goal' ? null : terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
       // A goal's panel: state, blocks, budget, planner, task graph and controls (PRD "Software Factory" part 4).
       delegator?.kind === 'goal' && b.goals?.find(x => x.id === d) && !shut ? goalPanel(h, b.goals.find(x => x.id === d), { act, select, selected: state.selected }) : null,
-      // An interactive delegator's plans: task graph, tasks and controls.
+      // An interactive delegator's unfinished plans: task graph, tasks and controls.
       shut ? null : plans.map(p => planPanel(h, p, { act, select, selected: state.selected })),
       idle
         ? (shut ? null : h('p', { class: 'empty', text: `No agents running · started ${ago(delegator.created_at)} ago${delegator.handoff_waiting ? ' · handoff waiting' : ''}` }))
@@ -811,12 +811,15 @@ function renderBoard(b) {
           ? h('div', { class: 'dots' }, list.map(a => h('button', { type: 'button', class: `dotbtn${state.selected === a.id ? ' selected' : ''}`, title: `${a.id} · ${a.host_state ? `host ${a.host_state}` : a.shown}`, 'aria-label': `${a.id}, ${a.host_state ? `host ${a.host_state}` : a.shown}`, onclick: () => select(a.id) }, starting(a) ? spinner(h) : h('span', { class: `dot ${dotState(a)}` }))))
           : h('div', { class: 'cards' }, list.map(card))));
   }
-  // Goals that ended (their delegator is gone from the groups above): outcome, cost, verdict, Run again.
-  const ended = endedGoals(b.goals || [], active);
-  if (ended.length) out.push(h('details', { class: 'recent goals-ended' }, h('summary', { text: `Goals, ended in the last week (${ended.length})` }),
-    ended.map(g => goalPanel(h, g, { act, select, selected: state.selected }))));
-  if (recent.length) {
-    const det = h('details', { class: 'recent', open: localStorage.getItem('hl-recent') === '1' }, h('summary', { text: `Recent, last 24 h (${recent.length})` }), h('div', { class: 'cards' }, recent.map(card)));
+  // Recent: completed plans, ended goals (their delegator is gone from the groups above), then ended agents.
+  const donePlans = endedPlans(b.plans || []);
+  const goneGoals = endedGoals(b.goals || [], active);
+  const recentCount = donePlans.length + goneGoals.length + recent.length;
+  if (recentCount) {
+    const det = h('details', { class: 'recent', open: localStorage.getItem('hl-recent') === '1' }, h('summary', { text: `Recent, last 24 h (${recentCount})` }),
+      donePlans.map(p => planPanel(h, p, { act, select, selected: state.selected })),
+      goneGoals.map(g => goalPanel(h, g, { act, select, selected: state.selected })),
+      recent.length ? h('div', { class: 'cards' }, recent.map(card)) : null);
     det.addEventListener('toggle', () => {
       const v = det.open ? '1' : '0';
       if (localStorage.getItem('hl-recent') === v) return; // the event also fires for a re-rendered open list
