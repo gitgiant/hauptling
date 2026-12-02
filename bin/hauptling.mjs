@@ -914,7 +914,8 @@ function hiddenPrompt(question) {
 /** Formats a goal's stored planner notes for `hauptling goal notes ID`. */
 export function formatGoalNotes(s) {
   if (!s?.notes) return 'No planner notes yet.';
-  const by = s.planner?.id ? ` by ${s.planner.id}` : '';
+  const author = s.notes_by || s.planner?.id;
+  const by = author ? ` by ${author}` : '';
   const at = s.notes_at || 'unknown time';
   return `Planner notes for ${s.id} (written ${at}${by}):\n\n${s.notes}`;
 }

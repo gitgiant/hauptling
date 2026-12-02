@@ -26,10 +26,11 @@ test('parking stores .hauptling/notes.md with timestamp; unchanged keeps timesta
   assert.ok(g1.notes_at, 'notes_at recorded');
   const firstAt = g1.notes_at;
 
-  // Goal status returns notes, notes_at and the planner id.
+  // Goal status returns notes, notes_at, notes_by and the planner id.
   const st = await t.core.call('goal.status', { goal: r.goal });
   assert.equal(st.notes, '# Plan notes\nDecided on SQLite.');
   assert.equal(st.notes_at, firstAt);
+  assert.equal(st.notes_by, r.planner);
   assert.equal(st.planner?.id, r.planner);
 
   const wakeAndPark = async (msg) => {
@@ -87,9 +88,16 @@ test('cold planner replacement stores live notes first, and falls back to stored
   await settle();
   assert.notEqual(p2, p1);
   assert.equal(t.goal(r.goal).notes, 'Live note before cold replace');
+  assert.equal(t.goal(r.goal).notes_by, p1);
   assert.match(digestOf(p2), /Live note before cold replace/);
 
-  // Now make p2 parked and cold, with NO live file on disk -> p3 digest uses stored copy.
+  // After cold replacement, goal.status and formatGoalNotes still credit p1 (the author), not p2.
+  const stAfterReplace = await t.core.call('goal.status', { goal: r.goal });
+  assert.equal(stAfterReplace.planner?.id, p2);
+  assert.equal(stAfterReplace.notes_by, p1);
+  assert.match(formatGoalNotes(stAfterReplace), new RegExp(`by ${p1}\\):`));
+
+  // Now make p2 parked and cold, with NO live file on disk -> p3 digest uses stored copy, author stays p1.
   t.db.prepare("UPDATE agents SET state = 'parked', last_activity_at = ? WHERE id = ?").run(oldIso, p2);
   t.db.prepare('UPDATE identities SET seen_at = ? WHERE identity = ?').run(oldIso, p2);
   delete t.host.state.files[notesPath(t, p2)];
@@ -98,23 +106,55 @@ test('cold planner replacement stores live notes first, and falls back to stored
   await settle();
   assert.notEqual(p3, p2);
   assert.equal(t.goal(r.goal).notes, 'Live note before cold replace');
+  assert.equal(t.goal(r.goal).notes_by, p1);
   assert.match(digestOf(p3), /Live note before cold replace/);
+
+  // When p3 writes updated notes and parks, notes_by updates to p3.
+  t.host.state.files[notesPath(t, p3)] = 'Updated notes by p3';
+  await t.stop(p3);
+  const stAfterP3 = await t.core.call('goal.status', { goal: r.goal });
+  assert.equal(stAfterP3.notes_by, p3);
+  assert.match(formatGoalNotes(stAfterP3), new RegExp(`by ${p3}\\):`));
 });
 
-test('goal.kill saves the planner notes before cleaning up its container', async () => {
+test('goal.kill saves the planner notes before cleaning up its container, including failed planners', async () => {
   const t = await setup();
   const r = await planned(t);
   t.host.state.files[notesPath(t, r.planner)] = 'Saved before kill';
   await t.core.call('goal.kill', { goal: r.goal });
   await settle();
   assert.equal(t.goal(r.goal).notes, 'Saved before kill');
+  assert.equal(t.goal(r.goal).notes_by, r.planner);
   assert.ok(t.goal(r.goal).notes_at);
+
+  // Failed planner with notes.md on disk -> goal.kill still saves its notes.
+  const t2 = await setup();
+  const r2 = await planned(t2);
+  t2.db.prepare("UPDATE agents SET state = 'failed' WHERE id = ?").run(r2.planner);
+  t2.host.state.files[notesPath(t2, r2.planner)] = 'Notes from failed planner';
+  await t2.core.call('goal.kill', { goal: r2.goal });
+  await settle();
+  assert.equal(t2.goal(r2.goal).notes, 'Notes from failed planner');
+  assert.equal(t2.goal(r2.goal).notes_by, r2.planner);
+  assert.ok(t2.goal(r2.goal).notes_at);
+
+  // Failed planner with no live file on disk -> goal.kill keeps previously stored notes.
+  const t3 = await setup();
+  const r3 = await planned(t3);
+  t3.host.state.files[notesPath(t3, r3.planner)] = 'Earlier parked notes';
+  await t3.stop(r3.planner);
+  delete t3.host.state.files[notesPath(t3, r3.planner)];
+  t3.db.prepare("UPDATE agents SET state = 'failed' WHERE id = ?").run(r3.planner);
+  await t3.core.call('goal.kill', { goal: r3.goal });
+  await settle();
+  assert.equal(t3.goal(r3.goal).notes, 'Earlier parked notes');
+  assert.equal(t3.goal(r3.goal).notes_by, r3.planner);
 });
 
-test('CLI formatGoalNotes prints header with timestamp and planner id, or empty message', () => {
-  assert.equal(formatGoalNotes({ id: 'g_1', notes: null, notes_at: null, planner: { id: 'p_1' } }), 'No planner notes yet.');
-  assert.equal(formatGoalNotes({ id: 'g_1', notes: '', notes_at: null, planner: null }), 'No planner notes yet.');
-  const out = formatGoalNotes({ id: 'g_1', notes: 'Watch out for flaky DB.', notes_at: '2026-12-02T09:00:00.000Z', planner: { id: 'claude_opus-5-5_abc' } });
+test('CLI formatGoalNotes prints header with timestamp and author id, or empty message', () => {
+  assert.equal(formatGoalNotes({ id: 'g_1', notes: null, notes_at: null, notes_by: null, planner: { id: 'p_1' } }), 'No planner notes yet.');
+  assert.equal(formatGoalNotes({ id: 'g_1', notes: '', notes_at: null, notes_by: null, planner: null }), 'No planner notes yet.');
+  const out = formatGoalNotes({ id: 'g_1', notes: 'Watch out for flaky DB.', notes_at: '2026-12-02T09:00:00.000Z', notes_by: 'claude_opus-5-5_abc', planner: { id: 'claude_opus-5-5_def' } });
   assert.match(out, /written 2026-12-02T09:00:00\.000Z by claude_opus-5-5_abc/);
   assert.match(out, /Watch out for flaky DB\./);
 });
@@ -138,7 +178,7 @@ test('dashboard plannerNotesBox renders plain text inside a closed <details> and
   assert.deepEqual(pre.kids, []);
 });
 
-test('migration adds notes and notes_at columns to an existing goals table', () => {
+test('migration adds notes, notes_at and notes_by columns to an existing goals table', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hl-notes-'));
   const path = join(dir, 'db.sqlite');
   try {
@@ -146,14 +186,16 @@ test('migration adds notes and notes_at columns to an existing goals table', () 
     const old = new DatabaseSync(path);
     old.exec('ALTER TABLE goals DROP COLUMN notes');
     old.exec('ALTER TABLE goals DROP COLUMN notes_at');
+    old.exec('ALTER TABLE goals DROP COLUMN notes_by');
     old.prepare("INSERT INTO goals (id, title, repo, spec, state, created_at, updated_at) VALUES ('g_old', 't', 'r', 's', 'running', 'now', 'now')").run();
     old.close();
     const db = openDb(path);
     const cols = new Set(db.prepare('PRAGMA table_info(goals)').all().map(c => c.name));
-    assert.ok(cols.has('notes') && cols.has('notes_at'));
-    const row = db.prepare("SELECT notes, notes_at FROM goals WHERE id = 'g_old'").get();
+    assert.ok(cols.has('notes') && cols.has('notes_at') && cols.has('notes_by'));
+    const row = db.prepare("SELECT notes, notes_at, notes_by FROM goals WHERE id = 'g_old'").get();
     assert.equal(row.notes, null);
     assert.equal(row.notes_at, null);
+    assert.equal(row.notes_by, null);
     db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

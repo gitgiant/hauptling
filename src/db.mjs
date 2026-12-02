@@ -243,7 +243,7 @@ const ADDED_COLUMNS = [
   // Approve amendments: amendments wait for the user's approval (approve_plan covers the first plan only).
   ['goals', ['approve_amend INTEGER NOT NULL DEFAULT 0']],
   // Planner notes: .hauptling/notes.md copied onto the goal before the planner parks or closes (capped at 16 KiB).
-  ['goals', ['notes TEXT', 'notes_at TEXT']],
+  ['goals', ['notes TEXT', 'notes_at TEXT', 'notes_by TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

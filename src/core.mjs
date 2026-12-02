@@ -3789,7 +3789,7 @@ ${footer}`;
     if (!g) return '';
     const text = capNotes(await plannerNotes(p));
     if (!text) return g.notes || '';
-    if (text !== g.notes) goalSet(g.id, { notes: text, notes_at: now() });
+    if (text !== g.notes) goalSet(g.id, { notes: text, notes_at: now(), notes_by: p.id });
     return text;
   }
   /** The digest a fresh planner starts from. */
@@ -4397,6 +4397,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (minor.length) setFollow({});
     goalSet(g.id, { state: 'done', done_at: now(), blocks: [] });
     const p = g.planner && agentRow(g.planner);
+    if (p) await savePlannerNotes(p).catch(e => log(`goal ${g.id}: saving planner notes failed: ${e.message}`));
     if (p && !ENDED.includes(p.state)) await cleanup(p, 'closed').catch(e => log(`goal ${g.id}: planner: ${e.message}`));
     db.prepare('UPDATE delegators SET active = 0 WHERE id = ?').run(g.id);
     let follow = null;
@@ -4487,6 +4488,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (['done', 'killed'].includes(g.state)) throw new Error(`Goal ${g.id} is ${g.state}`);
     goalSet(g.id, { state: 'killed', done_at: now() });
     if (g.plan && planRow(g.plan)?.state === 'active') db.prepare("UPDATE plans SET state = 'cancelled', ended_at = ? WHERE id = ?").run(now(), g.plan);
+    const p = g.planner && agentRow(g.planner);
+    if (p) await savePlannerNotes(p).catch(e => log(`goal kill ${p.id}: saving planner notes failed: ${e.message}`));
     const killed = [];
     for (const a of goalAgents(g).filter(x => ![...ENDED, 'failed'].includes(x.state))) {
       try { await cleanup(a, 'killed', { resumeQueue: false }); killed.push(a.id); } catch (e) { log(`goal kill ${a.id}: ${e.message}`); }
