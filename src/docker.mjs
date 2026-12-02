@@ -961,6 +961,33 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     },
 
     /**
+     * A script map's run (PRD "Software Factory" part 5): `argv` (`hauptling flow exec …`) in a detached worker-image
+     * container on the map task's clone, no CLI and no credentials. It carries the worker labels and name, so `kill`
+     * and the reconciler's cleanup treat it as the agent's container; no --rm, so its end outlives a broker restart.
+     */
+    async startMapJob({ slot, id, dir, argv }) {
+      await ensureBaseImage({ log });
+      await ensureNetwork({ log });
+      const image = await imageFor(dir, { log });
+      const c = config();
+      await dockerCmd(['rm', '-f', container(id)]).catch(() => {});
+      await dockerCmd(['run', '-d', '--name', container(id), '--init', '--user', uid(), '--network', NET, '--memory', String(c.memory), '--cpus', String(c.cpus),
+        '--label', `hauptling.agent=${id}`, '--label', `hauptling.slot=${slot}`, '--label', 'hauptling.map=1', '-v', `${dir}:/work`, '-w', '/work', ...proxyEnv(),
+        image, ...argv]);
+    },
+    /** Resolves with the exit code once a script map's container ends (at once if it has); throws when there is none. */
+    async waitMapJob(id) {
+      const { stdout } = await dockerCmd(['wait', container(id)], { timeout: 7 * 24 * 3600e3 });
+      return Number(stdout.trim());
+    },
+    /** A script map's container: running | exited | missing (unknown when Docker doesn't answer). */
+    async mapJobState(id) {
+      let s;
+      try { s = await workerState(id); } catch { return 'unknown'; }
+      return ['created', 'running', 'restarting', 'paused'].includes(s) ? 'running' : s === 'missing' ? 'missing' : 'exited';
+    },
+
+    /**
      * Broker start: `{ collect() }` for a job whose container from before the restart still runs or whose
      * report is written; null when there is no result to recover.
      */

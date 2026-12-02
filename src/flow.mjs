@@ -140,10 +140,14 @@ export const flowDir = (cwd, id) => join(cwd, '.hauptling', 'flows', id);
 
 /** key → its last ledger line. */
 export function readLedger(dir) {
-  const seen = new Map();
   let text = '';
   try { text = readFileSync(join(dir, 'ledger.jsonl'), 'utf8'); } catch {}
-  for (const line of text.split('\n')) {
+  return parseLedger(text);
+}
+/** A ledger's text → key → its last line (also the broker's, reading a script map's ledger). */
+export function parseLedger(text) {
+  const seen = new Map();
+  for (const line of String(text || '').split('\n')) {
     if (!line) continue;
     try { const e = JSON.parse(line); seen.set(e.key, e); } catch {} // a line cut off by a killed run
   }
@@ -153,8 +157,9 @@ export function readLedger(dir) {
 /**
  * One run of a flow in `dir`: the script's API, plus the counts and the ledger behind it.
  * Items that an earlier run finished as ok are skipped (their stored result is what `map` returns for them).
+ * `sample`: each `map` call does only its first that many items (a script map's sample run, PRD "Software Factory" 5).
  */
-export function createRun({ dir, limits = MAXIMA, defaults = DEFAULTS } = {}) {
+export function createRun({ dir, limits = MAXIMA, defaults = DEFAULTS, sample = null } = {}) {
   mkdirSync(join(dir, 'out'), { recursive: true });
   const ledger = readLedger(dir);
   const keys = new Set(); // every item this run was asked to do
@@ -192,7 +197,7 @@ export function createRun({ dir, limits = MAXIMA, defaults = DEFAULTS } = {}) {
     if (typeof fn !== 'function') throw new Error('map(items, fn, opts): fn must be a function');
     if (aborted) throw new FlowAbort('flow aborted');
     const name = String(opts.name || `map${++maps}`);
-    const list = Array.from(items);
+    const list = Array.from(items).slice(0, sample ?? undefined);
     const concurrency = clamp(opts.concurrency ?? defaults.concurrency, 1, limits.concurrency, 'concurrency');
     const timeout = clamp(opts.timeout ?? defaults.timeout, 0.001, limits.timeout, 'timeout');
     const retries = clamp(opts.retries ?? (opts.idempotent ? defaults.idempotentRetries : defaults.retries), 0, limits.retries, 'retries');
@@ -291,10 +296,12 @@ const mustId = (id) => { if (!ID.test(id)) throw new Error(`A flow id is 1–40 
 /**
  * Runs the script to its end in this process (`hauptling flow exec`, started detached by `startFlow`).
  * `call`: the broker call of a worker (heartbeat with done/total while it runs, the mail when it ends), or null.
+ * A script map's run (the broker's, no worker): `items` (the map's list, handed to the script as `items`) and
+ * `sample` (see createRun).
  */
-export async function execFlow({ script, id, cwd = process.cwd(), call = null, limits = loadLimits(cwd), defaults = DEFAULTS, beatMs = 10e3, log = () => {} }) {
+export async function execFlow({ script, id, cwd = process.cwd(), call = null, limits = loadLimits(cwd), defaults = DEFAULTS, beatMs = 10e3, log = () => {}, sample = null, items = null }) {
   const dir = flowDir(cwd, mustId(id));
-  const run = createRun({ dir, limits, defaults });
+  const run = createRun({ dir, limits, defaults, sample });
   const started = Date.now();
   const save = (state) => writeFileSync(join(dir, 'state.json'), JSON.stringify({ id, pid: process.pid, script, state, started: new Date(started).toISOString(), ...run.counts() }));
   const beat = () => { const n = run.counts(); return call?.('flow.beat', { id, done: n.done, total: n.total, failed: n.failed + n.look }).catch(e => log(`flow.beat: ${e.message}`)); };
@@ -305,7 +312,7 @@ export async function execFlow({ script, id, cwd = process.cwd(), call = null, l
   try {
     const mod = await import(`${pathToFileURL(resolve(cwd, script)).href}?run=${started}`);
     if (typeof mod.default !== 'function') throw new Error('the script must `export default async function ({ map, sh, http, decide, fail }) { … }`');
-    await mod.default(run.api);
+    await mod.default(items ? { ...run.api, items } : run.api);
   } catch (e) {
     if (e instanceof FlowAbort) state = 'aborted'; else { state = 'crashed'; crash = e; log(e.stack || String(e)); }
   } finally { clearInterval(timer); }
