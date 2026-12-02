@@ -42,6 +42,10 @@ The script (plain Node ESM, any path in your clone):
   decide.yesno(input, test)           → { answer: true|false, p }   test: a RegExp or a function of the input
   decide.choice(input, { name: test, … })   → { answer: name, p }   first matching option; none: "needs a look"
   decide.score(input, fn, [min, max]) → { answer: number, p }       outside the range: "needs a look"
+      A test may be { when: test, means: 'definition' } (when is optional). If the code test doesn't settle it, a local
+      model answers from the definition (adds model to the result); p under 0.8 or no local model: "needs a look".
+      yesno: a RegExp that doesn't match, or a function returning undefined, leaves it open. choice: no option's
+      test matches. score: the function returns no number.
   fail(message)          fails the current item with that message (never retried).
 
 Every item ends as ok, failed or "needs a look" in .hauptling/flows/<id>/ledger.jsonl (results there, or in out/).
@@ -96,26 +100,51 @@ export async function http(url, { check = true, json, headers = {}, body, ...res
 export function fail(message) { throw new FlowFail(String(message || 'failed')); }
 
 /**
- * Typed judgments (PRD "Flows", Judgment). v1 decides with code: a test is a RegExp or a function of the input, or
- * `{ when: test, means: 'definition' }` (the definition is for a later model backend). An answer whose probability
- * is under the threshold becomes "needs a look".
+ * Typed judgments (PRD "Flows", Judgment). A test is a RegExp or a function of the input, decided by code (probability
+ * 1), or `{ when: test, means: 'definition' }`: when the code test doesn't settle it (a RegExp that doesn't match, a
+ * function returning undefined or null, no option matching, no `when`), `ask` gets a local model's answer from the
+ * definition (PRD "Local models"). An answer under the threshold, or none, becomes "needs a look".
+ * `ask(question)` → {answer, p, model} or {fallback}; without it there is no model.
  */
-export function createDecide({ threshold = DEFAULTS.threshold } = {}) {
-  const run = async (t, input) => {
-    const test = t && typeof t === 'object' && !(t instanceof RegExp) ? t.when : t;
+export function createDecide({ threshold = DEFAULTS.threshold, ask = null } = {}) {
+  const spec = (t) => (t && typeof t === 'object' && !(t instanceof RegExp) ? t : { when: t });
+  const run = async (test, input) => {
     if (test instanceof RegExp) return test.test(String(input));
     if (typeof test === 'function') return test(input);
-    throw new Error('decide needs a RegExp or a function to test with (v1 decides with code)');
+    throw new Error('decide needs a RegExp or a function to test with, or { means: \'definition\' } for a local model');
   };
   const settle = (r) => { if (!(r.p >= threshold)) throw new NeedsLook(`unsure (p ${r.p})`); return r; };
+  async function model(input, question) {
+    if (!ask) throw new NeedsLook('no local model here');
+    const left = (scope.getStore()?.deadline ?? Infinity) - Date.now() - 2000; // answer before the item times out
+    let r;
+    try {
+      r = await ask({ ...question, input: typeof input === 'string' ? input : JSON.stringify(input) ?? String(input), ...(Number.isFinite(left) ? { timeoutMs: Math.max(1000, left) } : {}) });
+    } catch (e) { throw new NeedsLook(`no local answer (${lastLine(e.message)})`); }
+    if (!r || r.fallback) throw new NeedsLook(`no local answer (${r?.fallback || 'empty'})`);
+    return settle({ answer: r.answer, p: r.p, model: r.model });
+  }
   return {
-    async yesno(input, test) { return settle({ answer: Boolean(await run(test, input)), p: 1 }); },
+    async yesno(input, test) {
+      const { when, means } = spec(test);
+      if (!means) return settle({ answer: Boolean(await run(when, input)), p: 1 });
+      if (when !== undefined) {
+        const v = await run(when, input);
+        if (when instanceof RegExp ? v : v !== undefined && v !== null) return settle({ answer: Boolean(v), p: 1 });
+      }
+      return model(input, { kind: 'yesno', means });
+    },
     async choice(input, options) {
-      for (const [name, test] of Object.entries(options || {})) if (await run(test, input)) return settle({ answer: name, p: 1 });
-      throw new NeedsLook('no option matched');
+      const all = Object.entries(options || {}).map(([name, test]) => ({ name, ...spec(test) }));
+      for (const o of all) if (!(o.means && o.when === undefined) && await run(o.when, input)) return settle({ answer: o.name, p: 1 });
+      if (!all.some(o => o.means)) throw new NeedsLook('no option matched');
+      return model(input, { kind: 'choice', options: all.map(({ name, means }) => ({ name, means })) });
     },
     async score(input, fn, [min, max] = [0, 1]) {
-      const n = Number(await run(fn, input));
+      const { when, means } = spec(fn);
+      const v = means && when === undefined ? undefined : await run(when, input);
+      if (means && (v === undefined || v === null || !Number.isFinite(Number(v)))) return model(input, { kind: 'score', means, range: [min, max] });
+      const n = Number(v);
       if (!Number.isFinite(n) || n < min || n > max) throw new NeedsLook(`score outside ${min}–${max}`);
       return settle({ answer: n, p: 1 });
     },
@@ -159,7 +188,7 @@ export function parseLedger(text) {
  * Items that an earlier run finished as ok are skipped (their stored result is what `map` returns for them).
  * `sample`: each `map` call does only its first that many items (a script map's sample run, PRD "Software Factory" 5).
  */
-export function createRun({ dir, limits = MAXIMA, defaults = DEFAULTS, sample = null } = {}) {
+export function createRun({ dir, limits = MAXIMA, defaults = DEFAULTS, sample = null, ask = null } = {}) {
   mkdirSync(join(dir, 'out'), { recursive: true });
   const ledger = readLedger(dir);
   const keys = new Set(); // every item this run was asked to do
@@ -176,7 +205,7 @@ export function createRun({ dir, limits = MAXIMA, defaults = DEFAULTS, sample = 
       const timer = setTimeout(() => ac.abort(new Error(`timeout after ${timeout}s`)), timeout * 1000);
       const gone = new Promise((_, no) => ac.signal.addEventListener('abort', () => no(ac.signal.reason), { once: true }));
       try {
-        const value = await Promise.race([scope.run({ signal: ac.signal }, () => fn(item, { key, attempt, signal: ac.signal })), gone]);
+        const value = await Promise.race([scope.run({ signal: ac.signal, deadline: Date.now() + timeout * 1000 }, () => fn(item, { key, attempt, signal: ac.signal })), gone]);
         const e = { key, status: 'ok', attempts: attempt, ms: Date.now() - t0 };
         const json = value === undefined ? undefined : JSON.stringify(value);
         if (json !== undefined && json.length <= INLINE_MAX) e.value = value;
@@ -241,7 +270,7 @@ export function createRun({ dir, limits = MAXIMA, defaults = DEFAULTS, sample = 
   }
   const unfinished = () => [...keys].map(k => ledger.get(k)).filter(e => e && e.status !== 'ok');
 
-  return { api: { map, sh, http, fail, decide: createDecide({ threshold: defaults.threshold }) }, counts, unfinished, get aborted() { return aborted; } };
+  return { api: { map, sh, http, fail, decide: createDecide({ threshold: defaults.threshold, ask }) }, counts, unfinished, get aborted() { return aborted; } };
 }
 
 const dur = (s) => (s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
@@ -301,7 +330,7 @@ const mustId = (id) => { if (!ID.test(id)) throw new Error(`A flow id is 1–40 
  */
 export async function execFlow({ script, id, cwd = process.cwd(), call = null, limits = loadLimits(cwd), defaults = DEFAULTS, beatMs = 10e3, log = () => {}, sample = null, items = null }) {
   const dir = flowDir(cwd, mustId(id));
-  const run = createRun({ dir, limits, defaults, sample });
+  const run = createRun({ dir, limits, defaults, sample, ask: call ? (q) => call('flow.decide', q) : null });
   const started = Date.now();
   const save = (state) => writeFileSync(join(dir, 'state.json'), JSON.stringify({ id, pid: process.pid, script, state, started: new Date(started).toISOString(), ...run.counts() }));
   const beat = () => { const n = run.counts(); return call?.('flow.beat', { id, done: n.done, total: n.total, failed: n.failed + n.look }).catch(e => log(`flow.beat: ${e.message}`)); };
