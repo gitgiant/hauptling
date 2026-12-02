@@ -18,7 +18,10 @@ export const home = () => process.env.HAUPTLING_HOME || join(homedir(), '.hauptl
 export const BROKER_PORT = Number(process.env.HAUPTLING_PORT || 47800);
 export const MAIL_MAX = 300;
 export const STATUS_MAX = 100;
+/** Paid CLI vendors: sign-ins, keys, usage windows. */
 export const VENDORS = ['claude', 'codex', 'agy'];
+/** Vendors a worker can run: the paid ones and `local` (pi on a local endpoint, PRD "Local models" phase 2). */
+export const WORKER_VENDORS = [...VENDORS, 'local'];
 
 export const hex = (bytes) => randomBytes(bytes).toString('hex');
 export const token = () => randomBytes(24).toString('base64url');
@@ -35,11 +38,12 @@ export function sanitizeModel(model) {
   return cleaned || 'unknown';
 }
 
-const IDENTITY = /^(claude|codex|agy)_([a-z0-9][a-z0-9.-]*)_([0-9a-f]{5}|[0-9a-f]{32})$/;
+const IDENTITY = /^(claude|codex|agy|local)_([a-z0-9][a-z0-9.-]*)_([0-9a-f]{5}|[0-9a-f]{32})$/;
 export const isIdentity = (name) => IDENTITY.test(name || '');
 export const isFamily = (name) => VENDORS.includes(name);
+export const isWorkerVendor = (name) => WORKER_VENDORS.includes(name);
 export function assertIdentity(name) {
-  if (!isIdentity(name)) throw new Error(`Identity must look like family_model_key (family claude|codex|agy), got "${name}"`);
+  if (!isIdentity(name)) throw new Error(`Identity must look like family_model_key (family claude|codex|agy|local), got "${name}"`);
   return name;
 }
 

@@ -18,6 +18,7 @@ test('a worker container mounts only its own vendor dir(s) from the slot, never 
     claude: [`${slots}/hl-w2/claude:/home/worker/.vendor/claude`],
     codex: [`${slots}/hl-w2/codex:/home/worker/.vendor/codex`, `${slots}/hl-w2/codex-key:/home/worker/.vendor/codex-key`],
     agy: [`${slots}/hl-w2/gemini:/home/worker/.vendor/gemini`],
+    local: [`${slots}/hl-w2/pi:/home/worker/.vendor/pi`], // pi: its sessions only, no credentials of any vendor
   };
   for (const vendor of Object.keys(VENDOR_DIRS)) {
     const id = `${vendor}_m_abcde`;

@@ -7,6 +7,8 @@ RUN apt-get update \
  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/*
+# pi (vendor `local`, PRD "Local models" phase 2) is pinned: its extension API and session format are what
+# src/pi/ and src/improve.mjs parsePi were written against. It needs Node >= 22.19 (nodesource's 22.x is newer).
 # Package managers pre-provisioned (no download at first use): corepack's pnpm and yarn, cached in a
 # COREPACK_HOME every worker uid can read and extend (a repo's pinned `packageManager` version downloads into it).
 ENV COREPACK_HOME=/opt/corepack COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -15,7 +17,8 @@ RUN corepack enable \
  && corepack prepare yarn@stable --activate \
  && pnpm --version && yarn --version \
  && chmod -R a+rwX /opt/corepack \
- && npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex @colbymchenry/codegraph \
+ && npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex @colbymchenry/codegraph @earendil-works/pi-coding-agent@1.7.0 \
+ && pi --version \
  && npm cache clean --force
 COPY --chmod=0755 agy /usr/local/bin/agy
 COPY hauptling /opt/hauptling

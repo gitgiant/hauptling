@@ -69,7 +69,7 @@ export const BIG_OUTPUT = 10000;
  * @property {number|null} ctx    input tokens, cache reads included
  *
  * @typedef {object} Transcript
- * @property {'claude'|'codex'} vendor
+ * @property {'claude'|'codex'|'local'} vendor   local: a pi session (PRD "Local models" phase 2)
  * @property {string|null} sessionId   the first session's id (several files: several sessions, merged in time order)
  * @property {string|null} model
  * @property {string|null} cwd
@@ -100,12 +100,13 @@ const stamp = (t, at) => {
 };
 
 const CLAUDE_KINDS = { Read: 'read', Edit: 'edit', MultiEdit: 'edit', NotebookEdit: 'edit', Write: 'write', Bash: 'shell', BashOutput: 'shell', Grep: 'search', Glob: 'search', LS: 'search', Task: 'agent', Agent: 'agent', WebFetch: 'web', WebSearch: 'web', TodoWrite: 'todo' };
+const PI_KINDS = { read: 'read', bash: 'shell', edit: 'edit', write: 'write', grep: 'search', find: 'search', ls: 'search' };
 const CODEX_KINDS = { shell: 'shell', exec_command: 'shell', local_shell: 'shell', local_shell_call: 'shell', write_stdin: 'shell', apply_patch: 'edit', update_plan: 'todo', view_image: 'read', web_search: 'web' };
 /** A tool name → its kind (MCP tools: `mcp__server__tool` or `server.tool`-style names are 'mcp'). */
 export function toolKind(vendor, name) {
   const n = String(name || '');
   if (/^mcp__/.test(n)) return 'mcp';
-  const k = (vendor === 'codex' ? CODEX_KINDS : CLAUDE_KINDS)[n];
+  const k = (vendor === 'codex' ? CODEX_KINDS : vendor === 'local' ? PI_KINDS : CLAUDE_KINDS)[n];
   if (k) return k;
   return /__|\./.test(n) ? 'mcp' : 'other';
 }
@@ -284,7 +285,47 @@ export function parseCodex(text) {
   return t;
 }
 
-export const parseTranscript = (vendor, text) => (vendor === 'codex' ? parseCodex(text) : parseClaude(text));
+/**
+ * A pi session file (`<time>_<id>.jsonl`: a `session` header, then entries) → Transcript. Every entry in file order
+ * (a worker's session has one branch). Left out: Hauptling's injected messages (`custom_message`) and the mail the
+ * extension appends to a tool result (`<hauptling>` blocks, src/pi/hauptling.mjs). A turn is an assistant message.
+ */
+export function parsePi(text) {
+  const t = empty('local');
+  const pending = new Map();
+  const u = { in: 0, out: 0, cached: 0 };
+  let seq = 0, any = false;
+  const n = (x, k) => (Number.isFinite(x?.[k]) ? x[k] : 0);
+  const own = (content) => (Array.isArray(content) ? content.filter(c => !(c?.type === 'text' && /^\s*<hauptling>/.test(c.text || ''))) : content);
+  for (const j of jsonLines(text)) {
+    const at = stamp(t, j.timestamp);
+    if (j.type === 'session') { t.sessionId ||= typeof j.id === 'string' ? j.id : null; t.cwd ||= typeof j.cwd === 'string' ? j.cwd : null; continue; }
+    if (j.type === 'model_change' && typeof j.modelId === 'string') { t.model = j.modelId; continue; }
+    const m = j.type === 'message' ? j.message : null;
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'assistant') {
+      if (typeof m.model === 'string') t.model = m.model;
+      const usage = m.usage && typeof m.usage === 'object' ? m.usage : null;
+      if (usage) { any = true; u.in += n(usage, 'input') + n(usage, 'cacheRead') + n(usage, 'cacheWrite'); u.cached += n(usage, 'cacheRead'); u.out += n(usage, 'output'); }
+      const ctx = usage ? n(usage, 'input') + n(usage, 'cacheRead') + n(usage, 'cacheWrite') : 0;
+      const turn = t.turns.push({ id: typeof j.id === 'string' ? j.id : null, at, ctx: ctx || null }) - 1;
+      for (const c of Array.isArray(m.content) ? m.content : [{ type: 'text', text: textOf(m.content) }]) {
+        if (c?.type === 'text' && c.text?.trim()) t.messages.push({ i: seq++, at, role: 'assistant', text: c.text });
+        else if (c?.type === 'toolCall') { const call = newCall(t, seq++, at, c.id, c.name, c.arguments); call.turn = turn; t.tools.push(call); if (c.id) pending.set(c.id, call); }
+      }
+    } else if (m.role === 'user') {
+      const s = textOf(m.content);
+      if (s.trim()) t.messages.push({ i: seq++, at, role: 'user', text: s });
+    } else if (m.role === 'toolResult') {
+      const call = pending.get(m.toolCallId);
+      if (call) setResult(call, textOf(own(m.content)), m.isError);
+    }
+  }
+  if (any) t.usage = u;
+  return t;
+}
+
+export const parseTranscript = (vendor, text) => (vendor === 'codex' ? parseCodex(text) : vendor === 'local' ? parsePi(text) : parseClaude(text));
 
 /** Several transcripts of one agent (a delegator's sessions) as one, in time order. */
 export function mergeTranscripts(vendor, list) {
@@ -379,7 +420,7 @@ export function mainFiles(dir, vendor) {
 
 /** A kept transcript dir → Transcript (its sessions merged), or null when it holds none. Reads files. */
 export function loadTranscript(dir, vendor) {
-  if (!dir || !existsSync(dir) || !['claude', 'codex'].includes(vendor)) return null;
+  if (!dir || !existsSync(dir) || !['claude', 'codex', 'local'].includes(vendor)) return null;
   const list = mainFiles(dir, vendor).map(f => parseTranscript(vendor, readFileSync(join(dir, f), 'utf8')));
   return list.length ? mergeTranscripts(vendor, list) : null;
 }
@@ -433,7 +474,7 @@ export function liveTranscriptFile({ sources, vendor, sessionId }) {
  * The assistant turns (model requests) of a session so far; works on a transcript still being written (a partial last
  * line is skipped). Claude: distinct assistant messages, subagents' left out. Codex: requests closed by a token_count
  * event, so one in progress isn't counted yet.
- * @param {string|Transcript} source   a session .jsonl file (Claude or Codex, told apart by content) or a parsed Transcript
+ * @param {string|Transcript} source   a session .jsonl file (Claude, Codex or pi, told apart by content) or a parsed Transcript
  * @param {{since?: string|number|null}} [opts]   count only turns at or after this ISO time or epoch ms (Claude: when the
  *   turn's first line was written; Codex: when it ended)
  * @returns {number|null}   null when the file can't be read
@@ -443,8 +484,10 @@ export function turnCount(source, { since = null } = {}) {
   if (typeof source === 'string') {
     let text;
     try { text = readFileSync(source, 'utf8'); } catch { return null; }
-    const codex = jsonLines(text.slice(0, text.indexOf('\n') + 1 || text.length)).some(j => j.payload && /^(?:session_meta|turn_context|event_msg|response_item)$/.test(j.type));
-    t = parseTranscript(codex ? 'codex' : 'claude', text);
+    const first = jsonLines(text.slice(0, text.indexOf('\n') + 1 || text.length));
+    const codex = first.some(j => j.payload && /^(?:session_meta|turn_context|event_msg|response_item)$/.test(j.type));
+    const pi = first.some(j => j.type === 'session' && Number.isFinite(j.version));
+    t = parseTranscript(codex ? 'codex' : pi ? 'local' : 'claude', text);
   }
   if (!t) return null;
   if (since == null) return t.turns.length;

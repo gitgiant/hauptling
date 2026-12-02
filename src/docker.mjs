@@ -545,7 +545,8 @@ export function codexRateLimits(argv, { timeoutMs }) {
 }
 
 /** Each vendor's config dirs inside a slot (and inside a worker, under /home/worker/.vendor). */
-export const VENDOR_DIRS = { claude: ['claude'], codex: ['codex', 'codex-key'], agy: ['gemini'] };
+/** local: pi's session dir only (its config is written into the container by `hauptling prepare local`; no credentials). */
+export const VENDOR_DIRS = { claude: ['claude'], codex: ['codex', 'codex-key'], agy: ['gemini'], local: ['pi'] };
 
 export function slotDir(slot) {
   const d = join(home(), 'slots', slot);

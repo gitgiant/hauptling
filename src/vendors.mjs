@@ -2,7 +2,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } fr
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { detect } from './detect.mjs';
+import { PI_LAUNCH, PI_PROVIDER } from './pi/worker.mjs';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 /*
  * Worker-side vendor setup, run inside the task container right before its TUI starts
@@ -10,6 +14,7 @@ import { detect } from './detect.mjs';
  * Claude and Codex hooks are managed files in the image instead (managedFiles()).
  * Hook formats: Claude $CLAUDE_CONFIG_DIR/settings.json, Codex $CODEX_HOME/hooks.json,
  * agy ~/.gemini/config/hooks.json (agy has no UserPromptSubmit; PreInvocation runs before each model call).
+ * local (pi): the Hauptling pi extension (src/pi/hauptling.mjs) maps pi's events to these and calls `hauptling hook local`.
  */
 
 /** Events each vendor's hooks call `hauptling hook` on; every call is the worker's activity heartbeat. */
@@ -17,7 +22,68 @@ export const HOOK_EVENTS = {
   claude: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'],
   codex: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'],
   agy: ['SessionStart', 'PreInvocation', 'PostToolUse', 'Stop'],
+  local: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'],
 };
+
+/** Early compaction: pi compacts once less than this share of a model's context is free (its default: 16k tokens). */
+export const PI_COMPACT_FREE = 0.4;
+
+/**
+ * A pi worker's agent dir (~/.pi/agent, container-local), from env HAUPTLING_LOCAL ({endpoint, models: [{id, ctx,
+ * reasoning}]}, set by the broker) and HAUPTLING_BROKER: the broker proxy as its only provider (the worker token as
+ * the key, read from the environment at request time), early compaction, the Hauptling extensions, skill and rules.
+ * @returns {Record<string, string>} agent-dir-relative path → content
+ */
+export function piFiles(env = process.env, root = ROOT) {
+  let local;
+  try { local = JSON.parse(env.HAUPTLING_LOCAL || ''); } catch { throw new Error('HAUPTLING_LOCAL is missing or not JSON: a local worker needs its endpoint and models'); }
+  if (!local?.endpoint || !Array.isArray(local.models) || !local.models.length) throw new Error('HAUPTLING_LOCAL names no endpoint or models');
+  if (!env.HAUPTLING_BROKER) throw new Error('HAUPTLING_BROKER is not set');
+  const json = (v) => JSON.stringify(v, null, 2) + '\n';
+  const models = local.models.map(m => {
+    const ctx = Math.max(4096, Number(m.ctx) || 0);
+    return {
+      id: m.id, name: m.id, reasoning: Boolean(m.reasoning), input: ['text'], contextWindow: ctx, maxTokens: Math.min(16384, Math.floor(ctx / 4)),
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      // Qwen on llama.cpp: thinking on and off through the chat template (`enable_thinking`).
+      ...(m.reasoning ? { compat: { thinkingFormat: 'qwen-chat-template' } } : {}),
+    };
+  });
+  const compaction = Object.fromEntries(models.map(m => [`${PI_PROVIDER}/${m.id}`, {
+    reserveTokens: Math.max(16384, Math.round(m.contextWindow * PI_COMPACT_FREE)), keepRecentTokens: Math.min(20000, Math.round(m.contextWindow * 0.15)),
+  }]));
+  return {
+    'models.json': json({
+      providers: {
+        [PI_PROVIDER]: {
+          name: `Hauptling local (${local.endpoint})`,
+          baseUrl: `${env.HAUPTLING_BROKER.replace(/\/+$/, '')}/local/${encodeURIComponent(local.endpoint)}/v1`,
+          api: 'openai-completions',
+          apiKey: '$HAUPTLING_TOKEN',
+          compat: { supportsDeveloperRole: false, supportsReasoningEffort: false, supportsStore: false, maxTokensField: 'max_tokens' },
+          models,
+        },
+      },
+    }),
+    'settings.json': json({
+      defaultProvider: PI_PROVIDER,
+      defaultModel: models[0].id,
+      defaultThinkingLevel: 'medium',
+      defaultProjectTrust: 'never',
+      defaultTools: PI_LAUNCH[PI_LAUNCH.indexOf('--tools') + 1].split(','),
+      quietStartup: true,
+      cacheWarming: 'off',
+      // A request may wait in the broker's queue for the endpoint up to 10 min (src/local.mjs).
+      httpIdleTimeoutMs: 900e3,
+      compaction: { enabled: true, modelOverrides: compaction },
+      // The guard first, so mail the Hauptling extension appends to a tool result is never cut.
+      extensions: [join(root, 'src', 'pi', 'context-guard.mjs'), join(root, 'src', 'pi', 'hauptling.mjs')],
+      skills: [join(root, 'skills', 'hauptling-worker')],
+    }),
+    'APPEND_SYSTEM.md': readFileSync(join(root, 'src', 'pi', 'APPEND_SYSTEM.md'), 'utf8'),
+  };
+}
+
 
 const readJson = (p, d = {}) => (existsSync(p) ? JSON.parse(readFileSync(p, 'utf8') || '{}') : d);
 const writeJson = (p, v) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, JSON.stringify(v, null, 2) + '\n'); };
@@ -112,6 +178,10 @@ export function prepare(vendor, dir, home = homedir(), { env = process.env, run 
     s.permissions.allow = [...new Set([...(s.permissions.allow || []), 'command(hauptling)'])];
     s.statusLine = { type: 'command', command: 'hauptling usage agy' };
     writeJson(settingsPath, s);
+  } else if (vendor === 'local') {
+    // pi: its whole config is written fresh (nothing of the slot's but its session dir is mounted).
+    const agentDir = env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent');
+    for (const [rel, content] of Object.entries(piFiles(env))) { mkdirSync(dirname(join(agentDir, rel)), { recursive: true }); writeFileSync(join(agentDir, rel), content); }
   } else throw new Error(`Unknown vendor ${vendor}`);
 }
 
@@ -157,10 +227,12 @@ export function hookInput(vendor, raw) {
 /** Vendor-specific hook stdout for injected context (while working) or a stop block (mail arrived at Stop). */
 export function hookOutput(vendor, event, { context, block }) {
   if (block) {
+    if (vendor === 'local' && event === 'PreToolUse') return { block }; // the pi extension blocks the tool call
     if (event !== 'Stop') return hookOutput(vendor, event, { context: block });
-    return vendor === 'agy' ? { decision: 'continue', reason: block } : { decision: 'block', reason: block };
+    return vendor === 'agy' ? { decision: 'continue', reason: block } : vendor === 'local' ? { block } : { decision: 'block', reason: block };
   }
   if (!context) return null;
+  if (vendor === 'local') return event === 'Stop' ? null : { context }; // the pi extension injects it (src/pi/hauptling.mjs)
   if (vendor === 'agy') {
     if (event === 'SessionStart') return { injectSteps: [{ systemMessage: { systemMessage: context } }] };
     if (event === 'PreInvocation') return { injectSteps: [{ ephemeralMessage: context }] };

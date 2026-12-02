@@ -2,6 +2,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { kvDel, kvGet, kvSet } from './db.mjs';
 import * as triage from './triage.mjs';
+import { PI_LAUNCH } from './pi/worker.mjs';
 
 /**
  * Local model endpoints (PRD "Local models"): llama.cpp servers or routers on the tailnet, OpenAI-compatible.
@@ -27,6 +28,44 @@ export function localConfig(cfg) {
   const endpoints = (Array.isArray(l.endpoints) ? l.endpoints : []).filter(e => e?.name && e?.url)
     .map(e => ({ api: 'openai', ...e, url: trimUrl(e.url), models: e.models || {}, jobs: { ...(l.jobs || {}), ...(e.jobs || {}) } }));
   return { endpoints };
+}
+
+/** Real context a worker model needs (PRD: refused under 48k). */
+export const WORKER_MIN_CTX = 48 * 1024;
+/** Context assumed for a model whose real context isn't known (not loaded, no `ctx` in models.json). */
+export const DEFAULT_WORKER_CTX = WORKER_MIN_CTX;
+
+/**
+ * The `local` worker vendor as a models.json vendor entry (it isn't one: `local` is a top-level key): every endpoint's
+ * models its `jobs.worker` allows (default all), discovered (`discovered`, from `createLocal().discovered()`) or
+ * configured, tier 0 unless set, price 0. A model on several endpoints belongs to the first.
+ */
+export function localVendor(cfg, discovered = null) {
+  const models = [], seen = new Set();
+  for (const ep of localConfig(cfg).endpoints) {
+    const found = discovered?.endpoints?.find(e => e.name === ep.name)?.models || [];
+    const allowed = Array.isArray(ep.jobs.worker) ? ep.jobs.worker : null;
+    for (const id of [...found.map(m => m.id), ...Object.keys(ep.models)]) {
+      if (seen.has(id) || (allowed && !allowed.includes(id))) continue;
+      seen.add(id);
+      const m = found.find(x => x.id === id) || {}, c = ep.models[id] || {};
+      models.push({ id, model: id, tier: Number.isInteger(c.tier) ? c.tier : 0, endpoint: ep.name, ctx: m.ctx ?? c.ctx ?? null, loaded: m.loaded ?? null,
+        reasoning: typeof c.reasoning === 'boolean' ? c.reasoning : /qwen/i.test(id), usd_in: 0, usd_out: 0, usd_cache: 0, notes: `local, endpoint ${ep.name}` });
+    }
+  }
+  const l = cfg?.local || {};
+  return { enabled: cfg?.vendors?.local?.enabled !== false, launch: Array.isArray(l.launch) ? l.launch : PI_LAUNCH, models };
+}
+
+/** models.json with `vendors.local` added (not in `order`, so no rotation picks it). */
+export const withLocalVendor = (cfg, discovered = null) => ({ ...cfg, vendors: { ...cfg.vendors, local: localVendor(cfg, discovered) } });
+
+/** What a pi worker's `hauptling prepare local` needs (env HAUPTLING_LOCAL): its endpoint and that endpoint's worker models. */
+export function workerLocalEnv(vendorEntry, model) {
+  const m = vendorEntry.models.find(x => x.id === model);
+  if (!m) throw new Error(`No local model "${model}"`);
+  const models = vendorEntry.models.filter(x => x.endpoint === m.endpoint).map(x => ({ id: x.id, ctx: x.ctx || DEFAULT_WORKER_CTX, reasoning: x.reasoning }));
+  return JSON.stringify({ endpoint: m.endpoint, models });
 }
 
 /** Checks a name and URL for `local add`. */
@@ -387,6 +426,9 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     return { since, jobs: q('job'), agents: q('agent').filter(r => r.key) };
   }
 
+  /** Discovered models per endpoint, without the db (models.json's `vendors.local`, see `localVendor`). */
+  const discovered = () => ({ endpoints: endpoints().map(ep => ({ name: ep.name, models: stateOf(ep.name).models })) });
+
   /** Every endpoint's state and models, for `local list`, `models` and the dashboard. */
   function list() {
     return {
@@ -431,7 +473,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     }
   }
 
-  return { start, stop, refresh, check, call, handle, setPaused, setJob, jobOn, paused, list, chips, usage, test, api, choose, acquire };
+  return { start, stop, refresh, check, call, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire };
 }
 
 /** `hauptling local list` as text. */
