@@ -9,6 +9,7 @@ import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import * as sessions from '../src/sessions.mjs';
 import { slotSources } from '../src/improve.mjs';
+import * as A from '../src/agents.mjs';
 
 // Self-improvement loop, part A, in the broker: an ended agent's transcript is kept and it is measured; a
 // `delegator run` CLI's sessions are recorded and kept at `delegator end`; `improve backfill|show|stats`.
@@ -89,7 +90,7 @@ test('a parked agent that ends: its saved session is kept, not the older copy le
   await settle();
   await core.call('hook', { vendor: 'claude', event: 'Stop' }, who(a));
   await settle();
-  assert.equal(row(a).state, 'parked');
+  assert.equal(A.shown(row(a)), 'parked');
   // The slot's copy is older than the saved one (another start in the slot replaced it, say).
   put(join(host.slot('hl-w1'), 'claude/projects/-work/sess-park-1.jsonl'), '{}\n', new Date('2026-11-01'));
   await core.call('kill', { agent: a });

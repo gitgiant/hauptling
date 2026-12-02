@@ -7,6 +7,7 @@ import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import * as A from '../src/agents.mjs';
 
 // Parking (PRD "Parking"): Docker and gh stubbed; the session copy itself is covered by sessions.test.mjs.
 
@@ -104,7 +105,7 @@ test('report → parked: container removed, slot free, a queued agent starts in 
   await core.call('hook', { vendor: 'claude', event: 'Stop' }, who(a));
   await settle();
 
-  assert.equal(row(a).state, 'parked');
+  assert.equal(A.shown(row(a)), 'parked');
   assert.ok(host.calls.some(c => c[0] === 'stop' && c[2] === a));
   assert.deepEqual(host.sessions.saved, [{ slot: 'hl-w1', vendor: 'claude', id: a, sessionId: 'sess-a' }]);
   assert.match(db.prepare("SELECT value FROM kv WHERE key = ?").get(`screen:${a}`).value, /screen of/);
@@ -134,7 +135,7 @@ test('a quiet reported worker is parked by the watchdog; one reworked first keep
   assert.equal(row(job.agent).state, 'working');
   db.prepare('UPDATE agents SET idle = 1 WHERE id IN (?, ?)').run(a, b); // both ended their turn (the Stop-hook timer was lost, e.g. a broker restart)
   await core.watch(Date.now() + 3 * 60e3);
-  assert.equal(row(other).state, 'parked');
+  assert.equal(A.shown(row(other)), 'parked');
   assert.equal(row(job.agent).state, 'working');
   assert.ok(!host.calls.some(c => c[0] === 'stop' && c[2] === job.agent));
   assert.equal(db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ?').get(other).n, 0);
@@ -236,7 +237,7 @@ test('CI failure and restart unpark a parked worker too', async () => {
   await core.call('report', { text: 'fixed CI' }, core.authenticate(row(a).token, 'ADMIN'));
   await core.call('hook', { vendor: 'claude', event: 'Stop' }, core.authenticate(row(a).token, 'ADMIN'));
   await settle();
-  assert.equal(row(a).state, 'parked');
+  assert.equal(A.shown(row(a)), 'parked');
   const r = await core.call('restart', { agent: a });
   assert.equal(r.restarted, a);
   await settle();
@@ -281,21 +282,21 @@ test('pause holds a parked agent without Docker; unpause after a failed gate unp
   host.unpauseWorker = async () => { throw new Error('no container to unpause'); };
   const a = await parked();
   await core.call('pause', { agent: a });
-  assert.equal(row(a).state, 'paused');
-  assert.equal(row(a).paused_state, 'parked');
+  assert.equal(A.shown(row(a)), 'paused');
+  assert.deepEqual([row(a).state, row(a).container], ['done', 'none']); // paused while parked
   assert.equal((await core.call('test.claim', { wait: 0 }, runner)).job, null); // its gate is held
   await core.call('unpause', { agent: a });
-  assert.equal(row(a).state, 'parked');
+  assert.equal(A.shown(row(a)), 'parked');
 
   await core.call('pause', { agent: a });
   await core.call('merge', { agent: a }).catch(() => {}); // no passing gate yet: refused, nothing changes
-  assert.equal(row(a).state, 'paused');
+  assert.equal(A.shown(row(a)), 'paused');
   await core.call('unpause', { agent: a });
   const job = await claim();
   await core.call('pause', { agent: a });
   await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 0, failed: 1, skipped: 0, failures: [], duration_s: 1 } }, runner);
   await settle();
-  assert.equal(row(a).state, 'paused'); // the result waits for unpause
+  assert.equal(A.shown(row(a)), 'paused'); // the result waits for unpause
   await core.call('unpause', { agent: a });
   await settle();
   assert.equal(row(a).state, 'working');
@@ -332,7 +333,7 @@ test('paused queued agents count toward no limit: an unpaused one starts past th
   await s.core.call('slots.set', { slots: ['hl-w1'] });
   const next = await s.spawn('the one I want');
   assert.equal(s.row(next).state, 'working');
-  assert.ok(queued.every(id => s.row(id).state === 'paused'));
+  assert.ok(queued.every(id => A.shown(s.row(id)) === 'paused'));
 });
 
 test('pause and unpause with nobody waiting only freeze: no parking', async () => {
@@ -340,7 +341,7 @@ test('pause and unpause with nobody waiting only freeze: no parking', async () =
   for (const id of s.ids) await s.pause(id);
   await s.core.poll();
   await settle();
-  assert.ok(s.ids.every(id => s.row(id).state === 'paused' && !s.row(id).parked));
+  assert.ok(s.ids.every(id => A.shown(s.row(id)) === 'paused' && !s.row(id).parked));
   assert.ok(!s.host.calls.some(c => c[0] === 'stop'));
   await s.core.call('unpause', { agent: s.ids[0] });
   assert.equal(s.row(s.ids[0]).state, 'working');
@@ -354,8 +355,8 @@ test('the longest-paused worker gives way to a queued agent; unpaused, it is que
   const next = await s.spawn('needs a place');
   assert.equal(s.row(next).state, 'working');
   assert.equal(s.row(next).slot, 'hl-w2');
-  assert.deepEqual([s.row(b).state, s.row(b).paused_state, s.row(b).parked], ['paused', 'working', 1]);
-  assert.ok([a, c].every(id => s.row(id).state === 'paused' && !s.row(id).parked), 'only as many as needed');
+  assert.deepEqual([A.shown(s.row(b)), s.row(b).state, s.row(b).container], ['paused', 'working', 'none']);
+  assert.ok([a, c].every(id => A.shown(s.row(id)) === 'paused' && !s.row(id).parked), 'only as many as needed');
   assert.deepEqual(s.host.sessions.saved, [{ slot: 'hl-w2', vendor: 'claude', id: b, sessionId: `sess-${b}` }]);
   assert.match(s.db.prepare('SELECT value FROM kv WHERE key = ?').get(`screen:${b}`).value, /screen of/);
   assert.match(s.events(b).find(e => e.kind === 'parked').text, new RegExp(`paused, slot needed by ${next}`));
@@ -365,9 +366,9 @@ test('the longest-paused worker gives way to a queued agent; unpaused, it is que
 
   // Unpaused while every place is taken: it parks the next paused one and goes ahead of an older queued agent.
   const waiting = await s.spawn('also queued');
-  assert.equal(s.row(a).parked, 1, 'a, paused second, made room for it');
+  assert.equal(A.held(s.row(a)), true, 'a, paused second, made room for it');
   const later = await s.spawn('queued behind');
-  assert.equal(s.row(c).parked, 1);
+  assert.equal(A.held(s.row(c)), true);
   const last = await s.spawn('nothing left to park');
   assert.equal(s.row(last).state, 'queued');
   await s.core.call('unpause', { agent: b });
@@ -376,7 +377,7 @@ test('the longest-paused worker gives way to a queued agent; unpaused, it is que
   await s.core.call('kill', { agent: waiting });
   await settle();
   assert.equal(s.row(b).state, 'working');
-  assert.equal(s.row(b).parked, 0);
+  assert.equal(A.held(s.row(b)), false);
   assert.equal(s.row(last).state, 'queued');
   assert.equal(s.row(later).state, 'working');
   const start = s.host.starts.filter(o => o.id === b).at(-1);
@@ -392,7 +393,7 @@ test('an already waiting agent gets the slot as soon as the worker is paused; pa
   const next = await s.spawn();
   assert.equal(await s.head(next), `Queued: waiting for a free worker (maxWorkers 1, busy: ${a})`);
   await s.pause(a);
-  assert.equal(s.row(a).parked, 1);
+  assert.equal(A.held(s.row(a)), true);
   assert.equal(s.row(next).state, 'working');
   assert.deepEqual(s.core.freeSlots('claude'), ['hl-w2'], 'only the new one holds a slot');
   await s.core.call('kill', { agent: a });
@@ -415,10 +416,10 @@ test('a paused reported worker that gives way is an ordinary parked one', async 
   await settle();
   await s.pause(a);
   const next = await s.spawn();
-  assert.deepEqual([s.row(a).state, s.row(a).paused_state, s.row(a).parked], ['paused', 'parked', 0]);
+  assert.deepEqual([A.shown(s.row(a)), s.row(a).state, s.row(a).container], ['paused', 'done', 'none']);
   assert.equal(s.row(next).state, 'working');
   await s.core.call('unpause', { agent: a });
-  assert.equal(s.row(a).state, 'parked');
+  assert.equal(A.shown(s.row(a)), 'parked');
 });
 
 // Brought back after its report (PRD "Merge gate" → "Brought back after its report").
@@ -551,7 +552,7 @@ test('a peer-woken worker that finished answering parks again; the later merge s
   await core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, who(a));
   await core.call('hook', { vendor: 'claude', event: 'Stop' }, who(a));
   await settle();
-  assert.equal(row(a).state, 'parked');
+  assert.equal(A.shown(row(a)), 'parked');
   await gatePass(core, runner, job);
   await settle();
   assert.equal(row(a).state, 'merged');

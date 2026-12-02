@@ -90,13 +90,13 @@ const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
-const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'paused_state', 'parked', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions', 'protected'];
+const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'container', 'paused_at', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions', 'protected'];
 /** Test job columns mirrored to the hub (`test` events). */
 const TEST_FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
 /** What a satellite's spawn command carries of the hub's agent row. */
 const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'branch', 'brief', 'title', 'test_writer', 'role', 'depends_on', 'start_from', 'effort', 'gpu'];
 /** Mirrored columns whose change may free a place, or make a paused worker hold one. */
-const PLACE_FIELDS = ['state', 'parked', 'paused_state'];
+const PLACE_FIELDS = ['state', 'container', 'paused_at'];
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
@@ -897,7 +897,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!local || satellite) return;
     const cfg = models();
     const running = db.prepare(`SELECT * FROM agents WHERE vendor = 'local' AND role = 'impl' AND host = 'hub' AND escalated IS NULL AND (${A.sql.midTask()} OR ${A.sql.paused()})`).all()
-      .filter(a => !A.paused(a) || (a.parked && localState(a.id).parked));
+      .filter(a => !A.paused(a) || (A.gaveWay(a) && localState(a.id).parked));
     for (const e of local.list().endpoints) {
       const key = `local:unavail:${e.name}`;
       const mine = running.filter(a => localEndpoint(a.model, cfg) === e.name);
@@ -1225,7 +1225,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const cur = agentRow(id);
     if (!A.paused(cur)) return false;
     // A reported worker is an ordinary parked one from here; one mid-task resumes when unpaused.
-    update(id, cur.paused_state === 'done' ? { paused_state: 'parked', idle: 0 } : { parked: 1, idle: 0 });
+    agents.giveWay(id, { idle: 0 });
     setStatus(id, `paused (parked): ${a.title}`.slice(0, STATUS_MAX));
     emit(a.delegator, id, 'parked', `${id} parked: ${why || `paused, slot needed by ${by}`}${saved.length ? '' : ' (no session saved: it will start fresh)'}. \`hauptling unpause ${id}\` queues it again.`);
     return true;
@@ -1879,7 +1879,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return Promise.resolve().then(fn).catch(async e => {
       const cur = agentRow(a.id);
       if (!A.starting(cur)) {
-        log(`start ${a.id} (${cur?.state} meanwhile): ${e.message}`);
+        log(`start ${a.id} (${A.shown(cur)} meanwhile): ${e.message}`);
         if (cur && A.finished(cur)) await abandon(cur);
         return;
       }
@@ -1895,7 +1895,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   /** A start that ran on after its agent was failed (watchdog) or killed: the container it made goes, and a killed one's clone. */
   async function abandon(a) {
-    log(`start of ${a.id} ran on after it was ${a.state}: removing its container`);
+    log(`start of ${a.id} ran on after it was ${A.shown(a)}: removing its container`);
     if (!a.slot) return;
     await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
     if (A.killed(a) && a.dir) await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
@@ -1925,7 +1925,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function promote(a) {
     const open = db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id);
     const to = open || asking(a.id) ? agents.block : a.unpark && peerWoken(a.id) ? agents.report : agents.work;
-    to(a.id, { ...STARTED, unpark: null, parked: 0, idle: 0, base: await baseOf(a), usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+    to(a.id, { ...STARTED, unpark: null, idle: 0, base: await baseOf(a), usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
     const { state } = agentRow(a.id);
     mail.touch(db, a.id);
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
@@ -1942,7 +1942,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // A restart in flight here: the old CLI may still be talking; the restart decides.
     if (!a || !A.starting(a) || changing.has(id)) return;
     const state = await promote(a);
-    log(`${id} was ${a.state} (${a.step || 'no step'}) but its worker called in: now ${state}`);
+    log(`${id} was ${A.shown(a)} (${a.step || 'no step'}) but its worker called in: now ${state}`);
     if (A.restarting(a)) await releaseHeldWork(id);
   }
   /**
@@ -1962,7 +1962,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (A.restarting(a)) await releaseHeldWork(a.id);
       return { adopted: a.id, state };
     }
-    log(`recovering ${a.id}: ${a.state}${a.unpark ? ' (unpark)' : ''} at ${a.step || 'no step'}, CLI ${cli}; continuing the start on ${a.slot}`);
+    log(`recovering ${a.id}: ${A.shown(a)}${a.unpark ? ' (unpark)' : ''} at ${a.step || 'no step'}, CLI ${cli}; continuing the start on ${a.slot}`);
     return { continued: a.id, cli, run: tracked(a, () => continueStart(a, cli)) };
   }
   /** The rest of a start cut short: the clone reused, one container (its fixed name), the CLI started. */
@@ -2092,7 +2092,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));
     kvCleanAgent(db, a.id);
     screens.delete(a.id);
-    agents.end(a.id, state, { idle: 0, paused_state: null, parked: 0 });
+    agents.end(a.id, state, { idle: 0 });
     setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
     // Review (PRD "Software Factory"): an implementer's reviewer ends with it; a reviewer gone mid-round is replaced.
     const row = agentRow(a.id);
@@ -2154,7 +2154,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       emit(a.delegator, a.id, 'map-rework', `${a.id} (plan ${m.p.id}, script map ${m.t.name}) is needed again (${why}), but a script map has no worker to rework it. Fix it by hand on ${a.branch}, or \`hauptling kill ${a.id}\`, then \`hauptling plan retry ${m.p.id} ${m.t.name}\` (maybe after \`plan map-script\`).`, now(), { plan: m.p.id, task: m.t.name });
       return;
     }
-    agents.queue(a.id, { unpark: String(why).slice(0, 200), idle: 0, paused_state: null });
+    agents.queue(a.id, { unpark: String(why).slice(0, 200), idle: 0 });
     setStatus(a.id, `queued: unparking (${why})`.slice(0, STATUS_MAX));
     later(`unpark ${a.id}`, () => startQueued(a.delegator));
   }
@@ -2174,15 +2174,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // A goal's planner reads the latest base each time it is woken (PRD "Software Factory" part 4).
     if (a.role === 'plan' && !newClone) await syncToBase(a).catch(e => log(`unpark ${a.id}: moving to the latest base failed: ${e.message}`));
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
-    const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: Boolean(a.parked) } });
+    const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: a.unpark === A.UNPAUSED } });
     if (!restored.length) options.resumeArgv = undefined; // nothing to resume: a fresh launch with the parked preamble
     if (await ended(a.id)) return;
     const why = agentRow(a.id).unpark || 'needed again';
     await host.startWorker(options);
     if (await stillStarting(a)) {
       // One paused while it waited for your answer still does; one a peer woke is still reported.
-      const to = asking(a.id) || (a.parked && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) ? agents.block : peerWoken(a.id) ? agents.report : agents.work;
-      to(a.id, { ...STARTED, unpark: null, parked: 0, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
+      const to = asking(a.id) || (a.unpark === A.UNPAUSED && db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) ? agents.block : peerWoken(a.id) ? agents.report : agents.work;
+      to(a.id, { ...STARTED, unpark: null, base: a.base, idle: 0, usage_start: a.usage_start ?? JSON.stringify(windowSnapshot(db, a.vendor, a.model)) });
       const { state } = agentRow(a.id);
       setStatus(a.id, `${state}: ${a.title}`.slice(0, STATUS_MAX));
     } else if (A.finished(agentRow(a.id))) return; // else its worker called in first (proof of life): still unparked
@@ -2200,12 +2200,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvDel(db, `peer-woken:${id}`);
     if (A.parked(cur)) { if (Object.keys(fields).length) update(id, fields); unpark(cur, why); return; }
     if (A.unparking(cur)) { if (Object.keys(fields).length) update(id, fields); return; } // already coming back
-    if (A.paused(cur) || A.restarting(cur)) {
-      const held = cur.paused_state === 'queued' ? 'queued' : ['parked', 'unpark'].includes(cur.paused_state) ? 'unpark' : 'working';
-      update(id, { ...fields, paused_state: held });
-      return;
-    }
-    agents.work(id, { ...fields,  });
+    if (A.restarting(cur) || A.pausedQueued(cur)) { if (Object.keys(fields).length) update(id, fields); return; }
+    // Paused: back at work, still paused. Paused while parked, it is unparked when unpaused.
+    if (A.paused(cur)) agents.work(id, { ...fields, paused_at: cur.paused_at, ...(A.pausedReported(cur) && !A.frozen(cur) ? { unpark: 'reworked while paused' } : {}) });
+    else agents.work(id, fields);
   }
 
   // ---------- brought back after its report (PRD "Merge gate" → "Brought back after its report") ----------
@@ -2290,7 +2288,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!asking(id)) return;
     kvDel(db, `question:${id}`);
     const a = agentRow(id);
-    if (A.pausedBlocked(a)) update(id, { paused_state: 'working' });
+    if (A.pausedBlocked(a)) agents.work(id, { paused_at: a.paused_at }); // still paused: it resumes working
     if (!A.blocked(a)) return;
     agents.work(id);
     setStatus(id, `working: ${a.title}`.slice(0, STATUS_MAX));
@@ -2432,7 +2430,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const a = agentRow(who.agent);
     const body = bounded(text, MAIL_MAX, 'Report');
     const fields = reportFields({ status, followups, questions });
-    if (!A.atWork(a)) throw new Error(`Agent is ${a.state}`);
+    if (!A.atWork(a)) throw new Error(`Agent is ${A.shown(a)}`);
     if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
     if (a.role === 'plan') throw new Error('A planner submits its plan instead of a report: `hauptling goal submit .hauptling/plan.json`, then write .hauptling/notes.md and end your turn');
     if (a.role === 'verify') throw new Error('The final reviewer gives a verdict instead of a report: `hauptling goal verdict --file .hauptling/verdict.json`');
@@ -3208,7 +3206,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function itemMapDigest(p, name) {
     const rec = planMaps(p)[name];
     if (!rec) return `Map task ${name} (plan ${p.id}): not started.`;
-    const lines = (rec.batches || []).map(b => { const x = taskAgent(p.id, b.name); return `- ${b.name} (${b.items.length} items; ${x ? `${x.id}, ${x.state}` : 'no agent'}): ${x?.report || '(no report)'}`; });
+    const lines = (rec.batches || []).map(b => { const x = taskAgent(p.id, b.name); return `- ${b.name} (${b.items.length} items; ${x ? `${x.id}, ${A.shown(x)}` : 'no agent'}): ${x?.report || '(no report)'}`; });
     return [`Map task ${name} (plan ${p.id}): ${rec.items} items in ${lines.length} batch${lines.length === 1 ? '' : 'es'} of up to ${rec.batch}.`, ...lines].join('\n');
   }
   /** Writes the map files (mapFilesFor) into the agent's clone; the brief names them. */
@@ -3314,7 +3312,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (slug && src.pr_number && github.prClose) Promise.resolve(github.prClose(slug, src.pr_number, `Partial: its leftovers went to ${made.id}, which goes on from this branch (hauptling).`)).catch(e => log(`close PR ${src.id}: ${e.message}`));
     }
     kvDel(db, `dep-lost:${src.id}`);
-    emit(p.delegator, made.id, 'map-leftovers', `${made.id} (plan ${p.id}, task ${src.task}) takes the leftovers of ${prev ? `${prev.source}: ${src.id}, the follow-up before it, was ${src.state}` : `${src.id} (partial)`}${from ? `, going on from ${from}` : ''}`, now(), { plan: p.id, task: src.task, map: mapName, source: src.id, gen });
+    emit(p.delegator, made.id, 'map-leftovers', `${made.id} (plan ${p.id}, task ${src.task}) takes the leftovers of ${prev ? `${prev.source}: ${src.id}, the follow-up before it, was ${A.shown(src)}` : `${src.id} (partial)`}${from ? `, going on from ${from}` : ''}`, now(), { plan: p.id, task: src.task, map: mapName, source: src.id, gen });
     await startQueued(p.delegator);
     return { plan: p.id, task: src.task, id: made.id, replaces: src.id, state: agentRow(made.id).state };
   }
@@ -3337,9 +3335,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const a = taskAgent(p.id, task);
     const rec = a && mapRec(p, task);
     const rerun = rec?.state === 'sample-failed' && A.waiting(a);
-    if (a && rec && !rerun && !A.lost(a)) throw new Error(`${task} (${a.id}) is ${rec.state === 'reported' ? 'reported' : `${a.state}${['sample', 'full'].includes(rec.state) ? `, in its ${rec.state} run` : ''}`}: a script is replaced only before the task starts, after its sample didn't come out clean, or once it is lost`);
+    if (a && rec && !rerun && !A.lost(a)) throw new Error(`${task} (${a.id}) is ${rec.state === 'reported' ? 'reported' : `${A.shown(a)}${['sample', 'full'].includes(rec.state) ? `, in its ${rec.state} run` : ''}`}: a script is replaced only before the task starts, after its sample didn't come out clean, or once it is lost`);
     db.prepare('UPDATE plans SET tasks = ? WHERE id = ?').run(JSON.stringify(tasks.map(x => (x.name === task ? { ...x, map: { ...x.map, script } } : x))), p.id);
-    if (!rerun) return { plan: p.id, task, stored: true, ...(a ? { agent: a.id, state: a.state } : {}) };
+    if (!rerun) return { plan: p.id, task, stored: true, ...(a ? { agent: a.id, state: A.shown(a) } : {}) };
     await mapQueue(planRow(p.id), { ...t, map: { ...t.map, script } }, a.id, rec.items ?? null, (rec.version || 1) + 1);
     return { plan: p.id, task, agent: a.id, state: agentRow(a.id).state, version: (rec.version || 1) + 1 };
   }
@@ -3638,7 +3636,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const rules = [...Object.entries(own), ...Object.entries(REGENERATE)]
       .filter(([g, argv]) => typeof g === 'string' && Array.isArray(argv) && argv.length && argv.every(x => typeof x === 'string'))
       .map(([g, argv]) => ({ re: globRegex(g), argv }));
-    const live = Boolean(host.workerExec && a.slot && !a.parked && A.atWork(agentRow(a.id)));
+    const live = Boolean(host.workerExec && a.slot && A.atWork(agentRow(a.id)));
     for (let stop = 0; live && stop < 20; stop++) {
       const files = (await git(a, ['diff', '--name-only', '--diff-filter=U']).catch(() => '')).split('\n').filter(Boolean);
       if (!files.length) break;
@@ -3752,7 +3750,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const a = taskAgent(p.id, t.name);
         const tw = a?.depends_on && A.waiting(a) ? agentRow(a.depends_on) : null;
         const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(tw?.id || a.id)?.text ?? null : null;
-        return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, ...(tw ? { testWriter: tw.id, testWriterState: tw.state } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(t.map ? { map: mapShow(p, t) } : {}) };
+        return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, ...(tw ? { testWriter: tw.id, testWriterState: A.shown(tw) } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(t.map ? { map: mapShow(p, t) } : {}) };
       }),
     };
   }
@@ -3778,7 +3776,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const batches = (rec?.batches || []).map(b => {
       const a = taskAgent(p.id, b.name);
       const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
-      return { task: b.name, agent: a?.id ?? null, state: a?.state ?? null, items: b.items.length, ...(a && followupOf(a.id) ? { followup: true } : {}), ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
+      return { task: b.name, agent: a?.id ?? null, state: A.shown(a) ?? null, items: b.items.length, ...(a && followupOf(a.id) ? { followup: true } : {}), ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
     });
     if (t.map.script) {
       const f = rec?.followup && agentRow(rec.followup);
@@ -3821,7 +3819,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const goal = delegatorRow(p.delegator)?.kind === 'goal' || db.prepare('SELECT 1 FROM goals WHERE plan = ?').get(p.id);
       if (goal || !dry || !A.exited(cur)) {
         const states = goal ? 'killed, failed or closed' : 'killed, failed, closed or exited';
-        throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a ${states} task`);
+        throw new Error(`${task} is ${A.shown(cur)} (${cur.id}): retry is for a ${states} task`);
       }
     }
     if (cur && followupOf(cur.id)) { // a lost leftovers follow-up: spawned again, its brief and start kept
@@ -3853,7 +3851,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     releasePlan(p.id);
     await startQueued(p.delegator);
     const now_ = agentRow(mail.resolve(db, made.id));
-    return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: now_.state };
+    return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: A.shown(now_) };
   }
   /**
    * A retry's replacement rows, made in one transaction that rechecks the plan and task: both may have changed
@@ -3883,7 +3881,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (!A.ended(agentRow(a.id))) agents.kill(a.id, { idle: 0 }); // its state isn't mirrored yet
     } else {
       await lifecycle(a.id, async x => {
-        if (!A.exited(x)) throw new Error(`${x.task} is ${x.state} (${x.id}) now: not retried`);
+        if (!A.exited(x)) throw new Error(`${x.task} is ${A.shown(x)} (${x.id}) now: not retried`);
         await cleanup(x, 'killed', { resumeQueue: false });
       });
     }
@@ -3911,7 +3909,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (cur) kvDel(db, `dep-lost:${cur.id}`);
     await startQueued(p.delegator);
     const now_ = agentRow(mail.resolve(db, made.id));
-    return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: now_.state };
+    return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: A.shown(now_) };
   }
 
   /** `hauptling plan detach P TASK`: the task drops its dependencies and goes on from base (moved there when it reports). */
@@ -4317,7 +4315,7 @@ ${footer}`;
   function goalDigest(g, notes, event) {
     const p = g.plan && planRow(g.plan);
     const retries = goalJson(g.retries, {});
-    const tasks = p ? planTasks(p).map(t => { const a = taskAgent(p.id, t.name); return { name: t.name, state: a?.state, agent: a?.id, dependsOn: t.dependsOn, pr: a?.pr_url, covers: t.covers, retries: retries[t.name] || 0, report: a?.report, failure: a && !A.merged(a) ? kvGet(db, `fail-digest:${a.id}`) : null }; }) : [];
+    const tasks = p ? planTasks(p).map(t => { const a = taskAgent(p.id, t.name); return { name: t.name, state: A.shown(a), agent: a?.id, dependsOn: t.dependsOn, pr: a?.pr_url, covers: t.covers, retries: retries[t.name] || 0, report: a?.report, failure: a && !A.merged(a) ? kvGet(db, `fail-digest:${a.id}`) : null }; }) : [];
     return goals.plannerDigest({ goal: g, finalFailure: kvGet(db, `fail-digest:${g.id}`), requirements: goalJson(g.requirements, []), tasks, notes, event, budget: goalBudget(g), estimate: goalEstimate(g) });
   }
 
@@ -4495,7 +4493,7 @@ ${footer}`;
     const fresh = checkPlan(input, opts);
     for (const t of old) {
       const a = taskAgent(p.id, t.name);
-      if (!fresh.some(n => n.name === t.name) && a && !unstarted(a)) errors.push(`task ${t.name} has started (${a.state}, ${a.id}): keep it in the plan`);
+      if (!fresh.some(n => n.name === t.name) && a && !unstarted(a)) errors.push(`task ${t.name} has started (${A.shown(a)}, ${a.id}): keep it in the plan`);
     }
     if (errors.length) throw new Error(`Amendment refused:\n- ${errors.join('\n- ')}`);
     const merged = fresh.map(t => { const prev = old.find(o => o.name === t.name); const a = prev && taskAgent(p.id, t.name); return a && !unstarted(a) ? prev : t; });
@@ -4563,7 +4561,7 @@ ${footer}`;
   async function goalCancelTask(who, args) { return cancelTask(plannerTask(who, args.task).g, args); }
   async function cancelTask(g, { task }) {
     const a = taskAgent(g.plan, task);
-    if (a && !A.unstarted(a) && !A.lost(a)) throw new Error(`${task} has started (${a.state}): only unstarted tasks can be cancelled`);
+    if (a && !A.unstarted(a) && !A.lost(a)) throw new Error(`${task} has started (${A.shown(a)}): only unstarted tasks can be cancelled`);
     if (mapStarted(a)) throw new Error(`${task} has fanned out into batches: only unstarted tasks can be cancelled`);
     const p = planRow(g.plan);
     if (mapOfBatch(p, task)) throw new Error(`${task} is a batch of map task ${mapOfBatch(p, task)}: it can't be cancelled on its own`);
@@ -4979,7 +4977,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const tasks = p ? planTasks(p).map(t => {
       const a = taskAgent(p.id, t.name);
       const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
-      return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status, retries: retries[t.name] || 0, report: a?.report ?? null, spent: a ? goals.agentSpend(goalJson(a.usage, null)) : null, ...(t.map ? { map: mapShow(p, t) } : {}) };
+      return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status, retries: retries[t.name] || 0, report: a?.report ?? null, spent: a ? goals.agentSpend(goalJson(a.usage, null)) : null, ...(t.map ? { map: mapShow(p, t) } : {}) };
     }) : [];
     const warmLeft = planner && A.reported(planner) ? Math.max(0, Math.round((goals.WARM_MS - (Date.now() - lastSeen(planner))) / 60e3)) : null;
     const { spec, ...row } = g;
@@ -4998,7 +4996,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       review: rv, minor: rv?.minor || [], followup,
       pending: g.pending ? JSON.parse(g.pending) : null, budget: goalBudget(g), estimate: goalEstimate(g), spent: goalSpend(g), tasks,
       merged: tasks.filter(t => A.merged(t)).length,
-      planner: planner ? { id: planner.id, state: planner.state, model: planner.model, warmMinutes: warmLeft } : null,
+      planner: planner ? { id: planner.id, state: A.shown(planner), model: planner.model, warmMinutes: warmLeft } : null,
     };
   }
   const goalList = () => db.prepare('SELECT id FROM goals ORDER BY created_at DESC LIMIT 50').all().map(({ id }) => {
@@ -5493,7 +5491,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const a = agentRow(q.agent);
     if (a.host !== 'hub' && hub) return { answered: value, ...(await remote(a, 'answer', { agent: a.id, ask: q.remote_id, text: String(value) })) };
     if (A.blocked(a)) agents.work(a.id);
-    if (A.paused(a) && a.paused_state === 'blocked') update(a.id, { paused_state: 'working' });
+    if (A.pausedBlocked(a)) agents.work(a.id, { paused_at: a.paused_at }); // answered while paused: working once unpaused
     setStatus(a.id, `working: ${a.title}`.slice(0, STATUS_MAX));
     await sendMail('user', a.id, `Answer to "${q.question.slice(0, 120)}": ${value}`.slice(0, MAIL_MAX));
     return { answered: value };
@@ -6304,7 +6302,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const gpu = cfg.gateGpu && Array.isArray(cfg.gpu) && await host.gpuAvailable?.();
       const current = agentRow(a.id);
       if (heldMerge(a.id)) return;
-      if (current.state !== a.state || current.sha !== t.sha) return gateResult(current, t, r);
+      if (A.shown(current) !== A.shown(a) || current.sha !== t.sha) return gateResult(current, t, r);
       if (gpu && !gateRound(a.id, t.sha).some(x => x.gpu)) {
         gpuRequest({ agent: a.id, requester: 'hauptling', sha: t.sha, purpose: 'gate' }, cfg);
         setStatus(a.id, 'gate: waiting for GPU');
@@ -6585,7 +6583,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     }
     judge.setWorker(db, p.id, r.id);
     improveEvent(`proposal ${p.id} approved: ${r.id} (${r.vendor} ${r.model}) works on ${p.target}`, { proposal: p.id, state: 'approved', worker: r.id });
-    return { proposal: p.id, worker: r.id, vendor: r.vendor, model: r.model, state: r.state };
+    return { proposal: p.id, worker: r.id, vendor: r.vendor, model: r.model, state: A.shown(r) };
   }
   function improveReject({ proposal }) {
     const p = judge.reject(db, String(proposal));
@@ -6748,7 +6746,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       ? db.prepare(`SELECT * FROM agents WHERE delegator = ? ${all ? '' : `AND NOT ${A.sql.ended()}`} ORDER BY created_at`).all(delegatorId(delegator))
       : db.prepare('SELECT * FROM agents ORDER BY created_at').all();
     const offline = new Set(db.prepare('SELECT name FROM hosts WHERE online = 0').all().map(h => h.name));
-    return rows.map(({ token: _t, brief: _b, ...r }) => ({ ...r, status: db.prepare('SELECT text FROM status WHERE identity = ?').get(r.id)?.text || null, headroom: headroomNote(r), ...(offline.has(r.host) ? { host_offline: true } : {}) }));
+    // state: what to show (paused, parked, or the lifecycle); lifecycle: the stored state.
+    return rows.map(({ token: _t, brief: _b, ...r }) => ({ ...r, state: A.shown(r), lifecycle: r.state, status: db.prepare('SELECT text FROM status WHERE identity = ?').get(r.id)?.text || null, headroom: headroomNote(r), ...(offline.has(r.host) ? { host_offline: true } : {}) }));
   }
 
   // ---------- queue priority ----------
@@ -6769,7 +6768,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const order = tx(db, () => {
       const rows = queueRows(d);
       const me = rows.find(r => r.id === a.id);
-      if (!me) throw new Error(a.host !== 'hub' ? `${a.id} is on ${a.host}: only the hub's queue can be reordered` : `${a.id} is ${a.state}; only queued agents can be moved`);
+      if (!me) throw new Error(a.host !== 'hub' ? `${a.id} is on ${a.host}: only the hub's queue can be reordered` : `${a.id} is ${A.shown(a)}; only queued agents can be moved`);
       // Unparking agents start before all others, so each group is ordered on its own.
       const group = rows.filter(r => Boolean(r.unpark) === Boolean(me.unpark));
       const rest = group.filter(r => r.id !== me.id);
@@ -6802,7 +6801,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** Back to work (or `exit`, the verb given) with its contact refreshed. */
   function refreshAgent(a, verb, idle = a.idle) {
     if (verb === 'work' && asking(a.id)) verb = 'block';
-    agents[verb](a.id, { idle, paused_state: null });
+    agents[verb](a.id, { idle });
     mail.touch(db, a.id);
     setStatus(a.id, `${agentRow(a.id).state}: ${a.title}`.slice(0, STATUS_MAX));
   }
@@ -6836,26 +6835,26 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     noScriptMap(a, 'paused');
     if (A.paused(a)) return { paused: a.id };
     if (A.queued(a)) { // not started: startQueued skips it until unpaused
-      agents.pause(a.id, { paused_state: 'queued' });
+      agents.pause(a.id);
       emit(a.delegator, a.id, 'paused', `${a.id} paused (queued)`);
       return { paused: a.id };
     }
     if (A.parked(a)) { // no container to freeze: holds its gate and merge only
-      agents.pause(a.id, { paused_state: 'parked' });
+      agents.pause(a.id);
       emit(a.delegator, a.id, 'paused', `${a.id} paused (parked)`);
       return { paused: a.id };
     }
-    if (!a.slot || !A.atWork(a)) throw new Error(`${a.id} is ${a.state}; no worker to pause`);
+    if (!a.slot || !A.atWork(a)) throw new Error(`${a.id} is ${A.shown(a)}; no worker to pause`);
     // A frozen container can't be read: the screen is saved now, in case it is parked.
     const screen = await grabScreen(a);
     if (screen) kvSet(db, `screen:${a.id}`, screen);
     const cur = agentRow(a.id); // it may have moved on while the screen was read
-    if (!A.atWork(cur)) throw new Error(`${a.id} is ${cur.state}; no worker to pause`);
+    if (!A.atWork(cur)) throw new Error(`${a.id} is ${A.shown(cur)}; no worker to pause`);
     a = cur;
-    agents.pause(a.id, { paused_state: a.state, paused_at: now() });
+    agents.pause(a.id);
     try { await host.pauseWorker(a.slot, a.id); }
     catch (e) {
-      agents.restore(a.id, a, { paused_state: null });
+      agents.restore(a.id, a);
       await releaseHeldWork(a.id);
       throw e;
     }
@@ -6864,32 +6863,32 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   });
 
   const unpause = ({ agent }) => lifecycle(agent, async a => {
-    if (!A.paused(a)) throw new Error(`${a.id} is ${a.state}; only paused workers can resume`);
-    if (a.paused_state === 'queued') { // back in the queue at its old priority
-      agents.queue(a.id, { paused_state: null });
+    if (!A.paused(a)) throw new Error(`${a.id} is ${A.shown(a)}; only paused workers can resume`);
+    if (A.pausedQueued(a)) { // back in the queue at its old priority
+      agents.unpause(a.id);
       await releaseHeldWork(a.id);
       emit(a.delegator, a.id, 'resumed', `${a.id} resumed (queued)`);
       await startQueued(a.delegator);
       return { resumed: a.id };
     }
-    if (a.parked) { // parked to give way: back to the front of the queue, to resume where it was
-      unpark(a, 'unpaused');
-      emit(a.delegator, a.id, 'resumed', `${a.id} resumed (queued to unpark)`);
-      await releaseHeldWork(a.id);
-      await startQueued(a.delegator);
-      return { resumed: a.id };
-    }
-    if (['parked', 'unpark'].includes(a.paused_state)) { // paused while parked: no container
-      agents.park(a.id, { paused_state: null });
+    if (A.pausedReported(a) && !A.frozen(a)) { // paused while parked: parked again, no container
+      agents.unpause(a.id);
       setStatus(a.id, `parked: ${a.title}`.slice(0, STATUS_MAX));
       await releaseHeldWork(a.id);
-      if (a.paused_state === 'unpark' && A.parked(agentRow(a.id))) unpark(agentRow(a.id), 'reworked while paused');
       await wake(a.id).catch(e => log(`wake ${a.id}: ${e.message}`));
       emit(a.delegator, a.id, 'resumed', `${a.id} resumed`);
       return { resumed: a.id };
     }
+    if (!A.frozen(a)) { // gave way (or reworked while parked): back to the front of the queue, to resume where it was
+      const why = a.unpark || A.UNPAUSED;
+      unpark(a, why);
+      emit(a.delegator, a.id, 'resumed', why === A.UNPAUSED ? `${a.id} resumed (queued to unpark)` : `${a.id} resumed`);
+      await releaseHeldWork(a.id);
+      await startQueued(a.delegator);
+      return { resumed: a.id };
+    }
     await host.unpauseWorker(a.slot, a.id);
-    agents.resume(a.id);
+    agents.unpause(a.id);
     mail.touch(db, a.id);
     await releaseHeldWork(a.id);
     await wake(a.id).catch(e => log(`wake ${a.id}: ${e.message}`));
@@ -6920,7 +6919,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       return result();
     }
     if (!A.midTask(a) || !a.slot) {
-      found.push(`${a.state}: no running worker to check`);
+      found.push(`${A.shown(a)}: no running worker to check`);
       return result();
     }
     const fix = {};
@@ -6955,27 +6954,27 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return result();
   }
   /** Agents on this host with open stuck causes (`hauptling doctor`). */
-  const stuckList = () => db.prepare(`SELECT id, state, vendor, stuck FROM agents WHERE stuck IS NOT NULL AND NOT ${A.sql.ended()} ORDER BY id`).all()
-    .map(r => ({ id: r.id, state: r.state, vendor: r.vendor, stuck: JSON.parse(r.stuck) })).filter(r => r.stuck.length);
+  const stuckList = () => db.prepare(`SELECT * FROM agents WHERE stuck IS NOT NULL AND NOT ${A.sql.ended()} ORDER BY id`).all()
+    .map(r => ({ id: r.id, state: A.shown(r), vendor: r.vendor, stuck: JSON.parse(r.stuck) })).filter(r => r.stuck.length);
 
   /** `fresh`: a context rotation, so the vendor session is not resumed and the brief asks for the progress note. */
   const restart = ({ agent, fresh = false }) => lifecycle(agent, async a => {
     noScriptMap(a, 'restarted');
     await holdMerge(a.id, 'restart');
-    if (A.parked(a) || (A.held(a) && (a.paused_state !== 'queued' || a.unpark))) {
-      // No container: unpark it (front of the queue, any free slot); its saved session resumes.
-      unpark(a, 'restart');
+    if (A.parked(a) || (A.held(a) && (!A.pausedQueued(a) || a.unpark))) {
+      // No container: unpark it (front of the queue, any free slot); its saved session resumes (mid-task if it gave way).
+      unpark(a, A.gaveWay(a) && !a.unpark ? A.UNPAUSED : 'restart');
       await startQueued(a.delegator);
       if (A.paused(a)) await releaseHeldWork(a.id);
-      return { restarted: a.id, state: agentRow(a.id).state };
+      return { restarted: a.id, state: A.shown(agentRow(a.id)) };
     }
     if (A.spawning(a) && a.host === 'hub') {
       if (launching.has(a.id)) throw new Error(`${a.id} is starting: ${a.step || 'no step yet'} for ${Math.round((Date.now() - Date.parse(a.step_at || a.updated_at)) / 1000)} s; wait, or kill it`);
       const r = await resumeStart(a);
       await r.run;
-      return { restarted: a.id, state: agentRow(a.id).state, ...(r.adopted ? { adopted: true } : {}) };
+      return { restarted: a.id, state: A.shown(agentRow(a.id)), ...(r.adopted ? { adopted: true } : {}) };
     }
-    if (!A.restartable(a) || !a.dir) throw new Error(`${a.id} is ${a.state}; no worker to restart`);
+    if (!A.restartable(a) || !a.dir) throw new Error(`${a.id} is ${A.shown(a)}; no worker to restart`);
     await readPlanSlots();
     // A plan worker restarted above the ceiling still needs a signed-in slot.
     const free = freeSlots(a.vendor, a.id).filter(s => a.billing === 'api' || planSlot(a.vendor, a.model, s));
@@ -7036,7 +7035,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** `hauptling merge` (and the dashboard's Merge): skips the report checks. `auto`: the rules' merge, which runs them. */
   async function merge({ agent, auto = false }) {
     const a = mustAgent(agent);
-    if (!reportStands(a) || A.paused(a)) throw new Error(`${a.id} is ${a.state}; merge works after it reports`);
+    if (!reportStands(a) || A.paused(a)) throw new Error(`${a.id} is ${A.shown(a)}; merge works after it reports`);
     if (heldMerge(a.id)) throw new Error(`${a.id} was given more work after its report; it merges after its next report`);
     if (a.gate === 'partial') throw new Error(`${a.id} reported partial work; reply with what to finish (it reports again), or kill it`);
     const open = openDeps(a);
@@ -7106,7 +7105,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
           const cli = await cliState(a);
           if (!unchanged() || cli === 'up' || cli === 'unknown') continue;
           if (NO_CLI[cli]) {
-            const why = `stuck in ${a.state} with no ${a.vendor} CLI (${NO_CLI[cli]}) for ${Math.max(0, Math.floor((at - Date.parse(a.seen_at)) / 60e3))} min`;
+            const why = `stuck in ${A.shown(a)} with no ${a.vendor} CLI (${NO_CLI[cli]}) for ${Math.max(0, Math.floor((at - Date.parse(a.seen_at)) / 60e3))} min`;
             agents.fail(a.id, { report: why, step: null, step_error: why, idle: 0 });
             setStatus(a.id, `failed: ${a.title}`.slice(0, STATUS_MAX));
             cancelAgentTests(a.id, 'failed');
@@ -7251,7 +7250,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       try {
         const slug = githubSlug(a.repo);
         const pr = await github.prView(slug, a.pr_number);
-        if (changing.has(a.id) || agentRow(a.id).state !== a.state) continue;
+        if (changing.has(a.id) || A.shown(agentRow(a.id)) !== A.shown(a)) continue;
         if (pr.state === 'MERGED' || pr.state === 'CLOSED') {
           const state = pr.state.toLowerCase();
           await lifecycle(a.id, async current => {
@@ -7437,7 +7436,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const r = await remote(a, HOST_CMDS[name], { agent: a.id });
     if (name === 'kill' && r?.queued && !A.ended(agentRow(a.id))) {
       // Frees the delegator's place now; the satellite stops the worker when it is back.
-      agents.kill(a.id, { idle: 0, paused_state: null });
+      agents.kill(a.id, { idle: 0 });
       mail.setStatus(db, a.id, `killed: ${a.title}`.slice(0, STATUS_MAX));
       emit(a.delegator, a.id, 'killed', `${a.id} killed (${a.host} is offline; its worker stops when it reconnects)`);
       placeSoon();
@@ -7456,7 +7455,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const { status, ...fields } = json();
       if (A.ended(a)) delete fields.state;
       const cols = Object.keys(fields).filter(k => MIRROR_FIELDS.includes(k));
-      if (cols.length) db.prepare(`UPDATE agents SET ${cols.map(k => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...cols.map(k => fields[k] ?? null), now(), a.id);
+      if (cols.length) agents.mirror(a.id, Object.fromEntries(cols.map(k => [k, fields[k] ?? null])));
       if (typeof status === 'string' && status) mail.setStatus(db, a.id, status.slice(0, STATUS_MAX));
       const cur = agentRow(a.id);
       if (!A.frozen(cur)) yielding.delete(a.id);
@@ -7570,8 +7569,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     },
     'attach': ({ agent }) => {
       const a = mustAgent(agent);
-      if (A.held(a) && a.parked) throw new Error(`${a.id} is paused and parked: its container was removed to free its slot. \`hauptling unpause ${a.id}\` brings it back with its session.`);
-      if (A.parked(a) || (A.queued(a) && a.unpark) || (A.held(a) && (a.paused_state !== 'queued' || a.unpark))) {
+      if (A.gaveWay(a) && !a.unpark) throw new Error(`${a.id} is paused and parked: its container was removed to free its slot. \`hauptling unpause ${a.id}\` brings it back with its session.`);
+      if (A.parked(a) || (A.inQueue(a) && a.unpark) || (A.held(a) && (!A.pausedQueued(a) || a.unpark))) {
         throw new Error(`${a.id} is parked: its container was removed after it reported, to free its slot. \`hauptling restart ${a.id}\` brings it back with its session; mail to it does too.`);
       }
       if (a.host !== 'hub') {
@@ -7688,7 +7687,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     if (who.role === 'agent' && ['report', 'ask', 'test.request', 'review.submit', 'improve.submit'].includes(name)) {
       try {
         const r = await lifecycle(who.agent, a => {
-          if (!A.atWork(a)) throw new Error(`Agent is ${a.state}`);
+          if (!A.atWork(a)) throw new Error(`Agent is ${A.shown(a)}`);
           return fn(args, who);
         });
         callOk(who.agent, name);

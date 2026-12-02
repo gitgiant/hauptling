@@ -87,13 +87,13 @@ test('a paused agent is not resized and raises nothing; a restore waits until it
   const s = setup();
   s.terms.join('a1', 'v1');
   await s.terms.resize('a1', 'v1', { cols: 80, rows: 20 });
-  s.row.state = 'paused';
+  s.row.paused_at = new Date().toISOString();
   await s.pass(RESIZE_GAP_MS);
   await s.terms.resize('a1', 'v1', { cols: 70, rows: 20 });
   await s.terms.leave('a1', 'v1');
   await s.pass(RESIZE_REFRESH_MS);
   assert.equal(s.runs.length, 1);
-  s.row.state = 'working';
+  s.row.paused_at = null;
   await s.pass(RESIZE_REFRESH_MS);
   assert.deepEqual(s.did(), ['80x20', 'restore']);
 });

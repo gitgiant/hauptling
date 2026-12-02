@@ -276,7 +276,7 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
     const a = agentRow(sid);
     if (A.pausedOrRestarting(a)) {
       inputUntil.delete(sid);
-      return { input: false, until: null, state: A.shown(a) };
+      return { input: false, until: null, state: A.shown(a), paused: A.paused(a) };
     }
     const until = inputUntil.get(sid) || 0;
     if (until && until <= now()) inputUntil.delete(sid);

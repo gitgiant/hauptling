@@ -13,6 +13,7 @@ import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import { attachRemote, keysFromBytes } from '../src/terminal.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import * as A from '../src/agents.mjs';
 
 /** Hub and satellite tests (PRD "Several hosts"): two brokers in this process, each with its own home, store and port. */
 
@@ -530,8 +531,8 @@ test('a reported worker parks on its satellite, the hub mirrors it, and a reply 
   const who = sat.core.authenticate(satRow(id).token, 'x');
   await sat.core.call('report', { text: 'did it' }, who);
   await sat.core.call('hook', { vendor: 'claude', event: 'Stop' }, who);
-  await waitFor(() => hubRow(id).state === 'parked', 'parked, mirrored on the hub');
-  assert.equal(satRow(id).state, 'parked');
+  await waitFor(() => A.shown(hubRow(id)) === 'parked', 'parked, mirrored on the hub');
+  assert.equal(A.shown(satRow(id)), 'parked');
   assert.ok(sat.host.calls.some(c => c[0] === 'stop' && c[1] === id), 'the satellite removed the container');
   assert.equal(hub.host.calls.length, 0, 'the hub ran nothing');
   await waitFor(async () => (await events()).some(e => e.kind === 'parked'), '[parked] on the hub');
@@ -588,7 +589,7 @@ test('pause, resume, reply and kill reach the satellite exactly once, also when 
   const userMail = () => sat.db.prepare("SELECT COUNT(*) n FROM mail WHERE recipient = ? AND sender = 'user'").get(id).n;
 
   assert.deepEqual((await hub.api('pause', { agent: id })).result, { paused: id });
-  assert.equal(hubRow(id).state, 'paused');
+  assert.equal(A.shown(hubRow(id)), 'paused');
   assert.deepEqual((await hub.api('unpause', { agent: id })).result, { resumed: id });
   assert.deepEqual((await hub.api('reply', { agent: id, text: 'keep going' })).result, { sent: [id] });
   assert.equal(userMail(), 1);
@@ -609,7 +610,7 @@ test('pause, resume, reply and kill reach the satellite exactly once, also when 
 
   sat.sat.start();
   await waitFor(() => hub.hub.list()[0].pendingCommands === 0, 'delivered on reconnect');
-  await waitFor(() => satRow(id).state === 'paused' && userMail() === 2, 'pause and reply ran');
+  await waitFor(() => A.shown(satRow(id)) === 'paused' && userMail() === 2, 'pause and reply ran');
   assert.equal(count('pause'), 2);
   // Every reconnect resends unacknowledged commands; the satellite skips ids it already ran.
   const last = hub.db.prepare('SELECT * FROM commands ORDER BY id DESC LIMIT 1').get();
@@ -919,13 +920,13 @@ test('a paused satellite worker gives way: the hub asks its satellite to park it
   hub.db.prepare('UPDATE delegators SET max_agents = 1 WHERE id = ?').run(d);
   const { id } = await spawn();
   await hub.api('pause', { agent: id });
-  await waitFor(() => hubRow(id).state === 'paused', 'paused, mirrored');
-  assert.equal(hubRow(id).parked, 0, 'nobody waits: only frozen');
+  await waitFor(() => A.shown(hubRow(id)) === 'paused', 'paused, mirrored');
+  assert.equal(A.frozen(hubRow(id)), true, 'nobody waits: only frozen');
   const next = await spawn(); // waits until it works on sat1
-  assert.equal(satRow(id).parked, 1);
-  await waitFor(() => hubRow(id).parked === 1, 'parked, mirrored on the hub');
+  assert.equal(A.held(satRow(id)), true);
+  await waitFor(() => A.held(hubRow(id)), 'parked, mirrored on the hub');
   assert.ok(sat.host.calls.some(c => c[0] === 'stop' && c[1] === id));
   await waitFor(async () => (await events()).some(e => e.kind === 'parked' && e.text.includes(`slot needed by ${next.id}`)), '[parked] on the hub');
   await hub.api('unpause', { agent: id });
-  await waitFor(() => hubRow(id).state === 'working' && !hubRow(id).parked, 'resumed on sat1');
+  await waitFor(() => A.working(hubRow(id)), 'resumed on sat1');
 });

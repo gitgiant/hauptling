@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { loadModels } from '../src/models.mjs';
 import * as goals from '../src/goals.mjs';
 import { mergeOid, settle, setup, plan, planned } from './goal-fakes.mjs';
+import * as A from '../src/agents.mjs';
 
 test('pure helpers: budgets, estimates, bisect, verdicts', () => {
   assert.deepEqual(goals.parseBudget('$20'), { usd: 20 });
@@ -84,7 +85,7 @@ test('a goal end to end: planner plans, tasks merge, final gate, final review, d
   assert.equal(JSON.parse(g.requirements).length, 2);
   // Its turn ends: it waits (done) and gives up its container.
   await t.stop(r.planner);
-  assert.equal(row(r.planner).state, 'parked');
+  assert.equal(A.shown(row(r.planner)), 'parked');
   const tasks = Object.fromEntries(db(t).prepare('SELECT task, id FROM agents WHERE plan = ? AND role = \'impl\'').all(g.plan).map(x => [x.task, x.id]));
   assert.equal(row(tasks.api).state, 'working');
   assert.equal(row(tasks.ui).state, 'waiting');

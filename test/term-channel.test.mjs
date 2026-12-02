@@ -142,10 +142,10 @@ test('a paused agent\'s channel closes; it reopens once the agent is live again'
   const s = setup();
   s.terms.join('a1', 'v1');
   await s.terms.screen('a1');
-  s.row.state = 'paused';
+  s.row.paused_at = new Date().toISOString();
   assert.equal((await s.terms.screen('a1')).text, null);
   assert.equal(s.f.state.live.length, 0);
-  s.row.state = 'working';
+  s.row.paused_at = null;
   assert.equal((await s.terms.screen('a1')).text, 'prompt> \n');
   assert.equal(s.f.state.spawns.length, 2);
   s.terms.closeAll();

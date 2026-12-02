@@ -411,7 +411,7 @@ function render() {
         // A starting agent shows the wheel where the terminal will be; swap it when the step changes or the start ends.
         const waiting = detail.querySelector('.body > .wheel');
         if (starting(a)) { if (waiting) waiting.replaceWith(wheel(h, a, { centred: true })); else renderSub(detail, a); }
-        else if (waiting || (TERMINAL_STATES.includes(a.state) && (!state.term || state.term.ended))) renderSub(detail, a);
+        else if (waiting || (a.is.active && (!state.term || state.term.ended))) renderSub(detail, a);
       }
     }
   }
@@ -597,11 +597,11 @@ function card(a) {
     a.ci_note ? h('span', { class: 'chip fail', text: `CI failed ${a.ci_note.slice(0, 7)}` }) : null,
     testChip(a.test),
     testChip(a.host_test),
-    a.ended || ['paused', 'restarting'].includes(a.state) ? null : runNow(a.test),
+    a.ended || a.is.paused || a.is.restarting ? null : runNow(a.test),
     usageChips(a.usage),
   ];
   const el = h('div', { class: `card ${dotState(a)}${state.selected === a.id ? ' selected' : ''}`, 'data-id': a.id, role: 'button', tabindex: '0', onclick: () => select(a.id), onkeydown: (e) => e.key === 'Enter' && select(a.id) },
-    h('span', { class: `dot ${dotState(a)}`, title: a.host_state ? `host ${a.host_state}` : a.state }),
+    h('span', { class: `dot ${dotState(a)}`, title: a.host_state ? `host ${a.host_state}` : a.shown }),
     h('span', { class: 'title', title: a.headline || a.title, text: a.headline || a.title }),
     h('span', { class: 'elapsed', title: `started ${clock(a.created_at)}`, text: ago(a.created_at) }),
     a.headline ? h('div', { class: 'prompt', title: `Prompt: ${a.title}`, text: a.title }) : null,
@@ -719,7 +719,6 @@ function toggleGroup(key) {
   renderBoard(state.board);
   [...document.querySelectorAll('#board .gtoggle')].find(b => b.closest('.group').dataset.key === key)?.focus();
 }
-const ORDER = { blocked: 0, exited: 1, failed: 1, working: 2, spawning: 3, waiting: 4, queued: 5, done: 6 };
 /** Group-heading icon toggles for a delegator's merge gate, review and auto-merge: original 16 px glyphs, a slash through them when off. */
 const ICONS = {
   gate: ['M8 1.5 2.8 3.4v4.2c0 3.2 2.2 5.6 5.2 6.9 3-1.3 5.2-3.7 5.2-6.9V3.4z', 'M5.6 8.1l1.7 1.7 3.2-3.4'],
@@ -786,7 +785,7 @@ function renderBoard(b) {
     const idle = list.length === 0;
     const delegator = active.get(d);
     // Queued cards (paused ones too) go in queue order.
-    const rank = (a) => (a.queue != null ? ORDER.queued : ORDER[a.state] ?? 9);
+    const rank = (a) => a.rank ?? 9; // computed by the broker (src/agents.mjs rank)
     list.sort((x, y) => rank(x) - rank(y) || (x.queue ?? 0) - (y.queue ?? 0) || (x.created_at < y.created_at ? -1 : 1));
     const shut = shutGroups.has(key);
     const plans = delegator?.kind === 'goal' || planned.has(d) ? [] : (b.plans || []).filter(p => p.delegator === d);
@@ -809,7 +808,7 @@ function renderBoard(b) {
       idle
         ? (shut ? null : h('p', { class: 'empty', text: `No agents running · started ${ago(delegator.created_at)} ago${delegator.handoff_waiting ? ' · handoff waiting' : ''}` }))
         : shut
-          ? h('div', { class: 'dots' }, list.map(a => h('button', { type: 'button', class: `dotbtn${state.selected === a.id ? ' selected' : ''}`, title: `${a.id} · ${a.host_state ? `host ${a.host_state}` : a.state}`, 'aria-label': `${a.id}, ${a.host_state ? `host ${a.host_state}` : a.state}`, onclick: () => select(a.id) }, starting(a) ? spinner(h) : h('span', { class: `dot ${dotState(a)}` }))))
+          ? h('div', { class: 'dots' }, list.map(a => h('button', { type: 'button', class: `dotbtn${state.selected === a.id ? ' selected' : ''}`, title: `${a.id} · ${a.host_state ? `host ${a.host_state}` : a.shown}`, 'aria-label': `${a.id}, ${a.host_state ? `host ${a.host_state}` : a.shown}`, onclick: () => select(a.id) }, starting(a) ? spinner(h) : h('span', { class: `dot ${dotState(a)}` }))))
           : h('div', { class: 'cards' }, list.map(card))));
   }
   // Goals that ended (their delegator is gone from the groups above): outcome, cost, verdict, Run again.
@@ -893,13 +892,13 @@ function renderDetailHead(a, el) {
   const dg = state.board?.delegators.find(x => x.id === a.delegator);
   const passed = a.test?.purpose === 'gate' && a.test?.status === 'pass';
   // Local repos always merge by hand; GitHub PRs only when the delegator turned auto-merge off.
-  const canMerge = ['done', 'parked'].includes(a.state) && (isLocal(a) || (dg && !dg.automerge)) && (passed || a.gate === 'ci' || (dg && !dg.gate));
+  const canMerge = a.is.reported && (isLocal(a) || (dg && !dg.automerge)) && (passed || a.gate === 'ci' || (dg && !dg.gate));
   put(head, 
     h('h2', { text: a.headline || a.title }),
     a.headline ? h('p', { class: 'prompt', title: 'Prompt (spawn title)', text: a.title }) : null,
     wheel(h, a), startFailure(h, a), stuckLines(h, a),
     h('div', { class: 'meta' },
-      h('span', { class: 'aid' }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })), hostChip(a), h('span', { text: a.host_state ? `host ${a.host_state}` : a.state }), h('span', { text: `${a.vendor} · ${a.model}${a.billing ? ` · ${a.billing === 'api' ? 'API' : 'plan'}` : ''}` }),
+      h('span', { class: 'aid' }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })), hostChip(a), h('span', { text: a.host_state ? `host ${a.host_state}` : a.shown }), h('span', { text: `${a.vendor} · ${a.model}${a.billing ? ` · ${a.billing === 'api' ? 'API' : 'plan'}` : ''}` }),
       h('span', { class: 'mono', text: `${a.branch} → ${a.base}` }), h('span', { class: 'mono', text: a.repo }),
       a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', text: `PR #${a.pr_number}` }) : null,
       h('span', { text: `started ${clock(a.created_at)} (${ago(a.created_at)})` }),
@@ -915,15 +914,15 @@ function renderDetailHead(a, el) {
     a.ended ? null : h('div', { class: 'actions' },
       canMerge ? h('button', { class: 'primary', onclick: () => act('merge', { agent: a.id }, `${a.id} merged into ${a.base}`) }, `Merge into ${a.base}`) : null,
       // Held for protected paths or its size (PRD "Software Factory" part 3): your OK merges this head.
-      ['done', 'parked'].includes(a.state) && a.status?.startsWith('held:') ? h('button', { class: 'primary', title: a.status, onclick: () => act('allow', { agent: a.id }, `${a.id} allowed`) }, 'Allow merge') : null,
-      ['paused', 'restarting'].includes(a.state) ? null : runNow(a.test),
-      a.state === 'paused'
+      a.is.reported && a.status?.startsWith('held:') ? h('button', { class: 'primary', title: a.status, onclick: () => act('allow', { agent: a.id }, `${a.id} allowed`) }, 'Allow merge') : null,
+      a.is.paused || a.is.restarting ? null : runNow(a.test),
+      a.is.paused
         ? h('button', { onclick: () => act('unpause', { agent: a.id }, `${a.id} resumed`) }, 'Resume')
-        : ['queued', 'working', 'blocked', 'done', 'parked'].includes(a.state)
+        : a.is.pausable
           ? h('button', { onclick: () => act('pause', { agent: a.id }, `${a.id} paused`) }, 'Pause') : null,
-      ['working', 'blocked', 'done', 'parked', 'paused', 'exited', 'failed', 'restarting'].includes(a.state) && a.slot
+      a.is.restartable && a.slot
         ? h('button', { onclick: () => confirm(`Restart ${a.id}? Its branch and working tree will be kept.`) && act('restart', { agent: a.id }, `${a.id} restarted`) }, 'Restart') : null,
-      ['blocked', 'spawning', 'restarting'].includes(a.state) || a.stuck?.length
+      a.is.blocked || a.is.starting || a.stuck?.length
         ? h('button', { title: 'Check this agent (start, fields, CLI, screen) and repair what can be repaired', onclick: () => act('unstick', { agent: a.id }, r => `${a.id}: ${[...(r?.found || []), ...(r?.did || [])].join('; ')}`) }, 'Unstick') : null,
       h('button', { class: 'danger', onclick: () => confirm(`Kill ${a.id}? Its container and clone are removed.`) && act('kill', { agent: a.id }, `${a.id} killed`) }, 'Kill'),
       h('span', { class: 'mono empty', text: `hauptling attach ${a.id}` })),
@@ -1002,7 +1001,6 @@ async function launchDelegator({ repo, cli }) {
   }
 }
 
-const TERMINAL_STATES = ['spawning', 'restarting', 'paused', 'working', 'blocked', 'done'];
 
 function renderSub(el, a) {
   const tabs = el.querySelector('.subtabs');
@@ -1015,11 +1013,10 @@ function renderSub(el, a) {
   if (state.sub === 'events') loadEvents(a.id, body);
   if (state.sub === 'terminal') {
     // Same live states as the server's terminal (src/terminal.mjs); otherwise the stream would retry forever.
-    const pausedParked = a.state === 'paused' && (a.parked || ['parked', 'unpark'].includes(a.paused_state));
     if (starting(a)) put(body, wheel(h, a, { centred: true }));
-    else if (a.slot && TERMINAL_STATES.includes(a.state) && !pausedParked && a.paused_state !== 'queued') state.term = openTerminal(body, a.id);
-    else if (a.state === 'parked' || pausedParked) loadParkedScreen(a, body);
-    else put(body, startFailure(h, a), h('p', { class: 'empty', text: `No live session (${a.state})` }));
+    else if (a.slot && a.is.active) state.term = openTerminal(body, a.id);
+    else if (a.is.parked || (a.is.held && !a.is.pausedQueued)) loadParkedScreen(a, body);
+    else put(body, startFailure(h, a), h('p', { class: 'empty', text: `No live session (${a.shown})` }));
   }
 }
 
@@ -1034,7 +1031,7 @@ function patchView(text) {
 
 /** A parked worker has no container: the screen saved when it was parked (or paused) (PRD "Parking"). */
 async function loadParkedScreen(a, body) {
-  const note = h('p', { class: 'empty', text: a.parked ? 'Paused and parked: its container was removed to free its slot. Resume brings it back.'
+  const note = h('p', { class: 'empty', text: a.is.gaveWay ? 'Paused and parked: its container was removed to free its slot. Resume brings it back.'
     : 'Parked: its container was removed after it reported. Mail, a failed gate or CI, or Restart bring it back.' });
   try {
     const s = await api.get(`/dash/agent/${encodeURIComponent(a.id)}/screen`);
@@ -1126,7 +1123,7 @@ function openTerminal(container, sid, { autoInput = false, onEnd } = {}) {
   const setInput = (st) => {
     inputOn = st.input; box.checked = st.input; box.disabled = Boolean(st.state);
     pre.classList.toggle('live', st.input);
-    note.textContent = st.state === 'paused' ? 'Paused by you' : st.state === 'restarting' ? 'Restarting session…' : st.input ? `Input on until ${new Date(st.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (extends while you type). Click or tap the screen, then type or paste.` : '';
+    note.textContent = st.paused ? 'Paused by you' : st.state ? 'Restarting session…' : st.input ? `Input on until ${new Date(st.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (extends while you type). Click or tap the screen, then type or paste.` : '';
   };
   wrapBox.checked = localStorage.getItem('hl-term-wrap') !== '0';
   box.addEventListener('change', async () => {
@@ -1467,7 +1464,7 @@ async function loadHistory() {
       el.onclick = async () => {
         const det = $('#history-detail');
         put(det, h('div', { class: 'dhead' }, h('h2', { text: a.headline || a.title }), h('p', { class: 'prompt', text: a.title }),
-          h('div', { class: 'meta' }, h('span', { class: 'aid' }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })), h('span', { text: a.state }), h('span', { text: a.model }), h('span', { class: 'mono', text: a.repo }),
+          h('div', { class: 'meta' }, h('span', { class: 'aid' }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })), h('span', { text: a.shown }), h('span', { text: a.model }), h('span', { class: 'mono', text: a.repo }),
             a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', text: `PR #${a.pr_number}` }) : null, h('span', { text: `ended ${clock(a.updated_at)}` })),
           a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null));
         try { det.append(...timelineView(await api.get(`/dash/agent/${encodeURIComponent(a.id)}/events`)).filter(Boolean)); } catch (e) { det.append(h('p', { class: 'empty', text: e.message })); }
@@ -1500,7 +1497,7 @@ function renderImproveWorkers() {
   const workers = improveWorkers(state.board);
   const events = imp.data?.events || [];
   $('#imp-workers-panel').hidden = !workers.length && !events.length;
-  drawIf('workers', workers.map(a => [a.id, a.state, a.headline, a.ask, a.report_status, a.stuck]), () => {
+  drawIf('workers', workers.map(a => [a.id, a.shown, a.headline, a.ask, a.report_status, a.stuck]), () => {
     const inputs = [...document.querySelectorAll('#imp-workers input')];
     const drafts = new Map(inputs.map(i => [i.dataset.agent, i.value]));
     const focused = inputs.find(i => i === document.activeElement)?.dataset.agent;
@@ -1609,7 +1606,7 @@ function report() {
     const a = state.view === 'board' ? state.board?.agents.find(x => x.id === state.selected) : state.view === 'history' ? state.board?.agents.find(x => x.id === state.histSelected) : null;
     return {
       view: state.view, tab: state.view === 'board' && a ? state.sub : null,
-      agent: a ? { id: a.id, vendor: a.vendor, state: a.state } : null,
+      agent: a ? { id: a.id, vendor: a.vendor, state: a.shown } : null,
       viewport: `${innerWidth}x${innerHeight}`, theme: document.documentElement.dataset.theme,
     };
   };

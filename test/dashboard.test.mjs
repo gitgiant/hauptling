@@ -107,7 +107,7 @@ test('dashboard lifecycle actions require POST and show the paused headline', as
     assert.equal((await s.req(path, { method: 'POST', body })).code, 403);
     assert.equal((await s.req(path, { method: 'POST', headers: { 'x-hauptling': '1' }, body })).code, 200);
     const agent = (await s.req('/dash/board')).json.agents.find(a => a.id === s.id);
-    assert.equal(agent.state, action === 'pause' ? 'paused' : 'working');
+    assert.equal(agent.shown, action === 'pause' ? 'paused' : 'working');
     if (action === 'pause') assert.equal(agent.headline, 'Paused by you');
   }
   s.done();
@@ -305,8 +305,8 @@ test('headline: one sentence per situation, for the human watching', () => {
     [{ state: 'done', gate: 'tests', test: gateTest() }, 'Ready to merge into main'],
     [{ state: 'done', gate: 'tests', test: gateTest({ status: 'fail', passed: 8, failed: 1 }) }, 'Merge gate fail (8/9); the delegator decides'],
     [{ state: 'done', gate: 'none' }, 'Done: report sent to the delegator'],
-    [{ state: 'parked', gate: 'ci', pr_number: 7 }, 'PR #7 open, waiting for CI to merge (parked)'],
-    [{ state: 'parked', gate: 'tests', test: gateTest({ state: 'running', status: null }) }, 'Running merge gate (parked)'],
+    [{ state: 'done', container: 'none', gate: 'ci', pr_number: 7 }, 'PR #7 open, waiting for CI to merge (parked)'],
+    [{ state: 'done', container: 'none', gate: 'tests', test: gateTest({ state: 'running', status: null }) }, 'Running merge gate (parked)'],
     [{ state: 'queued', unpark: 'gate failed', vendor: 'codex' }, 'Unparking (gate failed): waiting for a free codex slot'],
     [{ state: 'merged' }, 'Merged into main'],
     [{ state: 'exited', report: 'r', gate: 'tests', test: gateTest({ status: 'error', passed: 0 }) }, 'Session exited; merge gate error'],

@@ -9,6 +9,7 @@ import { imageFor } from '../src/docker.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { wheel, startFailure, starting, tickWheels } from '../web/dashboard/wheel.js';
+import * as A from '../src/agents.mjs';
 
 const settle = () => new Promise(r => setTimeout(r, 30));
 const gh = { gitAuthEnv: async () => ({}), prFind: async () => null };
@@ -84,23 +85,25 @@ test('an image is announced as building only when it is built, also to a caller 
 const h = (tag, props = {}, ...kids) => ({ tag, ...props, kids: kids.flat().filter(Boolean) });
 const at = '2026-11-27T10:00:00.000Z';
 const now = Date.parse(at) + 42_500;
+/** An agent as the dashboard snapshot carries it: its computed flags and shown state (src/dashboard.mjs). */
+const snap = (a) => ({ ...a, is: A.flags(a), shown: A.shown(a) });
 
 test('the wheel shows for starting agents only', () => {
-  const el = wheel(h, { state: 'spawning', step: 'building worker image', step_at: at }, { now });
+  const el = wheel(h, snap({ state: 'spawning', step: 'building worker image', step_at: at }), { now });
   assert.equal(el.class, 'wheel');
   assert.equal(el.kids[0].class, 'spinner');
   assert.equal(el.kids[1].text, 'building worker image · 42 s');
-  assert.equal(wheel(h, { state: 'restarting' }, { now }).kids[1].text, 'starting');
-  for (const a of [{ state: 'working' }, { state: 'queued', unpark: 'mail' }, { state: 'failed' }, { state: 'spawning', host_state: 'offline' }]) {
+  assert.equal(wheel(h, snap({ state: 'restarting' }), { now }).kids[1].text, 'starting');
+  for (const a of [{ state: 'working' }, { state: 'queued', unpark: 'mail' }, { state: 'failed' }, { state: 'spawning', host_state: 'offline' }].map(snap)) {
     assert.equal(wheel(h, a), null);
     assert.equal(starting(a), false);
   }
 });
 
 test('a failed start shows the step and error instead of the wheel', () => {
-  const a = { state: 'failed', step: 'cloning', step_error: 'repository not found' };
+  const a = snap({ state: 'failed', step: 'cloning', step_error: 'repository not found' });
   assert.equal(startFailure(h, a).text, '✕ failed while cloning: repository not found');
-  assert.equal(startFailure(h, { ...a, state: 'working' }), null);
+  assert.equal(startFailure(h, snap({ ...a, state: 'working' })), null);
   assert.equal(startFailure(h, { ...a, step_error: 'stuck at cloning for 21 min' }).text, '✕ stuck at cloning for 21 min');
 });
 

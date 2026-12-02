@@ -398,6 +398,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         ended: A.ended(a),
         shown: A.shown(a), // the state to show: the lifecycle, or paused/parked
         is: A.flags(a), // computed checks (live, ended, held, paused, parked, …): the browser keeps no state lists
+        rank: A.rank(a), // where its card sorts
         ...(A.ended(a) && a.updated_at < since ? { plan_only: true } : {}),
         usage: a.usage ? JSON.parse(a.usage) : null,
         stuck: a.stuck ? JSON.parse(a.stuck) : null, // open [stuck] causes (PRD "No stuck agents, part 2")

@@ -6,6 +6,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import * as A from '../src/agents.mjs';
 
 /**
  * Map tasks' leftovers (PRD "Software Factory" part 5): a partial script map or batch hands what it left to one
@@ -192,7 +193,7 @@ test('with the rules off, a partial script map wakes its delegator and spawns no
   const t = await setup({ rules: false });
   const { r, m } = await partialScriptMap(t);
   assert.equal(t.current(r.plan, 'm').length, 1);
-  assert.equal(t.row(m).state, 'parked');
+  assert.equal(A.shown(t.row(m)), 'parked');
   assert.equal(t.ev('report').find(e => e.agent === m).quiet, 0);
 });
 

@@ -8,6 +8,7 @@ import { createCore, STATE_BUDGETS, START_LIMITS } from '../src/core.mjs';
 import { createReconciler } from '../src/reconcile.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import * as A from '../src/agents.mjs';
 
 /**
  * Fake worker host with a Docker listing. `containers`: agent id → { cli, slot }; `trees`: clone dirs that are git
@@ -143,13 +144,13 @@ test('paused with no container → failed with the reason; a held (parked) pause
   const b = await env.spawn('two');
   await env.core.call('pause', { agent: a });
   env.host.containers.delete(a);
-  env.set(b, { state: 'paused', paused_state: 'parked' });
+  env.set(b, { state: 'done', container: 'none', paused_at: new Date().toISOString() });
   env.host.containers.delete(b);
   const r = await env.reconcile();
   assert.deepEqual(r.failed, [a]);
   assert.equal(env.row(a).state, 'failed');
   assert.match(env.events(a, 'failed')[0].text, /container is gone while it was paused.*hauptling restart/);
-  assert.equal(env.row(b).state, 'paused');
+  assert.equal(A.shown(env.row(b)), 'paused');
 });
 
 test('worker containers of ended, failed or unknown agents are removed (freeing the slot\'s credentials); exited keeps its own', async () => {
@@ -256,7 +257,7 @@ test('parked with a container, and reported with nothing pending, are flagged', 
   const a = await env.spawn('one');
   const b = await env.spawn('two');
   await env.report(a);
-  env.set(a, { state: 'parked' }); // its container stayed
+  env.set(a, { state: 'done', container: 'none' }); // parked, but its container stayed
   await env.report(b);
   env.db.prepare("DELETE FROM tests WHERE agent = ?").run(b); // the gate job is lost
   const t0 = Date.now();
@@ -318,7 +319,7 @@ test('budgets: parked awaiting a gate, unparking; paused is exempt', async () =>
   const t = env.db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate'").get(a);
   const t0 = Date.parse(t.created_at);
   env.host.containers.delete(a);
-  env.set(a, { state: 'parked' });
+  env.set(a, { state: 'done', container: 'none' });
   await env.reconcile(t0 + 119 * MIN);
   assert.equal(env.events(a, 'stuck').length, 0, 'no "gate queued" for a parked agent: it has its own row');
   await env.reconcile(t0 + 120 * MIN);
@@ -377,7 +378,7 @@ test('[report-failed]: a refused or failing report reaches the delegator once pe
   assert.equal(kvGet(env.db, `callfail:${a}`), null, 'the report went through: cleared');
 
   // Refused: an agent that isn't in a state to report.
-  env.set(a, { state: 'parked' });
+  env.set(a, { state: 'done', container: 'none' });
   await assert.rejects(env.core.call('ask', { question: 'Which?' }, env.who(a)), /Agent is parked/);
   ev = env.events(a, 'report-failed');
   assert.equal(ev.at(-1).text, `${a}: ask: Agent is parked`);

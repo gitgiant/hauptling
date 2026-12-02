@@ -2,7 +2,7 @@
 // `h` (app.js) is passed in and nothing else touches the DOM, so node:test can cover it (test/wheel.test.mjs).
 
 /** Is `a` starting (spawn, restart or unpark) on a host we can hear from? */
-export const starting = (a) => ['spawning', 'restarting'].includes(a.state) && !a.host_state;
+export const starting = (a) => Boolean(a.is?.starting) && !a.host_state;
 
 export function elapsed(since, now = Date.now()) {
   const t = Date.parse(since);
@@ -22,7 +22,7 @@ export function wheel(h, a, { centred = false, now = Date.now() } = {}) {
 
 /** Where a start failed and why, for an agent it left failed or exited; else null. */
 export function startFailure(h, a) {
-  if (!a.step_error || !['failed', 'exited'].includes(a.state)) return null;
+  if (!a.step_error || !(a.is?.failed || a.is?.exited)) return null;
   // The watchdog's "stuck at <step> for N min" / "stuck in working with no … CLI" already names where.
   if (/^stuck /.test(a.step_error)) return h('div', { class: 'startfail', text: `✕ ${a.step_error}` });
   return h('div', { class: 'startfail', text: `✕ failed while ${a.step || 'starting'}: ${a.step_error}` });
