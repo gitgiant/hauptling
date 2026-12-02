@@ -175,6 +175,9 @@ const ADDED_COLUMNS = [
   ['delegators', ['kind TEXT']],
   ['agents', ['difficulty TEXT']],
   ['plans', ['requirements TEXT']],
+  // Software Factory part 5, map tasks: plans.maps = JSON {task: {agent, kind: 'items'|'script', state, items, batch,
+  // batches: [{name, items, vendor?, model?, brief?}], error?}}, written when a map task starts (fans out).
+  ['plans', ['maps TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

@@ -515,3 +515,25 @@ test('a person\'s task verbs pass the retry limit; cost per role; an ended goal 
   assert.equal(g2.repo, g0.repo);
   assert.ok(t.core.goalPanel().some(x => x.id === r.goal && x.state === 'killed'), 'an ended goal stays in the panel data (history)');
 });
+
+test('map tasks in goals: goal submit and amendments refuse a bad map; a fanned-out map task counts as started', async () => {
+  const t = await setup();
+  const bad = plan();
+  bad.tasks[1] = { ...bad.tasks[1], goal: undefined, map: { brief: 'Each.', items: ['a'], itemsFrom: ['ls'] } };
+  const r = await t.core.call('goal.start', { spec: '# Thing\n\nThe API answers; the UI shows it.', repo: 'gitgiant/demo' });
+  await settle();
+  await assert.rejects(t.core.call('goal.submit', { plan: bad }, t.as(r.planner)), /task ui: map: give "items" or "itemsFrom", not both/);
+  const good = plan();
+  good.tasks[1] = { name: 'ui', paths: ['src/ui/**'], covers: ['R2'], vendor: 'claude', model: 'haiku-5-5', map: { brief: 'Show each.', items: ['x', 'y'], batch: 1 } };
+  await t.core.call('goal.submit', { plan: good }, t.as(r.planner)); await settle();
+  await t.stop(r.planner);
+  const g = t.goal(r.goal);
+  const batches = t.db.prepare("SELECT task FROM agents WHERE plan = ? AND task LIKE 'ui.%' ORDER BY task").all(g.plan).map(x => x.task);
+  assert.deepEqual(batches, ['ui.1', 'ui.2'], 'ui has no dependencies: it fanned out at submit');
+  const amend = plan();
+  amend.tasks[1] = { ...good.tasks[1], map: { ...good.tasks[1].map, batch: 0 } };
+  await assert.rejects(t.core.call('goal.submit', { plan: amend }, t.as(r.planner)), /task ui: map: "batch" must be a whole number/);
+  await assert.rejects(t.core.call('goal.submit', { plan: { ...plan(), tasks: [plan().tasks[0], { name: 'other', goal: 'x', paths: ['src/o/**'], covers: ['R2'] }] } }, t.as(r.planner)), /task ui has started/);
+  const s = await t.core.call('goal.status', { goal: r.goal });
+  assert.deepEqual(s.tasks.find(x => x.task === 'ui').map.batches.map(b => b.task), ['ui.1', 'ui.2']);
+});

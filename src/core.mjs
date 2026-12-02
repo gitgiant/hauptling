@@ -88,7 +88,7 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -2163,6 +2163,48 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   const TASK_SPAWN_KEYS = ['title', 'vendor', 'model', 'effort', 'mode', 'difficulty', 'allowTier', 'testWriter', 'gpu', 'review', 'reviewVendor', 'reviewModel'];
   /** Goal fields a plan task may carry (PRD "Software Factory" part 4; valid in any plan): see goals.checkTaskGoalFields. */
   const TASK_GOAL_KEYS = ['covers', 'checks', 'goal', 'acceptance', 'notes'];
+  /** Map tasks (PRD "Software Factory" part 5): a task's `map` fans out over items, or (later) runs a script as a Flow. */
+  const MAP_KEYS = ['script', 'items', 'itemsFrom', 'brief', 'batch'];
+  const MAP_SCRIPT_MAX = 64 * 1024;
+  const MAP_ITEMS_MAX = 2000;
+  const MAP_ITEM_MAX = 500;
+  const MAP_BATCHES_MAX = 50;
+  const BATCH_SIZE = { easy: 20, normal: 10, hard: 5 };
+  /** Items per batch: `map.batch`, else by difficulty (default normal). */
+  const batchSize = (t) => t.map?.batch ?? BATCH_SIZE[t.difficulty] ?? BATCH_SIZE.normal;
+  /** What is wrong with a list of items (null: nothing). `empty`: an empty list is fine (an `itemsFrom` that found none). */
+  function itemsProblem(items, { empty = false } = {}) {
+    if (!Array.isArray(items) || (!empty && !items.length)) return 'must be a non-empty list of strings';
+    if (items.some(x => typeof x !== 'string' || !x.trim())) return 'must be a list of non-empty strings';
+    if (items.length > MAP_ITEMS_MAX) return `has ${items.length} items; at most ${MAP_ITEMS_MAX}: split the task`;
+    const long = items.find(x => x.length > MAP_ITEM_MAX);
+    if (long) return `has an item over ${MAP_ITEM_MAX} characters (${long.slice(0, 40)}…)`;
+    return null;
+  }
+  const batchesProblem = (n, size) => (Math.ceil(n / size) > MAP_BATCHES_MAX ? `${n} items in batches of ${size} make ${Math.ceil(n / size)} batches; at most ${MAP_BATCHES_MAX}: raise "batch" or split the task` : null);
+  /** A task's `map`, checked; problems pushed onto `errors`. */
+  function checkMap(t, at, errors) {
+    const m = t.map;
+    const shapes = '{"items": […], "brief": "…"}, {"itemsFrom": ["cmd", "arg"], "brief": "…"} or {"script": "…"}';
+    if (!m || typeof m !== 'object' || Array.isArray(m)) { errors.push(`${at}: "map" must be an object: ${shapes}`); return; }
+    const has = (k) => m[k] != null;
+    const unknown = Object.keys(m).filter(k => !MAP_KEYS.includes(k));
+    if (unknown.length) errors.push(`${at}: map: unknown field${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')} (allowed: ${MAP_KEYS.join(', ')})`);
+    if (has('script') && has('brief')) errors.push(`${at}: map: "script" and "brief" exclude each other (a script map runs code; an item map gives each batch's worker the brief)`);
+    else if (!has('script') && !has('brief')) errors.push(`${at}: map needs "brief" (one worker task per batch of items) or "script" (JS run as a Flow): ${shapes}`);
+    if (has('script')) {
+      if (typeof m.script !== 'string' || !m.script.trim()) errors.push(`${at}: map: "script" must be JS source, a non-empty string`);
+      else if (Buffer.byteLength(m.script) > MAP_SCRIPT_MAX) errors.push(`${at}: map: "script" is ${Math.ceil(Buffer.byteLength(m.script) / 1024)} KiB; at most ${MAP_SCRIPT_MAX / 1024} KiB`);
+    }
+    if (has('brief') && (typeof m.brief !== 'string' || !m.brief.trim())) errors.push(`${at}: map: "brief" must be non-empty text`);
+    if (has('items') && has('itemsFrom')) errors.push(`${at}: map: give "items" or "itemsFrom", not both`);
+    else if (has('brief') && !has('items') && !has('itemsFrom')) errors.push(`${at}: map: an item map needs "items" (a list of strings) or "itemsFrom" (a command whose output lists them)`);
+    if (has('items')) { const bad = itemsProblem(m.items); if (bad) errors.push(`${at}: map: "items" ${bad}`); }
+    if (has('itemsFrom') && (!Array.isArray(m.itemsFrom) || !m.itemsFrom.length || m.itemsFrom.some(x => typeof x !== 'string' || !x))) errors.push(`${at}: map: "itemsFrom" must be a command as a list of strings (e.g. ["git", "ls-files", "src/*.mjs"]); its output lines, or a JSON array, are the items`);
+    if (has('batch') && (!Number.isInteger(m.batch) || m.batch < 1 || m.batch > 100)) errors.push(`${at}: map: "batch" must be a whole number from 1 to 100`);
+    else if (has('brief') && Array.isArray(m.items) && !itemsProblem(m.items)) { const bad = batchesProblem(m.items.length, batchSize(t)); if (bad) errors.push(`${at}: map: ${bad}`); }
+    if (t.testWriter) errors.push(`${at}: a map task can't have a "testWriter"`);
+  }
   const planRow = (id) => db.prepare('SELECT * FROM plans WHERE id = ?').get(id);
   const mustPlan = (id) => { const p = planRow(String(id || '')); if (!p) throw new Error(`No plan ${id}`); return p; };
   const planTasks = (p) => JSON.parse(p.tasks);
@@ -2172,7 +2214,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   function depsOf(a) {
     if (!a?.plan || !a.task) return [];
     const p = planRow(a.plan);
-    return p ? planTasks(p).find(t => t.name === a.task)?.dependsOn || [] : [];
+    return taskSpecOf(p, a.task)?.dependsOn || [];
   }
   /**
    * A dependency as its dependents see it: 'merged'; 'cleared' (its reported head passed gate and review, so
@@ -2243,13 +2285,16 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       if (typeof t.name !== 'string' || !TASK_NAME.test(t.name)) errors.push(`${at}: "name" must be 1–40 letters, digits, - or _`);
       else if (names.has(t.name)) errors.push(`${at}: the name is used twice`);
       else names.add(t.name);
-      if ((typeof t.brief !== 'string' || !t.brief.trim()) && (typeof t.goal !== 'string' || !t.goal.trim())) errors.push(`${at}: "brief" is empty (or give a "goal")`);
-      else goals.checkTaskGoalFields(t, at, reqIds, errors);
+      const text = (typeof t.brief === 'string' && t.brief.trim()) || (typeof t.goal === 'string' && t.goal.trim());
+      // A map task's own brief is optional: each batch gets the map's brief.
+      if (!text && t.map == null) errors.push(`${at}: "brief" is empty (or give a "goal")`);
+      else goals.checkTaskGoalFields(text ? t : { ...t, brief: 'map' }, at, reqIds, errors);
+      if (t.map != null) checkMap(t, at, errors);
       if (t.dependsOn != null && (!Array.isArray(t.dependsOn) || t.dependsOn.some(x => typeof x !== 'string'))) errors.push(`${at}: "dependsOn" must be a list of task names`);
       if (!Array.isArray(t.paths) || !t.paths.length || t.paths.some(x => typeof x !== 'string' || !x.trim() || x.startsWith('/') || x.split('/').includes('..'))) errors.push(`${at}: "paths" must list the repo paths or globs it changes, relative to the repo root (e.g. "src/ui/**")`);
       if ('host' in t) errors.push(`${at}: plan tasks run on the hub; "host" isn't allowed`);
-      const unknown = Object.keys(t).filter(k => k !== 'host' && !['name', 'brief', 'dependsOn', 'paths', ...TASK_SPAWN_KEYS, ...TASK_GOAL_KEYS].includes(k));
-      if (unknown.length) errors.push(`${at}: unknown field${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')} (allowed: name, brief, dependsOn, paths, ${TASK_GOAL_KEYS.join(', ')}, ${TASK_SPAWN_KEYS.join(', ')})`);
+      const unknown = Object.keys(t).filter(k => k !== 'host' && !['name', 'brief', 'dependsOn', 'paths', 'map', ...TASK_SPAWN_KEYS, ...TASK_GOAL_KEYS].includes(k));
+      if (unknown.length) errors.push(`${at}: unknown field${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')} (allowed: name, brief, dependsOn, paths, map, ${TASK_GOAL_KEYS.join(', ')}, ${TASK_SPAWN_KEYS.join(', ')})`);
     }
     if (!errors.length && requirements.length) {
       const left = goals.uncovered(requirements, tasks);
@@ -2286,12 +2331,155 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   const planReqs = (p) => { try { return JSON.parse(p?.requirements || '[]') || []; } catch { return []; } };
   /** A plan task as `spawnRows` options; its brief rendered from its goal fields (a `difficulty` alone picks by `--mode rule`). */
   function taskSpawn(d, plan, t, hold, requirements = []) {
-    const opts = { delegator: d, brief: goals.renderBrief(t, requirements), host: 'hub', plan, task: t.name, hold };
+    // A map task's own row never runs: it waits, and fans out into batch tasks when it starts (fanOut).
+    const opts = { delegator: d, brief: t.map ? mapBrief(t, requirements) : goals.renderBrief(t, requirements), host: 'hub', plan, task: t.name, hold: hold || Boolean(t.map) };
     for (const k of TASK_SPAWN_KEYS) if (t[k] != null && k !== 'testWriter') opts[k] = t[k];
+    if (t.map && !t.title) opts.title = `${t.name} (map)`;
     if (t.difficulty && !t.model && !t.mode) opts.mode = 'rule';
     if (t.testWriter) opts.testWriter = typeof t.testWriter === 'object' ? { vendor: t.testWriter.vendor || null, model: t.testWriter.model || null } : {};
     return opts;
   }
+  // ---------- map tasks (PRD "Software Factory" part 5) ----------
+  /** The map task's own row's brief: its fields, and what the map does. */
+  function mapBrief(t, requirements) {
+    const m = t.map;
+    const own = goals.renderBrief({ ...t, brief: t.brief || '' }, requirements).trim();
+    const what = m.script ? 'A script map: its script runs as a Flow with no model (not run yet by this version: it waits).'
+      : `${m.brief.trim()}\n\nItems: ${m.items ? `${m.items.length} listed` : `the output of \`${m.itemsFrom.join(' ')}\``}, in batches of ${batchSize(t)}; each batch is its own worker task.`;
+    return `${own || `# ${t.title || t.name}`}\n\n## Map\n\n${what}`;
+  }
+  /** One batch of a map task as a plan task: the map's fields, its brief with the batch's items, no dependencies. */
+  function batchSpec(t, b, n) {
+    const { map, testWriter: _tw, ...rest } = t;
+    const k = b.name.slice(t.name.length + 1);
+    const items = `## Items (batch ${k} of ${n})\n\nWork on these items only: the map's other batches have the rest and run at the same time.\n\n${b.items.map(x => `- ${x}`).join('\n')}`;
+    const spec = { ...rest, name: b.name, dependsOn: [], title: `${t.title || t.name}: batch ${k}/${n}`.slice(0, 72), brief: [t.brief, b.brief ?? map.brief, items].filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()).join('\n\n') };
+    if (b.model) { spec.model = b.model; if (!b.vendor) delete spec.vendor; }
+    if (b.vendor) spec.vendor = b.vendor;
+    return spec;
+  }
+  const planMaps = (p) => { try { return JSON.parse(p?.maps || '{}') || {}; } catch { return {}; } };
+  function setMap(planId, name, rec) {
+    const all = planMaps(planRow(planId));
+    all[name] = rec;
+    db.prepare('UPDATE plans SET maps = ? WHERE id = ?').run(JSON.stringify(all), planId);
+  }
+  /** The record of a map task as its current agent started it (null before it started, or after a retry). */
+  const mapRec = (p, name) => { const r = planMaps(p)[name]; return r && r.agent === taskAgent(p.id, name)?.id ? r : null; };
+  /** The map task a batch's task name ("m.2") belongs to, else null. Task names have no dots, batch names do. */
+  function mapOfBatch(p, name) {
+    const i = String(name || '').lastIndexOf('.');
+    if (!p || i < 1) return null;
+    const m = name.slice(0, i);
+    return planTasks(p).some(t => t.name === m && t.map) ? m : null;
+  }
+  /** A plan task's spec by name; a batch's is made from its map task. */
+  function taskSpecOf(p, name) {
+    if (!p || !name) return null;
+    const tasks = planTasks(p);
+    const t = tasks.find(x => x.name === name);
+    if (t) return t;
+    const m = mapOfBatch(p, name);
+    const rec = m && planMaps(p)[m];
+    const b = rec?.batches?.find(x => x.name === name);
+    return b ? batchSpec(tasks.find(x => x.name === m), b, rec.batches.length) : null;
+  }
+  /** A map task's row has fanned out into batches (so it has started, though its own row still waits). */
+  function mapStarted(a) {
+    const p = a?.plan && planRow(a.plan);
+    return Boolean(p && mapRec(p, a.task)?.batches?.length);
+  }
+  /** `itemsFrom` output: a JSON array, else its non-empty lines. */
+  function parseItems(stdout) {
+    const s = String(stdout ?? '').trim();
+    let items = null;
+    if (s.startsWith('[')) { try { const j = JSON.parse(s); if (Array.isArray(j)) items = j.map(x => (typeof x === 'string' ? x : JSON.stringify(x))); } catch {} }
+    items = (items ?? s.split('\n')).map(x => x.trim()).filter(Boolean);
+    const bad = itemsProblem(items, { empty: true });
+    if (bad) throw new Error(`its output ${bad}`);
+    return items;
+  }
+  /** Runs `itemsFrom` on the map task's start point (its base: a map task starts once its dependencies merged). */
+  async function listItems(a, argv) {
+    if (!host.runItemsJob) throw new Error('this host has no way to run "itemsFrom"');
+    const env = isGithub(a) ? await github.gitAuthEnv() : {};
+    return host.runItemsJob({ id: `items-${a.id}`, url: cloneUrl(a), ref: a.base || '', argv, timeout_s: 300 }, { env });
+  }
+  /**
+   * A map task starts (its dependencies merged): an item map lists its items (`itemsFrom` on its start point) and fans
+   * out into one plan task per batch; its own row waits until they have all merged. A script map waits: script maps
+   * don't run yet. `itemsFrom` failing, or the batches refused, fail the map task (a lost task: `plan retry` redoes it).
+   */
+  async function fanOut(planId, name, id) {
+    const p = planRow(planId);
+    const w = agentRow(id);
+    if (!p || p.state !== 'active' || w?.state !== 'waiting' || taskAgent(planId, name)?.id !== id) return;
+    const t = planTasks(p).find(x => x.name === name);
+    if (!t?.map) return;
+    if (t.map.script) {
+      setMap(planId, name, { agent: id, kind: 'script', state: 'waiting' });
+      setStatus(id, 'waiting: a script map; script maps are stored but not run yet');
+      emit(p.delegator, id, 'map-waiting', `${id} (plan ${planId}, task ${name}) is a script map: its script is stored, but script maps don't run yet, so it and what depends on it wait. Amend the plan to an item map, or \`hauptling plan cancel ${planId}\`.`, now(), { plan: planId, task: name });
+      return;
+    }
+    let items = t.map.items;
+    if (t.map.itemsFrom) {
+      setStatus(id, `waiting: listing its items (${t.map.itemsFrom.join(' ')})`.slice(0, STATUS_MAX));
+      try { items = parseItems(await listItems(w, t.map.itemsFrom)); }
+      catch (e) { return mapFailed(planId, name, id, `"itemsFrom" (${t.map.itemsFrom.join(' ')}) failed: ${shortError(e.message)}`); }
+      if (agentRow(id)?.state !== 'waiting' || planRow(planId)?.state !== 'active') return; // killed or cancelled meanwhile
+    }
+    const size = batchSize(t);
+    const tooMany = batchesProblem(items.length, size);
+    if (tooMany) return mapFailed(planId, name, id, tooMany);
+    if (!items.length) {
+      setMap(planId, name, { agent: id, kind: 'items', state: 'done', items: 0, batch: size, batches: [] });
+      setStatus(id, 'merged: no items, nothing to do');
+      update(id, { state: 'merged' });
+      return;
+    }
+    const n = Math.ceil(items.length / size);
+    const batches = Array.from({ length: n }, (_, i) => ({ name: `${name}.${i + 1}`, items: items.slice(i * size, (i + 1) * size) }));
+    await readPlanSlots();
+    let made;
+    try {
+      made = allOrNothing(() => {
+        setMap(planId, name, { agent: id, kind: 'items', state: 'fanned', items: items.length, batch: size, batches });
+        return batches.map(b => spawnRows(taskSpawn(p.delegator, planId, batchSpec(t, b, n), false, planReqs(p))).id);
+      });
+    } catch (e) { return mapFailed(planId, name, id, `its batches were refused: ${shortError(e.message)}`); }
+    setStatus(id, `map: 0/${n} batches merged (${batches[0].name}${n > 1 ? `–${batches[n - 1].name}` : ''})`.slice(0, STATUS_MAX));
+    emit(p.delegator, id, 'map-started', `${id} (plan ${planId}, task ${name}): ${items.length} items in ${n} batch${n > 1 ? 'es' : ''} of up to ${size}: ${made.map((x, i) => `${batches[i].name} ${x}`).join(', ')}`.slice(0, 1500), now(), { plan: planId, task: name, batches: made.map((x, i) => ({ task: batches[i].name, agent: x })) });
+    await startQueued(p.delegator);
+  }
+  /** A map task that couldn't start: failed (a lost plan task), so its dependents are held and a goal retries it. */
+  function mapFailed(planId, name, id, why) {
+    setMap(planId, name, { agent: id, kind: 'items', state: 'failed', error: why.slice(0, 400) });
+    update(id, { state: 'failed' });
+    setStatus(id, `failed: ${why}`.slice(0, STATUS_MAX));
+    emit(planRow(planId).delegator, id, 'failed', `${id} (plan ${planId}, map task ${name}) failed: ${why.slice(0, 400)}. Fix the map (amend the plan), then \`hauptling plan retry ${planId} ${name}\`.`, now(), { plan: planId, task: name });
+  }
+  /** A batch merged or was lost: the map task merges once all its batches have; a loss holds what depends on the map. */
+  async function batchChanged(p, mapName, a, state) {
+    const m = taskAgent(p.id, mapName);
+    const rec = mapRec(p, mapName);
+    if (!m || !rec?.batches?.length) return;
+    const n = rec.batches.length;
+    if (state === 'merged') {
+      if (m.state !== 'waiting') return;
+      const merged = rec.batches.filter(b => taskAgent(p.id, b.name)?.state === 'merged').length;
+      if (merged < n) { setStatus(m.id, `map: ${merged}/${n} batches merged`); return; }
+      setMap(p.id, mapName, { ...rec, state: 'done' });
+      setStatus(m.id, `merged: all ${n} batches merged`);
+      update(m.id, { state: 'merged' });
+      return;
+    }
+    if (p.state !== 'active' || kvGet(db, `dep-lost:${a.id}`)) return;
+    kvSet(db, `dep-lost:${a.id}`, now());
+    const held = dependentsOf(p, mapName).filter(x => !ENDED.includes(x.state) && !TASK_LOST.includes(x.state));
+    emit(p.delegator, a.id, 'dep-lost', `${a.id} (plan ${p.id}, batch ${a.task} of map task ${mapName}) ${state}; the map waits for it${held.length ? `, and so do ${held.map(x => `${x.task} (${x.id})`).join(', ')}` : ''}. \`hauptling plan retry ${p.id} ${a.task}\` redoes it.`, now(), { plan: p.id, task: a.task, map: mapName, state, held: held.map(x => ({ task: x.task, agent: x.id })) });
+  }
+
   /** Inserts rows in one transaction: all of them, or (on any error) none. */
   function allOrNothing(fn) {
     db.exec('BEGIN');
@@ -2317,6 +2505,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     });
     for (const m of made) if (m.deps.length) setStatus(m.tw?.id || m.id, `waiting: for ${m.deps.join(', ')}`.slice(0, STATUS_MAX));
     emit(d, null, 'plan-started', `plan ${id}${title ? ` (${title})` : ''}: ${made.length} tasks; ${made.filter(m => !m.deps.length).length} start now, the rest wait for their dependencies`);
+    releasePlan(id); // map tasks without dependencies fan out
     await startQueued(d);
     return { plan: id, tasks: made.map(m => ({ task: m.task, id: m.id, ...(m.tw ? { testWriter: m.tw.id } : {}), state: agentRow(mail.resolve(db, m.id)).state, ...(m.deps.length ? { dependsOn: m.deps } : {}) })) };
   }
@@ -2333,8 +2522,16 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const anc = ancestorMap(tasks);
     let released = false;
     for (const w of db.prepare("SELECT * FROM agents WHERE plan = ? AND state = 'waiting' AND depends_on IS NULL").all(planId)) {
-      const deps = tasks.find(t => t.name === w.task)?.dependsOn || [];
+      const t = tasks.find(x => x.name === w.task);
+      const deps = t?.dependsOn || [];
       const states = deps.map(n => [n, depState(planId, n)]);
+      // A map task starts from base once its dependencies merged (not from their heads), and only once.
+      if (t?.map) {
+        if (planMaps(p)[t.name]?.agent === w.id || states.some(([, s]) => s !== 'merged')) continue;
+        setMap(planId, t.name, { agent: w.id, kind: t.map.script ? 'script' : 'items', state: 'starting' });
+        later(`plan ${planId}: map task ${t.name}`, () => fanOut(planId, t.name, w.id));
+        continue;
+      }
       if (states.some(([, s]) => s !== 'merged' && s !== 'cleared')) continue;
       if (kvGet(db, `stack-wait:${w.id}`) && states.some(([, s]) => s !== 'merged')) continue; // their heads conflicted: after they land
       let open = states.filter(([, s]) => s === 'cleared').map(([n]) => n);
@@ -2380,7 +2577,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     let stack = {};
     try { stack = JSON.parse(a.stack || '{}') || {}; } catch {}
     const p = a.plan && planRow(a.plan);
-    const paths = p ? planTasks(p).find(t => t.name === a.task)?.paths : null;
+    const paths = taskSpecOf(p, a.task)?.paths;
     const scope = paths?.length ? `\n\nPlan ${a.plan}, task ${a.task}. Other tasks of the plan run at the same time: change only ${paths.join(', ')} (and tests for them). If the task needs more, say so in your report.` : '';
     if (!deps.length) return scope;
     const lines = deps.map(n => {
@@ -2394,7 +2591,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   /** A plan task's changed files that no glob of its `paths` covers (its own change: from its stack base, else base). */
   async function outsidePaths(a) {
     const p = a.plan && planRow(a.plan);
-    const paths = p ? planTasks(p).find(t => t.name === a.task)?.paths : null;
+    const paths = taskSpecOf(p, a.task)?.paths;
     if (!paths?.length) return [];
     const res = paths.map(globRegex);
     const files = (await git(a, ['diff', '--name-only', a.stack_base ? `${a.stack_base}..HEAD` : `origin/${a.base}...HEAD`])).split('\n').filter(Boolean);
@@ -2412,7 +2609,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   function taskChecks(a) {
     if (!a?.plan || !a.task || a.role !== 'impl') return [];
     const p = planRow(a.plan);
-    const c = p ? planTasks(p).find(t => t.name === a.task)?.checks : null;
+    const c = taskSpecOf(p, a.task)?.checks;
     return Array.isArray(c) ? c : [];
   }
   /** For the dashboard: what a plan task still waits on (waiting: to pass gate and review; afterwards: to merge). */
@@ -2450,7 +2647,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const range = a.stack_base ? `${a.stack_base}..HEAD` : `origin/${a.base}...HEAD`;
     const files = (await git(a, ['diff', '--name-only', range])).split('\n').filter(Boolean);
     const p = a.plan && planRow(a.plan);
-    const own = (p ? planTasks(p).find(t => t.name === a.task)?.paths : null) || [];
+    const own = taskSpecOf(p, a.task)?.paths || [];
     const ownRes = own.map(globRegex);
     const res = globs.map(globRegex);
     const hit = files.filter(f => res.some(r => r.test(f)) && !ownRes.some(r => r.test(f)));
@@ -2609,6 +2806,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const p = planRow(planId);
     const a = agentRow(id);
     if (!p || !a || taskAgent(planId, a.task)?.id !== id) return; // a replaced agent
+    const mapName = mapOfBatch(p, a.task);
+    if (mapName) return batchChanged(p, mapName, a, state);
     if (state === 'merged') {
       for (const x of dependentsOf(p, a.task)) {
         if (ENDED.includes(x.state) || TASK_LOST.includes(x.state) || x.state === 'waiting' || openDeps(x).length) continue;
@@ -2643,9 +2842,20 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         const a = taskAgent(p.id, t.name);
         const tw = a?.depends_on && a.state === 'waiting' ? agentRow(a.depends_on) : null;
         const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(tw?.id || a.id)?.text ?? null : null;
-        return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, ...(tw ? { testWriter: tw.id, testWriterState: tw.state } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
+        return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, ...(tw ? { testWriter: tw.id, testWriterState: tw.state } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(t.map ? { map: mapShow(p, t) } : {}) };
       }),
     };
+  }
+
+  /** A map task in `plan show`: its kind, item count, batch size and batches (each with its agent). */
+  function mapShow(p, t) {
+    const rec = mapRec(p, t.name);
+    const batches = (rec?.batches || []).map(b => {
+      const a = taskAgent(p.id, b.name);
+      const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
+      return { task: b.name, agent: a?.id ?? null, state: a?.state ?? null, items: b.items.length, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}) };
+    });
+    return { kind: t.map.script ? 'script' : 'items', ...(t.map.script ? {} : { batch: batchSize(t), items: rec?.items ?? t.map.items?.length ?? null, ...(t.map.itemsFrom ? { itemsFrom: t.map.itemsFrom } : {}) }), ...(rec?.error ? { error: rec.error } : {}), batches };
   }
 
   /** `hauptling plan retry P TASK`: a killed, failed or closed task is spawned again; its dependents follow the task name. */
@@ -2653,14 +2863,21 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const p = mustPlan(plan);
     if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
     const tasks = planTasks(p);
-    const t = tasks.find(x => x.name === task);
+    const t = taskSpecOf(p, task);
     if (!t) throw new Error(`Plan ${p.id} has no task ${task} (has: ${tasks.map(x => x.name).join(', ')})`);
     const cur = taskAgent(p.id, task);
     if (cur && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed or closed task`);
+    const mapName = mapOfBatch(p, task);
+    if (mapName) return batchRetry(p, mapName, task, cur, { vendor, model, brief });
     const spec = { ...t };
     if (model) { spec.model = model; if (!vendor) delete spec.vendor; }
     if (vendor) spec.vendor = vendor;
-    if (brief != null) { if (!String(brief).trim()) throw new Error('Brief is empty'); spec.brief = String(brief); delete spec.goal; delete spec.acceptance; delete spec.notes; }
+    if (brief != null) {
+      if (!String(brief).trim()) throw new Error('Brief is empty');
+      // A map task's --brief is its batches' brief.
+      if (spec.map) { if (spec.map.script) throw new Error(`${task} is a script map: amend the plan to change it`); spec.map = { ...spec.map, brief: String(brief) }; }
+      else { spec.brief = String(brief); delete spec.goal; delete spec.acceptance; delete spec.notes; }
+    }
     await readPlanSlots();
     const made = allOrNothing(() => {
       const r = spawnRows(taskSpawn(p.delegator, p.id, spec, t.dependsOn.length > 0, planReqs(p)));
@@ -2668,7 +2885,32 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       return r;
     });
     if (cur) kvDel(db, `dep-lost:${cur.id}`);
-    if (t.dependsOn.length) { setStatus(made.tw?.id || made.id, `waiting: for ${t.dependsOn.join(', ')}`.slice(0, STATUS_MAX)); releasePlan(p.id); }
+    if (t.dependsOn.length) setStatus(made.tw?.id || made.id, `waiting: for ${t.dependsOn.join(', ')}`.slice(0, STATUS_MAX));
+    releasePlan(p.id);
+    await startQueued(p.delegator);
+    const now_ = agentRow(mail.resolve(db, made.id));
+    return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: now_.state };
+  }
+  /** A lost batch of a map task, spawned again (its `--vendor/--model/--brief` kept for later retries of it). */
+  async function batchRetry(p, mapName, task, cur, { vendor, model, brief }) {
+    const rec = mapRec(p, mapName);
+    if (!rec?.batches?.length) throw new Error(`Map task ${mapName} has no batches now: retry ${mapName} itself`);
+    if (brief != null && !String(brief).trim()) throw new Error('Brief is empty');
+    const batches = rec.batches.map(b => {
+      if (b.name !== task) return b;
+      const nb = { ...b };
+      if (model) { nb.model = model; if (!vendor) delete nb.vendor; }
+      if (vendor) nb.vendor = vendor;
+      if (brief != null) nb.brief = String(brief);
+      return nb;
+    });
+    const t = planTasks(p).find(x => x.name === mapName);
+    await readPlanSlots();
+    const made = allOrNothing(() => {
+      setMap(p.id, mapName, { ...rec, batches });
+      return spawnRows(taskSpawn(p.delegator, p.id, batchSpec(t, batches.find(b => b.name === task), batches.length), false, planReqs(p)));
+    });
+    if (cur) kvDel(db, `dep-lost:${cur.id}`);
     await startQueued(p.delegator);
     const now_ = agentRow(mail.resolve(db, made.id));
     return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: now_.state };
@@ -2849,6 +3091,7 @@ You plan and steer an unattended goal: the spec below becomes merged PRs, writte
    - "covers": the requirement ids it delivers (every requirement must be covered),
    - "difficulty": easy | normal | hard (picks the model; "model" overrides),
    - "checks" (optional): up to 5 test commands, each a list of strings, that the gate runs beside the repo's tests. Each must fail on the task's start point and pass on its head, so name the tests the task adds.
+   - "map" (optional), for the same change over many items (files, endpoints, records): {"items": ["…", …], "brief": "what to do to each item"}, or {"itemsFrom": ["git", "ls-files", "src/*.js"], "brief": "…"} (its output lines are the items, listed when the task starts), plus optional "batch" (items per worker; default by difficulty: easy 20, normal 10, hard 5). The task fans out into one worker task per batch, named TASK.1, TASK.2, …; tasks depending on it start once every batch merged. Each batch gets the task's paths and checks, so checks must pass per batch.
 3. Submit it: \`hauptling goal submit .hauptling/plan.json\`. Problems come back at once: fix the file and submit again.${g.approve_plan ? ' The user approves the plan before it starts (you may get a revision request by mail).' : ''}
 4. Write .hauptling/notes.md: what you decided and why, for a planner that may take over from you later. Then end your turn.
 
@@ -3017,7 +3260,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
   async function planAmend(planId, input, opts = {}) {
     const p = mustPlan(planId);
     const old = planTasks(p);
-    const unstarted = (a) => !a || TASK_LOST.includes(a.state) || (['queued', 'waiting'].includes(a.state) && !a.dir && !(a.depends_on && agentRow(a.depends_on)?.dir));
+    const unstarted = (a) => !a || TASK_LOST.includes(a.state) || (['queued', 'waiting'].includes(a.state) && !a.dir && !(a.depends_on && agentRow(a.depends_on)?.dir) && !mapStarted(a));
     const errors = [];
     const fresh = checkPlan(input, opts);
     for (const t of old) {
@@ -3062,7 +3305,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     const g = goalRow(r.delegator);
     if (!g || g.planner !== r.id) throw new Error('You are no longer this goal\'s planner. End your turn.');
     if (!g.plan) throw new Error('No plan yet: submit one first (`hauptling goal submit FILE`)');
-    if (task != null && !planTasks(planRow(g.plan)).some(t => t.name === task)) throw new Error(`The plan has no task ${task}`);
+    if (task != null && !taskSpecOf(planRow(g.plan), task)) throw new Error(`The plan has no task ${task}`);
     return { r, g };
   }
   async function goalMail(who, { task, text }) {
@@ -3090,7 +3333,9 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
   async function cancelTask(g, { task }) {
     const a = taskAgent(g.plan, task);
     if (a && !['queued', 'waiting'].includes(a.state) && !TASK_LOST.includes(a.state)) throw new Error(`${task} has started (${a.state}): only unstarted tasks can be cancelled`);
+    if (mapStarted(a)) throw new Error(`${task} has fanned out into batches: only unstarted tasks can be cancelled`);
     const p = planRow(g.plan);
+    if (mapOfBatch(p, task)) throw new Error(`${task} is a batch of map task ${mapOfBatch(p, task)}: it can't be cancelled on its own`);
     const deps = planTasks(p).filter(t => t.dependsOn.includes(task)).map(t => t.name);
     if (deps.length) throw new Error(`${deps.join(', ')} depend on ${task}: amend the plan instead`);
     const covers = planTasks(p).find(t => t.name === task)?.covers || [];
@@ -3110,7 +3355,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
   async function goalTask({ goal, task, action, model }) {
     const g = mustGoal(goal);
     if (!g.plan) throw new Error(`Goal ${g.id} has no plan yet`);
-    if (!planTasks(planRow(g.plan)).some(t => t.name === task)) throw new Error(`The plan has no task ${task}`);
+    if (!taskSpecOf(planRow(g.plan), task)) throw new Error(`The plan has no task ${task}`);
     const before = taskAgent(g.plan, task)?.id ?? null; // a retries block names the task's lost worker
     const res = action === 'retry' ? await retryTask(g, { task, model }, true)
       : action === 'detach' ? await planDetach({ plan: g.plan, task })
@@ -3402,7 +3647,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const tasks = p ? planTasks(p).map(t => {
       const a = taskAgent(p.id, t.name);
       const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
-      return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status, retries: retries[t.name] || 0, report: a?.report ?? null, spent: a ? goals.agentSpend(goalJson(a.usage, null)) : null };
+      return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status, retries: retries[t.name] || 0, report: a?.report ?? null, spent: a ? goals.agentSpend(goalJson(a.usage, null)) : null, ...(t.map ? { map: mapShow(p, t) } : {}) };
     }) : [];
     const warmLeft = planner && ['done', 'parked'].includes(planner.state) ? Math.max(0, Math.round((goals.WARM_MS - (Date.now() - lastSeen(planner))) / 60e3)) : null;
     const { spec, ...row } = g;

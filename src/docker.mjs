@@ -942,6 +942,25 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     },
 
     /**
+     * A map task's `itemsFrom` (PRD "Software Factory" part 5): `argv` in a fresh worker-image container (the internal
+     * network, behind the egress proxy, the test jobs' limits) on a checkout of `ref` (empty: the default branch).
+     * Returns its stdout; a non-zero exit throws.
+     */
+    async runItemsJob({ id, url, ref = '', argv, timeout_s = 300 }, { env = {} } = {}) {
+      const dir = join(home(), 'jobs', id);
+      rmSync(dir, { recursive: true, force: true });
+      try {
+        await run(null, ['git', 'clone', '--quiet', ...(ref ? ['--branch', ref] : []), url, dir], { env });
+        await ensureNetwork({ log });
+        const image = await imageFor(dir, { log });
+        const c = config();
+        const { stdout } = await dockerCmd(['run', '--rm', '--init', '--user', uid(), '--network', NET, '--memory', c.memory, '--cpus', String(c.cpus),
+          '--label', `hauptling.items=${id}`, '-v', `${dir}:/work`, '-w', '/work', ...proxyEnv(), image, ...argv], { timeout: timeout_s * 1000 });
+        return stdout;
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    },
+
+    /**
      * Broker start: `{ collect() }` for a job whose container from before the restart still runs or whose
      * report is written; null when there is no result to recover.
      */
