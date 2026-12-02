@@ -168,6 +168,18 @@ test('checkout with fetch: a clone moves to another branch\'s latest head; commi
   assert.deepEqual(await c.clone.commits(r, 'origin/main..HEAD'), [sha]);
 });
 
+test('lsFiles lists tracked files and diff defaults to changeRange', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  await started(c, a);
+  c.commit(a, { 'src/a.mjs': 'export const a = 1;\n', 'test/a.test.mjs': 'test("a", () => {});\n' });
+  const tracked = await c.clone.lsFiles(a);
+  assert.deepEqual(tracked, ['README.md', 'src/a.mjs', 'test/a.test.mjs']);
+  const patch = await c.clone.diff(a, undefined, { context: 0 });
+  assert.match(patch, /\+export const a = 1;/);
+  assert.match(patch, /\+test\("a"/);
+});
+
 test('hostAdapter: git in the slot\'s container with the repo\'s auth env; fresh clones the repo\'s URL; remove and ls-remote', async () => {
   const calls = [];
   const host = { workRoot: '/hl/work', async run(slot, argv, opts = {}) { calls.push([slot, argv.join(' '), opts.env?.TOKEN, ...(opts.env?.GIT_EDITOR ? [opts.env.GIT_EDITOR, opts.timeout] : [])]); if (argv[0] === 'test') throw new Error('absent'); return { stdout: argv[1] === 'ls-remote' ? `${'a'.repeat(40)}\trefs/heads/main\n` : ' out \n' }; } };

@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { FAILURE_CLASSES } from './rules.mjs';
 import { ADVISORY_UNDER, CHOICE_MAX, loadCatalogue } from './decisions.mjs';
+import { parseDiff } from './reviewbrief.mjs';
 
 export const FAILURE_CLASS = 'failure-class';
 export const GATE_CLASS = 'gate-class';
@@ -81,3 +82,54 @@ export function reportTruth({ merged = false, mergedAt = null, reverted = false,
 
 /** A gate-class label from the flaky rerun: passing → the answer if it was a rerun class, else flaky; failing → tests. */
 export const gateTruth = (answer, rerunPassed) => (rerunPassed ? (RERUN_CLASSES.includes(answer) ? answer : 'flaky') : 'tests');
+
+/** Files that belong to a repo's test suite (by directory or filename convention). */
+const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.[^/]+$|(?:^|\/)test_[^/]+\.py$/i;
+/** Source code files under `src/` (excludes docs/prompts/JSON and co-located test files). */
+const SRC_CODE_RE = /^src\/.*\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|swift|c|cc|cpp|h|hpp)$/i;
+const COMMENT_RE = /^(?:\/\/|\/\*|\*\/|\*(?:\s|$))/;
+/** A test-case declaration line (skip/todo excluded so stubs don't satisfy the check). */
+const TEST_CASE_RE = /^\s*(?:(?:await\s+t\.)?test(?:\.(?:concurrent|each))?\s*\(|(?:it|specify)(?:\.(?:concurrent|each))?\s*\(|(?:async\s+)?def\s+test_\w+\s*\(|func\s+Test\w+\s*\(|#\[(?:tokio::)?test\b)/;
+
+/** Whether `files` (repo tracked paths) includes at least one test file. */
+export const hasTestFiles = (files) => Array.isArray(files) && files.some(f => TEST_FILE_RE.test(f));
+
+const isCodeLine = (file, body) => {
+  const s = body.trim();
+  if (!s || COMMENT_RE.test(s)) return false;
+  if (/\.(?:py|rb)$/i.test(file) && s.startsWith('#')) return false;
+  return true;
+};
+
+/**
+ * Deterministic report check (ip_db3752): returns the `src/` code files that add runtime code lines when the diff
+ * adds zero net new test cases (updating existing assertions or renaming existing tests doesn't count). Pass
+ * `repoFiles` (tracked files) to skip repos that have no test suite at all.
+ * @param {string} diff
+ * @param {string[]|null} [repoFiles]
+ * @returns {string[]}
+ */
+export function untestedSrcFiles(diff, repoFiles = null) {
+  if (repoFiles && !hasTestFiles(repoFiles)) return [];
+  const srcFiles = [];
+  let netTests = 0;
+  for (const f of parseDiff(diff)) {
+    const isTest = TEST_FILE_RE.test(f.file);
+    const isSrc = !isTest && SRC_CODE_RE.test(f.file);
+    const inlineRust = isSrc && f.file.endsWith('.rs');
+    let addedCode = false;
+    for (const h of f.hunks) {
+      for (const line of h.slice(1)) {
+        if (line.startsWith('+')) {
+          const body = line.slice(1);
+          if ((isTest || inlineRust) && TEST_CASE_RE.test(body)) netTests++;
+          else if (isSrc && isCodeLine(f.file, body)) addedCode = true;
+        } else if (line.startsWith('-')) {
+          if ((isTest || inlineRust) && TEST_CASE_RE.test(line.slice(1))) netTests--;
+        }
+      }
+    }
+    if (addedCode) srcFiles.push(f.file);
+  }
+  return netTests > 0 ? [] : srcFiles;
+}
