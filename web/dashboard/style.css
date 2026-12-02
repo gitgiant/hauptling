@@ -474,6 +474,7 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .imp-chips, .imp-filters, .imp-actions { display: flex; flex-wrap: wrap; gap: .4rem .8rem; align-items: center; }
 .imp-chip[aria-pressed=true] { border-color: var(--accent); font-weight: 600; }
 .imp-row { display: flex; gap: .6rem; align-items: baseline; width: 100%; text-align: left; background: none; border: 0; padding: .1rem 0; }
+.imp-row > b { white-space: nowrap; }
 .imp-state.s-open, .imp-state.s-reopened { color: var(--warn); border-color: currentColor; }
 .imp-state.s-approved, .imp-state.s-watching { color: var(--accent); border-color: currentColor; }
 .imp-state.s-verified { color: var(--ok); border-color: currentColor; }

@@ -1115,6 +1115,7 @@ Decided by the user, 2026-12-02. A reported implementer woken for more work (rev
 ## Proposal counts split at the fix (2026-12-02)
 
 Decided by the user, 2026-12-02. A watching proposal's count kept rising after its fix merged because the judge scores agents in batches after they end, and all the new evidence came from agents that started before the merge. Once a proposal's fix has merged, its count shows as "N before fix · M since fix" (by each evidence agent's start time against `merged_at`), in `improve list|show` and on the Improve tab; only "since fix" can reopen it (as today). Before a merge, one count as now.
+- **Built** (2026-12-02): `judge.proposalCounts(db, proposal)` splits distinct `proposal_evidence` agents at `merged_at` using `agentStart` (`> merged_at` → `since`, `<=` or unknown → `before`; `null` before merge); `listProposals` (now selecting `merged_at`) and `showProposal` attach `before_fix` and `since_fix`; `bin/hauptling.mjs` (`improveListText`, `proposalText`) and `web/dashboard/improve.js` (`countLabel`, `proposalDetail`) / `app.js` show `"N before fix · M since fix"` when `merged_at` is set, one count otherwise. Tests: `improve-judge`, `dashboard-improve`.
 
 ## Richer pi harness for local workers (2026-12-02)
 

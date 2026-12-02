@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { loadModels } from '../src/models.mjs';
 import * as judge from '../src/judge.mjs';
+import { improveListText, proposalText } from '../bin/hauptling.mjs';
 
 // Self-improvement loop, part B, without the broker: sampling, batches and judge vendors, the cap, submissions,
 // proposals (evidence attach, pins, reopen, verify), condensed transcripts. The judge's output is faked.
@@ -252,4 +253,53 @@ test('the shipped rubrics: four, each with the labels and insufficient_evidence;
   assert.match(b, /claude_a_00001 \(impl, repo r\): \.hauptling\/score\/claude_a_00001\.md/);
   assert.match(b, /ip_abc123 \[open, 3×, efficiency, impl\]: Re-reads/);
   assert.match(b, /hauptling improve submit \.hauptling\/scores\.json/);
+});
+
+test('proposalCounts: distinct evidence agents split at merged_at (agents + delegators); improve list|show formatting', () => {
+  const { db, agent } = store();
+  const a1 = agent('claude_a_00001', { created: later(1), flagged: 1 });
+  const a2 = agent('claude_a_00002', { created: later(3), flagged: 1 }); // exact merge time → before
+  const a3 = agent('claude_a_00003', { created: later(4), flagged: 1 }); // after merge → since
+  db.prepare("INSERT INTO delegators (id, cli, created_at) VALUES ('d_before', 'claude', ?), ('d_after', 'claude', ?)").run(later(2), later(5));
+
+  const addProposal = (id, mergedAt, state = mergedAt ? 'watching' : 'open', count = 1) =>
+    db.prepare("INSERT INTO proposals (id, title, rubric, failure_mode, cause, suggested, target, difficulty, role, repo, state, count, worker, merged_at, created_at, updated_at) VALUES (?, ?, 'efficiency', 'f', 'c', 's', 'gitgiant/hauptling', 'easy', 'impl', 'gitgiant/demo', ?, ?, ?, ?, ?, ?)")
+      .run(id, `Title ${id}`, state, count, mergedAt ? 'claude_fix_1' : null, mergedAt, later(0), later(6));
+  const addEv = (id, ag, excerpt = 'saw it') =>
+    db.prepare("INSERT INTO proposal_evidence (proposal, agent, rubric, excerpt, at) VALUES (?, ?, 'efficiency', ?, ?)").run(id, ag, excerpt, later(6));
+
+  addProposal('ip_open01', null, 'open', 2);
+  addEv('ip_open01', a1.agent);
+  addEv('ip_open01', a2.agent);
+
+  assert.equal(judge.proposalCounts(db, 'ip_missing'), null);
+  assert.equal(judge.proposalCounts(db, 'ip_open01'), null);
+
+  addProposal('ip_fix001', later(3), 'watching', 6);
+  addEv('ip_fix001', a1.agent, 'first excerpt');
+  addEv('ip_fix001', a1.agent, 'duplicate agent excerpt'); // distinct agent: counted once
+  addEv('ip_fix001', a2.agent); // started at merged_at → before
+  addEv('ip_fix001', a3.agent); // started after merged_at → since
+  addEv('ip_fix001', 'd_before'); // delegator started before → before
+  addEv('ip_fix001', 'd_after'); // delegator started after → since
+  addEv('ip_fix001', 'ghost_agent'); // unknown start → before
+
+  assert.deepEqual(judge.proposalCounts(db, 'ip_fix001'), { before: 4, since: 2 });
+
+  const listed = judge.listProposals(db);
+  const openRow = listed.find(p => p.id === 'ip_open01');
+  const fixRow = listed.find(p => p.id === 'ip_fix001');
+  assert.deepEqual([openRow.merged_at, openRow.before_fix, openRow.since_fix], [null, null, null]);
+  assert.deepEqual([fixRow.merged_at, fixRow.before_fix, fixRow.since_fix], [later(3), 4, 2]);
+
+  const listOut = improveListText(listed);
+  assert.match(listOut, /ip_open01\s+open\s+2×\s+efficiency/);
+  assert.match(listOut, /ip_fix001\s+watching\s+4 before fix · 2 since fix\s+efficiency/);
+
+  const openShown = judge.showProposal(db, 'ip_open01');
+  const fixShown = judge.showProposal(db, 'ip_fix001');
+  assert.deepEqual([openShown.before_fix, openShown.since_fix], [null, null]);
+  assert.deepEqual([fixShown.before_fix, fixShown.since_fix], [4, 2]);
+  assert.match(proposalText(openShown), /\[open, seen 2×\]/);
+  assert.match(proposalText(fixShown), /\[watching, 4 before fix · 2 since fix\]/);
 });

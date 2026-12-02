@@ -116,10 +116,18 @@ export function trendsView(h, t, filters, onFilter) {
   ];
 }
 
+/** A proposal's count label: split at the fix merge when merged_at is set, one count before. */
+export function countLabel(p) {
+  return p.merged_at && p.before_fix != null && p.since_fix != null
+    ? `${p.before_fix} before fix · ${p.since_fix} since fix`
+    : `${p.count}×`;
+}
+
 /** One proposal's detail; `open(agent)` shows an agent, `act` posts /dash/do/<call>. */
 export function proposalDetail(h, p, { act, open }) {
   const link = (id, known) => (known ? h('button', { type: 'button', class: 'imp-link mono', onclick: () => open(id) }, id) : h('span', { class: 'mono', text: id }));
   const decide = ['open', 'reopened'].includes(p.state);
+  const split = p.merged_at && p.before_fix != null && p.since_fix != null;
   return h('div', { class: 'imp-detail' },
     h('dl', {},
       h('dt', { text: 'Failure mode' }), h('dd', { text: p.failure_mode }),
@@ -127,7 +135,7 @@ export function proposalDetail(h, p, { act, open }) {
       h('dt', { text: 'Suggested change' }), h('dd', { text: p.suggested }),
       h('dt', { text: 'Target' }), h('dd', {}, h('span', { class: 'mono', text: p.target }), ` · ${p.difficulty} · ${p.rubric}${p.role ? ` · role ${p.role}` : ''}${p.repo ? ` on ${p.repo}` : ''}`),
       p.worker ? [h('dt', { text: 'Fix' }), h('dd', {}, link(p.worker, p.worker_known), p.merged_at ? ` merged ${p.merged_at.slice(0, 10)}` : '')] : null),
-    h('h4', { text: `Evidence (${p.evidence.length})` }),
+    h('h4', { text: split ? `Evidence (${p.evidence.length}: ${countLabel(p)})` : `Evidence (${p.evidence.length})` }),
     h('ul', { class: 'imp-evidence' }, p.evidence.map(e => h('li', {}, link(e.agent, e.known), h('span', { text: ` ${e.excerpt}` })))),
     decide ? h('div', { class: 'imp-actions' },
       h('button', { type: 'button', class: 'primary', title: `Spawns an Improve: worker on ${p.target}`, onclick: () => act('improve.approve', { proposal: p.id }, `${p.id} approved`) }, 'Approve'),
