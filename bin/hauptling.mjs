@@ -325,7 +325,7 @@ async function main() {
         const { statusLine, lineLabel, sessionTokens } = await import('../src/statusline.mjs');
         const { home } = await import('../src/util.mjs');
         const tokens = args._[0] === 'claude' ? sessionTokens(payload.transcript_path, join(home(), 'statusline')) : null;
-        return out(statusLine(args._[0], payload, { label: lineLabel(payload), tokens }));
+        return out(statusLine(args._[0], payload, { label: lineLabel(join(home(), 'statusline')), tokens }));
       } catch { return out('hauptling'); }
     }
     case 'report': {

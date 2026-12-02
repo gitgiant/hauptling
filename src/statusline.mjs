@@ -1,5 +1,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
+import { hostname } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { normalizeUsage, poolOf, windowPool, bareWindow } from './usage.mjs';
 
@@ -58,14 +60,40 @@ export function statusLine(vendor, payload, { label = null, tokens = null, now =
   return parts.join(' | ') || 'hauptling';
 }
 
-/** The first field: the session's /rename name, else the repo's or the directory's name, else the worker's id. */
-export function lineLabel(p, env = process.env) {
-  if (p?.session_name) return String(p.session_name);
-  const repo = p?.workspace?.repo?.name;
-  if (repo) return repo;
-  const dir = p?.workspace?.project_dir || p?.cwd;
-  if (dir && dir !== '/work') return basename(dir);
-  return env.HAUPTLING_AGENT || null;
+/** The first field: the machine's Tailscale name. A worker gets its host's from the broker (HAUPTLING_MACHINE). */
+export function lineLabel(stateDir, env = process.env) {
+  return env.HAUPTLING_MACHINE || machineName(stateDir);
+}
+
+/** The first label of a `tailscale status --self --json` DNSName ("old.tailnet.ts.net." → "old"), else its HostName. */
+export function tailscaleName(json) {
+  try {
+    const self = JSON.parse(json)?.Self;
+    return String(self?.DNSName || '').split('.')[0] || self?.HostName || null;
+  } catch { return null; }
+}
+
+/**
+ * This machine's Tailscale name (also under WSL, through tailscale.exe), else its hostname. Cached in
+ * `stateDir/machine.json`: a day when Tailscale answered, an hour when it didn't.
+ */
+export function machineName(stateDir, { run = runTailscale, now = Date.now() } = {}) {
+  const path = stateDir ? join(stateDir, 'machine.json') : null;
+  try {
+    const c = path ? JSON.parse(readFileSync(path, 'utf8')) : null;
+    if (c?.name && now - c.at < (c.tailscale ? 86400e3 : 3600e3)) return c.name;
+  } catch {}
+  const ts = tailscaleName(run());
+  const name = ts || hostname().split('.')[0];
+  if (path) try { mkdirSync(stateDir, { recursive: true }); writeFileSync(path, JSON.stringify({ name, tailscale: Boolean(ts), at: now })); } catch {}
+  return name;
+}
+
+function runTailscale() {
+  for (const bin of ['tailscale', 'tailscale.exe']) {
+    try { return execFileSync(bin, ['status', '--self', '--json'], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }); } catch {}
+  }
+  return null;
 }
 
 /**

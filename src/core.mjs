@@ -1341,6 +1341,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text),
       mcp, codegraphCache: cg ? codegraph.cacheDir(a.repo) : null,
       env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl,
+        ...(process.env.HAUPTLING_MACHINE ? { HAUPTLING_MACHINE: process.env.HAUPTLING_MACHINE } : {}), // its status line's first field
         // A goal's planner keeps its prompt cache an hour, so a wake within goals.WARM_MS resumes warm (PRD "Software Factory" part 4).
         // Claude Code's own default is 1 h on a subscription within its limits but 5 min on an API key.
         ...(a.role === 'plan' && a.vendor === 'claude' ? { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' } : {}) } };

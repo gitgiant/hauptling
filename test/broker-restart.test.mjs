@@ -118,7 +118,7 @@ test('the status line and `dashboard --print` start no broker', async () => {
   rmSync(join(home, 'broker.log'), { force: true });
   const line = await cli(['usage', 'claude', '--host'], { input: '{}' });
   assert.equal(line.error, null);
-  assert.equal(line.stdout.trim(), 'hauptling');
+  assert.match(line.stdout.trim(), /^[\w.-]+$/, 'just the machine name: the payload is empty');
   const print = await cli(['dashboard', '--print']);
   assert.ok(print.error);
   assert.match(print.stderr, /No broker is running, and this command does not start one/);

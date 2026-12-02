@@ -134,6 +134,11 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   }
   // Delegator CLIs in the host tmux (PRD "Delegators on the dashboard"); the worker image is built if missing.
   const sessions = createDelegatorSessions({ db, log, ensureImage: async () => { let built = false; await ensureBaseImage({ log, onBuild: () => { built = true; } }); return built ? 'built' : 'ready'; } });
+  // Workers' status lines name this machine (its Tailscale name), which they can't see from their containers.
+  if (!process.env.HAUPTLING_MACHINE) {
+    const { machineName } = await import('./statusline.mjs');
+    process.env.HAUPTLING_MACHINE = machineName(join(home(), 'statusline'));
+  }
   const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, log });
   const updater = createUpdater({ log, announce: (from, to) => core.call('update.announce', { from, to }) });
   // The dashboard's host features (Hosts panel, relayed terminal/diff) are the hub's; a joined satellite has none.
