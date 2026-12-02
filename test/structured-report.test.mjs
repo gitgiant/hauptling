@@ -142,3 +142,14 @@ test('auto-fix: a failing fix command is noted, never fatal; no fix config runs 
   await t.core.call('report', { text: 'done' }, t.who);
   assert.ok(!t.host.calls.some(c => c.startsWith('exec ')));
 });
+
+test('handoff/resume: the broker writes the state; the note keeps only what the delegator adds', async () => {
+  const s = await setup();
+  await s.core.call('report', { text: 'half', status: 'partial' }, s.who);
+  await settle();
+  const h = await s.core.call('handoff', { delegator: s.d, text: 'Decided: users table. Next: wire CLI.' });
+  assert.match(h.state, /Reported, not merged: .*: partial/);
+  const r = await s.core.call('resume', { delegator: s.d });
+  assert.equal(r.delegator.handoff, 'Decided: users table. Next: wire CLI.');
+  assert.match(r.state, new RegExp(`Reported, not merged: ${s.id}`));
+});

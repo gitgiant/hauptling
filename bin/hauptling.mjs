@@ -196,13 +196,14 @@ async function main() {
       // Suggest the GitHub owner/name when there is one, so workers get PRs.
       if (!d) return out(`No active delegator for ${r.repo}. Start one: hauptling delegator start --repo ${names.at(-1)} --cli <claude|codex|agy>`);
       out(`Delegator ${d.id} (${d.repo || 'no default repo'}, max ${d.max_agents} agents), ${r.pendingEvents} unread events.`);
-      out(d.handoff ? `Handoff (${d.handoff_at}):\n${d.handoff}` : 'No handoff note.');
+      if (r.state) out(`State (from Hauptling, now):\n${r.state}`);
+      out(d.handoff ? `Handoff note (${d.handoff_at}):\n${d.handoff}` : 'No handoff note.');
       return out(board(r.agents));
     }
     case 'handoff': {
       const t = args.file ? readFileSync(args.file, 'utf8') : text();
       const r = await call('handoff', { delegator: args.delegator, text: t });
-      return out(`Handoff stored for ${r.delegator}. Start the next CLI and run \`hauptling resume\`.`);
+      return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
       if (!args.brief) throw new Error('--brief FILE is required');

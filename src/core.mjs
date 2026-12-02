@@ -4475,7 +4475,33 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   function handoff({ delegator, text }) {
     const d = delegatorId(delegator);
     db.prepare('UPDATE delegators SET handoff = ?, handoff_at = ? WHERE id = ?').run(bounded(text, 8000, 'Handoff'), now(), d);
-    return { delegator: d };
+    return { delegator: d, state: stateSummary(d) };
+  }
+
+  /**
+   * What the broker knows about a delegator's work, written by code (PRD "Software Factory" part 3): `resume` shows
+   * it before the handoff note, so the note only needs decisions and next steps.
+   */
+  function stateSummary(d) {
+    const rows = db.prepare('SELECT * FROM agents WHERE delegator = ? ORDER BY created_at').all(d);
+    const name = (a) => `${a.id} (${a.title}${a.task ? `, task ${a.task}` : ''})`;
+    const group = (label, list, more = () => '') => (list.length ? [`- ${label}: ${list.slice(0, 12).map(a => `${name(a)}${more(a)}`).join('; ')}${list.length > 12 ? `; and ${list.length - 12} more` : ''}`] : []);
+    const lines = [
+      ...group('Working', rows.filter(a => ['working', 'spawning', 'restarting', 'unparking'].includes(a.state))),
+      ...group('Blocked', rows.filter(a => a.state === 'blocked'), a => (a.report_status === 'question' ? ': asked you a question' : '')),
+      ...group('Reported, not merged', rows.filter(a => REPORTED.includes(a.state) && a.role === 'impl'), a => (a.gate === 'partial' ? ': partial' : a.protected ? ': held (protected)' : a.pr_url ? `: ${a.pr_url}` : '')),
+      ...group('Queued or waiting', rows.filter(a => ['queued', 'waiting'].includes(a.state))),
+      ...group('Paused', rows.filter(a => a.state === 'paused')),
+      ...group('Failed or exited', rows.filter(a => ['failed', 'exited'].includes(a.state))),
+    ];
+    const merged = rows.filter(a => a.state === 'merged' && a.role === 'impl');
+    if (merged.length) lines.push(`- Merged: ${merged.length} (latest: ${merged.slice(-5).map(a => a.title).join('; ')})`);
+    for (const p of db.prepare("SELECT * FROM plans WHERE delegator = ? AND state = 'active'").all(d)) {
+      const tasks = planTasks(p);
+      const done = tasks.filter(t => taskAgent(p.id, t.name)?.state === 'merged').length;
+      lines.push(`- Plan ${p.id}${p.title ? ` (${p.title})` : ''}: ${done}/${tasks.length} tasks merged`);
+    }
+    return lines.length ? lines.join('\n') : '- No agents yet.';
   }
 
   /** `repo`: names this session's repo may go by (path, owner/name); then only that repo's active delegator resumes. */
@@ -4490,7 +4516,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     pairSession(d, tmux);
     const row = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     const pending = db.prepare('SELECT COUNT(*) n FROM events WHERE delegator = ? AND consumed_at IS NULL').get(d).n;
-    return { delegator: row, agents: agents({ delegator: d }), pendingEvents: pending };
+    return { delegator: row, agents: agents({ delegator: d }), pendingEvents: pending, state: stateSummary(d) };
   }
 
   /** The answer page's view of a question, if the nonce matches. */
