@@ -3168,7 +3168,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       }
       releasePlan(planId);
       if (planTasks(p).every(t => taskAgent(planId, t.name)?.state === 'merged')) {
-        db.prepare("UPDATE plans SET state = 'done' WHERE id = ? AND state = 'active'").run(planId);
+        db.prepare("UPDATE plans SET state = 'done', ended_at = ? WHERE id = ? AND state = 'active'").run(now(), planId);
         emit(p.delegator, null, 'plan-done', `plan ${planId}${p.title ? ` (${p.title})` : ''}: every task merged`, now(), { plan: planId });
       }
       return;
@@ -3196,6 +3196,21 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         return { task: t.name, agent: a?.id ?? null, state: a?.state ?? null, ...(tw ? { testWriter: tw.id, testWriterState: tw.state } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(t.map ? { map: mapShow(p, t) } : {}) };
       }),
     };
+  }
+
+  /** The dashboard's plans for active interactive delegators, including those that ended in the last day. */
+  function planPanel() {
+    const since = new Date(Date.now() - 24 * 3600e3).toISOString();
+    return db.prepare(`
+      SELECT p.id FROM plans p JOIN delegators d ON d.id = p.delegator
+      WHERE d.active = 1 AND d.kind IS NOT 'goal'
+        AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.plan = p.id)
+        AND (p.state = 'active' OR (p.state IN ('done', 'cancelled') AND p.ended_at >= ?))
+      ORDER BY p.created_at DESC, p.rowid DESC
+    `).all(since).map(({ id }) => {
+      const plan = planShow({ plan: id });
+      return { ...plan, merged: plan.tasks.filter(t => t.state === 'merged').length };
+    });
   }
 
   /** A map task in `plan show`: its kind, item count, batch size and batches (each with its agent). */
@@ -3310,7 +3325,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   async function planCancel({ plan, all = false }) {
     const p = mustPlan(plan);
     if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
-    db.prepare("UPDATE plans SET state = 'cancelled' WHERE id = ?").run(p.id);
+    db.prepare("UPDATE plans SET state = 'cancelled', ended_at = ? WHERE id = ?").run(now(), p.id);
     const rows = db.prepare('SELECT * FROM agents WHERE plan = ?').all(p.id);
     const victims = rows.filter(a => (all ? ![...ENDED, 'failed'].includes(a.state) : ['queued', 'waiting'].includes(a.state)));
     const killed = [];
@@ -3649,7 +3664,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     const stale = [];
     await readPlanSlots();
     allOrNothing(() => {
-      db.prepare("UPDATE plans SET tasks = ?, requirements = ?, state = 'active', title = COALESCE(NULLIF(?, ''), title) WHERE id = ?").run(JSON.stringify(order), order.requirements.length ? JSON.stringify(order.requirements) : null, String(input.title || '').slice(0, 120), p.id);
+      db.prepare("UPDATE plans SET tasks = ?, requirements = ?, state = 'active', ended_at = NULL, title = COALESCE(NULLIF(?, ''), title) WHERE id = ?").run(JSON.stringify(order), order.requirements.length ? JSON.stringify(order.requirements) : null, String(input.title || '').slice(0, 120), p.id);
       for (const t of order) {
         const prev = old.find(o => o.name === t.name);
         const a = prev && taskAgent(p.id, t.name);
@@ -4077,7 +4092,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const g = mustGoal(goal);
     if (['done', 'killed'].includes(g.state)) throw new Error(`Goal ${g.id} is ${g.state}`);
     goalSet(g.id, { state: 'killed', done_at: now() });
-    if (g.plan && planRow(g.plan)?.state === 'active') db.prepare("UPDATE plans SET state = 'cancelled' WHERE id = ?").run(g.plan);
+    if (g.plan && planRow(g.plan)?.state === 'active') db.prepare("UPDATE plans SET state = 'cancelled', ended_at = ? WHERE id = ?").run(now(), g.plan);
     const killed = [];
     for (const a of goalAgents(g).filter(x => ![...ENDED, 'failed'].includes(x.state))) {
       try { await cleanup(a, 'killed', { resumeQueue: false }); killed.push(a.id); } catch (e) { log(`goal kill ${a.id}: ${e.message}`); }
@@ -6328,5 +6343,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
+  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
 }

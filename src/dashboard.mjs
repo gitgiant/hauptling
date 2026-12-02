@@ -19,7 +19,7 @@ import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, sc
  *   GET  /dash/stream       Server-Sent Events: a board snapshot whenever it changes
  *   GET  /dash/agent/<id>/diff|events, /dash/history, /dash/db/tables, /dash/db/table
  *   POST /dash/db/query     ad-hoc read-only SQL
- *   POST /dash/do/<call>    actions (answer, reply, pause, unpause, restart, kill, merge, gpu.*), need `X-Hauptling: 1`
+ *   POST /dash/do/<call>    actions (see ACTIONS), need `X-Hauptling: 1`; goal plans use `goal.task`
  *   POST /dash/agents/<id>/move   reorder the queue: {before|after: id} or {top|bottom: true}, need `X-Hauptling: 1`
  *   POST /dash/report/preview|send   F2 "Report an issue": the scrubbed body, and filing it with `gh issue create`
  *   POST /dash/update/check|apply   is origin/main ahead; update to it and restart (PRD "Update from the dashboard")
@@ -131,7 +131,7 @@ export function headline(a, at = Date.now()) {
   }
 }
 
-const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
+const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'plan.retry', 'plan.detach', 'plan.cancel', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -359,7 +359,18 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         ...(t.state === 'running' ? live(t) : {}) };
     };
     const since = new Date(Date.now() - 24 * 3600e3).toISOString();
-    const rows = db.prepare(`SELECT * FROM agents WHERE state NOT IN (${ENDED.map(s => `'${s}'`).join(',')}) OR updated_at >= ? ORDER BY created_at`).all(since);
+    const plans = core.planPanel ? core.planPanel() : [];
+    const planAgents = new Set();
+    for (const plan of plans) for (const task of plan.tasks) {
+      for (const id of [task.agent, task.testWriter, task.map?.followup?.agent]) if (id) planAgents.add(id);
+      for (const batch of task.map?.batches || []) if (batch.agent) planAgents.add(batch.agent);
+    }
+    const rows = db.prepare(`
+      SELECT * FROM agents
+      WHERE state NOT IN (${ENDED.map(s => `'${s}'`).join(',')}) OR updated_at >= ?
+        OR id IN (SELECT value FROM json_each(?))
+      ORDER BY created_at
+    `).all(since, JSON.stringify([...planAgents]));
     // With satellites: agents on a host that is offline (or lost) say so instead of their last state.
     const sats = satellites();
     const down = new Map(sats.filter(h => !h.online).map(h => [h.name, h.lost_at ? 'lost' : 'offline']));
@@ -380,6 +391,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         queue: places.get(a.id) ?? null,
         aliases: db.prepare('SELECT old FROM aliases WHERE new = ?').all(a.id).map(r => r.old),
         ended: ENDED.includes(a.state),
+        ...(ENDED.includes(a.state) && a.updated_at < since ? { plan_only: true } : {}),
         usage: a.usage ? JSON.parse(a.usage) : null,
         stuck: a.stuck ? JSON.parse(a.stuck) : null, // open [stuck] causes (PRD "No stuck agents, part 2")
         spend: a.usage_start != null && core.spend ? core.spend(a) : null,
@@ -411,7 +423,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
     const update = updater?.available();
     // Goals (PRD "Software Factory" part 4): live ones, and those that ended in the last week (their history).
     const goals = core.goalPanel ? core.goalPanel() : [];
-    return { agents, delegators, goals, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => a.state === 'blocked').length,
+    return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => a.state === 'blocked').length,
       ...(update ? { update } : {}),
       ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at) }))] } : {}) };
   }
@@ -849,6 +861,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
         }
         const m = /^\/dash\/do\/([\w.]+)$/.exec(p);
         if (m && ACTIONS.has(m[1])) {
+          if (m[1].startsWith('plan.') && db.prepare('SELECT 1 FROM goals WHERE plan = ?').get(String(body.plan || ''))) {
+            throw new Error('Use goal.task for a goal plan');
+          }
           const result = await core.call(m[1], body);
           gpuCache.at = 0;
           tick();
