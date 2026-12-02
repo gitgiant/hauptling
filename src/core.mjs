@@ -583,8 +583,14 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
         const drow = delegatorRow(d);
         if (activeOf(d).length >= drow.max_agents) return null;
         let a, place;
+        const room = goalRoom(goalOf(d)); // a goal's point caps (PRD "Software Factory" part 4, Budget)
         // Unparking agents first: they were reported work that is needed again (PRD "Parking").
         for (const q of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND state = 'queued' AND host = 'hub' ORDER BY ${QUEUE_ORDER}`).all(d)) {
+          if (pointsCapped(q, room)) {
+            const moved = pointsRevendor(q, room, drow, hubGpu);
+            if (moved) { ({ a, place } = moved); break; }
+            continue;
+          }
           [place] = placements(q, drow, hubGpu);
           if (place) { a = q; break; }
           const moved = revendor(q, drow, hubGpu);
@@ -690,7 +696,9 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   function* alternatives(a) {
     const cfg = models();
     const opts = JSON.parse(a.auto);
+    const room = goalRoom(goalOf(a.delegator));
     for (const vendor of vendorsAfter(cfg, a.vendor)) {
+      if (room && !room.room.includes(vendor)) continue; // its goal's points on that vendor are spent
       let entry, effort;
       try {
         entry = checkTier(cfg, vendor, pick(cfg, vendor, opts.mode, opts.difficulty), opts.allowTier);
@@ -711,23 +719,26 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
       const off = vendorOff(a.vendor);
       const place = placements(moved, drow, hubGpu).find(p => off || p.name === 'hub');
       if (!place) continue;
-      const { vendor, model, effort } = moved;
-      db.prepare('UPDATE agents SET vendor = ?, model = ?, effort = ? WHERE id = ?').run(vendor, model, effort, a.id);
-      const why = off ? `${a.vendor} is disabled` : `headroom: ${a.vendor} is short`;
-      log(`${why}: ${a.id} moves from ${a.vendor} to ${vendor} ${model}`);
-      if (vendor !== a.vendor || model !== a.model) {
-        Object.assign(moved, rename(moved));
-        emit(a.delegator, moved.id, 'renamed', `${a.id} → ${moved.id} (${why}, now ${vendor} ${model})`);
-      }
-      return { a: moved, place };
+      return shift(a, moved, place, off ? `${a.vendor} is disabled` : `headroom: ${a.vendor} is short`);
     }
     return null;
+  }
+  /** Moves queued agent `a` to `moved`'s vendor and model (renamed when they changed): { a: moved, place }. */
+  function shift(a, moved, place, why) {
+    const { vendor, model, effort } = moved;
+    db.prepare('UPDATE agents SET vendor = ?, model = ?, effort = ? WHERE id = ?').run(vendor, model, effort, a.id);
+    log(`${why}: ${a.id} moves from ${a.vendor} to ${vendor} ${model}`);
+    if (vendor !== a.vendor || model !== a.model) {
+      Object.assign(moved, rename(moved));
+      emit(a.delegator, moved.id, 'renamed', `${a.id} → ${moved.id} (${why}, now ${vendor} ${model})`);
+    }
+    return { a: moved, place };
   }
 
   // ---------- giving way (PRD "Paused workers give way") ----------
   /** Could queued agent `a` start if the agents in `gone` held nothing? */
   function fitsWithout(a, drow, hubGpu, gone) {
-    if (activeOf(a.delegator, gone).length >= drow.max_agents) return false;
+    if (activeOf(a.delegator, gone).length >= drow.max_agents || pointsCapped(a)) return false;
     if (placements(a, drow, hubGpu, gone).length) return true;
     return movableVendor(a) && [...alternatives(a)].some(m => placements(m, drow, hubGpu, gone).some(p => p.name === 'hub'));
   }
@@ -792,6 +803,11 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const drow = delegatorRow(a.delegator);
     const active = activeOf(a.delegator);
     if (active.length >= drow.max_agents) return `waiting: ${a.delegator} is at max_agents ${drow.max_agents} (busy: ${active.join(', ')})`;
+    const g = goalOf(a.delegator);
+    const hold = g && blocksOf(g).find(b => HOLDING.includes(b.kind));
+    if (hold) return `waiting: goal ${g.id} is ${hold.pause ? 'paused' : 'blocked'} (${hold.kind})`;
+    const room = goalRoom(g);
+    if (pointsCapped(a, room)) return `waiting: goal ${g.id} is at its ${a.vendor} point cap (${room.use.filter(u => u.vendor === a.vendor && u.over).map(goals.capText).join(', ')})${a.role === 'plan' ? '; the planner stays on Claude' : '; it moves when another vendor with room has a free slot'}`;
     const pin = a.unpark ? 'hub' : a.want_host || drow.host;
     if ((pin && pin !== 'hub') || headroomNote(a)) return null;
     if (stranded(a)) return `waiting: ${a.vendor} is disabled; it moves when an enabled vendor can take it`;
@@ -1049,12 +1065,46 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   }
 
   /**
+   * Goal budgets in points (PRD "Software Factory" part 4, Budget): a reading of one window of a sign-in (slot ×
+   * vendor, shared by the slots signed in with it) is split among this host's plan-billed workers on that sign-in
+   * by token cost since the last split (`goals.attribute`; the mark is kv `points:mark:SIGNIN:VENDOR:WINDOW`), and
+   * each goal is charged its workers' shares (`goal_points`). Workers of other delegators take their share uncharged.
+   */
+  function chargePoints(slot, vendor, l) {
+    if (l.used_pct == null || !Number.isFinite(Number(l.used_pct))) return;
+    const signin = signinOf(slot, vendor);
+    const group = [...new Set([slot, ...sharers(slot, vendor)])];
+    const key = `points:mark:${signin}:${vendor}:${l.window}`;
+    const mark = goalJson(kvGet(db, key), null);
+    const pool = windowPool(l.window);
+    const rows = db.prepare(`SELECT id, delegator, model, usage, state, billing FROM agents WHERE vendor = ? AND slot IN (${group.map(() => '?').join(', ')}) AND COALESCE(host, 'hub') = 'hub'`).all(vendor, ...group)
+      .filter(a => a.billing !== 'api' && poolOf(vendor, a.model) === pool && (ACTIVE.includes(a.state) || mark?.tokens?.[a.id] != null));
+    const costs = Object.fromEntries(rows.map(a => [a.id, goals.agentSpend(goalJson(a.usage, null)).tokens]));
+    const r = goals.attribute(mark, { window: l.window, used_pct: Number(l.used_pct), resets_at: l.resets_at ?? null, at: now() }, costs);
+    if (r.mark !== mark) {
+      // Ended workers leave the mark once their share is taken.
+      r.mark.tokens = Object.fromEntries(Object.entries(r.mark.tokens).filter(([id]) => ACTIVE.includes(rows.find(a => a.id === id)?.state)));
+      kvSet(db, key, JSON.stringify(r.mark));
+    }
+    const charged = new Set();
+    for (const [id, points] of Object.entries(r.charges)) {
+      const g = goalOf(rows.find(a => a.id === id)?.delegator);
+      if (!g || !(points > 0)) continue;
+      db.prepare(`INSERT INTO goal_points (goal, vendor, window, signin, expires_at, points, at) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (goal, vendor, window, signin, expires_at) DO UPDATE SET points = points + excluded.points, at = excluded.at`).run(g.id, vendor, l.window, signin, r.period, points, now());
+      charged.add(g.id);
+    }
+    for (const id of charged) later(`goal ${id}: points`, () => goalBudgetCheck(goalRow(id)));
+  }
+
+  /**
    * A slot's limit windows, from a worker's reading (`a`) or a usage refresh (no agent: every active delegator
    * is told). Warns once per window at 90%.
    */
   function recordSlotUsage(slot, vendor, limits, a = null) {
     for (const l of limits) {
       l.resets_at = sameReset(vendor, l.window, l.resets_at);
+      try { chargePoints(slot, vendor, l); } catch (e) { log(`points ${slot} ${vendor} ${l.window}: ${e.message}`); }
       db.prepare(`INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (slot, vendor, window) DO UPDATE SET used_pct = excluded.used_pct, resets_at = excluded.resets_at, at = excluded.at${
         // Codex readings are re-read from a log: an unchanged one isn't news, and mustn't outdate a refresh on another slot.
@@ -3367,37 +3417,84 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     sum.usd = Math.round(sum.usd * 10000) / 10000;
     return sum;
   }
-  const goalBudget = (g) => goals.budgetUse(g, goalSpend(g));
+  const goalPointRows = (g) => db.prepare('SELECT vendor, window, points, expires_at FROM goal_points WHERE goal = ?').all(g.id);
+  const goalBudget = (g) => goals.budgetUse(g, goalSpend(g), goals.pointCaps(g) ? goalPointRows(g) : []);
+  /**
+   * Point caps: the enabled vendors a goal's new tasks may start on now, { room, capped, resumeAt, use } (null: no
+   * point caps, or a person drives it).
+   */
+  function goalRoom(g) {
+    const caps = goals.pointCaps(g);
+    if (!caps || g.state === 'adopted') return null;
+    const use = goals.pointsUse(caps, goalPointRows(g));
+    return { ...goals.pointsRoom(use, enabledVendors(models())), use };
+  }
+  /** A queued agent whose goal has spent its points on the agent's vendor (`room`: its goal's goalRoom). */
+  const pointsCapped = (a, room = goalRoom(goalOf(a.delegator))) => Boolean(room) && !room.room.includes(a.vendor);
+  /**
+   * A queued goal agent at its goal's cap on its vendor moves to the next enabled vendor with room under the caps
+   * and a free slot here, at the same tier (a rotation-chosen one as the rotation would pick). The planner (it
+   * prefers Claude) and an unparking agent wait instead.
+   */
+  function pointsRevendor(a, room, drow, hubGpu) {
+    if (a.unpark || a.role === 'plan' || changing.has(a.id)) return null;
+    const cfg = models();
+    const opts = goalJson(a.auto, null);
+    const tier = cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier;
+    for (const vendor of vendorsAfter(cfg, a.vendor).filter(v => room.room.includes(v))) {
+      let entry, effort;
+      try {
+        const list = cfg.vendors[vendor]?.models || [];
+        entry = opts ? checkTier(cfg, vendor, pick(cfg, vendor, opts.mode, opts.difficulty), opts.allowTier)
+          : [...list].sort((x, y) => Math.abs(x.tier - tier) - Math.abs(y.tier - tier) || x.tier - y.tier)[0];
+        if (!entry) continue;
+        effort = effortFor(cfg, vendor, entry, opts?.effort ?? undefined);
+      } catch (e) { log(`points: ${a.id} can't move to ${vendor}: ${e.message}`); continue; }
+      const moved = { ...a, vendor, model: entry.id, effort };
+      if (!roomy(vendor, entry.id)) continue;
+      const place = placements(moved, drow, hubGpu).find(p => p.name === 'hub');
+      if (!place) continue;
+      return shift(a, moved, place, `points: goal ${a.delegator} is at its ${a.vendor} cap`);
+    }
+    return null;
+  }
   const blocksOf = (g) => goalJson(g.blocks, []);
-  /** Opens a block (banner, toast; a comment on the goal's issue). One per kind and agent. */
-  function goalBlock(g, kind, text, agent = null) {
+  /**
+   * Opens a block (banner, toast; a comment on the goal's issue). One per kind and agent. `pause`: it clears by
+   * itself (point caps until a window resets): a `goal-paused` event only, no toast or comment.
+   */
+  function goalBlock(g, kind, text, agent = null, { pause = false } = {}) {
     g = goalRow(g.id);
     const list = blocksOf(g);
     if (list.some(b => b.kind === kind && (b.agent || null) === agent)) return;
-    goalSet(g.id, { blocks: [...list, { kind, text: String(text).slice(0, 400), agent, at: now() }] });
+    goalSet(g.id, { blocks: [...list, { kind, text: String(text).slice(0, 400), agent, at: now(), ...(pause ? { pause: true } : {}) }] });
+    if (pause) return emit(g.id, agent, 'goal-paused', `goal ${g.id} paused (${kind}): ${text}`, now(), { goal: g.id, block: kind });
     emit(g.id, agent, 'goal-blocked', `goal ${g.id} blocked (${kind}): ${text}`, now(), { goal: g.id, block: kind });
     toast(agent, { title: `Goal ${g.id} needs you`, body: String(text).slice(0, 300), choices: [], links: null, dashboard: `${publicUrl}/` });
     goalIssueComment(g, `**Hauptling: goal blocked (${kind})**\n\n${text}`);
   }
+  /** Blocks that hold a goal's new starts. */
+  const HOLDING = ['budget', 'points'];
   function goalUnblock(g, kind, agent) {
     g = goalRow(g.id);
     const list = blocksOf(g);
     const left = list.filter(b => !(b.kind === kind && (agent === undefined || (b.agent || null) === agent)));
     if (left.length !== list.length) goalSet(g.id, { blocks: left });
-    if (kind === 'budget' && left.length !== list.length) later(`goal ${g.id}: start`, () => startQueued(g.id));
+    if (kind === 'points' && left.length !== list.length) emit(g.id, null, 'goal-resumed', `goal ${g.id} resumed: a vendor has room under its point caps again`, now(), { goal: g.id });
+    if (HOLDING.includes(kind) && left.length !== list.length) later(`goal ${g.id}: start`, () => startQueued(g.id));
   }
   function goalIssueComment(g, body) {
     const slug = githubSlug(g.repo);
     if (!g.issue || !slug || !github.issueComment) return;
     Promise.resolve(github.issueComment(slug, g.issue, body.slice(0, 60000))).catch(e => log(`goal ${g.id}: issue comment: ${e.message}`));
   }
-  /** startQueued holds a goal's queue: killed, done, paused, or out of budget (not while a person drives it). */
+  /** startQueued holds a goal's queue: killed, done, paused, out of budget or points (not while a person drives it). */
   function goalHolds(d) {
     const g = goalOf(d);
     if (!g) return false;
     if (['killed', 'done'].includes(g.state)) return true;
     if (g.state === 'adopted') return false;
-    return Boolean(g.paused) || blocksOf(g).some(b => b.kind === 'budget');
+    return Boolean(g.paused) || blocksOf(g).some(b => HOLDING.includes(b.kind));
   }
   /** Vendors with a model whose price models.json doesn't know: a `$` budget can't count them. */
   const unpricedVendors = () => { const cfg = models(); return enabledVendors(cfg).filter(v => cfg.vendors[v].models.some(m => m.usd_in == null || m.usd_out == null)); };
@@ -3428,7 +3525,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     } else issue = null;
     if (!spec || !String(spec).trim()) throw new Error('A goal needs --spec FILE or --issue N');
     spec = String(spec).slice(0, 60000);
-    const b = goals.parseBudget(budget);
+    const b = goals.parseBudget(budget, Object.keys(models().vendors));
     if (b?.usd) {
       const unpriced = unpricedVendors();
       if (unpriced.length) throw new Error(`A dollar budget can't count ${unpriced.join(', ')}: models.json has no prices for some of its models. Give the budget in tokens ("5M"), or \`hauptling vendor disable ${unpriced[0]}\``);
@@ -3440,8 +3537,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     title = String(title || spec.match(/^#+\s*(.+)$/m)?.[1] || spec.trim().split('\n')[0]).slice(0, 100);
     allOrNothing(() => {
       db.prepare("INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds, rules, kind) VALUES (?, NULL, ?, ?, 1, 1, ?, 'hub', 1, 'after-gate', 3, 1, 'goal')").run(id, repo, Number(max), now());
-      db.prepare('INSERT INTO goals (id, title, repo, base, spec, issue, state, approve_plan, budget_usd, budget_tokens, planner_model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, title, repo, base || '', spec, issue, 'planning', approvePlan ? 1 : 0, b?.usd ?? null, b?.tokens ?? null, pm.id, now(), now());
+      db.prepare('INSERT INTO goals (id, title, repo, base, spec, issue, state, approve_plan, budget_usd, budget_tokens, budget_points, planner_model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, title, repo, base || '', spec, issue, 'planning', approvePlan ? 1 : 0, b?.usd ?? null, b?.tokens ?? null, b?.points ? JSON.stringify(b.points) : null, pm.id, now(), now());
     });
     const p = spawnPlanner(goalRow(id));
     emit(id, null, 'goal-started', `goal ${id} (${title}) on ${repo}: planner ${p.id} (claude ${p.model}) reads the spec${approvePlan ? '; its plan waits for your approval' : ''}${b ? `; budget ${goals.budgetText(goalRow(id))}` : ''}`, now(), { goal: id });
@@ -3607,7 +3704,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
       throw new Error(`Amendments are used up (${g.amend_limit}); the user decides now. End your turn.`);
     }
     const est = goals.estimatePlan(order.filter(t => !amend || !taskAgent(g.plan, t.name)), spendHistory(), undefined, mapBatches);
-    const left = (() => { const b = goalBudget(g); return b ? b.cap - b.used : null; })();
+    const left = (() => { const b = goalBudget(g); return b && b.unit !== 'points' ? b.cap - b.used : null; })();
     const cost = g.budget_usd != null ? est.usd : est.tokens;
     if (left != null && est.known && cost > left) throw new Error(`The plan is estimated at ${g.budget_usd != null ? `$${est.usd.toFixed(2)}` : goals.kfmt(est.tokens)} from past tasks, over the ${g.budget_usd != null ? `$${left.toFixed(2)}` : goals.kfmt(left)} left of the budget: make it smaller, or ask the user (\`hauptling ask\`) to raise the budget.`);
     const estNote = est.known ? `estimate ${g.budget_usd != null || !est.tokens ? `$${est.usd.toFixed(2)}` : goals.kfmt(est.tokens)}${est.unknown.length ? ` (no history for ${est.unknown.length} task(s))` : ''}` : 'no cost history yet: no estimate';
@@ -3759,7 +3856,7 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     const g = mustGoal(goal);
     if (goals.engineDrives(g) || g.state === 'adopted') throw new Error(`Goal ${g.id} is still ${g.state}`);
     const max = db.prepare('SELECT max_agents FROM delegators WHERE id = ?').get(g.id)?.max_agents || 3;
-    const budget = g.budget_usd != null ? `$${g.budget_usd}` : g.budget_tokens != null ? String(g.budget_tokens) : null;
+    const budget = goals.budgetSpec(g);
     return goalStart({ spec: g.spec, repo: g.repo, base: g.base, title: g.title, max, approvePlan: Boolean(g.approve_plan), budget, plannerModel: g.planner_model });
   }
 
@@ -3874,11 +3971,34 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     if (!g || g.state === 'adopted') return;
     const b = goalBudget(g);
     if (!b) return;
+    if (b.unit === 'points') return goalPointsCheck(g, b);
     if (b.over) return goalBlock(g, 'budget', `the budget is spent (${b.unit === 'usd' ? `$${b.used.toFixed(2)} of $${b.cap.toFixed(2)}` : `${goals.kfmt(b.used)} of ${goals.kfmt(b.cap)} tokens`}); running workers finish their turn, nothing new starts. \`hauptling goal raise ${g.id} --budget …\` or adopt it.`);
     if (b.warn && !g.warned) {
       goalSet(g.id, { warned: 1 });
       emit(g.id, null, 'goal-budget', `goal ${g.id}: ${b.pct}% of its budget spent`, now(), { goal: g.id, pct: b.pct });
     }
+  }
+
+  /**
+   * Point caps: 80% of a cap → one warning per cap and period. A vendor at a cap gets no new task of the goal (they
+   * spill to vendors with room, see pointsRevendor); no enabled vendor with room → the goal pauses until the earliest
+   * rate-capped window resets, or blocks until raised when every vendor's total is spent.
+   */
+  function goalPointsCheck(g, b) {
+    for (const u of b.caps.filter(c => c.warn && !c.over)) {
+      const key = `points:warn:${g.id}:${u.vendor}:${u.per}:${u.pt}:${u.resets_at || 'total'}`;
+      if (kvGet(db, key)) continue;
+      kvSet(db, key, now());
+      emit(g.id, null, 'goal-budget', `goal ${g.id}: ${u.pct}% of its ${u.vendor} ${u.per === 'total' ? 'total' : `/${u.per}`} points spent (${goals.capText(u)})`, now(), { goal: g.id, pct: u.pct, vendor: u.vendor, per: u.per });
+    }
+    const room = goals.pointsRoom(b.caps, enabledVendors(models()));
+    if (room.room.length) return goalUnblock(g, 'points');
+    const at = b.caps.filter(u => u.over).map(goals.capText).join(', ');
+    if (Object.values(room.capped).includes('rate')) {
+      return goalBlock(g, 'points', `every vendor is at its point cap (${at}); running workers finish their turn, new tasks wait. It resumes by itself${room.resumeAt ? ` at ${clock(Date.parse(room.resumeAt))}, when the earliest window resets` : ' when a window resets'}, or \`hauptling goal raise ${g.id} --budget …\`.`, null, { pause: true });
+    }
+    goalUnblock(g, 'points');
+    goalBlock(g, 'budget', `the point budget is spent on every vendor (${at}); running workers finish their turn, nothing new starts. \`hauptling goal raise ${g.id} --budget VENDOR:Npt/total\` or adopt it.`);
   }
 
   /** The commit at the tip of the goal's base branch. */
@@ -4107,15 +4227,17 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const g = mustGoal(goal);
     const f = {};
     if (budget != null) {
-      const b = goals.parseBudget(budget);
+      const b = goals.parseBudget(budget, Object.keys(models().vendors));
       if (b?.usd && unpricedVendors().length) throw new Error(`A dollar budget can't count ${unpricedVendors().join(', ')} (no prices in models.json): give tokens`);
-      Object.assign(f, { budget_usd: b?.usd ?? null, budget_tokens: b?.tokens ?? null, warned: 0 });
+      // Points: the caps given replace those of the same vendor and period, the others stay.
+      const points = b?.points ? goals.mergePoints(goals.pointCaps(g), b.points) : null;
+      Object.assign(f, { budget_usd: b?.usd ?? null, budget_tokens: b?.tokens ?? null, budget_points: points, warned: 0 });
     }
     if (amendments != null) f.amend_limit = Math.max(g.amendments, Number(amendments));
     if (retries != null) f.retry_limit = Number(retries);
     if (max != null) { if (!(Number(max) >= 1 && Number(max) <= 20)) throw new Error('--max must be 1–20'); db.prepare('UPDATE delegators SET max_agents = ? WHERE id = ?').run(Number(max), g.id); }
     if (Object.keys(f).length) goalSet(g.id, f);
-    const kinds = { budget: budget != null, amendments: amendments != null, retries: retries != null };
+    const kinds = { budget: budget != null, points: budget != null, amendments: amendments != null, retries: retries != null };
     const plain = !Object.values(kinds).some(Boolean) && max == null;
     const before = blocksOf(goalRow(g.id));
     for (const b of before) if (plain || kinds[b.kind]) goalUnblock(goalRow(g.id), b.kind, b.agent ?? null);

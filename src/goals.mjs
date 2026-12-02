@@ -15,19 +15,63 @@ export const DIFFICULTIES = ['easy', 'normal', 'hard'];
 const REQ_ID = /^R[1-9]\d{0,2}$/;
 const CHECKS_MAX = 5;
 
+/** Point caps' periods: a window period of the vendor (`5h`, `week`) or the goal's whole life (`total`). */
+export const POINT_PERIODS = ['5h', 'week', 'total'];
+const POINT_CAP = /^([a-z][a-z0-9-]*):(\d+(?:\.\d+)?)pt\/([a-z0-9]+)$/;
+
 /**
- * `--budget`: "$20" / "20$" / "20usd" → { usd: 20 }; "5M" / "500k" / "1200000" → { tokens }. null for none.
+ * `--budget`: "$20" / "20$" / "20usd" → { usd: 20 }; "5M" / "500k" / "1200000" → { tokens }; usage-window points
+ * "claude:30pt/5h,claude:200pt/total,codex:20pt/week" → { points: [{vendor, per, pt}] } (`vendors`: the known ones).
+ * Points and $ or tokens don't mix. null for none.
  */
-export function parseBudget(text) {
+export function parseBudget(text, vendors = ['claude', 'codex', 'agy']) {
   if (text == null || text === '' || text === false) return null;
-  const s = String(text).trim().toLowerCase().replace(/[,_\s]/g, '');
+  const raw = String(text).trim().toLowerCase().replace(/\s/g, '');
+  if (/pt\b|pt\/|:/.test(raw)) return { points: parsePoints(raw, vendors) };
+  const s = raw.replace(/[,_]/g, '');
   let m = /^\$(\d+(?:\.\d+)?)$/.exec(s) || /^(\d+(?:\.\d+)?)(?:\$|usd)$/.exec(s);
   if (m) { const usd = Number(m[1]); if (usd > 0) return { usd }; }
   m = /^(\d+(?:\.\d+)?)([km]?)(?:tok(?:ens)?)?$/.exec(s);
   if (m) { const tokens = Math.round(Number(m[1]) * (m[2] === 'm' ? 1e6 : m[2] === 'k' ? 1e3 : 1)); if (tokens > 0) return { tokens }; }
-  throw new Error(`--budget is dollars ("$20") or tokens ("5M", "500k"); got "${text}"`);
+  throw new Error(`--budget is dollars ("$20"), tokens ("5M", "500k") or usage-window points ("claude:30pt/5h,codex:20pt/week,claude:200pt/total"); got "${text}"`);
 }
-export const budgetText = (g) => (g.budget_usd != null ? `$${Number(g.budget_usd).toFixed(2)}` : g.budget_tokens != null ? `${kfmt(g.budget_tokens)} tokens` : 'none');
+function parsePoints(raw, vendors) {
+  const caps = [];
+  for (const part of raw.split(',').filter(Boolean)) {
+    const m = POINT_CAP.exec(part);
+    if (!m) {
+      let money = false;
+      try { money = !/pt|:/.test(part) && Boolean(parseBudget(part, vendors)); } catch { /* not money either */ }
+      if (money) throw new Error(`--budget: points can't be mixed with dollars or tokens ("${part}"); give one or the other`);
+      throw new Error(`--budget: "${part}" is not VENDOR:Npt/5h, /week or /total (e.g. claude:30pt/5h)`);
+    }
+    const [, vendor, n, per] = m;
+    if (!vendors.includes(vendor)) throw new Error(`--budget: unknown vendor "${vendor}" (have: ${vendors.join(', ')})`);
+    if (!POINT_PERIODS.includes(per)) throw new Error(`--budget: "${part}": the period is 5h, week or total`);
+    const pt = Number(n);
+    if (!(pt > 0)) throw new Error(`--budget: "${part}": points must be more than 0`);
+    if (caps.some(c => c.vendor === vendor && c.per === per)) throw new Error(`--budget: ${vendor} /${per} is given twice`);
+    caps.push({ vendor, per, pt });
+  }
+  if (!caps.length) throw new Error('--budget: no point caps given');
+  return caps;
+}
+/** Point caps → the `--budget` text that gives them. */
+export const pointsSpec = (caps) => caps.map(c => `${c.vendor}:${c.pt}pt/${c.per}`).join(',');
+/** `goal raise` with points: the new caps replace those of the same vendor and period, the rest are kept. */
+export const mergePoints = (old, caps) => [...(old || []).filter(o => !caps.some(c => c.vendor === o.vendor && c.per === o.per)), ...caps];
+/** A goal's point caps, or null. */
+export function pointCaps(g) {
+  if (!g?.budget_points) return null;
+  try { const c = typeof g.budget_points === 'string' ? JSON.parse(g.budget_points) : g.budget_points; return Array.isArray(c) && c.length ? c : null; } catch { return null; }
+}
+/** The `--budget` text of a goal's budget (null: none), e.g. for "Run again". */
+export function budgetSpec(g) {
+  const caps = pointCaps(g);
+  if (caps) return pointsSpec(caps);
+  return g.budget_usd != null ? `$${g.budget_usd}` : g.budget_tokens != null ? String(g.budget_tokens) : null;
+}
+export const budgetText = (g) => (pointCaps(g) ? pointsSpec(pointCaps(g)).replace(/,/g, ', ') : g.budget_usd != null ? `$${Number(g.budget_usd).toFixed(2)}` : g.budget_tokens != null ? `${kfmt(g.budget_tokens)} tokens` : 'none');
 export const kfmt = (n) => (n == null ? '?' : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n)));
 
 /** A plan's `requirements` → [{id, text}], checked; [] when absent. Errors are pushed onto `errors`. */
@@ -127,8 +171,16 @@ export function agentSpend(usage) {
   return { usd: Number(usage.cost_usd) || 0, tokens: Math.max(0, Math.round(tokens)), priced: usage.cost_usd != null || !(usage.tokens_in || usage.tokens_out) };
 }
 
-/** Budget use: { used, cap, pct, over, warn, unit } (null without a budget). */
-export function budgetUse(g, spend) {
+/**
+ * Budget use: { used, cap, pct, over, warn, unit } (null without a budget). Point caps (`pointRows`: the goal's
+ * charges, see pointsUse): { unit: 'points', caps: [one per cap], pct (the fullest), over (any cap), warn }.
+ */
+export function budgetUse(g, spend, pointRows = [], now = Date.now()) {
+  const caps = pointCaps(g);
+  if (caps) {
+    const use = pointsUse(caps, pointRows, now);
+    return { unit: 'points', caps: use, pct: Math.max(...use.map(u => u.pct)), over: use.some(u => u.over), warn: use.some(u => u.warn) };
+  }
   const unit = g.budget_usd != null ? 'usd' : g.budget_tokens != null ? 'tokens' : null;
   if (!unit) return null;
   const cap = unit === 'usd' ? Number(g.budget_usd) : Number(g.budget_tokens);
@@ -136,6 +188,81 @@ export function budgetUse(g, spend) {
   const pct = cap > 0 ? used / cap : 1;
   return { unit, used, cap, pct: Math.round(pct * 1000) / 10, over: used >= cap, warn: pct >= BUDGET_WARN };
 }
+
+// ---------- budgets in usage-window points (PRD "Software Factory" part 4, Budget) ----------
+
+const WINDOW_MS = { '5h': 5 * 3600e3, week: 7 * 86400e3 };
+/** A window's length in ms from its name ("5h", "week", "<n>m", maybe with a pool prefix "3p-"); 5 h when unknown. */
+export function windowMs(window) {
+  const w = String(window).replace(/^[a-z0-9]+-(?=\d|week)/, '');
+  if (WINDOW_MS[w]) return WINDOW_MS[w];
+  const m = /^(\d+)(m|h|d)$/.exec(w);
+  return m ? Number(m[1]) * { m: 60e3, h: 3600e3, d: 86400e3 }[m[2]] : WINDOW_MS['5h'];
+}
+/** The point-cap period a window's charges count toward ('5h', 'week'), or null (they count toward `total` only). */
+export const windowPeriod = (window) => { const w = String(window).replace(/^[a-z0-9]+-(?=\d|week)/, ''); return w === '5h' || w === 'week' ? w : null; };
+
+/**
+ * One stored window reading of a sign-in, split among the Hauptling workers on it by token cost (share by tokens).
+ * `mark`: the reading the last split was made from, { used_pct, resets_at, at, expires_at, tokens: {agent: cost} }
+ * (null: none yet). `reading`: { window, used_pct, resets_at, at }. `costs`: {agent: its token cost now} for the
+ * workers on the sign-in. Each worker's share of the rise is its cost since the mark over all of theirs (a worker
+ * missing from the mark started since). A reset (resets_at changed) or a fall starts fresh; an unchanged reading
+ * keeps the mark, so the tokens behind the next rise all count. Returns { charges: {agent: points}, mark,
+ * period: the expires_at the charges belong to }; `mark` is the same object when nothing changed.
+ */
+export function attribute(mark, reading, costs) {
+  const resets = reading.resets_at ?? null;
+  const at = reading.at || new Date().toISOString();
+  const fresh = () => ({ used_pct: reading.used_pct, resets_at: resets, at, expires_at: resets || new Date(Date.parse(at) + windowMs(reading.window)).toISOString(), tokens: { ...costs } });
+  if (!mark || (mark.resets_at ?? null) !== resets) return { charges: {}, mark: fresh(), period: null };
+  // A mark with no reset time stands for one window's length from when it was made.
+  if (!resets && Date.parse(mark.expires_at) <= Date.parse(at)) return { charges: {}, mark: fresh(), period: null };
+  const rise = reading.used_pct - mark.used_pct;
+  if (rise === 0) return { charges: {}, mark, period: null };
+  const next = { ...fresh(), expires_at: mark.expires_at };
+  if (rise < 0) return { charges: {}, mark: next, period: null };
+  const deltas = Object.entries(costs).map(([id, c]) => [id, Math.max(0, (Number(c) || 0) - (Number(mark.tokens?.[id]) || 0))]).filter(([, d]) => d > 0);
+  const sum = deltas.reduce((n, [, d]) => n + d, 0);
+  const charges = {};
+  if (sum > 0) for (const [id, d] of deltas) charges[id] = Math.round((rise * d / sum) * 10000) / 10000;
+  return { charges, mark: next, period: mark.expires_at };
+}
+
+/**
+ * Use of each point cap: `rows` are the goal's charges [{vendor, window, points, expires_at}]. A rate cap (`5h`,
+ * `week`) counts the charges of that vendor's windows of that period whose period hasn't ended; `total` counts
+ * every charge of the vendor's shorter windows (not `week`, whose points are bigger; assumed). Returns
+ * [{vendor, per, pt, cap, used, pct, over, warn, resets_at}] (resets_at: when the oldest counted period ends).
+ */
+export function pointsUse(caps, rows, now = Date.now()) {
+  return caps.map(c => {
+    const mine = rows.filter(r => r.vendor === c.vendor && (c.per === 'total' ? windowPeriod(r.window) !== 'week' : windowPeriod(r.window) === c.per && Date.parse(r.expires_at) > now));
+    const used = Math.round(mine.reduce((n, r) => n + (Number(r.points) || 0), 0) * 100) / 100;
+    const ends = c.per === 'total' ? [] : mine.map(r => Date.parse(r.expires_at)).filter(Number.isFinite);
+    const pct = used / c.pt;
+    return { vendor: c.vendor, per: c.per, pt: c.pt, cap: c.pt, used, pct: Math.round(pct * 1000) / 10, over: used >= c.pt, warn: pct >= BUDGET_WARN, resets_at: ends.length ? new Date(Math.min(...ends)).toISOString() : null };
+  });
+}
+
+/**
+ * Which of `vendors` a goal's new tasks may go to under its point caps (`use` from pointsUse). Returns { room:
+ * [vendors], capped: {vendor: 'rate'|'total'}, resumeAt } (resumeAt: the earliest a rate-capped vendor's caps all
+ * reset, ISO or null). A vendor with no caps always has room.
+ */
+export function pointsRoom(use, vendors) {
+  const room = [], capped = {}, free = [];
+  for (const v of vendors) {
+    const over = use.filter(u => u.vendor === v && u.over);
+    if (!over.length) { room.push(v); continue; }
+    capped[v] = over.some(u => u.per === 'total') ? 'total' : 'rate';
+    if (capped[v] === 'rate' && over.every(u => u.resets_at)) free.push(Math.max(...over.map(u => Date.parse(u.resets_at))));
+  }
+  return { room, capped, resumeAt: free.length ? new Date(Math.min(...free)).toISOString() : null };
+}
+
+/** "claude 12/30pt per 5h" (one cap). */
+export const capText = (u) => `${u.vendor} ${Math.round(u.used * 10) / 10}/${u.pt}pt ${u.per === 'total' ? 'total' : `per ${u.per}`}`;
 
 /**
  * The next step of a bisect over the goal's squash commits (in base order), the tip of base known to fail.
@@ -179,12 +306,18 @@ export function checksProveNothing(head, start, junit = true) {
   return null;
 }
 
+/** A budget's use in one line: "$1.20 of $5.00 (24%)", "120k of 1.0M tokens (12%)", or one part per point cap. */
+export function budgetLine(b) {
+  if (b.unit === 'points') return b.caps.map(u => `${capText(u)} (${u.pct}%${u.resets_at ? `, resets ${u.resets_at.slice(0, 16).replace('T', ' ')} UTC` : ''})`).join('; ');
+  return b.unit === 'usd' ? `$${b.used.toFixed(2)} of $${b.cap.toFixed(2)} (${b.pct}%)` : `${kfmt(b.used)} of ${kfmt(b.cap)} tokens (${b.pct}%)`;
+}
+
 /**
  * What a fresh planner starts from when the old one's prompt cache has gone cold: the spec, requirements, the plan
  * with each task's state and PR, amendments, its own notes and what woke it. Markdown, capped.
  */
 export function plannerDigest({ goal, requirements = [], tasks = [], notes = '', event = '', budget = null }) {
-  const lines = [`# Goal ${goal.id}: state of play (written by Hauptling)`, '', `State: ${goal.state}${goal.reason ? ` (${goal.reason})` : ''}. Amendments used: ${goal.amendments}/${goal.amend_limit}.${budget ? ` Budget: ${budget.unit === 'usd' ? `$${budget.used.toFixed(2)}` : kfmt(budget.used)} of ${budget.unit === 'usd' ? `$${budget.cap.toFixed(2)}` : kfmt(budget.cap)} (${budget.pct}%).` : ''}`];
+  const lines = [`# Goal ${goal.id}: state of play (written by Hauptling)`, '', `State: ${goal.state}${goal.reason ? ` (${goal.reason})` : ''}. Amendments used: ${goal.amendments}/${goal.amend_limit}.${budget ? ` Budget: ${budgetLine(budget)}.` : ''}`];
   if (requirements.length) lines.push('', '## Requirements', ...requirements.map(r => `- ${r.id}: ${r.text}`));
   if (tasks.length) {
     lines.push('', '## Tasks');

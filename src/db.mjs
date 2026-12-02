@@ -93,6 +93,12 @@ CREATE TABLE IF NOT EXISTS goals (
   requirements TEXT, blocks TEXT NOT NULL DEFAULT '[]', final TEXT, verdict TEXT, warned INTEGER NOT NULL DEFAULT 0,
   paused INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, done_at TEXT
 );
+-- Goal budgets in usage-window points (PRD "Software Factory" part 4, Budget): points charged to a goal per sign-in
+-- window and period; expires_at: when that window period ends (its resets_at, else a window's length after it began).
+CREATE TABLE IF NOT EXISTS goal_points (
+  goal TEXT NOT NULL, vendor TEXT NOT NULL, window TEXT NOT NULL, signin TEXT NOT NULL, expires_at TEXT NOT NULL,
+  points REAL NOT NULL DEFAULT 0, at TEXT NOT NULL, PRIMARY KEY (goal, vendor, window, signin, expires_at)
+);
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY, agent TEXT NOT NULL, reviewer TEXT NOT NULL, round INTEGER NOT NULL, sha TEXT NOT NULL,
   verdict TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', findings TEXT NOT NULL DEFAULT '[]', at TEXT NOT NULL
@@ -179,6 +185,8 @@ const ADDED_COLUMNS = [
   // batches: [{name, items, vendor?, model?, brief?}], error?}}, written when a map task starts (fans out).
   ['plans', ['maps TEXT']],
   ['plans', ['ended_at TEXT']],
+  // Goal budgets in points: goals.budget_points = JSON [{vendor, per: '5h'|'week'|'total', pt}] (charges: goal_points).
+  ['goals', ['budget_points TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

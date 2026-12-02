@@ -606,3 +606,156 @@ test('map leftovers in a goal: a partial batch gets a follow-up without waking t
   const again = await t.core.call('goal.retry', { task: 'ui.1' }, t.as(r.planner)); await settle();
   assert.equal(t.row(again.id).brief, f1.brief, 'goal retry spawns the follow-up again');
 });
+
+// ---------- budgets in usage-window points (PRD "Software Factory" part 4, Budget) ----------
+
+test('points: parsing (valid, mixed with $ refused, unknown vendor), merge and text', () => {
+  assert.deepEqual(goals.parseBudget('claude:30pt/5h, claude:15pt/week,codex:20pt/5h,claude:200pt/total'), { points: [
+    { vendor: 'claude', per: '5h', pt: 30 }, { vendor: 'claude', per: 'week', pt: 15 }, { vendor: 'codex', per: '5h', pt: 20 }, { vendor: 'claude', per: 'total', pt: 200 }] });
+  assert.deepEqual(goals.parseBudget('agy:7.5pt/week'), { points: [{ vendor: 'agy', per: 'week', pt: 7.5 }] });
+  assert.deepEqual(goals.parseBudget('$20'), { usd: 20 }, 'dollars still work');
+  assert.deepEqual(goals.parseBudget('5M'), { tokens: 5e6 }, 'tokens still work');
+  assert.throws(() => goals.parseBudget('$20,claude:30pt/5h'), /can't be mixed/);
+  assert.throws(() => goals.parseBudget('claude:30pt/5h,5M'), /can't be mixed/);
+  assert.throws(() => goals.parseBudget('gemini:30pt/5h'), /unknown vendor "gemini"/);
+  assert.throws(() => goals.parseBudget('claude:30pt/5h', ['codex']), /unknown vendor "claude" \(have: codex\)/);
+  assert.throws(() => goals.parseBudget('claude:30pt/day'), /period is 5h, week or total/);
+  assert.throws(() => goals.parseBudget('claude:30pt/5h,claude:40pt/5h'), /given twice/);
+  assert.throws(() => goals.parseBudget('claude:0pt/5h'), /more than 0/);
+  assert.throws(() => goals.parseBudget('30pt/5h'), /not VENDOR:Npt/);
+  const caps = goals.parseBudget('claude:30pt/5h,codex:20pt/5h').points;
+  assert.deepEqual(goals.mergePoints(caps, [{ vendor: 'claude', per: '5h', pt: 50 }]), [{ vendor: 'codex', per: '5h', pt: 20 }, { vendor: 'claude', per: '5h', pt: 50 }]);
+  assert.equal(goals.budgetSpec({ budget_points: JSON.stringify(caps) }), 'claude:30pt/5h,codex:20pt/5h');
+  assert.equal(goals.budgetText({ budget_points: JSON.stringify(caps) }), 'claude:30pt/5h, codex:20pt/5h');
+  assert.equal(goals.windowMs('3p-5h'), 5 * 3600e3);
+  assert.equal(goals.windowPeriod('3p-week'), 'week');
+});
+
+test('points: attribution splits a rise by tokens; a reset starts fresh; no workers, no charge', () => {
+  const at = '2026-12-02T10:00:00.000Z';
+  const R = '2026-12-02T14:00:00.000Z';
+  let r = goals.attribute(null, { window: '5h', used_pct: 41, resets_at: R, at }, { a: 1000, b: 0 });
+  assert.deepEqual(r.charges, {}, 'the first reading is the baseline');
+  const mark = r.mark;
+  r = goals.attribute(mark, { window: '5h', used_pct: 41, resets_at: R, at }, { a: 2000, b: 500 });
+  assert.equal(r.mark, mark, 'an unchanged reading keeps the mark');
+  r = goals.attribute(mark, { window: '5h', used_pct: 48, resets_at: R, at }, { a: 4000, b: 1000, c: 1000 });
+  assert.deepEqual(r.charges, { a: 4.2, b: 1.4, c: 1.4 }, '7 points split 3000 : 1000 : 1000 (c started since)');
+  assert.equal(r.period, R);
+  r = goals.attribute(r.mark, { window: '5h', used_pct: 3, resets_at: '2026-12-02T19:00:00.000Z', at }, { a: 9000, b: 1000 });
+  assert.deepEqual(r.charges, {}, 'a reset starts fresh');
+  assert.equal(r.mark.used_pct, 3);
+  assert.deepEqual(goals.attribute(r.mark, { window: '5h', used_pct: 9, resets_at: '2026-12-02T19:00:00.000Z', at }, { a: 9000, b: 1000 }).charges, {}, 'nobody spent tokens: nobody is charged');
+  assert.deepEqual(goals.attribute(r.mark, { window: '5h', used_pct: 9, resets_at: '2026-12-02T19:00:00.000Z', at }, {}).charges, {}, 'no workers: no charge');
+  // No reset time: one window's length from the mark.
+  const m2 = goals.attribute(null, { window: '5h', used_pct: 10, resets_at: null, at }, { a: 0 }).mark;
+  assert.equal(m2.expires_at, '2026-12-02T15:00:00.000Z');
+  assert.deepEqual(goals.attribute(m2, { window: '5h', used_pct: 12, resets_at: null, at: '2026-12-02T16:00:00.000Z' }, { a: 50 }).charges, {}, 'past it: fresh');
+});
+
+test('points: use per cap and room per vendor', () => {
+  const now = Date.parse('2026-12-02T10:00:00Z');
+  const caps = [{ vendor: 'claude', per: '5h', pt: 10 }, { vendor: 'claude', per: 'total', pt: 100 }, { vendor: 'codex', per: '5h', pt: 10 }];
+  const rows = [
+    { vendor: 'claude', window: '5h', points: 6, expires_at: '2026-12-02T12:00:00Z' },
+    { vendor: 'claude', window: '5h', points: 5, expires_at: '2026-12-02T13:00:00Z' },
+    { vendor: 'claude', window: '5h', points: 50, expires_at: '2026-12-02T08:00:00Z' },
+    { vendor: 'claude', window: 'week', points: 3, expires_at: '2026-12-08T08:00:00Z' },
+    { vendor: 'codex', window: '5h', points: 8.5, expires_at: '2026-12-02T11:00:00Z' },
+  ];
+  const use = goals.pointsUse(caps, rows, now);
+  assert.deepEqual(use.map(u => [u.vendor, u.per, u.used, u.over, u.warn]), [['claude', '5h', 11, true, true], ['claude', 'total', 61, false, false], ['codex', '5h', 8.5, false, true]]);
+  assert.equal(use[0].resets_at, '2026-12-02T12:00:00.000Z');
+  assert.deepEqual(goals.pointsRoom(use, ['claude', 'codex', 'agy']), { room: ['codex', 'agy'], capped: { claude: 'rate' }, resumeAt: '2026-12-02T12:00:00.000Z' });
+});
+
+/** Models without agy, so claude and codex are the only vendors a point budget can spill between. */
+const noAgy = () => { const m = loadModels(join(tmpdir(), 'none.json')); m.vendors.agy.enabled = false; return m; };
+const later = (h) => new Date(Date.now() + h * 3600e3).toISOString();
+
+test('points: two goal workers on one sign-in are charged a reading\'s rise by their tokens', async () => {
+  const t = await setup({ models: noAgy });
+  t.host.signinSlot = () => 'hl-w1'; // every slot shares one Claude sign-in
+  const r = await planned(t, plan({ tasks: [plan().tasks[0], { ...plan().tasks[1], dependsOn: [] }] }), { budget: 'claude:30pt/5h' });
+  const ids = Object.fromEntries(t.db.prepare("SELECT task, id FROM agents WHERE delegator = ? AND role = 'impl'").all(r.goal).map(x => [x.task, x.id]));
+  const [a, b] = [ids.api, ids.ui];
+  assert.equal(t.row(a).state, 'working'); assert.equal(t.row(b).state, 'working');
+  assert.notEqual(t.row(a).slot, t.row(b).slot);
+  const resets = Math.floor(Date.now() / 1000) + 3 * 3600;
+  const reading = (id, tokens, used, at = resets) => t.core.recordUsage(t.row(id), { context_window: { total_input_tokens: tokens, total_output_tokens: 0 }, rate_limits: { five_hour: { used_percentage: used, resets_at: at } } });
+  const charged = () => t.db.prepare("SELECT ROUND(SUM(points), 2) p FROM goal_points WHERE goal = ? AND window = '5h'").get(r.goal).p;
+  t.db.prepare('UPDATE agents SET usage = NULL WHERE id IN (?, ?)').run(a, b);
+  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 1000, tokens_out: 0 }), r.planner);
+  reading(a, 1000, 41);
+  assert.equal(charged(), null, 'the first reading is the baseline');
+  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 1000, tokens_out: 0 }), b);
+  reading(a, 4000, 48);
+  // a spent 3000, b 1000 since the baseline (the planner, on the same sign-in, nothing more): 7 points, 5.25 : 1.75.
+  assert.equal(charged(), 7);
+  const s = await t.core.call('goal.status', { goal: r.goal });
+  assert.equal(s.budget.unit, 'points');
+  assert.deepEqual(s.budget.caps.map(u => [u.vendor, u.per, u.used, u.pt]), [['claude', '5h', 7, 30]]);
+  // The window resets: fresh, nothing charged for the fall; the next rise counts from the new baseline.
+  reading(a, 5000, 2, resets + 5 * 3600);
+  assert.equal(charged(), 7);
+  reading(a, 6000, 4, resets + 5 * 3600);
+  assert.equal(charged(), 9, 'only a spent tokens since the reset');
+});
+
+test('points: a rate cap spills new tasks to another vendor; all capped pauses the goal until a window resets', async () => {
+  const t = await setup({ models: noAgy });
+  const r = await planned(t, plan(), { budget: 'claude:10pt/5h,codex:10pt/5h' });
+  await t.stop(r.planner);
+  const g = t.goal(r.goal);
+  const api = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(g.plan).id;
+  const charge = (vendor, points, expires) => t.db.prepare(`INSERT INTO goal_points (goal, vendor, window, signin, expires_at, points, at) VALUES (?, ?, '5h', 'hl-w1', ?, ?, ?)
+    ON CONFLICT (goal, vendor, window, signin, expires_at) DO UPDATE SET points = points + excluded.points`).run(r.goal, vendor, expires, points, new Date().toISOString());
+  const period = later(1);
+  charge('claude', 8.5, period);
+  await t.core.poll(); await settle();
+  assert.match(t.events('goal-budget')[0], /85% of its claude \/5h points/);
+  charge('claude', 2, period);
+  await t.core.poll(); await settle();
+  assert.deepEqual(JSON.parse(t.goal(r.goal).blocks), [], 'codex has room: no pause');
+  // api is killed; its retry (claude haiku) can't start on claude: it moves to codex.
+  await t.core.call('kill', { agent: api }); await settle();
+  const retry = () => t.db.prepare("SELECT * FROM agents WHERE plan = ? AND task = 'api' AND role = 'impl' ORDER BY created_at DESC, rowid DESC").get(g.plan);
+  assert.equal(retry().vendor, 'codex');
+  assert.equal(retry().state, 'working');
+  assert.match(t.events('renamed').at(-1), /points: goal .* is at its claude cap/);
+  // codex reaches its cap too: the goal pauses (no toast, no "needs you"); a new task waits.
+  charge('codex', 10, later(2));
+  await t.core.poll(); await settle();
+  const blocks = JSON.parse(t.goal(r.goal).blocks);
+  assert.equal(blocks[0].kind, 'points');
+  assert.equal(blocks[0].pause, true);
+  assert.match(blocks[0].text, /resumes by itself at/);
+  assert.equal(t.events('goal-paused').length, 1);
+  await t.core.call('kill', { agent: retry().id }); await settle();
+  await t.core.call('goal.task', { goal: r.goal, task: 'api', action: 'retry' }); await settle();
+  assert.equal(retry().state, 'queued', 'paused: nothing new starts');
+  assert.match(t.core.blockerNote(retry()), /goal .* is paused \(points\)/);
+  // claude's window resets (its charges' period ended): the goal resumes and the task starts on claude.
+  t.db.prepare("UPDATE goal_points SET expires_at = ? WHERE goal = ? AND vendor = 'claude'").run(new Date(Date.now() - 1000).toISOString(), r.goal);
+  await t.core.poll(); await settle();
+  assert.deepEqual(JSON.parse(t.goal(r.goal).blocks), []);
+  assert.equal(t.events('goal-resumed').length, 1);
+  assert.equal(retry().state, 'working');
+  assert.equal(retry().vendor, 'claude');
+});
+
+test('points: total caps on every vendor block the goal until goal raise', async () => {
+  const t = await setup({ models: noAgy });
+  const r = await planned(t, plan(), { budget: 'claude:5pt/total,codex:5pt/total' });
+  await t.stop(r.planner);
+  for (const v of ['claude', 'codex']) t.db.prepare("INSERT INTO goal_points (goal, vendor, window, signin, expires_at, points, at) VALUES (?, ?, '5h', 'hl-w1', ?, 5, ?)").run(r.goal, v, new Date(Date.now() - 3600e3).toISOString(), new Date().toISOString());
+  await t.core.poll(); await settle();
+  const blocks = JSON.parse(t.goal(r.goal).blocks);
+  assert.equal(blocks[0].kind, 'budget', 'past periods still count toward a total');
+  assert.match(blocks[0].text, /point budget is spent on every vendor/);
+  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '$5,claude:9pt/total' }), /can't be mixed/);
+  const res = await t.core.call('goal.raise', { goal: r.goal, budget: 'claude:20pt/total' }); await settle();
+  assert.deepEqual(res.blocks, []);
+  assert.deepEqual(JSON.parse(t.goal(r.goal).budget_points), [{ vendor: 'codex', per: 'total', pt: 5 }, { vendor: 'claude', per: 'total', pt: 20 }]);
+  assert.deepEqual(res.budget.caps.map(u => [u.vendor, u.used, u.pt, u.over]), [['codex', 5, 5, true], ['claude', 5, 20, false]]);
+});
