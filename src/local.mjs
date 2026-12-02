@@ -1,0 +1,418 @@
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { kvDel, kvGet, kvSet } from './db.mjs';
+
+/**
+ * Local model endpoints (PRD "Local models"): llama.cpp servers or routers on the tailnet, OpenAI-compatible.
+ * The broker (hub only) checks them every minute, picks a model per job, runs one request at a time per endpoint
+ * in priority order, and serves broker-side jobs (`call`) and workers (`handle`, the `/local/<endpoint>/v1/...` proxy).
+ * Nothing waits on an endpoint: `call` answers `{fallback: reason}` instead of throwing, and the job takes its own.
+ */
+
+/** Jobs and their queue priority: lower goes first. `test` is `hauptling local test`. */
+export const PRIORITY = { test: 0, decide: 0, digest: 0, summary: 1, triage: 2, worker: 3 };
+export const JOBS = ['triage', 'summary', 'decide', 'digest', 'worker'];
+/** Extra tokens a call that lets the model think gets on top of its answer's. */
+export const THINK_TOKENS = 4096;
+
+const trimUrl = (u) => String(u || '').replace(/\/+$/, '');
+
+/**
+ * `local` from models.json, normalised. Shape: `{endpoints: [{name, url, api: "openai", key?, models?: {<id>: {tier?,
+ * load?, ctx?}}, jobs?: {<job>: [ids]}}], jobs?: {<job>: [ids]}}`; an endpoint's `jobs` wins over the top-level one.
+ */
+export function localConfig(cfg) {
+  const l = cfg?.local || {};
+  const endpoints = (Array.isArray(l.endpoints) ? l.endpoints : []).filter(e => e?.name && e?.url)
+    .map(e => ({ api: 'openai', ...e, url: trimUrl(e.url), models: e.models || {}, jobs: { ...(l.jobs || {}), ...(e.jobs || {}) } }));
+  return { endpoints };
+}
+
+/** Checks a name and URL for `local add`. */
+export function checkEndpoint(name, url) {
+  if (!/^[\w.-]+$/.test(String(name || ''))) throw new Error(`Endpoint name "${name}": letters, digits, . _ - only`);
+  let u;
+  try { u = new URL(url); } catch { throw new Error(`Not a URL: "${url}" (e.g. http://desktop:9931)`); }
+  if (!['http:', 'https:'].includes(u.protocol)) throw new Error(`Not an http(s) URL: ${url}`);
+  return { name, url: trimUrl(u.href) };
+}
+
+/** Text a model wrote, without thinking it put in the answer itself (`<think>…</think>`). */
+export const stripThink = (s) => String(s ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/^[\s\S]*<\/think>/, '').trim();
+
+/** Real context from `/props` (llama.cpp: per-slot `n_ctx`). */
+const propsCtx = (p) => p?.default_generation_settings?.n_ctx ?? p?.n_ctx ?? null;
+/** `--ctx-size N` / `-c N` from a router's model args (that model's whole context; used while it isn't loaded). */
+function argsCtx(args) {
+  if (!Array.isArray(args)) return null;
+  const i = args.findIndex(a => a === '--ctx-size' || a === '-c');
+  const n = i >= 0 ? Number(args[i + 1]) : NaN;
+  return n > 0 ? n : null;
+}
+/** A router lists `status: {value: "loaded"|"unloaded"|"loading"}`; a single-model server lists none: it is loaded. */
+const isLoaded = (m) => (m.status == null ? true : (typeof m.status === 'string' ? m.status : m.status.value) === 'loaded');
+
+/** Token counts and GPU time from an OpenAI (or Anthropic) style response or stream chunk. */
+function usageOf(j, into) {
+  const u = j?.usage;
+  if (u) {
+    into.tokensIn = u.prompt_tokens ?? u.input_tokens ?? into.tokensIn;
+    into.tokensOut = u.completion_tokens ?? u.output_tokens ?? into.tokensOut;
+  }
+  const t = j?.timings;
+  if (t) into.gpuMs = Math.round((t.prompt_ms || 0) + (t.predicted_ms || 0));
+  return into;
+}
+
+/**
+ * @param {object} o
+ * @param {import('node:sqlite').DatabaseSync} o.db
+ * @param {() => object} o.config  models.json (the `local` part is read on every check and call)
+ * @param {typeof fetch} [o.fetch]
+ */
+export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3 }) {
+  /** name → {up, checkedAt, error, models, busy, waiters, ctx} */
+  const states = new Map();
+  let seq = 0, timer = null;
+  const endpoints = () => {
+    try { return localConfig(config()).endpoints; } catch (e) { log(`local: models.json: ${e.message}`); return []; }
+  };
+  const find = (name) => endpoints().find(e => e.name === name);
+  const stateOf = (name) => {
+    if (!states.has(name)) states.set(name, { up: null, checkedAt: null, error: null, models: [], busy: false, waiters: [], ctx: new Map() });
+    return states.get(name);
+  };
+  const paused = (name) => kvGet(db, `local:paused:${name}`) === '1';
+  const jobOn = (job) => kvGet(db, `local:off:${job}`) !== '1';
+
+  const record = (r) => {
+    try {
+      db.prepare('INSERT INTO local_calls (at, endpoint, model, job, agent, tokens_in, tokens_out, gpu_ms, ms, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(new Date(now()).toISOString(), r.endpoint ?? null, r.model ?? null, r.job, r.agent ?? null, r.tokensIn ?? null, r.tokensOut ?? null, r.gpuMs ?? null, r.ms ?? null, r.outcome);
+    } catch (e) { log(`local: record failed: ${e.message}`); }
+  };
+
+  async function getJson(url, timeoutMs, headers = {}) {
+    const r = await get(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) throw new Error(`HTTP ${r.status} from ${url}`);
+    return r.json();
+  }
+  const auth = (ep) => (ep.key ? { authorization: `Bearer ${ep.key}` } : {});
+
+  /** Discovery and health in one: `/v1/models` within the timeout means up; loaded models' context from `/props`. */
+  async function check(ep) {
+    const st = stateOf(ep.name);
+    const was = st.up;
+    try {
+      const j = await getJson(`${ep.url}/v1/models`, checkTimeoutMs, auth(ep));
+      const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : [];
+      const models = [];
+      for (const m of list) {
+        const id = m.id ?? m.model ?? m.name;
+        if (!id) continue;
+        const loaded = isLoaded(m);
+        if (!loaded) st.ctx.delete(id); // it may come back with another --ctx-size
+        else if (!st.ctx.has(id)) {
+          const p = await getJson(`${ep.url}/props?model=${encodeURIComponent(id)}`, checkTimeoutMs, auth(ep)).catch(() => null);
+          if (propsCtx(p)) st.ctx.set(id, propsCtx(p));
+        }
+        models.push({ id, loaded, ctx: st.ctx.get(id) ?? argsCtx(m.status?.args) ?? m.meta?.n_ctx ?? ep.models[id]?.ctx ?? null });
+      }
+      Object.assign(st, { up: true, error: null, models });
+    } catch (e) {
+      Object.assign(st, { up: false, error: e.name === 'TimeoutError' ? `no answer in ${checkTimeoutMs / 1000} s` : (e.cause?.code || e.message) });
+    }
+    st.checkedAt = now();
+    if (was !== st.up) log(`local: ${ep.name} ${st.up ? `up (${st.models.length} model(s))` : `down: ${st.error}`}`);
+    return st;
+  }
+
+  /** Checks every endpoint (or one) now. */
+  async function refresh(name) {
+    const eps = endpoints().filter(e => !name || e.name === name);
+    if (name && !eps.length) throw new Error(`No local endpoint "${name}" (have: ${endpoints().map(e => e.name).join(', ') || 'none; add one with hauptling local add NAME URL'})`);
+    for (const n of states.keys()) if (!endpoints().some(e => e.name === n)) states.delete(n);
+    await Promise.all(eps.map(check));
+    return list();
+  }
+
+  function start() {
+    if (timer) return;
+    const tick = () => refresh().catch(e => log(`local: check failed: ${e.message}`));
+    tick();
+    timer = setInterval(tick, checkMs);
+    timer.unref?.();
+  }
+  const stop = () => { clearInterval(timer); timer = null; };
+
+  /** The models a job may use on an endpoint, in preference order: its list (default: all), loaded or `load: true`. */
+  function usable(ep, job) {
+    const st = stateOf(ep.name);
+    const ids = st.models.map(m => m.id);
+    const prefs = Array.isArray(ep.jobs[job]) ? ep.jobs[job].filter(id => ids.includes(id)) : ids;
+    return prefs.map(id => st.models.find(m => m.id === id)).filter(m => m.loaded || ep.models[m.id]?.load === true);
+  }
+
+  /** Endpoint and model for a job, or the fallback reason of the first endpoint. */
+  async function choose(job, only) {
+    const eps = endpoints().filter(e => !only || e.name === only);
+    if (!eps.length) return { fallback: 'no endpoint' };
+    let first = null;
+    for (const ep of eps) {
+      const st = stateOf(ep.name);
+      let reason = null;
+      if (paused(ep.name)) reason = 'paused';
+      else {
+        if (st.up === null) await check(ep); // never checked yet (the broker just started)
+        if (!st.up) reason = 'down';
+        else if (!usable(ep, job).length) reason = 'no model';
+      }
+      if (!reason) return { ep, model: usable(ep, job)[0].id };
+      first ||= reason;
+    }
+    return { fallback: first };
+  }
+
+  /**
+   * One request at a time per endpoint; waiters go by priority, then arrival.
+   * Resolves `{ok: true, release}` or `{ok: false, reason: 'busy' | 'paused'}` (waited past `waitMs`, or paused meanwhile).
+   */
+  function acquire(name, prio, waitMs, signal) {
+    const st = stateOf(name);
+    const release = () => {
+      const next = st.waiters.shift();
+      if (next) next.grant(); else st.busy = false;
+    };
+    if (!st.busy) { st.busy = true; return Promise.resolve({ ok: true, release }); }
+    return new Promise(resolve => {
+      const w = { prio, seq: seq++ };
+      const done = (r) => { clearTimeout(w.timer); signal?.removeEventListener('abort', w.abort); const i = st.waiters.indexOf(w); if (i >= 0) st.waiters.splice(i, 1); resolve(r); };
+      w.grant = () => done({ ok: true, release });
+      w.refuse = (reason) => done({ ok: false, reason });
+      w.timer = setTimeout(() => w.refuse('busy'), Math.max(0, waitMs));
+      w.abort = () => w.refuse('gone');
+      signal?.addEventListener('abort', w.abort);
+      st.waiters.push(w);
+      st.waiters.sort((a, b) => a.prio - b.prio || a.seq - b.seq);
+    });
+  }
+
+  /**
+   * A broker-side job's model call. Never throws for the endpoint's state: answers
+   * `{text, model, endpoint, tokens, tokensIn, tokensOut, ms, gpuMs}` or `{fallback, detail?}` where fallback is
+   * off (`local set JOB off`), no endpoint, paused, down, no model, busy (queued past timeoutMs), timeout, error or empty.
+   * Thinking is off unless `think` (then THINK_TOKENS more may be spent); only the final text comes back.
+   * @param {string} job  triage | summary | decide | digest | worker | test
+   * @param {{messages: object[], maxTokens?: number, timeoutMs?: number, json?: boolean, think?: boolean, agent?: string, endpoint?: string}} o
+   */
+  async function call(job, { messages, maxTokens = 512, timeoutMs = 60e3, json = false, think = false, agent = null, endpoint = null } = {}) {
+    const t0 = now();
+    const fb = (fallback, extra = {}) => { record({ job, agent, outcome: fallback, ms: now() - t0, ...extra }); return { fallback, ...(extra.detail ? { detail: extra.detail } : {}) }; };
+    if (job !== 'test' && !jobOn(job)) return fb('off');
+    const pick = await choose(job, endpoint);
+    if (pick.fallback) return fb(pick.fallback, { endpoint });
+    const { ep, model } = pick;
+    const slot = await acquire(ep.name, PRIORITY[job] ?? PRIORITY.worker, timeoutMs - (now() - t0));
+    if (!slot.ok) return fb(slot.reason, { endpoint: ep.name, model });
+    const ctl = new AbortController();
+    const left = timeoutMs - (now() - t0);
+    const timer = setTimeout(() => ctl.abort(), Math.max(0, left));
+    const sent = now();
+    try {
+      if (left <= 0) return fb('busy', { endpoint: ep.name, model });
+      const body = {
+        model, messages, stream: false, max_tokens: think ? maxTokens + THINK_TOKENS : maxTokens,
+        chat_template_kwargs: { enable_thinking: Boolean(think) }, // llama.cpp passes it to the chat template (Qwen3, Gemma)
+        ...(json ? { response_format: { type: 'json_object' } } : {}),
+      };
+      let r;
+      try {
+        r = await get(`${ep.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify(body), signal: ctl.signal });
+      } catch (e) {
+        if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
+        const st = stateOf(ep.name);
+        Object.assign(st, { up: false, error: e.cause?.code || e.message, checkedAt: now() });
+        log(`local: ${ep.name} down: ${st.error}`);
+        return fb('down', { endpoint: ep.name, model, detail: st.error });
+      }
+      let j;
+      try { j = await r.json(); } catch (e) {
+        if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
+        return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: not JSON` });
+      }
+      if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || j?.error || '').slice(0, 200)}` });
+      const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
+      const ms = now() - sent;
+      const text = stripThink(j?.choices?.[0]?.message?.content);
+      const got = { endpoint: ep.name, model: j?.model || model, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms };
+      if (!text) return fb('empty', { ...got, detail: j?.choices?.[0]?.finish_reason === 'length' ? 'ran out of tokens' : 'no text' });
+      record({ job, agent, outcome: 'ok', ms, ...got });
+      return { text, ...got, tokens: (u.tokensIn || 0) + (u.tokensOut || 0), ms };
+    } finally {
+      clearTimeout(timer);
+      slot.release();
+    }
+  }
+
+  /**
+   * The worker proxy: `/local/<endpoint>/v1/...` passed through to the endpoint (streaming included), in the same
+   * queue as broker jobs. `who` is the authenticated caller; job from `X-Hauptling-Job` (default worker).
+   */
+  async function handle(req, res, url, who = {}) {
+    const send = (code, error) => { if (!res.headersSent) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: error, type: 'hauptling_local' } })); } };
+    const m = /^\/local\/([\w.-]+)(\/v1\/.*)$/.exec(url.pathname);
+    if (!m) return send(404, 'Use /local/<endpoint>/v1/...');
+    const ep = find(m[1]);
+    if (!ep) return send(404, `No local endpoint "${m[1]}"`);
+    const job = String(req.headers['x-hauptling-job'] || 'worker');
+    if (!(job in PRIORITY)) return send(400, `Unknown job "${job}"`);
+    const agent = who.agent || null;
+    const t0 = now();
+    const fb = (code, reason, extra = {}) => { record({ job, agent, endpoint: ep.name, outcome: reason, ms: now() - t0, ...extra }); send(code, `local endpoint ${ep.name}: ${reason}${extra.detail ? ` (${extra.detail})` : ''}`); };
+    if (paused(ep.name)) return fb(503, 'paused');
+    if (job !== 'worker' && job !== 'test' && !jobOn(job)) return fb(503, 'off');
+    const chunks = [];
+    let size = 0;
+    for await (const c of req) { size += c.length; if (size > 16 << 20) return send(413, 'Body too large'); chunks.push(c); }
+    const body = Buffer.concat(chunks);
+    let model = null;
+    try { model = body.length ? JSON.parse(body).model ?? null : null; } catch {}
+    const gone = new AbortController();
+    res.on('close', () => gone.abort());
+    const slot = await acquire(ep.name, PRIORITY[job], proxyWaitMs, gone.signal);
+    if (!slot.ok) return slot.reason === 'gone' ? undefined : fb(503, slot.reason, { model });
+    let released = false;
+    const release = () => { if (!released) { released = true; slot.release(); } };
+    const target = new URL(`${ep.url}${m[2]}${url.search}`);
+    const headers = {};
+    for (const [k, v] of Object.entries(req.headers)) if (!['host', 'authorization', 'connection', 'content-length', 'x-hauptling-job', 'x-hauptling-host', 'transfer-encoding'].includes(k)) headers[k] = v;
+    Object.assign(headers, auth(ep), { 'content-length': body.length });
+    const u = { tokensIn: null, tokensOut: null, gpuMs: null };
+    const sent = now();
+    const up = (target.protocol === 'https:' ? httpsRequest : httpRequest)(target, { method: req.method, headers }, (ur) => {
+      const hop = ['connection', 'keep-alive', 'transfer-encoding'];
+      res.writeHead(ur.statusCode, Object.fromEntries(Object.entries(ur.headers).filter(([k]) => !hop.includes(k))));
+      // Usage: from each `data:` line of a stream, or from the whole JSON body (kept up to 4 MB) otherwise.
+      const sse = /event-stream/.test(ur.headers['content-type'] || '');
+      let buf = '';
+      const scan = (line) => { const s = line.replace(/^data:\s*/, ''); if (s.includes('"usage"') || s.includes('"timings"')) try { usageOf(JSON.parse(s), u); } catch {} };
+      ur.on('data', (c) => {
+        res.write(c);
+        if (!sse) { if (buf.length < 4 << 20) buf += c; return; }
+        buf += c;
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const l of lines) if (l.startsWith('data:')) scan(l);
+      });
+      ur.on('end', () => {
+        res.end();
+        if (buf) scan(buf);
+        release();
+        const ms = now() - sent;
+        record({ job, agent, endpoint: ep.name, model, outcome: ur.statusCode < 400 ? 'ok' : `error ${ur.statusCode}`, ms, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms });
+      });
+      ur.on('error', () => { release(); res.destroy(); });
+    });
+    up.setTimeout(proxyIdleMs, () => up.destroy(new Error(`no data for ${proxyIdleMs / 1000} s`)));
+    up.on('error', (e) => {
+      release();
+      if (!res.headersSent) {
+        const st = stateOf(ep.name);
+        if (/ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT/.test(e.code || '')) Object.assign(st, { up: false, error: e.code, checkedAt: now() });
+        fb(502, 'error', { model, detail: e.code || e.message });
+      } else res.destroy();
+    });
+    res.on('close', () => { if (!res.writableFinished) { up.destroy(); release(); } });
+    up.end(body);
+  }
+
+  /** Pauses (or unpauses) one endpoint or all: every job takes its fallback at once, queued ones too. */
+  function setPaused(name, on) {
+    const names = name ? [name] : endpoints().map(e => e.name);
+    if (name && !find(name)) throw new Error(`No local endpoint "${name}"`);
+    for (const n of names) {
+      if (on) { kvSet(db, `local:paused:${n}`, '1'); for (const w of [...stateOf(n).waiters]) w.refuse('paused'); } else kvDel(db, `local:paused:${n}`);
+    }
+    log(`local: ${on ? 'paused' : 'unpaused'} ${names.join(', ') || '(no endpoints)'}`);
+    return names;
+  }
+
+  /** `local set JOB on|off`: off makes the job take its fallback without asking. */
+  function setJob(job, on) {
+    if (!JOBS.includes(job)) throw new Error(`Unknown job "${job}" (jobs: ${JOBS.join(', ')})`);
+    if (on) kvDel(db, `local:off:${job}`); else kvSet(db, `local:off:${job}`, '1');
+    return { job, on: Boolean(on) };
+  }
+
+  /** Tokens and GPU seconds since `since` (ISO), per job and per agent. */
+  function usage(since = new Date(now() - 86400e3).toISOString()) {
+    const q = (col) => db.prepare(`SELECT ${col} AS key, COUNT(*) AS calls, SUM(outcome = 'ok') AS ok, COALESCE(SUM(tokens_in), 0) AS tokens_in, COALESCE(SUM(tokens_out), 0) AS tokens_out, ROUND(COALESCE(SUM(gpu_ms), 0) / 1000.0, 1) AS gpu_s FROM local_calls WHERE at >= ? GROUP BY ${col} ORDER BY calls DESC`).all(since);
+    return { since, jobs: q('job'), agents: q('agent').filter(r => r.key) };
+  }
+
+  /** Every endpoint's state and models, for `local list`, `models` and the dashboard. */
+  function list() {
+    return {
+      endpoints: endpoints().map(ep => {
+        const st = stateOf(ep.name);
+        return {
+          name: ep.name, url: ep.url, up: st.up, paused: paused(ep.name), checked_at: st.checkedAt ? new Date(st.checkedAt).toISOString() : null,
+          error: st.error, busy: st.busy, queued: st.waiters.length,
+          models: st.models.map(m => ({ ...m, tier: ep.models[m.id]?.tier ?? null, load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => !Array.isArray(ep.jobs[j]) || ep.jobs[j].includes(m.id)) })),
+        };
+      }),
+      off: JOBS.filter(j => !jobOn(j)),
+    };
+  }
+
+  /** Small chips for the dashboard header: up, down or paused per endpoint. */
+  const chips = () => list().endpoints.map(e => ({ name: e.name, state: e.paused ? 'paused' : e.up ? 'up' : e.up === false ? 'down' : 'unknown', error: e.error, busy: e.busy, queued: e.queued, models: e.models.filter(m => m.loaded).map(m => m.id) }));
+
+  /** `local test [endpoint]`: a tiny call; latency or the fallback reason. */
+  async function test(name) {
+    const eps = endpoints().filter(e => !name || e.name === name);
+    if (!eps.length) throw new Error(name ? `No local endpoint "${name}"` : 'No local endpoints: hauptling local add NAME URL');
+    const out = [];
+    for (const ep of eps) {
+      await check(ep);
+      const r = await call('test', { endpoint: ep.name, messages: [{ role: 'user', content: 'Reply with the single word OK.' }], maxTokens: 8, timeoutMs: 120e3 });
+      out.push({ endpoint: ep.name, ...r });
+    }
+    return out;
+  }
+
+  /** The broker's `local.*` calls (admin only). */
+  async function api(name, args = {}) {
+    switch (name) {
+      case 'local.list': return { ...list(), usage: usage() };
+      case 'local.refresh': return refresh(args.endpoint);
+      case 'local.test': return test(args.endpoint);
+      case 'local.pause': return { endpoints: setPaused(args.endpoint, args.paused !== false) };
+      case 'local.set': return setJob(args.job, args.on !== false);
+      default: throw new Error(`Unknown call ${name}`);
+    }
+  }
+
+  return { start, stop, refresh, check, call, handle, setPaused, setJob, jobOn, paused, list, chips, usage, test, api, choose, acquire };
+}
+
+/** `hauptling local list` as text. */
+export function listText(r) {
+  if (!r.endpoints.length) return 'No local endpoints. Add one: hauptling local add NAME URL (e.g. desktop http://desktop:9931)';
+  const lines = [];
+  for (const e of r.endpoints) {
+    const state = e.paused ? 'paused' : e.up ? 'up' : e.up === false ? `down${e.error ? ` (${e.error})` : ''}` : 'not checked yet';
+    lines.push(`${e.name}  ${e.url}  ${state}${e.busy ? `  busy, ${e.queued} queued` : ''}`);
+    for (const m of e.models) lines.push(`  ${m.id.padEnd(30)} ${m.loaded ? 'loaded  ' : 'unloaded'}  ctx ${m.ctx ? `${Math.round(m.ctx / 1024)}k` : '?'}${m.tier != null ? `  tier ${m.tier}` : ''}${m.load ? '  load: true' : ''}  jobs: ${m.jobs.join(',') || '-'}`);
+    if (e.up && !e.models.length) lines.push('  (no models listed)');
+  }
+  if (r.off?.length) lines.push(`Off (take their fallback): ${r.off.join(', ')}. On again: hauptling local set JOB on`);
+  const jobs = r.usage?.jobs || [];
+  if (jobs.length) lines.push(`Last 24 h: ${jobs.map(j => `${j.key} ${j.ok}/${j.calls} ok, ${j.tokens_in + j.tokens_out} tok, ${j.gpu_s} GPU s`).join('; ')}`);
+  return lines.join('\n');
+}
+
+/** `hauptling local test` as text. */
+export const testText = (rows) => rows.map(r => (r.fallback
+  ? `${r.endpoint}: no answer (${r.fallback}${r.detail ? `: ${r.detail}` : ''})`
+  : `${r.endpoint}: ${r.model} answered "${r.text.slice(0, 40)}" in ${r.ms} ms (${r.tokens} tokens)`)).join('\n');

@@ -188,7 +188,7 @@ export function joinLine(headers, tok) {
  * `hub`: on the hub, its satellites (src/hub.mjs), for the Hosts panel and the relayed terminal, diff and timeline.
  * `termSpawn`: starts a terminal channel's process (tests pass a fake tmux).
  */
-export function createDashboard({ db, dbPath, core, host, hub = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn }) {
+export function createDashboard({ db, dbPath, core, host, hub = null, local = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn }) {
   const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
   const satellites = () => db.prepare('SELECT name, online, lost_at FROM hosts ORDER BY name').all();
   const offline = (e) => /is offline/.test(e.message);
@@ -615,7 +615,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
           .filter(x => x.limits.length);
       }
     }
-    return { vendors, spend: spend(), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
+    return { vendors, local: local?.chips() || [], spend: spend(), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
   }
 
   /** The Hosts panel: each satellite's link state, sign-ins, free slots, GPU and live workers against its cap. */

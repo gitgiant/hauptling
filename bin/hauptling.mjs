@@ -64,6 +64,9 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
   models prefer [cheap|balanced|best]      show or set the highest tier workers may use (spawn --allow-tier overrides)
+  local add NAME URL | local rm NAME       a llama.cpp endpoint (OpenAI-compatible; e.g. desktop http://desktop:9931)
+  local list | local test [ENDPOINT]       endpoints (up/down/paused), models with context and loaded state; a tiny call's latency
+  local pause|unpause [ENDPOINT] | local set JOB on|off   paused/off: jobs take their fallback (JOB: triage, summary, decide, digest, worker)
   vendor disable VENDOR | vendor enable VENDOR   no new workers on that vendor (running and explicitly queued ones keep going)
   pause AGENT | unpause AGENT | restart AGENT   (a queued agent too: it is skipped until unpaused)
   queue [--delegator ID]                   queued agents in the order they start
@@ -369,7 +372,41 @@ async function main() {
     }
     case 'models': {
       if (args._[0] === 'prefer') return out(`prefer: ${await call('models.prefer', { value: args._[1] })}`);
-      const { loadModels, table } = await import('../src/models.mjs'); return out(table(loadModels()));
+      const { loadModels, table } = await import('../src/models.mjs');
+      const cfg = loadModels();
+      out(table(cfg));
+      // Local models (PRD "Local models"): what the broker discovered; without a running broker, the configured endpoints.
+      const { localConfig, listText } = await import('../src/local.mjs');
+      if (!localConfig(cfg).endpoints.length) return;
+      const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
+      return out(`local:\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
+    }
+    case 'local': {
+      const [sub, a, b] = args._;
+      const L = await import('../src/local.mjs');
+      if (sub === 'add' || sub === 'rm') {
+        const { setLocalEndpoint } = await import('../src/models.mjs');
+        const ep = sub === 'add' ? L.checkEndpoint(a, b) : { name: a, url: null };
+        if (!ep.name) throw new Error('local rm NAME');
+        const r = setLocalEndpoint(ep.name, ep.url);
+        if (sub === 'rm' && !r.existed) throw new Error(`No local endpoint "${a}"`);
+        out(sub === 'rm' ? `Removed ${a}.` : `${r.existed ? 'Updated' : 'Added'} ${ep.name} → ${ep.url} (~/.hauptling/models.json).`);
+        if (sub === 'rm') return;
+        const l = await call('local.refresh', { endpoint: ep.name }, { autoStart: false }).catch(() => null);
+        return out(l ? L.listText(l) : 'The broker is not running: it checks the endpoint when it starts.');
+      }
+      if (sub === 'list' || !sub) return out(L.listText(await call('local.list')));
+      if (sub === 'test') return out(L.testText(await call('local.test', { endpoint: a })));
+      if (sub === 'pause' || sub === 'unpause') {
+        const r = await call('local.pause', { endpoint: a, paused: sub === 'pause' });
+        return out(r.endpoints.length ? `${sub === 'pause' ? 'Paused' : 'Unpaused'}: ${r.endpoints.join(', ')}${sub === 'pause' ? ' (every job takes its fallback)' : ''}` : 'No local endpoints.');
+      }
+      if (sub === 'set') {
+        if (!['on', 'off'].includes(b)) throw new Error(`local set JOB on|off (jobs: ${L.JOBS.join(', ')})`);
+        const r = await call('local.set', { job: a, on: b === 'on' });
+        return out(`${r.job}: ${r.on ? 'on (asks a local model)' : 'off (takes its fallback)'}`);
+      }
+      throw new Error('local add NAME URL | local rm NAME | local list | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off');
     }
     case 'vendor': {
       const [what, vendor] = args._;
