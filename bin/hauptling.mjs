@@ -381,7 +381,7 @@ async function main() {
       const { localConfig, listText } = await import('../src/local.mjs');
       if (!localConfig(cfg).endpoints.length) return;
       const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
-      return out(`local:\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
+      return out(`local (pi workers: tier 0, $0, no usage windows; easy tasks go here first while an endpoint is up, one worker per endpoint):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
     }
     case 'local': {
       const [sub, a, b] = args._;
@@ -412,7 +412,7 @@ async function main() {
     }
     case 'vendor': {
       const [what, vendor] = args._;
-      if (!['enable', 'disable'].includes(what) || !vendor) throw new Error('vendor enable|disable <claude|codex|agy>');
+      if (!['enable', 'disable'].includes(what) || !vendor) throw new Error('vendor enable|disable <claude|codex|agy|local>');
       await call('vendor.enable', { vendor, enabled: what === 'enable' });
       return out(what === 'enable' ? `${vendor} enabled: new workers may use it` : `${vendor} disabled: new workers skip it. Back on: hauptling vendor enable ${vendor}`);
     }

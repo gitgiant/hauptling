@@ -653,7 +653,7 @@ export function measure(db, a, t, { lints = [], facts = null, at = new Date().to
   const created = Date.parse(a.created_at);
   const row = {
     agent: a.id, kind: a.kind || 'agent', role: a.role || null, vendor: a.vendor || null, model: a.model || null, repo: a.repo || null,
-    delegator: a.delegator || null, state: a.state || null, ended_at: at,
+    delegator: a.delegator || null, state: a.escalated ? 'escalated' : a.state || null, ended_at: at, // escalated: a local worker's failure
     duration_s: tm.duration_s ?? (Number.isFinite(created) ? Math.max(0, Math.round((Date.parse(at) - created) / 1000)) : null),
     tokens_in: n(usage.tokens_in) ?? tm.tokens_in ?? null,
     tokens_out: n(usage.tokens_out) ?? tm.tokens_out ?? null,

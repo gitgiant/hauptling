@@ -123,6 +123,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     return states.get(name);
   };
   const paused = (name) => kvGet(db, `local:paused:${name}`) === '1';
+  /** endpoint → the pi worker running there; the core sets it (`setWorkers`), for `local list`. */
+  let workersOf = () => ({});
   const jobOn = (job) => kvGet(db, `local:off:${job}`) !== '1';
 
   const record = (r) => {
@@ -219,6 +221,35 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const ids = st.models.map(m => m.id);
     const prefs = Array.isArray(ep.jobs[job]) ? ep.jobs[job].filter(id => ids.includes(id)) : ids;
     return prefs.map(id => st.models.find(m => m.id === id)).filter(m => m.loaded || ep.models[m.id]?.load === true);
+  }
+
+  /**
+   * Can an endpoint take a pi worker now (PRD "Local models" phase 2)? Synchronous (no check runs): per endpoint in
+   * config order, not paused, up, job `worker` on, and a worker model (its `jobs.worker` list, loaded or `load: true`)
+   * with real context of at least 48k. `model`: that model only, and an unknown context counts as enough (an explicit
+   * spawn; the rotation wants it known). `busy`: endpoint name → the local worker running there (skipped).
+   * Returns {endpoint, model} or {reason} (the first endpoint's).
+   */
+  function workerReady({ model = null, busy = new Map() } = {}) {
+    const eps = endpoints();
+    if (!eps.length) return { reason: 'no local endpoint' };
+    if (!jobOn('worker')) return { reason: 'job worker is off (hauptling local set worker on)' };
+    let first = null;
+    for (const ep of eps) {
+      const st = stateOf(ep.name);
+      if (model && !st.models.some(m => m.id === model) && !ep.models[model]) continue;
+      const ctx = (m) => m.ctx ?? ep.models[m.id]?.ctx ?? null;
+      const fits = usable(ep, 'worker').filter(m => (!model || m.id === model) && (ctx(m) == null ? model != null : ctx(m) >= WORKER_MIN_CTX));
+      let reason = null;
+      if (paused(ep.name)) reason = `${ep.name} is paused`;
+      else if (st.up === null) reason = `${ep.name} is not checked yet`;
+      else if (!st.up) reason = `${ep.name} is down${st.error ? ` (${st.error})` : ''}`;
+      else if (!fits.length) reason = `${ep.name} has no worker model${model ? ` ${model}` : ''} (loaded or load: true, ${WORKER_MIN_CTX / 1024}k context or more)`;
+      else if (busy.has(ep.name)) reason = `${ep.name} runs ${busy.get(ep.name)}`;
+      if (!reason) return { endpoint: ep.name, model: fits[0].id };
+      first ||= reason;
+    }
+    return { reason: first || `no local endpoint has ${model}` };
   }
 
   /** Endpoint and model for a job, or the fallback reason of the first endpoint. */
@@ -436,8 +467,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
         const st = stateOf(ep.name);
         return {
           name: ep.name, url: ep.url, up: st.up, paused: paused(ep.name), checked_at: st.checkedAt ? new Date(st.checkedAt).toISOString() : null,
-          error: st.error, busy: st.busy, queued: st.waiters.length,
-          models: st.models.map(m => ({ ...m, tier: ep.models[m.id]?.tier ?? null, load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => !Array.isArray(ep.jobs[j]) || ep.jobs[j].includes(m.id)) })),
+          error: st.error, busy: st.busy, queued: st.waiters.length, worker: workersOf()[ep.name] ?? null,
+          models: st.models.map(m => ({ ...m, tier: Number.isInteger(ep.models[m.id]?.tier) ? ep.models[m.id].tier : 0, load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => !Array.isArray(ep.jobs[j]) || ep.jobs[j].includes(m.id)) })),
         };
       }),
       off: JOBS.filter(j => !jobOn(j)),
@@ -446,7 +477,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   }
 
   /** Small chips for the dashboard header: up, down or paused per endpoint. */
-  const chips = () => list().endpoints.map(e => ({ name: e.name, state: e.paused ? 'paused' : e.up ? 'up' : e.up === false ? 'down' : 'unknown', error: e.error, busy: e.busy, queued: e.queued, models: e.models.filter(m => m.loaded).map(m => m.id) }));
+  const chips = () => list().endpoints.map(e => ({ name: e.name, state: e.paused ? 'paused' : e.up ? 'up' : e.up === false ? 'down' : 'unknown', error: e.error, busy: e.busy, queued: e.queued, worker: e.worker, models: e.models.filter(m => m.loaded).map(m => m.id) }));
 
   /** `local test [endpoint]`: a tiny call; latency or the fallback reason. */
   async function test(name) {
@@ -473,7 +504,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     }
   }
 
-  return { start, stop, refresh, check, call, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire };
+  return { start, stop, refresh, check, call, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
 }
 
 /** `hauptling local list` as text. */
@@ -482,7 +513,7 @@ export function listText(r) {
   const lines = [];
   for (const e of r.endpoints) {
     const state = e.paused ? 'paused' : e.up ? 'up' : e.up === false ? `down${e.error ? ` (${e.error})` : ''}` : 'not checked yet';
-    lines.push(`${e.name}  ${e.url}  ${state}${e.busy ? `  busy, ${e.queued} queued` : ''}`);
+    lines.push(`${e.name}  ${e.url}  ${state}${e.busy ? `  busy, ${e.queued} queued` : ''}${e.worker ? `  worker: ${e.worker}` : ''}`);
     for (const m of e.models) lines.push(`  ${m.id.padEnd(30)} ${m.loaded ? 'loaded  ' : 'unloaded'}  ctx ${m.ctx ? `${Math.round(m.ctx / 1024)}k` : '?'}${m.tier != null ? `  tier ${m.tier}` : ''}${m.load ? '  load: true' : ''}  jobs: ${m.jobs.join(',') || '-'}`);
     if (e.up && !e.models.length) lines.push('  (no models listed)');
   }

@@ -6,6 +6,7 @@ const VENDORS = {
   claude: { label: 'Claude', glyph: 'C' },
   codex: { label: 'Codex', glyph: 'X' },
   agy: { label: 'agy', glyph: 'G' },
+  local: { label: 'Local (pi)', glyph: 'L' }, // pi workers on a local model endpoint (PRD "Local models")
 };
 
 /** @param {string|null|undefined} vendor @returns {{key: string, label: string, glyph: string}} */

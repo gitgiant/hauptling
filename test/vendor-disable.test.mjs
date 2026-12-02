@@ -138,4 +138,11 @@ test('POST /dash/vendor toggles a vendor; /dash/usage reports it', async (t) => 
   const last = await post({ vendor: 'agy', enabled: false });
   assert.equal(last.status, 400);
   assert.match((await last.json()).error, /last enabled vendor/);
+  // `local` (pi workers) toggles too; it isn't a paid vendor, so it never counts as the last one; its own card.
+  assert.equal(usage.localVendor, null, 'no endpoints, not disabled: no card');
+  assert.equal((await post({ vendor: 'local', enabled: false })).status, 200);
+  assert.equal(loadModels(path).vendors.local.enabled, false);
+  assert.deepEqual((await dashboard.usage()).localVendor, { vendor: 'local', enabled: false, endpoints: [] });
+  assert.equal((await post({ vendor: 'local', enabled: true })).status, 200);
+  assert.equal(loadModels(path).vendors.local, undefined);
 });

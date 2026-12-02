@@ -1,0 +1,346 @@
+// Local (pi) workers in the rotation (PRD "Local models" phase 2, scheduling): tier 0, easy work first while an
+// endpoint can take it, one worker per endpoint, no paid slot or usage window, and escalation to a paid vendor.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDb } from '../src/db.mjs';
+import { createCore, isQuietEvent } from '../src/core.mjs';
+import { createLocal, listText } from '../src/local.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels, setVendorEnabled } from '../src/models.mjs';
+
+const settle = () => new Promise(r => setTimeout(r, 20));
+
+function fakeHost() {
+  const calls = [];
+  return {
+    calls, slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    async run(user, argv) {
+      calls.push([user, ...argv]);
+      const g = argv[0] === 'git' ? argv.slice(3) : null;
+      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
+      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234def\n' };
+      if (g?.[0] === 'status') return { stdout: this.dirty || '' };
+      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
+      return { stdout: '' };
+    },
+    workRoot: '/hl/work',
+    flakyRerun: () => false,
+    async startWorker({ slot, id, argv }) { calls.push(['tmux', slot, id, argv]); },
+    async tmuxType() {},
+    async stopWorker(slot, id) { calls.push(['kill', id]); },
+    async pauseWorker(slot, id) { calls.push(['pause', id]); },
+    async unpauseWorker(slot, id) { calls.push(['unpause', id]); },
+    async restartWorker({ id }) { calls.push(['restart', id]); return true; },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+  };
+}
+
+function fakeGithub() {
+  const log = [];
+  return {
+    log, gitAuthEnv: async () => ({}), prFind: async () => null, requiredChecks: async () => [],
+    prCreate: async (slug, head) => { log.push(['create', head]); return { url: `https://github.com/${slug}/pull/5`, number: 5 }; },
+    prAutoMerge: async () => {}, prMerge: async () => {}, prClose: async (slug, n, text) => { log.push(['close', n, text]); },
+    prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
+  };
+}
+
+/** A fake llama.cpp router behind `fetch`: `ep.models` [{id, loaded, ctx}], `ep.down`. */
+function fakeFetch(ep) {
+  return async (url) => {
+    if (ep.down) throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+    const u = new URL(url);
+    const ok = (body) => ({ ok: true, status: 200, json: async () => body });
+    if (u.pathname === '/v1/models') return ok({ data: ep.models.map(m => ({ id: m.id, status: { value: m.loaded ? 'loaded' : 'unloaded' } })) });
+    if (u.pathname === '/props') return ok({ default_generation_settings: { n_ctx: ep.models.find(m => m.id === u.searchParams.get('model'))?.ctx } });
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+}
+
+async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, withLocal = true } = {}) {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const gh = fakeGithub();
+  const ep = { models: found, down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931', ...endpoint }] } };
+  const local = withLocal ? createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) }) : null;
+  await local?.refresh();
+  const flags = { localOff: false };
+  const models = () => { const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg }; if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } }; return m; };
+  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });
+  const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const events = (kind) => db.prepare('SELECT * FROM events WHERE kind = ? ORDER BY id').all(kind);
+  const easy = (brief = '# Small\nDo it.') => core.call('spawn', { delegator: d, brief, mode: 'rule', difficulty: 'easy' });
+  return { db, host, gh, ep, local, core, d, row, events, easy, flags };
+}
+
+test('rotation: easy work goes to a local worker first while its endpoint can take one; other work never', async () => {
+  const { core, d, row, easy, local } = await setup();
+  const a = await easy();
+  assert.equal(a.vendor, 'local');
+  assert.equal(a.model, 'Qwen3.6-35B-A3B');
+  await settle();
+  assert.equal(row(a.id).state, 'working');
+  // Normal and hard, cheapest, and a chosen model stay on the paid rotation.
+  for (const o of [{ mode: 'rule', difficulty: 'normal' }, { mode: 'rule', difficulty: 'hard' }, { mode: 'cheapest' }, { vendor: 'claude', model: 'haiku-5-5' }]) {
+    assert.notEqual((await core.call('spawn', { delegator: d, brief: 'x', ...o })).vendor, 'local', JSON.stringify(o));
+  }
+  // `local list` and `models` name the worker on its endpoint; local models are tier 0.
+  const l = local.list();
+  assert.equal(l.endpoints[0].worker, a.id);
+  assert.equal(l.endpoints[0].models[0].tier, 0);
+  assert.match(listText(l), new RegExp(`up\\s+worker: ${a.id}[\\s\\S]*tier 0`));
+});
+
+test('one local worker per endpoint: a second easy task goes to the paid rotation; an explicit one queues', async () => {
+  const { core, d, row, easy, db } = await setup();
+  const a = await easy();
+  await settle();
+  const b = await easy();
+  assert.notEqual(b.vendor, 'local', 'the endpoint is taken: the paid rotation');
+  const c = await core.call('spawn', { delegator: d, brief: 'mine', vendor: 'local' });
+  assert.equal(c.vendor, 'local');
+  assert.equal(c.model, 'Qwen3.6-35B-A3B', '--vendor local alone picks the worker model');
+  await settle();
+  assert.equal(row(c.id).state, 'queued');
+  assert.match(core.blockerNote(row(c.id)), /waiting for local: desk runs local_/);
+  // A local worker takes no paid vendor's slot: claude workers still find all three.
+  assert.equal(core.freeSlots('claude').length, 3 - db.prepare("SELECT COUNT(*) n FROM agents WHERE vendor = 'claude' AND slot IS NOT NULL").get().n);
+  assert.equal(row(a.id).billing, 'plan');
+  await core.call('kill', { agent: a.id });
+  await settle();
+  assert.equal(row(c.id).state, 'working', 'the endpoint is free: the queued one starts');
+});
+
+test('a rotation-chosen local worker still queued moves to a paid vendor once its endpoint is taken', async () => {
+  const { core, d, row, db } = await setup();
+  db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(d);
+  const a = await core.call('spawn', { delegator: d, brief: 'one', mode: 'rule', difficulty: 'easy' });
+  assert.equal(a.vendor, 'local');
+  const b = await core.call('spawn', { delegator: d, brief: 'two', vendor: 'local' });
+  assert.equal(row(b.id).state, 'queued');
+  db.prepare("UPDATE agents SET priority = -1 WHERE id = ?").run(b.id); // b goes first
+  db.prepare('UPDATE delegators SET max_agents = 6 WHERE id = ?').run(d);
+  await core.startQueued(d);
+  await settle();
+  assert.equal(row(b.id).state, 'working');
+  const moved = db.prepare("SELECT * FROM agents WHERE brief = 'one'").get();
+  assert.notEqual(moved.vendor, 'local', 'renamed onto the paid rotation');
+  assert.notEqual(moved.state, 'queued');
+});
+
+test('no local worker when the endpoint is down, paused, the worker job off, or no model has 48k loaded', async () => {
+  for (const [why, prep, re] of [
+    ['down', async (s) => { s.ep.down = true; await s.local.refresh(); }, /desk is down/],
+    ['paused', async (s) => { s.local.setPaused('desk', true); }, /desk is paused/],
+    ['job off', async (s) => { s.local.setJob('worker', false); }, /job worker is off/],
+    ['small context', async (s) => { s.ep.models = [{ id: 'gemma4-12b', loaded: true, ctx: 32768 }]; await s.local.refresh(); }, /no worker model/],
+    ['not loaded', async (s) => { s.ep.models = [{ id: 'Qwen3.6-35B-A3B', loaded: false }]; await s.local.refresh(); }, /no worker model/],
+  ]) {
+    const s = await setup();
+    await prep(s);
+    assert.notEqual((await s.easy()).vendor, 'local', why);
+    await assert.rejects(s.core.call('spawn', { delegator: s.d, brief: 'x', vendor: 'local' }), re, why);
+  }
+  // `load: true` makes an unloaded model count (with its configured context).
+  const s = await setup({ models: [{ id: 'Qwen3.6-35B-A3B', loaded: false }], endpoint: { models: { 'Qwen3.6-35B-A3B': { load: true, ctx: 65536 } } } });
+  assert.equal((await s.easy()).vendor, 'local');
+  // Disabled (`hauptling vendor disable local`): no rotation pick, an explicit spawn is refused.
+  const t = await setup();
+  t.flags.localOff = true;
+  assert.notEqual((await t.easy()).vendor, 'local');
+  await assert.rejects(t.core.call('spawn', { delegator: t.d, brief: 'x', vendor: 'local' }), /local is disabled/);
+  const dir = mkdtempSync(join(tmpdir(), 'hl-vendor-'));
+  setVendorEnabled('local', false, join(dir, 'models.json'));
+  assert.equal(loadModels(join(dir, 'models.json')).vendors.local.enabled, false);
+  setVendorEnabled('local', true, join(dir, 'models.json'));
+  assert.equal(loadModels(join(dir, 'models.json')).vendors.local, undefined);
+  // Without endpoint state (no local here): never picked by the rotation.
+  const n = await setup({ withLocal: false });
+  assert.notEqual((await n.easy()).vendor, 'local');
+});
+
+test('a plan task with difficulty easy runs locally; usage costs nothing and charges no window', async () => {
+  const { core, d, row, db } = await setup();
+  const r = await core.call('plan.submit', { delegator: d, plan: { tasks: [{ name: 'tidy', brief: '# Tidy\nTidy up.', difficulty: 'easy', paths: ['src/**'] }] } });
+  const id = r.tasks[0].id;
+  assert.equal(row(id).vendor, 'local');
+  await settle();
+  const who = core.authenticate(row(id).token, 'ADMIN');
+  await core.call('usage.report', { vendor: 'local', payload: { session_id: 's1', tokens_in: 5000, tokens_out: 300, context_pct: 20 } }, who);
+  assert.equal(JSON.parse(row(id).usage).cost_usd, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM slot_usage WHERE vendor = 'local'").get().n, 0, 'no usage window');
+});
+
+/** Starts an easy local worker and gives it a pushed report-free clone. */
+async function running(s) {
+  const a = await s.easy();
+  await settle();
+  assert.equal(s.row(a.id).state, 'working');
+  return a.id;
+}
+const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
+
+test('escalation: a failed local worker is killed and respawned on the next paid vendor at tier 1, from its branch', async () => {
+  const s = await setup();
+  const id = await running(s);
+  s.host.dirty = ' M a.txt';
+  s.core.emit(s.d, id, 'failed', `${id} failed: pi crashed`, undefined, { error: 'pi crashed' });
+  await settle(); await settle();
+  const to = escalatedTo(s, id);
+  assert.ok(to, 'escalated');
+  assert.equal(s.row(id).state, 'handed-off');
+  const n = s.row(to);
+  assert.notEqual(n.vendor, 'local');
+  const cfg = loadModels(join(tmpdir(), 'none.json'));
+  assert.equal(cfg.vendors[n.vendor].models.find(m => m.id === n.model).tier, 1);
+  assert.equal(n.start_from, s.row(id).branch, 'goes on from the local branch');
+  assert.ok(s.host.calls.some(c => c.includes('commit') && c.some(x => /escalated/.test(x))), 'its work committed');
+  assert.ok(s.host.calls.some(c => c.includes('push') && c.includes(`HEAD:refs/heads/${s.row(id).branch}`)), 'and pushed');
+  const ev = s.events('escalated').at(-1);
+  assert.match(ev.text, /escalated: failed: pi crashed/);
+  assert.equal(ev.quiet, 1, 'quiet: it only wakes when the respawn fails');
+  assert.match(s.events('failed').at(-1).text, /escalating to a paid vendor/);
+  assert.equal(s.db.prepare('SELECT new FROM aliases WHERE old = ?').get(id).new, to, 'mail to the old id reaches the new one');
+  await settle();
+  assert.equal(s.db.prepare('SELECT state FROM agent_metrics WHERE agent = ?').get(id)?.state, 'escalated', 'a local failure for the loop');
+  // Respawned once: the paid one is never escalated.
+  s.core.emit(s.d, to, 'failed', `${to} failed: x`, undefined, { error: 'x' });
+  await settle();
+  assert.equal(s.row(to).escalated, null);
+});
+
+test('escalation triggers: lost twice, its gate failed 3 rounds, past localTurns turns', async () => {
+  const lost = await setup();
+  const a = await running(lost);
+  lost.core.emit(lost.d, a, 'exited', `${a} TUI exited`, undefined, { cause: 'exited' });
+  await settle();
+  assert.equal(escalatedTo(lost, a), undefined, 'once: the rules restart it');
+  lost.core.emit(lost.d, a, 'exited', `${a} TUI exited`, undefined, { cause: 'exited' });
+  await settle(); await settle();
+  assert.match(JSON.parse(lost.row(a).escalated).why, /lost 2 times/);
+  // A restart the rules couldn't do is the same loss: escalated at once.
+  const dead = await setup();
+  const e = await running(dead);
+  dead.core.emit(dead.d, e, 'exited', `${e} TUI exited (rules: restarting failed: x)`, undefined, { cause: 'exited', noRule: true, ruleFailed: 'exited' });
+  await settle(); await settle();
+  assert.match(JSON.parse(dead.row(e).escalated).why, /restarting it failed/);
+
+  const gate = await setup();
+  const b = await running(gate);
+  for (const sha of ['s1', 's1', 's2']) gate.core.emit(gate.d, b, 'gate-failed', `${b} cpu tests failed`, undefined, { sha, job: 1 });
+  await settle();
+  assert.equal(escalatedTo(gate, b), undefined, 'two rounds (one head counted once)');
+  gate.core.emit(gate.d, b, 'gate-failed', `${b} tests passed but pushing failed`); // no job: not a round
+  gate.core.emit(gate.d, b, 'gate-failed', `${b} cpu tests failed`, undefined, { sha: 's3', job: 3 });
+  await settle(); await settle();
+  assert.match(JSON.parse(gate.row(b).escalated).why, /gate 3 rounds/);
+
+  const turns = await setup();
+  const dir = mkdtempSync(join(tmpdir(), 'hl-pi-'));
+  turns.host.transcriptSources = () => [{ dir }];
+  turns.host.localTurns = () => 3;
+  const c = await running(turns);
+  turns.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run('sess-9', c);
+  const line = (j) => JSON.stringify(j);
+  const write = (n) => writeFileSync(join(dir, `2026-12-02_sess-9.jsonl`), [line({ type: 'session', version: 3, id: 'sess-9', timestamp: '2026-12-02T10:00:00Z', cwd: '/w' }),
+    ...Array.from({ length: n }, (_, i) => line({ type: 'message', id: `m${i}`, timestamp: `2026-12-02T10:00:0${i}Z`, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input: 1, output: 1 } } }))].join('\n') + '\n');
+  write(3);
+  await turns.core.localWatch();
+  assert.equal(escalatedTo(turns, c), undefined, '3 turns: not past the budget');
+  write(4);
+  await turns.core.localWatch();
+  await settle();
+  assert.match(JSON.parse(turns.row(c).escalated).why, /passed 3 turns \(4\)/);
+});
+
+test('escalation keeps a plan task its task: the new worker is the task\'s agent', async () => {
+  const s = await setup();
+  const r = await s.core.call('plan.submit', { delegator: s.d, plan: { tasks: [{ name: 'tidy', brief: '# Tidy\nTidy up.', difficulty: 'easy', paths: ['src/**'] }, { name: 'next', brief: '# Next', difficulty: 'normal', dependsOn: ['tidy'], paths: ['lib/**'] }] } });
+  const id = r.tasks.find(t => t.task === 'tidy').id;
+  await settle();
+  s.core.emit(s.d, id, 'failed', `${id} failed: boom`, undefined, { error: 'boom' });
+  await settle(); await settle();
+  const to = escalatedTo(s, id);
+  assert.ok(to);
+  const n = s.row(to);
+  assert.equal(n.plan, s.row(id).plan);
+  assert.equal(n.task, 'tidy');
+  const st = await s.core.call('plan.show', { plan: n.plan });
+  assert.equal(st.tasks.find(t => t.task === 'tidy').agent, to);
+  assert.equal(s.row(r.tasks.find(t => t.task === 'next').id).state, 'waiting', 'its dependent still waits for it, not lost');
+});
+
+test('a failed respawn wakes the delegator and leaves the local worker as it is', async () => {
+  // The respawn is refused (here: an empty brief).
+  const s2 = await setup();
+  const id2 = await running(s2);
+  s2.db.prepare("UPDATE agents SET brief = '  ' WHERE id = ?").run(id2);
+  await s2.core.escalate(id2, 'test');
+  const ev = s2.events('escalated').at(-1);
+  assert.match(ev.text, /could not be escalated \(test\): Brief is empty/);
+  assert.equal(ev.quiet, 0, 'wakes');
+  assert.equal(isQuietEvent('escalated', ev.text), false);
+  assert.equal(s2.row(id2).state, 'working');
+  assert.equal(s2.row(id2).escalated, null);
+});
+
+test('endpoint away: a running local worker waits, is parked past the proxy wait, resumes when back, escalated after 30 min', async () => {
+  const s = await setup();
+  const id = await running(s);
+  s.local.setPaused('desk', true);
+  await s.core.localWatch(Date.now());
+  assert.equal(s.row(id).state, 'working', 'waits: its requests queue');
+  const since = Date.parse(s.db.prepare("SELECT value FROM kv WHERE key = 'local:unavail:desk'").get().value);
+  await s.core.localWatch(since + 11 * 60e3);
+  assert.equal(s.row(id).state, 'paused');
+  assert.equal(s.row(id).parked, 1);
+  assert.match(s.events('parked').at(-1).text, /local endpoint desk paused; it resumes when the endpoint is back/);
+  s.local.setPaused('desk', false);
+  await s.core.localWatch(since + 12 * 60e3);
+  await settle();
+  assert.equal(s.row(id).state, 'working', 'unparked once the endpoint is back');
+  assert.equal(s.db.prepare("SELECT 1 FROM kv WHERE key = 'local:unavail:desk'").get(), undefined);
+  // Down for 30 minutes: escalated (parked or not).
+  s.ep.down = true;
+  await s.local.refresh();
+  await s.core.localWatch(Date.now());
+  await s.core.localWatch(Date.now() + 11 * 60e3);
+  assert.equal(s.row(id).state, 'paused');
+  await s.core.localWatch(Date.now() + 31 * 60e3);
+  await settle();
+  assert.match(JSON.parse(s.row(id).escalated).why, /desk down for 31 min/);
+  assert.equal(s.row(id).state, 'handed-off');
+});
+
+test('a goal task with difficulty easy runs locally; escalated, it stays the goal\'s task and the planner isn\'t woken', async () => {
+  const gf = await import('./goal-fakes.mjs');
+  const db0 = openDb(':memory:');
+  const ep = { models: [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const local = createLocal({ db: db0, config: () => cfg, fetch: fakeFetch(ep) });
+  await local.refresh();
+  const t = await gf.setup({ local, models: () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg }) });
+  const p = gf.plan();
+  const { vendor: _v, model: _m, ...api } = p.tasks[0];
+  const r = await gf.planned(t, { ...p, tasks: [api, p.tasks[1]] }, { budget: 'claude:30pt/total' }); // local charges no points
+  const g = t.goal(r.goal);
+  const id = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(g.plan).id;
+  assert.equal(t.row(id).vendor, 'local');
+  assert.equal(t.row(id).state, 'working');
+  const woken = t.mailTo(r.planner).length;
+  t.core.emit(g.id, id, 'failed', `${id} failed: boom`, undefined, { error: 'boom' });
+  await gf.settle(6);
+  const to = JSON.parse(t.row(id).escalated).to;
+  assert.equal(t.row(to).task, 'api');
+  assert.equal(t.row(to).plan, g.plan);
+  assert.equal(t.row(to).state, 'working');
+  assert.equal(JSON.parse(t.goal(r.goal).retries || '{}').api, undefined, 'not a lost task: no retry spent');
+  assert.equal(t.mailTo(r.planner).length, woken, 'the planner hears nothing');
+});
