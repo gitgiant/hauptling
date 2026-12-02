@@ -131,7 +131,7 @@ export function headline(a, at = Date.now()) {
   }
 }
 
-const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
+const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke']);
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -398,7 +398,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
     const onTmux = sessions ? await sessions.list().catch(() => []) : [];
     const bySid = new Map(onTmux.map(x => [x.sid, x]));
     const delegators = db.prepare(`
-      SELECT id, repo, cli, gate, automerge, review, review_order, fix_rounds, rules, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
+      SELECT id, repo, cli, gate, automerge, review, review_order, fix_rounds, rules, kind, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
       FROM delegators WHERE active = 1 ORDER BY created_at
     `).all().map(({ tmux, ...d }) => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), review: Boolean(d.review), rules: d.rules !== 0, handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
     const paired = new Set(delegators.map(d => d.session?.sid).filter(Boolean));
@@ -408,7 +408,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, updater = 
     // GPU status is cached for 10 s; the running job's progress is read fresh.
     const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = db.prepare('SELECT repo, selector FROM tests WHERE id = ?').get(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
     const update = updater?.available();
-    return { agents, delegators, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => a.state === 'blocked').length,
+    // Goals (PRD "Software Factory" part 4): live ones and those that ended in the last day, for their panels.
+    const goals = core.goalPanel ? core.goalPanel().filter(x => !['done', 'killed'].includes(x.state) || (x.done_at && x.done_at >= since)) : [];
+    return { agents, delegators, goals, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => a.state === 'blocked').length,
       ...(update ? { update } : {}),
       ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at) }))] } : {}) };
   }

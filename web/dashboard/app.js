@@ -11,6 +11,7 @@ import { movable, canDrop, dropSide, keyMove } from './queue.js';
 import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
 import { newStuck, stuckLines } from './stuck.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
+import { goalPanel } from './goals.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
@@ -790,7 +791,9 @@ function renderBoard(b) {
       mergeToggle(d, delegator, 'review'),
       mergeToggle(d, delegator, 'automerge'),
       mergeToggle(d, delegator, 'rules'),
-      terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
+      delegator?.kind === 'goal' ? null : terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
+      // A goal's panel: state, blocks, budget, planner, task graph and controls (PRD "Software Factory" part 4).
+      delegator?.kind === 'goal' && b.goals?.find(x => x.id === d) && !shut ? goalPanel(h, b.goals.find(x => x.id === d), { act, select, selected: state.selected }) : null,
       idle
         ? (shut ? null : h('p', { class: 'empty', text: `No agents running · started ${ago(delegator.created_at)} ago${delegator.handoff_waiting ? ' · handoff waiting' : ''}` }))
         : shut

@@ -465,3 +465,11 @@ test('the gate sends a plan task\'s checks with its start point; weak checks rea
   const facts = await t.core.call('review.facts', { timeout: 5 }, t.as(rv));
   assert.match(facts.text, /## The task's checks \(the planner's tests for it\)\n- `npm test -- test\/api\.test\.mjs`: passes on the start point too: proves nothing/);
 });
+
+test('dashboard: the goal graph lays tasks out in columns by dependency depth', async () => {
+  const { graphLayout, goalLine } = await import('../web/dashboard/goals.js');
+  const L = graphLayout([{ task: 'api', dependsOn: [] }, { task: 'db', dependsOn: [] }, { task: 'ui', dependsOn: ['api', 'db'] }, { task: 'e2e', dependsOn: ['ui'] }]);
+  assert.deepEqual(L.nodes.map(n => [n.task, n.col, n.row]), [['api', 0, 0], ['db', 0, 1], ['ui', 1, 0], ['e2e', 2, 0]]);
+  assert.ok(L.width > L.w * 2 && L.height > L.h);
+  assert.equal(goalLine({ state: 'final', final: { stage: 'bisect' }, merged: 3, tasks: [1, 2, 3], amendments: 1, amend_limit: 3 }), 'final gate (bisect) · 3/3 merged · amendments 1/3');
+});
