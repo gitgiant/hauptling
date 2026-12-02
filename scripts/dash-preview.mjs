@@ -48,7 +48,22 @@ const delegators = [
   { id: agents[5].delegator, repo: agents[5].repo, cli: 'codex', created_at: ago(150), handoff_waiting: false },
   { id: 'd_f1c20a', repo: 'example/docs', cli: 'codex', created_at: ago(120), handoff_waiting: true },
 ];
-const board = { agents, delegators, blocked: 1, gpu: { available: true, paused: false, freeMB: 6210, running: [{ id: 'g12', agent: agents[0].id }], queued: [{ id: 'g13', waiting_since: ago(1) }] } };
+// A goal (PRD "Software Factory" part 4): a running one with its task agents, and one that ended.
+const goalTasks = [['schema', [], 'merged'], ['api', ['schema'], 'working'], ['ui', ['api'], 'waiting'], ['docs', [], 'killed']];
+goalTasks.forEach(([task, , st], i) => agents.push({ ...agent(10 + i, 'g_4b1c2e', 'example/shop'), state: st, ended: st === 'merged', title: `Task ${task}` }));
+const goalTask = ([task, dependsOn, st], i) => ({ task, agent: agents[10 + i].id, state: st, dependsOn, covers: [`R${i + 1}`], pr: st === 'merged' ? 'https://github.com/example/shop/pull/7' : null, status: st === 'working' ? 'writing the handlers' : null, retries: st === 'killed' ? 1 : 0, spent: { usd: 0.3 + i * 0.4, tokens: 90e3 * (i + 1) } });
+const goalReqs = [1, 2, 3, 4].map(i => ({ id: `R${i}`, text: ['Orders persist', 'The API lists orders', 'The UI shows them', 'Docs explain it'][i - 1] }));
+const goalsData = [
+  { id: 'g_4b1c2e', title: 'Order history', repo: 'example/shop', state: 'running', paused: 0, merged: 1, tasks: goalTasks.map(goalTask), amendments: 1, amend_limit: 3, retries: { docs: 1 },
+    blocks: [{ kind: 'retries', text: 'task docs was lost twice; raise --retries or retry it yourself', agent: agents[13].id }], budget: { unit: 'usd', used: 3.9, cap: 5, pct: 78, warn: false, over: false },
+    spent: { usd: 3.9, tokens: 1.2e6 }, byRole: { impl: { usd: 2.4, tokens: 8e5, n: 4 }, plan: { usd: 1.1, tokens: 3e5, n: 1 }, review: { usd: 0.4, tokens: 1e5, n: 1 } },
+    planner: { id: 'claude_opus-5-5_p1', state: 'parked', model: 'opus-5-5', warmMinutes: 32 }, requirements: goalReqs, verdict: null, final: null, spec: '# Order history\n\nCustomers see their past orders.', created_at: ago(80) },
+  { id: 'g_77aa01', title: 'Coupon codes', repo: 'example/shop', state: 'done', paused: 0, merged: 2, tasks: goalTasks.slice(0, 2).map(goalTask).map(t => ({ ...t, state: 'merged' })), amendments: 0, amend_limit: 3, retries: {},
+    blocks: [], budget: null, spent: { usd: 2.1, tokens: 7e5 }, byRole: { impl: { usd: 1.5, tokens: 5e5, n: 2 }, plan: { usd: 0.6, tokens: 2e5, n: 1 } }, planner: null,
+    requirements: goalReqs.slice(0, 2), verdict: goalReqs.slice(0, 2).map(r => ({ id: r.id, met: true, reason: '' })), final: { stage: 'done' }, spec: '# Coupon codes', created_at: ago(1500), done_at: ago(1380) },
+];
+delegators.push({ id: 'g_4b1c2e', repo: 'example/shop', cli: null, kind: 'goal', created_at: ago(80), handoff_waiting: false });
+const board = { agents, delegators, goals: goalsData, blocked: 1, gpu: { available: true, paused: false, freeMB: 6210, running: [{ id: 'g12', agent: agents[0].id }], queued: [{ id: 'g13', waiting_since: ago(1) }] } };
 const host = { name: 'preview-host-with-a-long-name', cpu: 37, mem: 61, gpu: 88, every_s: 5, hist: { cpu: wave(120, i => 30 + 20 * Math.sin(i / 9)), mem: wave(120, i => 55 + i / 20), gpu: wave(120, i => (i % 40 < 25 ? 90 : 5)) } };
 const vendor = (v, l5, lw, extra = {}) => ({ vendor: v, key: null, limits: [{ window: '5h', used_pct: l5, resets_at: ago(-90), at: ago(3) }, { window: '7d', used_pct: lw, resets_at: ago(-3000), at: ago(3) }],
   slots: ['hl-w1', 'hl-w2', 'hl-w3'].map((s, i) => ({ slot: s, signed_in: i < 3, busy: i === 0 ? agents[0].id : null, login: `${v} login` })), ...extra });

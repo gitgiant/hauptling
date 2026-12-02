@@ -11,7 +11,7 @@ import { movable, canDrop, dropSide, keyMove } from './queue.js';
 import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
 import { newStuck, stuckLines } from './stuck.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
-import { goalPanel } from './goals.js';
+import { goalPanel, endedGoals } from './goals.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
@@ -800,6 +800,10 @@ function renderBoard(b) {
           ? h('div', { class: 'dots' }, list.map(a => h('button', { type: 'button', class: `dotbtn${state.selected === a.id ? ' selected' : ''}`, title: `${a.id} · ${a.host_state ? `host ${a.host_state}` : a.state}`, 'aria-label': `${a.id}, ${a.host_state ? `host ${a.host_state}` : a.state}`, onclick: () => select(a.id) }, starting(a) ? spinner(h) : h('span', { class: `dot ${dotState(a)}` }))))
           : h('div', { class: 'cards' }, list.map(card))));
   }
+  // Goals that ended (their delegator is gone from the groups above): outcome, cost, verdict, Run again.
+  const ended = endedGoals(b.goals || [], active);
+  if (ended.length) out.push(h('details', { class: 'recent goals-ended' }, h('summary', { text: `Goals, ended in the last week (${ended.length})` }),
+    ended.map(g => goalPanel(h, g, { act, select, selected: state.selected }))));
   if (recent.length) {
     const det = h('details', { class: 'recent', open: localStorage.getItem('hl-recent') === '1' }, h('summary', { text: `Recent, last 24 h (${recent.length})` }), h('div', { class: 'cards' }, recent.map(card)));
     det.addEventListener('toggle', () => {

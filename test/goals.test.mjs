@@ -13,7 +13,7 @@ function fakeHost() {
   const calls = [];
   const inputs = [];
   const typed = [];
-  const state = { heads: new Map(), n: 0, base: 'b'.repeat(40), files: {} };
+  const state = { heads: new Map(), n: 0, base: 'b'.repeat(40), files: {}, env: {} };
   const headOf = (dir) => { if (!state.heads.has(dir)) state.heads.set(dir, `${(++state.n).toString(16).padStart(4, '0')}aaaa`); return state.heads.get(dir); };
   return {
     calls, inputs, typed, state, workRoot: '/hl/work',
@@ -32,7 +32,7 @@ function fakeHost() {
       if (argv[0] === 'cat') { if (state.files[argv[1]] != null) return { stdout: state.files[argv[1]] }; throw new Error('no file'); }
       return { stdout: '' };
     },
-    async startWorker({ slot, id, dir, argv }) { calls.push(['tmux', slot, id, dir, argv]); },
+    async startWorker({ slot, id, dir, argv, env }) { calls.push(['tmux', slot, id, dir, argv]); state.env[id] = env; },
     async tmuxType(slot, id, text) { typed.push([id, text]); },
     async stopWorker(user, session) { calls.push(['kill', session]); },
     async tmuxAlive() { return true; },
@@ -163,6 +163,7 @@ test('a goal end to end: planner plans, tasks merge, final gate, final review, d
   assert.equal(p.vendor, 'claude');
   assert.equal(p.model, 'opus-5-5', 'Claude\'s top tier (the first one)');
   assert.equal(p.state, 'working');
+  assert.equal(host.state.env[r.planner].CLAUDE_CODE_PROMPT_CACHE_TTL, '1h', 'the planner\'s cache outlasts the warm window');
   assert.match(host.inputs.find(x => x.includes('# Planner for goal')), /hauptling goal submit[\s\S]*## Spec\n\n# Thing/);
   // A goal is a delegator nobody types --delegator for: commands without one still find the one interactive delegator.
   assert.equal((await core.call('wait', { timeout: 0 })).events.length, 0);
@@ -472,4 +473,45 @@ test('dashboard: the goal graph lays tasks out in columns by dependency depth', 
   assert.deepEqual(L.nodes.map(n => [n.task, n.col, n.row]), [['api', 0, 0], ['db', 0, 1], ['ui', 1, 0], ['e2e', 2, 0]]);
   assert.ok(L.width > L.w * 2 && L.height > L.h);
   assert.equal(goalLine({ state: 'final', final: { stage: 'bisect' }, merged: 3, tasks: [1, 2, 3], amendments: 1, amend_limit: 3 }), 'final gate (bisect) · 3/3 merged · amendments 1/3');
+});
+
+test('dashboard helpers: cost per role, the task buttons a person gets, ended goals', async () => {
+  const { roleCosts, taskActions, endedGoals } = await import('../web/dashboard/goals.js');
+  assert.equal(roleCosts({ plan: { usd: 0.4, tokens: 1, n: 1 }, impl: { usd: 1.2, tokens: 1, n: 3 } }), 'tasks $1.20 (3) · planner $0.40');
+  assert.deepEqual(taskActions({ state: 'killed', agent: 'x', dependsOn: ['a'] }), ['retry', 'detach', 'cancel']);
+  assert.deepEqual(taskActions({ state: 'working', agent: 'x', dependsOn: [] }), []);
+  assert.deepEqual(taskActions({ state: 'waiting', agent: 'x', dependsOn: ['a'] }), ['detach', 'cancel']);
+  assert.deepEqual(endedGoals([{ id: 'g_1' }, { id: 'g_2' }], new Map([['g_1', {}]])).map(g => g.id), ['g_2']);
+});
+
+test('a person\'s task verbs pass the retry limit; cost per role; an ended goal runs again with its settings', async () => {
+  const t = await setup();
+  const r = await planned(t);
+  const g0 = t.goal(r.goal);
+  await t.stop(r.planner);
+  const api = () => t.db.prepare("SELECT * FROM agents WHERE plan = ? AND task = 'api' AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(g0.plan);
+  t.db.prepare("UPDATE goals SET retry_limit = 0 WHERE id = ?").run(r.goal);
+  await assert.rejects(t.core.call('goal.retry', { task: 'api' }, t.as(r.planner)), /the limit/);
+  const before = api().id;
+  await t.core.call('kill', { agent: before }); await settle();
+  assert.equal(api().id, before, 'at the limit: not retried by the engine');
+  assert.equal(JSON.parse(t.goal(r.goal).blocks)[0].kind, 'retries');
+  const res = await t.core.call('goal.task', { goal: r.goal, task: 'api', action: 'retry' });
+  assert.equal(res.action, 'retry');
+  assert.notEqual(api().id, before, 'retried by the person');
+  assert.match(t.events('goal-task')[0], /the user ran retry on task api/);
+  assert.deepEqual(JSON.parse(t.goal(r.goal).blocks), [], 'the retries block it answered is gone');
+  await assert.rejects(t.core.call('goal.task', { goal: r.goal, task: 'nope', action: 'retry' }), /no task nope/);
+  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 1000, tokens_out: 0, cost_usd: 0.5 }), r.planner);
+  const s = await t.core.call('goal.status', { goal: r.goal });
+  assert.deepEqual(s.byRole.plan, { usd: 0.5, tokens: 1000, n: 1 });
+  assert.ok(s.byRole.impl.n >= 2);
+  await assert.rejects(t.core.call('goal.again', { goal: r.goal }), /still running/);
+  await t.core.call('goal.kill', { goal: r.goal }); await settle();
+  const again = await t.core.call('goal.again', { goal: r.goal });
+  assert.notEqual(again.goal, r.goal);
+  const g2 = t.goal(again.goal);
+  assert.equal(g2.spec, g0.spec);
+  assert.equal(g2.repo, g0.repo);
+  assert.ok(t.core.goalPanel().some(x => x.id === r.goal && x.state === 'killed'), 'an ended goal stays in the panel data (history)');
 });

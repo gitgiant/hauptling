@@ -39,6 +39,31 @@ export function goalLine(g) {
   return `${st}${g.paused ? ' · paused' : ''} · ${g.merged}/${g.tasks.length} merged · amendments ${g.amendments}/${g.amend_limit}`;
 }
 
+/** Goals whose delegator has left the board (done, killed): their history, newest first. */
+export function endedGoals(goals, active) {
+  return goals.filter(g => !active.has(g.id));
+}
+
+const ROLE_NAMES = { plan: 'planner', impl: 'tasks', fix: 'fix tasks', review: 'reviewers', tests: 'test writers', verify: 'final reviewer' };
+/** Spend per role, biggest first: "tasks $1.20 (3) · planner $0.40". */
+export function roleCosts(byRole) {
+  return Object.entries(byRole || {}).sort(([, a], [, b]) => (b.usd - a.usd) || (b.tokens - a.tokens))
+    .map(([k, v]) => `${ROLE_NAMES[k] || k} ${v.usd ? `$${v.usd.toFixed(2)}` : `${Math.round(v.tokens / 1e3)}k tok`}${v.n > 1 ? ` (${v.n})` : ''}`).join(' · ');
+}
+
+/** What a person may do to one task from the panel. */
+export function taskActions(t) {
+  const lost = ['killed', 'failed', 'closed', 'exited'].includes(t.state);
+  const unstarted = !t.agent || ['queued', 'waiting'].includes(t.state);
+  return [
+    ...(lost ? ['retry'] : []),
+    ...(t.dependsOn.length && t.state !== 'merged' ? ['detach'] : []),
+    ...(unstarted || lost ? ['cancel'] : []),
+  ];
+}
+
+const duration = (a, b) => { const m = Math.round((Date.parse(b) - Date.parse(a)) / 60e3); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
+
 const money = (b) => (b.unit === 'usd' ? `$${b.used.toFixed(2)} / $${b.cap.toFixed(2)}` : `${Math.round(b.used / 1e3)}k / ${Math.round(b.cap / 1e3)}k tok`);
 
 export function goalPanel(h, g, { act, select, selected }) {
@@ -56,11 +81,16 @@ export function goalPanel(h, g, { act, select, selected }) {
     h('span', { class: 'fill', style: `width:${Math.min(100, g.budget.pct)}%` }), h('span', { class: 'label', text: `${money(g.budget)} · ${g.budget.pct}%` })) : null;
   const retries = Object.values(g.retries || {}).reduce((n, x) => n + x, 0);
   const p = g.planner;
-  const facts = h('p', { class: 'goal-facts' },
+  const factParts = [
     p ? h('span', { title: p.id, text: `planner ${p.state}${p.warmMinutes != null ? ` (warm ${p.warmMinutes} min)` : ''}` }) : null,
-    retries ? h('span', { text: ` · ${retries} retr${retries === 1 ? 'y' : 'ies'}` }) : null,
-    g.spent ? h('span', { text: ` · spent ${g.spent.usd ? `$${g.spent.usd.toFixed(2)}, ` : ''}${Math.round(g.spent.tokens / 1e3)}k tok` }) : null,
-    g.issue ? h('span', { text: ` · issue #${g.issue}` }) : null);
+    retries ? h('span', { text: `${retries} retr${retries === 1 ? 'y' : 'ies'}` }) : null,
+    g.spent ? h('span', { text: `spent ${g.spent.usd ? `$${g.spent.usd.toFixed(2)}, ` : ''}${Math.round(g.spent.tokens / 1e3)}k tok` }) : null,
+    g.issue ? h('span', { text: `issue #${g.issue}` }) : null,
+    g.done_at ? h('span', { text: `${g.state} after ${duration(g.created_at, g.done_at)}` }) : null,
+  ].filter(Boolean).flatMap((x, i) => (i ? [' · ', x] : [x]));
+  const facts = factParts.length ? h('p', { class: 'goal-facts' }, factParts) : null;
+  const costs = roleCosts(g.byRole);
+  const roles = costs ? h('p', { class: 'goal-facts', title: 'Spend per role' }, `Spend: ${costs}`) : null;
   const controls = live ? h('div', { class: 'goal-controls' },
     p && g.state !== 'adopted' ? h('button', { type: 'button', title: 'A note for the planner (wakes it)', onclick: () => ask('goal.ask', 'Note for the planner:') }, 'Ask planner') : null,
     p ? h('button', { type: 'button', title: 'The planner\'s terminal', onclick: () => select(p.id) }, 'Planner') : null,
@@ -74,14 +104,39 @@ export function goalPanel(h, g, { act, select, selected }) {
       if (m) act('goal.raise', { goal: g.id, [m[1].toLowerCase()]: m[1].toLowerCase() === 'budget' ? m[2] : Number(m[2]) }, `Goal ${g.id}: ${m[1]} raised`);
       else if (v) alert('Write e.g. "budget $30" or "max 4".');
     } }, 'Raise…'),
-    h('button', { type: 'button', class: 'danger', onclick: () => { if (confirm(`Kill goal ${g.id}? Its planner and every unmerged task stop; merged work stays.`)) act('goal.kill', { goal: g.id }, `Goal ${g.id} killed`); } }, 'Kill')) : null;
+    h('button', { type: 'button', class: 'danger', onclick: () => { if (confirm(`Kill goal ${g.id}? Its planner and every unmerged task stop; merged work stays.`)) act('goal.kill', { goal: g.id }, `Goal ${g.id} killed`); } }, 'Kill'))
+    : h('div', { class: 'goal-controls' }, h('button', { type: 'button', title: 'A new goal with the same spec, repo, limits and budget', onclick: () => { if (confirm(`Start goal "${g.title}" again?`)) act('goal.again', { goal: g.id }, (r) => `Goal ${r?.goal || ''} started`); } }, 'Run again'));
+  const TASK_TITLES = { retry: 'Start it again from its brief (may pass the retry limit)', detach: 'Let it go on from base without waiting for its dependencies', cancel: 'Drop it from the plan (only unstarted or lost tasks, nothing depending on it)' };
+  const taskTable = g.tasks.length ? h('details', { class: 'goal-tasks' }, h('summary', { text: `Tasks (${g.merged}/${g.tasks.length} merged)` }),
+    h('table', {}, h('tbody', {}, g.tasks.map(t => h('tr', {},
+      h('td', { class: 'mono', text: t.task }),
+      h('td', {}, t.agent ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); select(t.agent); } }, t.state || '—') : '—'),
+      h('td', { text: t.spent ? (t.spent.usd ? `$${t.spent.usd.toFixed(2)}` : `${Math.round(t.spent.tokens / 1e3)}k tok`) : '' }),
+      h('td', {}, t.pr ? h('a', { href: t.pr, target: '_blank', rel: 'noopener', text: 'PR' }) : null),
+      h('td', {}, live ? taskActions(t).map(x => h('button', { type: 'button', class: 'minibtn', title: TASK_TITLES[x],
+        onclick: () => { if (x !== 'retry' || confirm(`Retry task ${t.task}?`)) act('goal.task', { goal: g.id, task: t.task, action: x }, `${t.task}: ${x}`); } }, x[0].toUpperCase() + x.slice(1))) : null)))))) : null;
+  const specBox = h('details', { class: 'goal-spec' }, h('summary', { text: 'Spec and requirements' }),
+    g.requirements.length ? h('ul', {}, g.requirements.map(r => h('li', { text: `${r.id}: ${r.text}` }))) : null,
+    h('pre', { text: g.spec || '' }),
+    live && g.state !== 'adopted' ? h('button', { type: 'button', title: 'Counts as an amendment; the planner replans', onclick: (e) => editSpec(h, e.currentTarget, g, act) }, 'Edit spec') : null);
   const verdict = g.verdict ? h('ul', { class: 'goal-verdict' }, g.requirements.map(r => { const v = g.verdict.find(x => x.id === r.id); return h('li', { class: v?.met ? 'met' : 'gap', text: `${r.id} ${v?.met ? '✓' : '✗'} ${r.text}${v && !v.met ? ` — ${v.reason}` : ''}` }); })) : null;
   return h('div', { class: `goal-panel g-${g.state}`, 'data-goal': g.id },
     h('p', { class: 'goal-line' }, h('strong', { text: g.title }), ' · ', h('span', { text: goalLine(g) })),
-    blocks, bar, facts, g.tasks.length ? taskGraph(h, g, { select, selected }) : null, verdict, controls,
-    h('details', { class: 'goal-spec' }, h('summary', { text: 'Spec and requirements' }),
-      g.requirements.length ? h('ul', {}, g.requirements.map(r => h('li', { text: `${r.id}: ${r.text}` }))) : null,
-      h('pre', { text: g.spec || '' })));
+    blocks, bar, facts, roles, g.tasks.length ? taskGraph(h, g, { select, selected }) : null, taskTable, verdict, controls, specBox);
+}
+
+/** Swaps in a textarea with Save/Cancel under the spec (the board re-renders on the next snapshot anyway). */
+function editSpec(h, button, g, act) {
+  const box = button.closest('.goal-spec');
+  const area = h('textarea', { rows: 14, class: 'goal-spec-edit', 'aria-label': `Spec of goal ${g.id}` });
+  area.value = g.spec || '';
+  const close = () => { form.replaceWith(); button.hidden = false; };
+  const form = h('div', { class: 'goal-spec-form' }, area,
+    h('button', { type: 'button', onclick: () => { if (area.value.trim() && area.value !== g.spec) act('goal.spec', { goal: g.id, spec: area.value }, `Goal ${g.id}: spec changed; the planner replans`); close(); } }, 'Save'),
+    h('button', { type: 'button', onclick: close }, 'Cancel'));
+  button.hidden = true;
+  box.append(form);
+  area.focus();
 }
 
 /** The plan as an SVG graph: a box per task colored by its agent's state; click opens the agent. */

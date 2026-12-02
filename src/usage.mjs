@@ -77,7 +77,8 @@ function codex(p, price, api) {
   const ctx = num(info.model_context_window) && num(last.total_tokens) != null ? (last.total_tokens / info.model_context_window) * 100 : null;
   const limits = ['primary', 'secondary'].map(k => p.rate_limits?.[k]).filter(l => l && num(l.used_percent) != null)
     .map(l => ({ window: windowName(l.window_minutes), used_pct: pct(l.used_percent), resets_at: iso(l.resets_at) }));
-  const u = { model: null, tokens_in: num(total.input_tokens), tokens_out: num(total.output_tokens), context_pct: pct(ctx), limits };
+  // input_tokens includes the cached ones; a goal's token budget weighs those less (PRD "Software Factory" part 4).
+  const u = { model: null, tokens_in: num(total.input_tokens), tokens_out: num(total.output_tokens), ...(num(total.cached_input_tokens) != null ? { cache_read_tokens: num(total.cached_input_tokens) } : {}), context_pct: pct(ctx), limits };
   return withCost(u, null, price, { api });
 }
 
@@ -101,6 +102,7 @@ export function normalizeUsage(vendor, payload, price = null, { api = false } = 
 const add = (a, b) => (a == null && b == null ? null : Math.round(((a || 0) + (b || 0)) * 10000) / 10000);
 const less = (a, b) => a != null && b != null && a < b;
 const totals = (base, s) => ({ tokens_in: add(base?.tokens_in, s.tokens_in), tokens_out: add(base?.tokens_out, s.tokens_out),
+  ...(base?.cache_read_tokens != null || s.cache_read_tokens != null ? { cache_read_tokens: add(base?.cache_read_tokens, s.cache_read_tokens) } : {}),
   cost_usd: add(base?.cost_usd, s.cost_usd), cost_estimated: Boolean(base?.cost_estimated || s.cost_estimated) });
 
 /**
@@ -118,6 +120,7 @@ export function accumulate(prev, u, { vendor, sessionId = null, reported = null 
   const same = (!fresh && old) || {};
   const keepCost = u.cost_usd == null || (u.cost_estimated && same.cost_usd > u.cost_usd);
   const session = { id: sessionId || same.id || null, tokens_in: u.tokens_in ?? same.tokens_in ?? null, tokens_out: u.tokens_out ?? same.tokens_out ?? null,
+    ...(u.cache_read_tokens != null || same.cache_read_tokens != null ? { cache_read_tokens: u.cache_read_tokens ?? same.cache_read_tokens } : {}),
     cost_usd: keepCost ? same.cost_usd ?? null : u.cost_usd, cost_estimated: keepCost ? same.cost_estimated ?? u.cost_estimated : u.cost_estimated,
     reported: reported ?? same.reported ?? null };
   return { ...u, ...totals(base, session), session, ...(base ? { base } : {}) };

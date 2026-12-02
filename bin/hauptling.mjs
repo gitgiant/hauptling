@@ -44,6 +44,8 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   goal ask ID <text>                       a note to the planner (wakes it)
   goal raise ID [--budget B] [--max N] [--amendments N] [--retries N]   more room; with no option: clear its blocks
   goal spec ID --file F                    edit the spec (counts as an amendment); the planner replans
+  goal task ID TASK retry|detach|cancel    the planner's task verbs, yourself (a retry may pass the limit)
+  goal again ID                            a new goal with an ended one's spec, repo, limits and budget
   goal pause ID | goal unpause ID | goal adopt ID | goal release ID | goal kill ID
                                            adopt: a delegator session (/delegator) drives it; release hands it back
   wait [--timeout 270] [--until-event] [--json]   block until the next event (max 280 s; run again on timeout); --until-event
@@ -834,6 +836,13 @@ async function goalCmd(call, args) {
     case 'adopt': { const r = await call('goal.adopt', { goal: id }); return out(`Goal ${r.goal} adopted. ${r.note}`); }
     case 'release': { const r = await call('goal.release', { goal: id }); return out(`Goal ${r.goal} released: ${r.state}.`); }
     case 'kill': { const r = await call('goal.kill', { goal: id }); return out(`Goal ${r.goal} killed: ${r.killed.length} worker(s) stopped; merged work stays.`); }
-    default: throw new Error('goal start | list | status | approve | revise | ask | raise | spec | pause | unpause | adopt | release | kill');
+    case 'task': {
+      const [, task, action] = more;
+      if (!task || !['retry', 'detach', 'cancel'].includes(action)) throw new Error('goal task ID TASK retry|detach|cancel [--model M]');
+      await call('goal.task', { goal: id, task, action, model: args.model });
+      return out(`Goal ${id}: ${action} on ${task} done.`);
+    }
+    case 'again': { const r = await call('goal.again', { goal: id }); return out(`Goal ${r.goal} (${r.title}) started from ${id}: planner ${r.planner}.`); }
+    default: throw new Error('goal start | list | status | approve | revise | ask | raise | spec | task | again | pause | unpause | adopt | release | kill');
   }
 }

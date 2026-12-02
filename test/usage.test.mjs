@@ -433,3 +433,14 @@ test('sign-in recovery: one restart per credential file version; told once when 
   await core.watch();
   assert.match(db.prepare("SELECT text FROM events WHERE kind = 'signin-lost' AND agent = ?").get(g.id).text, /the agy sign-in is gone/);
 });
+
+test('usage: Codex cache reads are kept and summed across sessions, for a goal\'s token budget', async () => {
+  const { accumulate } = await import('../src/usage.mjs');
+  const { agentSpend } = await import('../src/goals.mjs');
+  const u = normalizeUsage('codex', JSON.parse(CODEX_LINE).payload);
+  assert.equal(u.cache_read_tokens, 101120);
+  let acc = accumulate(null, u, { vendor: 'codex', sessionId: 's1' });
+  acc = accumulate(acc, { ...u, tokens_in: 100, tokens_out: 10, cache_read_tokens: 50 }, { vendor: 'codex', sessionId: 's2' });
+  assert.equal(acc.cache_read_tokens, 101170);
+  assert.equal(agentSpend(acc).tokens, Math.round(113186 - 101170 + 101170 * 0.1 + 1027));
+});

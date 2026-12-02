@@ -1340,7 +1340,10 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     }
     return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text),
       mcp, codegraphCache: cg ? codegraph.cacheDir(a.repo) : null,
-      env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl } };
+      env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl,
+        // A goal's planner keeps its prompt cache an hour, so a wake within goals.WARM_MS resumes warm (PRD "Software Factory" part 4).
+        // Claude Code's own default is 1 h on a subscription within its limits but 5 min on an API key.
+        ...(a.role === 'plan' && a.vendor === 'claude' ? { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' } : {}) } };
   }
 
   // ---------- starts that never stay stuck (PRD "Starts never stay stuck") ----------
@@ -3070,10 +3073,11 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     if (open) return { task, agent: a.id, ...(await answer({ ask: open.id, text: body.slice(0, 250) })) };
     return { task, agent: a.id, sent: await sendMail(r.id, a.id, body) };
   }
-  async function goalRetry(who, { task, model, brief }) {
-    const { g } = plannerTask(who, task);
+  async function goalRetry(who, args) { return retryTask(plannerTask(who, args.task).g, args); }
+  /** A task redone (planner or user); past `retry_limit` only the user may. */
+  async function retryTask(g, { task, model, brief }, byUser = false) {
     const retries = goalJson(g.retries, {});
-    if ((retries[task] || 0) >= g.retry_limit) {
+    if (!byUser && (retries[task] || 0) >= g.retry_limit) {
       goalBlock(g, 'retries', `task ${task} was retried ${retries[task]} times (the limit); the planner wants another. Raise it (\`hauptling goal raise ${g.id} --retries N\`), adopt the goal, or kill it.`, taskAgent(g.plan, task)?.id || null);
       throw new Error(`${task} was retried ${retries[task]} times, the limit: the user decides now. End your turn.`);
     }
@@ -3081,8 +3085,8 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
     goalSet(g.id, { retries: { ...retries, [task]: (retries[task] || 0) + 1 } });
     return res;
   }
-  async function goalCancelTask(who, { task }) {
-    const { g } = plannerTask(who, task);
+  async function goalCancelTask(who, args) { return cancelTask(plannerTask(who, args.task).g, args); }
+  async function cancelTask(g, { task }) {
     const a = taskAgent(g.plan, task);
     if (a && !['queued', 'waiting'].includes(a.state) && !TASK_LOST.includes(a.state)) throw new Error(`${task} has started (${a.state}): only unstarted tasks can be cancelled`);
     const p = planRow(g.plan);
@@ -3099,6 +3103,29 @@ Hauptling worker notes: you are ${a.id}, the final reviewer of goal ${g.id}. Wor
   async function goalDetach(who, { task }) {
     const { g } = plannerTask(who, task);
     return planDetach({ plan: g.plan, task });
+  }
+
+  /** The dashboard's task buttons (and `hauptling goal task`): the planner's verbs, by the user; a retry may pass the limit. */
+  async function goalTask({ goal, task, action, model }) {
+    const g = mustGoal(goal);
+    if (!g.plan) throw new Error(`Goal ${g.id} has no plan yet`);
+    if (!planTasks(planRow(g.plan)).some(t => t.name === task)) throw new Error(`The plan has no task ${task}`);
+    const before = taskAgent(g.plan, task)?.id ?? null; // a retries block names the task's lost worker
+    const res = action === 'retry' ? await retryTask(g, { task, model }, true)
+      : action === 'detach' ? await planDetach({ plan: g.plan, task })
+        : action === 'cancel' ? await cancelTask(g, { task })
+          : (() => { throw new Error('action is retry, detach or cancel'); })();
+    if (action !== 'detach') goalUnblock(g, 'retries', before);
+    emit(g.id, null, 'goal-task', `goal ${g.id}: the user ran ${action} on task ${task}`, now(), { goal: g.id, task, action });
+    return { goal: g.id, task, action, ...res };
+  }
+  /** "Run again": a new goal with an ended one's spec, repo, base, limits and budget. */
+  async function goalAgain({ goal }) {
+    const g = mustGoal(goal);
+    if (goals.engineDrives(g) || g.state === 'adopted') throw new Error(`Goal ${g.id} is still ${g.state}`);
+    const max = db.prepare('SELECT max_agents FROM delegators WHERE id = ?').get(g.id)?.max_agents || 3;
+    const budget = g.budget_usd != null ? `$${g.budget_usd}` : g.budget_tokens != null ? String(g.budget_tokens) : null;
+    return goalStart({ spec: g.spec, repo: g.repo, base: g.base, title: g.title, max, approvePlan: Boolean(g.approve_plan), budget, plannerModel: g.planner_model });
   }
 
   /** `hauptling goal approve`: the waiting plan or amendment goes live. */
@@ -3378,8 +3405,14 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     }) : [];
     const warmLeft = planner && ['done', 'parked'].includes(planner.state) ? Math.max(0, Math.round((goals.WARM_MS - (Date.now() - lastSeen(planner))) / 60e3)) : null;
     const { spec, ...row } = g;
+    const byRole = {};
+    for (const a of goalAgents(g)) {
+      const k = a.role === 'impl' && !a.plan ? 'fix' : a.role || 'impl';
+      const x = goals.agentSpend(goalJson(a.usage, null));
+      byRole[k] = { usd: Math.round(((byRole[k]?.usd || 0) + x.usd) * 100) / 100, tokens: (byRole[k]?.tokens || 0) + x.tokens, n: (byRole[k]?.n || 0) + 1 };
+    }
     return {
-      ...row, spec, requirements: goalJson(g.requirements, []), blocks: blocksOf(g), final: goalJson(g.final, null), verdict: goalJson(g.verdict, null), retries,
+      ...row, spec, byRole, max_agents: db.prepare('SELECT max_agents FROM delegators WHERE id = ?').get(g.id)?.max_agents ?? null, requirements: goalJson(g.requirements, []), blocks: blocksOf(g), final: goalJson(g.final, null), verdict: goalJson(g.verdict, null), retries,
       pending: g.pending ? JSON.parse(g.pending) : null, budget: goalBudget(g), spent: goalSpend(g), tasks,
       merged: tasks.filter(t => t.state === 'merged').length,
       planner: planner ? { id: planner.id, state: planner.state, model: planner.model, warmMinutes: warmLeft } : null,
@@ -5584,7 +5617,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
     // Goals (PRD "Software Factory" part 4): the user's verbs, then the planner's and the final reviewer's.
     'goal.start': goalStart, 'goal.list': goalList, 'goal.approve': goalApprove, 'goal.revise': goalRevise, 'goal.adopt': goalAdopt,
-    'goal.release': goalRelease, 'goal.kill': goalKill, 'goal.raise': goalRaise, 'goal.ask': goalAsk, 'goal.spec': goalSpec, 'goal.pause': goalPause,
+    'goal.task': goalTask, 'goal.again': goalAgain, 'goal.release': goalRelease, 'goal.kill': goalKill, 'goal.raise': goalRaise, 'goal.ask': goalAsk, 'goal.spec': goalSpec, 'goal.pause': goalPause,
     'goal.status': (a, who) => goalStatus(a, who),
     'goal.submit': (a, who) => { if (who.role !== 'agent') throw new Error('goal submit is for a goal\'s planner'); return goalSubmit(who, a); },
     'goal.mail': (a, who) => { if (who.role !== 'agent') throw new Error('goal mail is for a goal\'s planner (you: `hauptling goal ask`)'); return goalMail(who, a); },
@@ -5664,5 +5697,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, goalPanel: () => goalList().map(x => goalStatus({ goal: x.id })), vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
+  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
 }
