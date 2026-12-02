@@ -48,3 +48,48 @@ test('the end-time backfill takes only the event kind matching the plan state', 
     db.close();
   }
 });
+
+test('upgrading repairs non-NULL ended_at values backfilled from a mismatched event kind', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-plan-backfill-repair-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'broker.db');
+  const time = Date.now();
+  const ago = (minutes) => new Date(time - minutes * 60e3).toISOString();
+
+  const original = openDb(path);
+  try {
+    original.prepare('INSERT INTO delegators (id, created_at) VALUES (?, ?)').run('d', ago(60 * 30));
+    const plan = original.prepare("INSERT INTO plans (id, delegator, tasks, state, created_at, ended_at) VALUES (?, 'd', '[]', ?, ?, ?)");
+    const event = original.prepare('INSERT INTO events (delegator, kind, text, at, data) VALUES (?, ?, ?, ?, ?)');
+
+    // 66db53a backfilled ended_at from the later plan-done (1 h ago) instead of plan-cancelled (27 h ago).
+    plan.run('p_bad_cancel', 'cancelled', ago(60 * 28), ago(60));
+    event.run('d', 'plan-cancelled', 'plan p_bad_cancel cancelled: 1 killed', ago(60 * 27), '{"plan":"p_bad_cancel"}');
+    event.run('d', 'plan-done', 'plan p_bad_cancel: every task merged', ago(60), '{"plan":"p_bad_cancel"}');
+
+    // Backfilled from plan-done with no plan-cancelled event at all: repaired to NULL.
+    plan.run('p_bad_cancel_no_event', 'cancelled', ago(60 * 28), ago(30));
+    event.run('d', 'plan-done', 'plan p_bad_cancel_no_event: every task merged', ago(30), '{"plan":"p_bad_cancel_no_event"}');
+
+    // Legitimate recent cancellation (ended_at recorded directly at cancel time, not from plan-done): kept as-is.
+    plan.run('p_good_cancel', 'cancelled', ago(60 * 2), ago(45));
+    event.run('d', 'plan-cancelled', 'plan p_good_cancel cancelled: 1 killed', ago(44), '{"plan":"p_good_cancel"}');
+    event.run('d', 'plan-done', 'plan p_good_cancel: every task merged', ago(10), '{"plan":"p_good_cancel"}');
+  } finally {
+    original.close();
+  }
+
+  const db = openDb(path);
+  try {
+    const ended = Object.fromEntries(db.prepare('SELECT id, ended_at FROM plans').all().map(({ id, ended_at }) => [id, ended_at]));
+    assert.equal(ended.p_bad_cancel, ago(60 * 27));
+    assert.equal(ended.p_bad_cancel_no_event, null);
+    assert.equal(ended.p_good_cancel, ago(45));
+    const shown = createCore({ db }).planPanel().map(({ plan }) => plan);
+    assert.ok(!shown.includes('p_bad_cancel'));
+    assert.ok(!shown.includes('p_bad_cancel_no_event'));
+    assert.ok(shown.includes('p_good_cancel'));
+  } finally {
+    db.close();
+  }
+});

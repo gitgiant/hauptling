@@ -242,3 +242,44 @@ test('dashboard plan actions require the header and goal plans use goal.task', a
   assert.equal(killed.state, 'cancelled');
   assert.ok(killed.ended_at >= ago(1));
 });
+
+test('dashboard plan actions refuse a goal delegator plan before goals.plan is linked', async (t) => {
+  const { db, core, host, post } = await setup(t);
+  const { goal, planner } = await core.call('goal.start', { repo: 'gitgiant/demo', spec: 'Build a goal' });
+  const asPlanner = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(planner).token, 'ADMIN');
+
+  // Hold startQueued inside planSubmit (second gpuAvailable call) so the plan row exists while goals.plan is still NULL.
+  let calls = 0, entered, release;
+  const paused = new Promise(resolve => { entered = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  host.gpuAvailable = async () => {
+    if (++calls === 2) { entered(); await resume; }
+    return true;
+  };
+
+  const submitting = core.call('goal.submit', {
+    plan: {
+      requirements: [{ id: 'R1', text: 'Build and use the API' }],
+      tasks: [task('api', { covers: ['R1'], gpu: true }), task('ui', { dependsOn: ['api'], covers: ['R1'] })],
+    },
+  }, asPlanner);
+
+  await paused;
+  try {
+    assert.equal(db.prepare('SELECT plan FROM goals WHERE id = ?').get(goal).plan, null);
+    const row = db.prepare('SELECT id, state FROM plans WHERE delegator = ?').get(goal);
+    assert.ok(row);
+    assert.equal(row.state, 'active');
+
+    for (const action of ['plan.detach', 'plan.retry', 'plan.cancel']) {
+      const refused = await post(action, { plan: row.id, task: 'ui' });
+      assert.equal(refused.code, 400, action);
+      assert.match(refused.json.error, /goal\.task/);
+    }
+    assert.equal(db.prepare('SELECT state FROM plans WHERE id = ?').get(row.id).state, 'active');
+  } finally {
+    release();
+    delete host.gpuAvailable;
+    await submitting;
+  }
+});
