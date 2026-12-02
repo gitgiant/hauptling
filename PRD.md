@@ -994,8 +994,17 @@ Decided by the user (architecture review and design interview, 2026-12-02). `src
   - Columns `paused_state` and `parked` stay in the schema (cleared, unused).
   - Not moved: plan/goal/map task lists in `plans.js`, `goals.js`, `maps.js` (task views, not agent rows); dependency words `merged`/`cleared` in core.
 - **Unverified live (Agents):** needs `hauptling broker restart` (broker code only). Then: an existing paused or parked worker shows the same in `status` and on the dashboard after the migration; pause, unpause, give way, park, unpark, restart and attach on real Docker; a satellite on the new code mirrors pause and park to the hub, and one on old code until it is updated; the Claude mod's pause key unpauses.
+- **Built** (2026-12-02, Clone): `src/clone.mjs`: `createClone(adapter)` with intents `make presence branch defaultBranch pushed checkout fetch head ahead has forkPoint commitAll push pushToBase rebase stack files size stat diff commits remoteHead`, and `changeRange`. Adapters: `hostAdapter` (container exec, production) and `localAdapter` (a directory, tests). Core and reconcile build no git argv (`createCore({ clone })`). Tests: `clone`. `test/clone-fixture.mjs` (a bare origin and real clones; its `settle` waits for git) replaces the fakes' git branches.
+- Decided while building, Clone (nothing asked: no change users see):
+  - One `checkout` (fetch, then `checkout --force -B`) serves new clones, planners and reviewers. A fresh clone skips the fetch.
+  - `presence` (clone, missing, other) replaces the rev-parse + `test -e` pairs. Something there that is not a work tree fails the start with "<dir> is not a git work tree" everywhere (unpark and restart showed git's own error).
+  - `rebase` owns the regenerate loop. Core hands it a writer per generated file (container exec), so git stays in Clone.
+  - `changeRange` (`<stack start>..HEAD`, else `origin/<base>...HEAD`) serves protect, plan paths and review briefs. Review facts keep their ranges at the reported sha.
+  - Not moved: `host.hostGit` (the host's own repo for local merges, Landing's merge target), git outside core (dashboard diff, update, delegators, runner), and file reads and writes in the clone dir (`cat`, briefs).
+  - Test fixture: a started implementer or test writer has one commit of work (made at core's next look), so reports are ahead, as the old fakes said.
+- **Unverified live (Clone):** needs `hauptling broker restart`. Then, on real Docker: a worker's start, report, push-gate merge, restack, and a reviewer's next round.
 - **Built** (2026-12-02, Settings): `src/settings.mjs`: `SCHEMA` (every config.json key: default, check, doc), `validate`, `createSettings` (mtime reload, one warning per bad value), `hostSettings` (the process's reader; docker `config()` wraps it), `staticSettings` (tests, createCore's default). `createCore({ settings })` reads values as they are; the docker host lost its 17 settings members. Tests: `settings`.
-- Decided while building, Settings (asked: the first four):
+- Decided while building, Settings (asked, agreed by the delegator: the first four):
   - Counts (`testRoundAsk`, `testConcurrency`, `gpuConcurrency`, `testShards`, `signins`) must be whole numbers, like `reviewTurns`/`localTurns`; 2.5 was floored, now it takes the default.
   - `headroomPct`/`contextPct` out of (0, 100] take the default (150 was clamped to 100; a negative was accepted).
   - `testConcurrency` 0 or unset: automatic (core's rule); the dashboard's own fallback (`≥ 1`, else 3) is gone, it shows core's limit.
