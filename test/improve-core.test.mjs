@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import * as sessions from '../src/sessions.mjs';
 import { slotSources } from '../src/improve.mjs';
 import * as A from '../src/agents.mjs';
@@ -14,7 +16,6 @@ import * as A from '../src/agents.mjs';
 // Self-improvement loop, part A, in the broker: an ended agent's transcript is kept and it is measured; a
 // `delegator run` CLI's sessions are recorded and kept at `delegator end`; `improve backfill|show|stats`.
 const CLAUDE = readFileSync(new URL('./fixtures/transcripts/claude-session.jsonl', import.meta.url), 'utf8');
-const settle = () => new Promise(r => setTimeout(r, 30));
 const put = (path, text, mtime = null) => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, text); if (mtime) utimesSync(path, mtime, mtime); };
 
 /** Docker and gh stubbed; slots, parked sessions, the host's own sessions and the transcripts store are real dirs. */
@@ -23,8 +24,7 @@ function fakeHost(root) {
   const store = (id) => join(root, 'sessions', id);
   return {
     workRoot: '/hl/work', slot, home: join(root, 'host-home'),
-    flakyRerun: () => false,
-    async run(_s, argv) { const g = argv[0] === 'git' ? argv.slice(3) : null; if (g?.[0] === 'rev-parse') return { stdout: g[1] === '--abbrev-ref' ? 'main\n' : 'abc1234def\n' }; if (g?.[0] === 'rev-list') return { stdout: '1\n' }; if (argv[0] === 'cat') throw new Error('no file'); return { stdout: '' }; },
+    async run(_s, argv) { if (argv[0] === 'cat') throw new Error('no file'); return { stdout: '' }; },
     async startWorker() {}, async stopWorker() {}, async pauseWorker() {}, async unpauseWorker() {}, async tmuxType() {},
     async tmuxAlive() { return true; }, async tmuxCapture() { return ''; }, async tmuxScreen() { return 'screen'; },
     saveSession: ({ slot: s, vendor, id, sessionId }) => sessions.saveSession({ slotRoot: slot(s), store: store(id), vendor, sessionId }),
@@ -46,7 +46,9 @@ async function setup(extra = {}) {
   const db = openDb(':memory:');
   const host = fakeHost(root);
   const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) };
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, ...extra });
+  const settings = staticSettings({ flakyRerun: false });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUNNER', parkDelayMs: 0, ...extra });
   await core.call('slots.set', { slots: ['hl-w1'] });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', tmux: 'dlg-demo-ab12' });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -59,7 +61,7 @@ async function setup(extra = {}) {
     put(join(host.slot('hl-w1'), 'claude/projects/-work', `${sessionId}.jsonl`), CLAUDE, new Date('2026-12-01T10:02:00Z'));
     return id;
   }
-  return { root, db, host, core, d, row, who, working };
+  return { root, db, host, clones, core, d, row, who, working };
 }
 
 test('a killed agent: its transcript kept, measured, its lint hits stored; improve show and stats', async () => {

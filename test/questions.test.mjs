@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 
-const settle = () => new Promise(r => setTimeout(r, 20));
 
 async function setup() {
   const db = openDb(':memory:');
@@ -17,10 +17,6 @@ async function setup() {
   const host = {
     workRoot: '/hl/work',
     async run(user, argv) {
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234\n' };
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -32,7 +28,7 @@ async function setup() {
     attachArgv: () => [],
     async hostGit() { return 'main'; },
   };
-  const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host, clone: tempClones().clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'x/y' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();

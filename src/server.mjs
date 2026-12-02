@@ -12,6 +12,7 @@ import { platform } from './platform/index.mjs';
 import { createDelegatorSessions } from './delegators.mjs';
 import { createLocal } from './local.mjs';
 import { loadModels } from './models.mjs';
+import { hostSettings } from './settings.mjs';
 import { ensureBaseImage, config as dockerConfig, dockerHost, gpuAvailable, vendorRoot, signinSlot, signOutSlot, WORKER_BROKER_URL } from './docker.mjs';
 import { logins } from './setup.mjs';
 import { createUpdater } from './update.mjs';
@@ -123,6 +124,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   const runnerToken = prev.runnerToken || token();
   const dbPath = join(home(), 'hauptling.db');
   const db = openDb(dbPath);
+  const settings = hostSettings({ warn: log }); // first, so config.json warnings reach the log
   const plat = await platform();
   const signedIn = (slots, vendor) => logins(slots, [vendor]).filter(l => l.ok).map(l => l.slot);
   const docker = dockerHost({ log });
@@ -154,7 +156,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   }
   // Local model endpoints (hub only): checked every minute once recovery is done.
   const local = joined ? null : createLocal({ db, log, config: loadModels });
-  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, local, log });
+  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, local, settings, log });
   const updater = createUpdater({ log, announce: (from, to) => core.call('update.announce', { from, to }) });
   // The dashboard's host features (Hosts panel, relayed terminal/diff) are the hub's; a joined satellite has none.
   const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, local, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });

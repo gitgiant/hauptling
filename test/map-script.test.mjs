@@ -6,32 +6,25 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
 /**
  * Script maps (PRD "Software Factory" part 5): the map task's own row runs its script as a Flow in a container of its
  * own. Fakes like test/map-tasks.test.mjs's; the host's map jobs end when a test says so (`finish`), leaving the
- * flow's files (state.json, digest.txt, ledger.jsonl) where the broker reads them.
+ * flow's files (state.json, digest.txt, ledger.jsonl) where the broker reads them. git runs in real clones.
  */
 function fakeHost() {
   const calls = [];
   const inputs = [];
   const files = new Map();
   const waits = new Map();
-  const state = { heads: new Map(), n: 0, ahead: 1, mapState: new Map() };
-  const headOf = (dir) => { if (!state.heads.has(dir)) state.heads.set(dir, `${(++state.n).toString(16).padStart(4, '0')}aaaa`); return state.heads.get(dir); };
+  const state = { mapState: new Map() };
   const host = {
     calls, inputs, files, state, workRoot: '/hl/work', mapJobs: [],
     async run(user, argv, opts = {}) {
       calls.push([user, ...argv]);
       if (opts.input) inputs.push({ argv, input: opts.input });
-      const dir = argv[0] === 'git' ? argv[2] : null;
-      const g = dir ? argv.slice(3).filter((x, i, all) => x !== '-c' && all[i - 1] !== '-c') : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${headOf(dir)}\n` };
-      if (g?.[0] === 'status') return { stdout: '' };
-      if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
-      if (g?.[0] === 'diff' && g[1] === '--name-only') return { stdout: '' };
       if (argv[0] === 'cat') { if (files.has(argv[1])) return { stdout: files.get(argv[1]) }; throw new Error('no file'); }
       if (argv[0] === 'rm' && argv[1] === '-rf') for (const k of [...files.keys()]) if (k.startsWith(`${argv[2]}/`)) files.delete(k);
       return { stdout: '' };
@@ -73,7 +66,7 @@ function fakeHost() {
   return host;
 }
 
-function fakeGithub() {
+function fakeGithub(shaOf) {
   const log = [];
   const merged = new Set();
   let next = 5;
@@ -85,19 +78,20 @@ function fakeGithub() {
     requiredChecks: async () => [],
     prAutoMerge: async (s, n) => log.push(['auto', n]),
     prMerge: async (s, n) => { log.push(['merge', n]); merged.add(n); },
-    prView: async (s, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: 'x', statusCheckRollup: [] }),
+    prView: async (s, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: shaOf(n), statusCheckRollup: [] }),
     prComment: async () => {},
   };
 }
 
-const settle = () => new Promise(r => setTimeout(r, 30));
-const makeCore = (db, host, gh) => createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+const makeCore = (db, host, gh, clones) => createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
 
-async function setup() {
+/** `work: false`: the script changes nothing (its clone stays on base). */
+async function setup({ work = true } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
-  const gh = fakeGithub();
-  const core = makeCore(db, host, gh);
+  const gh = fakeGithub((n) => db.prepare('SELECT sha FROM agents WHERE pr_number = ?').get(n)?.sha);
+  const clones = tempClones({ work: () => work });
+  const core = makeCore(db, host, gh, clones);
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 20, automerge: false });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const runner = core.authenticate('RUN', 'ADMIN');
@@ -112,7 +106,8 @@ async function setup() {
   const ids = (r) => Object.fromEntries(r.tasks.map(t => [t.task, t.id]));
   const shown = async (plan, task) => (await core.call('plan.show', { plan })).tasks.find(x => x.task === task);
   const finish = async (id, result) => { host.finish(id, result); await settle(); };
-  return { db, host, gh, core, d, row, passAll, events, submit, ids, shown, finish };
+    const made = (id) => clones.log.filter(([k, who]) => k === 'make' && who === id).length;
+  return { db, host, gh, clones, core, d, row, passAll, events, submit, ids, shown, finish, made };
 }
 
 const SCRIPT = 'export default async function ({ map, sh, items }) { await map(items, async (f) => sh(["touch", f])); }';
@@ -134,8 +129,8 @@ test('a clean sample goes straight on to the full run; its changes are reported,
   const [sample] = host.mapJobs;
   assert.equal(sample.dir, `/hl/work/${m}`);
   assert.equal(argvOf(sample), 'hauptling flow exec map .hauptling/map/script.mjs --sample 5 --items .hauptling/map/items.json');
-  assert.ok(host.calls.some(c => c[1] === 'git' && c[2] === 'clone'), 'a clone of its own');
-  assert.ok(host.calls.some(c => c[1] === 'git' && c.includes('checkout') && c.includes(row(m).branch)), 'on a branch of its own');
+  assert.equal(t.made(m), 1, 'a clone of its own');
+  assert.equal(t.clones.git(m, 'rev-parse', '--abbrev-ref', 'HEAD'), row(m).branch, 'on a branch of its own');
   assert.equal(host.inputs.find(x => x.argv.join(' ').includes('script.mjs')).input, SCRIPT, 'the script is written into the clone');
   assert.match(host.inputs.find(x => x.argv.join(' ').includes('script.mjs')).argv.join(' '), /\.git\/info\/exclude/, '.hauptling/ kept out of git');
   assert.deepEqual(JSON.parse(host.inputs.find(x => x.argv.join(' ').includes('items.json')).input), items);
@@ -155,7 +150,8 @@ test('a clean sample goes straight on to the full run; its changes are reported,
   assert.equal(a.report_status, 'done');
   assert.match(a.report, /^Script map m: Flow map finished in 3 s: 7 items: 7 ok, 0 failed\./);
   assert.equal(A.shown(a), 'parked', 'reported with its container gone: it holds no slot');
-  assert.ok(host.calls.some(c => c[1] === 'git' && c.includes('push')), 'pushed the normal way');
+  assert.equal(t.clones.tip(a.branch), t.clones.head(m), 'pushed the normal way');
+  assert.equal(a.sha, t.clones.head(m));
   assert.match(events('report')[0], /Script map m/);
   assert.match(status(db, m), /done: script map \(7 ok, 0 failed\)/);
   const map = (await t.shown(r.plan, 'm')).map;
@@ -206,7 +202,7 @@ test('a sample that isn\'t clean sends the digest and waits without a slot; a re
   assert.equal(host.mapJobs.length, 2);
   assert.match(argvOf(host.mapJobs[1]), /--sample 5/, 'a fresh sample');
   assert.equal(host.inputs.filter(x => x.argv.join(' ').includes('script.mjs')).at(-1).input, fixed);
-  assert.equal(host.calls.filter(c => c[1] === 'rm' && c[3] === `/hl/work/${m}`).length, 2, 'a fresh clone each time');
+  assert.equal(t.made(m), 2, 'a fresh clone each time');
   assert.equal((await t.shown(r.plan, 'm')).map.version, 2);
 
   await t.finish(m, { ok: 2 });
@@ -216,9 +212,8 @@ test('a sample that isn\'t clean sends the digest and waits without a slot; a re
 });
 
 test('no commits: the script map just completes, which counts as merged for its dependents', async () => {
-  const t = await setup();
-  const { db, host, row, events } = t;
-  host.state.ahead = 0;
+  const t = await setup({ work: false });
+  const { db, host, row, events, clones } = t;
   const r = await t.submit([scriptTask('m'), task('next', { dependsOn: ['m'] })]);
   const { m, next } = t.ids(r);
   assert.equal(argvOf(host.mapJobs[0]), 'hauptling flow exec map .hauptling/map/script.mjs --sample 5', 'no items: the script lists its own');
@@ -227,7 +222,7 @@ test('no commits: the script map just completes, which counts as merged for its 
   assert.equal(row(m).state, 'merged');
   assert.equal(row(m).gate, 'none');
   assert.match(status(db, m), /merged: script map, no changes/);
-  assert.ok(host.calls.some(c => c[1] === 'rm' && c[3] === `/hl/work/${m}`), 'its clone goes');
+  assert.equal(clones.exists(m), false, 'its clone goes');
   assert.equal(row(next).state, 'working');
   assert.equal(events('report').length, 1);
 });
@@ -253,7 +248,6 @@ test('a full run with leftovers reports partial with them as followups; nothing 
   assert.equal(row(next).state, 'waiting');
 
   // A script that threw: partial, and the first followup says why.
-  host.state.ahead = 1;
   const r2 = await t.submit([scriptTask('c')]);
   const { c } = t.ids(r2);
   await t.finish(c, { ok: 5 });
@@ -271,7 +265,7 @@ test('a broker restart waits again for a running script map, or starts its run a
   // A new broker process: m's sample container still runs; n's full-run container is gone.
   host.state.mapState.set(n, 'missing');
   host.forget();
-  const core2 = makeCore(db, host, gh);
+  const core2 = makeCore(db, host, gh, t.clones);
   const out = await core2.recover();
   assert.deepEqual(out.maps.sort(), [m, n].sort());
   assert.equal(host.mapJobs.length, 4, 'n\'s full run started again (its ledger in the clone is kept)');

@@ -6,31 +6,17 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
-/** Map tasks (PRD "Software Factory" part 5) on test/plans.test.mjs's fakes. Plans and stacking (PRD "Software Factory", part 2) on fakes like test/review.test.mjs's, with a head per clone. */
+/** Map tasks (PRD "Software Factory" part 5) on test/plans.test.mjs's fakes; git runs in real clones. */
 function fakeHost() {
   const calls = [];
   const inputs = [];
-  const state = { heads: new Map(), n: 0, conflict: { rebase: false, merge: false }, diff: '' };
-  const headOf = (dir) => { if (!state.heads.has(dir)) state.heads.set(dir, `${(++state.n).toString(16).padStart(4, '0')}aaaa`); return state.heads.get(dir); };
   return {
-    calls, inputs, state, headOf, workRoot: '/hl/work',
+    calls, inputs, workRoot: '/hl/work',
     async run(user, argv, opts = {}) {
       calls.push([user, ...argv]);
       if (opts.input) inputs.push(opts.input);
-      const dir = argv[0] === 'git' ? argv[2] : null;
-      const g = dir ? argv.slice(3).filter((x, i, all) => x !== '-c' && all[i - 1] !== '-c') : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse' && g[1]?.startsWith('origin/hl/')) return { stdout: `${headOf(`/hl/work/${g[1].slice('origin/hl/'.length)}`)}\n` };
-      if (g?.[0] === 'rev-parse') return { stdout: `${headOf(dir)}\n` };
-      if (g?.[0] === 'status') return { stdout: '' };
-      if (g?.[0] === 'rev-list') return { stdout: '1\n' };
-      if (g?.[0] === 'diff' && g[1] === '--name-only') return { stdout: state.diff };
-      if (g?.[0] === 'rebase' && g[1] !== '--abort') {
-        if (state.conflict.rebase) throw new Error('CONFLICT (content): src/x.mjs');
-        state.heads.set(dir, `${(++state.n).toString(16).padStart(4, '0')}bbbb`);
-      }
-      if (g?.[0] === 'merge' && g[1] !== '--abort' && state.conflict.merge) throw new Error('CONFLICT (content): package.json');
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -47,7 +33,7 @@ function fakeHost() {
   };
 }
 
-function fakeGithub() {
+function fakeGithub(shaOf) {
   const log = [];
   const merged = new Set();
   let next = 5;
@@ -59,18 +45,17 @@ function fakeGithub() {
     requiredChecks: async () => [],
     prAutoMerge: async (s, n) => log.push(['auto', n]),
     prMerge: async (s, n) => { log.push(['merge', n]); merged.add(n); },
-    prView: async (s, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: 'x', statusCheckRollup: [] }),
+    prView: async (s, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: shaOf(n), statusCheckRollup: [] }),
     prComment: async () => {},
   };
 }
 
-const settle = () => new Promise(r => setTimeout(r, 30));
-
 async function setup(settings = { automerge: false }) {
   const db = openDb(':memory:');
   const host = fakeHost();
-  const gh = fakeGithub();
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const gh = fakeGithub((n) => db.prepare('SELECT sha FROM agents WHERE pr_number = ?').get(n)?.sha);
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(join(tmpdir(), 'none.json')), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 20, ...settings });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
@@ -85,7 +70,7 @@ async function setup(settings = { automerge: false }) {
   const submit = async (tasks, extra = {}) => { const r = await core.call('plan.submit', { delegator: d, plan: { tasks, ...extra } }); await settle(); return r; };
   const ids = (r) => Object.fromEntries(r.tasks.map(t => [t.task, t.id]));
   const report = async (id) => { await core.call('report', { text: `done ${row(id).task}` }, as(id)); await settle(); };
-  return { db, host, gh, core, d, row, as, passAll, events, submit, ids, report };
+  return { db, host, gh, clones, core, d, row, as, passAll, events, submit, ids, report };
 }
 
 const task = (name, extra = {}) => ({ name, brief: `# ${name}\nDo ${name}.`, paths: [`src/${name}/**`], vendor: 'claude', model: 'haiku-5-5', ...extra });

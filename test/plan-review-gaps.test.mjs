@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { setTimeout } from 'node:timers/promises';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 
 for (const alreadyMigrated of [false, true]) {
   test(`plan end times are backfilled with ${alreadyMigrated ? 'an existing' : 'a new'} ended_at column`, (t) => {
@@ -64,15 +64,13 @@ for (const alreadyMigrated of [false, true]) {
 
 async function setupRetry(t) {
   const db = openDb(':memory:');
-  const settle = () => setTimeout(30);
+  const clones = tempClones();
   t.after(async () => { await settle(); db.close(); });
   const stopped = [];
   const host = {
     workRoot: '/hl/work',
     async run(_user, argv) {
       if (argv[0] === 'cat') throw new Error('no file');
-      if (argv.includes('--abbrev-ref')) return { stdout: 'main\n' };
-      if (argv.includes('rev-parse')) return { stdout: 'abc123\n' };
       return { stdout: '' };
     },
     async startWorker() {}, async tmuxType() {},
@@ -81,7 +79,7 @@ async function setupRetry(t) {
     async hostGit() { return 'main'; },
   };
   const core = createCore({
-    db, host, github: { gitAuthEnv: async () => ({}) },
+    db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) },
     keys: { ...keyStore, getKey: () => null, getBudget: () => null },
     models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://w', runnerToken: 'RUN',
   });
@@ -102,7 +100,7 @@ async function setupRetry(t) {
     assert.notEqual(replacement.id, worker.id);
     assert.equal(replacement.state, 'working');
   };
-  return { db, core, rows, markExited, retryStartFailure, settle, stopped };
+  return { db, core, clones, rows, markExited, retryStartFailure, settle, stopped };
 }
 
 const repo = 'gitgiant/demo';

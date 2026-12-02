@@ -799,18 +799,18 @@ test('blocking + minor: the planner amends for the blocking gap; a small fix ski
   assert.equal(reviewOf(t, r.goal).small, true);
   const fix = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'empty'").get(planId).id;
   assert.equal(t.row(fix).review, 0);
-  t.host.state.base = 'd'.repeat(40); // base moved: the fix merged
+  const moved = t.clones.land({ 'fix.txt': 'd\n' }); // base moved: the fix merged
   await mergeAll(t, planId);
   assert.equal(t.row(fix).reviewer, null, 'no task review in a small-fix round');
   assert.equal(t.row(fix).state, 'merged', 'the gate still ran and it merged');
   const fin = JSON.parse(t.goal(r.goal).final);
-  assert.deepEqual(fin.incremental, { from: gateSha, to: 'd'.repeat(40), gaps: [{ id: 'R1', reason: 'answers 500 on empty input' }] });
+  assert.deepEqual(fin.incremental, { from: gateSha, to: moved, gaps: [{ id: 'R1', reason: 'answers 500 on empty input' }] });
   assert.match(t.events('goal-final').at(-1), /checks the previous gap\(s\) R1 and the diff since .* \(incremental\)/);
   const brief = t.host.inputs.filter(x => x.includes('# Final review of goal')).at(-1);
   assert.match(brief, /\(incremental\)/);
   assert.match(brief, /- R1 \(The API answers\): answers 500 on empty input/);
-  assert.ok(brief.includes(`git diff ${gateSha.slice(0, 12)}..${'d'.repeat(12)}`), 'the diff range since the previous final review');
-  assert.ok(brief.includes(`## The change (\`git diff ${gateSha.slice(0, 12)}..${'d'.repeat(12)}\`)`), 'the diff since, up front');
+  assert.ok(brief.includes(`git diff ${gateSha.slice(0, 12)}..${moved.slice(0, 12)}`), 'the diff range since the previous final review');
+  assert.ok(brief.includes(`## The change (\`git diff ${gateSha.slice(0, 12)}..${moved.slice(0, 12)}\`)`), 'the diff since, up front');
   assert.match(brief, /## Review facts\n\n/);
   assert.match(brief, /## How to work: few turns, small outputs/);
   assert.doesNotMatch(brief, /## Spec/);
@@ -840,7 +840,7 @@ test('a large amendment answering a final review: its tasks are reviewed and the
   assert.equal(reviewOf(t, r.goal).small, false);
   const fix = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'empty'").get(planId).id;
   assert.notEqual(t.row(fix).review, 0);
-  t.host.state.base = 'e'.repeat(40);
+  t.clones.land({ 'fix.txt': 'e\n' });
   await mergeAll(t, planId);
   assert.ok(t.row(fix).reviewer, 'reviewed as usual');
   assert.equal(JSON.parse(t.goal(r.goal).final).incremental, null);
@@ -928,7 +928,7 @@ test('points budget at submit: a total cap refuses, a rate cap only informs; sma
 
   // A small fix: the amendment answering a final review is judged by its 5h points.
   const amended = async (max) => {
-    t.host.smallFixPoints = () => max;
+    t.settings.set({ smallFixPoints: max });
     t.db.prepare('UPDATE goals SET review = ? WHERE id = ?').run(JSON.stringify({ sha: 'a'.repeat(40), gaps: [{ id: 'R1', reason: 'x' }], minor: [], small: null }), r.goal);
     const p = structuredClone(only);
     p.tasks.push({ name: `fix${max}`, goal: 'Fix', paths: [`src/f${max}/**`], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });

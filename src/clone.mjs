@@ -1,0 +1,239 @@
+/**
+ * Clone: a worker's git checkout, spoken to in intents (PRD "Deepen core": Clone). Core never builds git argv; it asks
+ * for what it wants (head, dirty, ahead of base, rebase onto base, push to base, …) and an adapter runs git where the
+ * clone lives: `hostAdapter` through the host's container exec in production, `localAdapter` on a directory in tests.
+ *
+ * Every intent takes the agent row: `slot` and `dir` (where the clone is), `branch` (its own branch), `base`.
+ */
+
+import { execFile } from 'node:child_process';
+import { existsSync, rmSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+/**
+ * @typedef {{ slot?: string, dir: string, branch?: string, base?: string, repo?: string, stack_base?: string|null }} CloneAgent
+ * @typedef {{
+ *   git(a: CloneAgent, args: string[], opts?: object): Promise<string>,
+ *   fresh(a: CloneAgent): Promise<void>,
+ *   exists(a: CloneAgent): Promise<boolean>,
+ *   remove(a: CloneAgent): Promise<void>,
+ *   lsRemote(a: CloneAgent, ref: string): Promise<string>,
+ * }} CloneAdapter
+ * `git` runs git in the clone and resolves its trimmed stdout (rejects on a non-zero exit); `fresh` replaces whatever
+ * is at the clone's place with a new clone of its repo; `exists` says whether anything is there; `remove` deletes it;
+ * `lsRemote` asks the repo's remote without a clone.
+ */
+
+/** The range of an agent's own change: from its stacked start point, else from where it left base. */
+export const changeRange = (a) => (a.stack_base ? `${a.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`);
+
+const lines = (s) => s.split('\n').filter(Boolean);
+const IDENTITY = ['-c', 'user.name=hauptling', '-c', 'user.email=hauptling@localhost'];
+
+/** @param {CloneAdapter} io */
+export function createClone(io) {
+  const git = (a, args, opts) => io.git(a, args, opts);
+  const quiet = (p) => p.catch(() => {});
+  const conflicted = (a) => git(a, ['diff', '--name-only', '--diff-filter=U']).then(lines, () => []);
+
+  const clone = {
+    /** A new clone in the agent's place (anything there is removed). Returns the repo's default branch. */
+    async make(a) {
+      await io.fresh(a);
+      return git(a, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    },
+    /** The clone deleted (nothing there is fine). */
+    async remove(a) { await io.remove(a); },
+    /** 'clone' (a git work tree), 'missing' (nothing there) or 'other' (something that is not a work tree). */
+    async presence(a) {
+      if (await git(a, ['rev-parse', '--is-inside-work-tree']).then(() => true, () => false)) return 'clone';
+      return (await io.exists(a)) ? 'other' : 'missing';
+    },
+    /** The branch checked out, or '' (detached or unknown). */
+    async branch(a) {
+      const b = await git(a, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => '');
+      return b === 'HEAD' ? '' : b;
+    },
+    /** The remote's default branch as the clone knows it, or '' when unknown. */
+    async defaultBranch(a) {
+      return (await git(a, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '')).replace(/^origin\//, '');
+    },
+    /** Whether the agent's branch is on the remote (as of the clone's last fetch). */
+    async pushed(a) {
+      return Boolean(await git(a, ['branch', '--remotes', '--list', `origin/${a.branch}`]));
+    },
+    /** The agent's branch reset to the remote's `ref` (local changes dropped); `fetch` first when asked. */
+    async checkout(a, ref, { fetch = true } = {}) {
+      if (fetch) await git(a, ['fetch', '--quiet', 'origin']);
+      await git(a, ['checkout', '--quiet', '--force', '-B', a.branch, `origin/${ref}`]);
+    },
+    /** Fetches the remote's `ref` (else everything). */
+    async fetch(a, ref = null) {
+      await git(a, ['fetch', '--quiet', 'origin', ...(ref ? [ref] : [])]);
+    },
+    async head(a) { return git(a, ['rev-parse', 'HEAD']); },
+    /** Commits on the clone's HEAD that base (as last fetched) doesn't have. */
+    async ahead(a) { return Number(await git(a, ['rev-list', '--count', `origin/${a.base}..HEAD`])); },
+    /** Whether `sha` is a commit the clone has. */
+    async has(a, sha) { return git(a, ['cat-file', '-e', `${sha}^{commit}`]).then(() => true, () => false); },
+    /** Whether `sha` is HEAD or one of its ancestors. */
+    async contains(a, sha) { return git(a, ['merge-base', '--is-ancestor', sha, 'HEAD']).then(() => true, () => false); },
+    /** Where `sha` left base. */
+    async forkPoint(a, sha) { return git(a, ['merge-base', `origin/${a.base}`, sha]); },
+    /** Commits everything uncommitted (new files too). Returns true if there was anything. */
+    async commitAll(a, message) {
+      if (!(await git(a, ['status', '--porcelain']))) return false;
+      await git(a, ['add', '-A']);
+      await git(a, ['commit', '--quiet', '-m', message]);
+      return true;
+    },
+    /** Pushes HEAD to the agent's branch on the remote (forced). Returns the pushed sha. */
+    async push(a) {
+      await git(a, ['push', '--force', 'origin', `HEAD:refs/heads/${a.branch}`]);
+      return git(a, ['rev-parse', 'HEAD']);
+    },
+    /**
+     * HEAD rebased onto the latest base and pushed to base; the agent's branch is deleted on the remote. A failure
+     * leaves no rebase in progress and rejects.
+     */
+    async pushToBase(a) {
+      try {
+        await git(a, ['fetch', '--quiet', 'origin', a.base]);
+        await git(a, ['rebase', '--quiet', `origin/${a.base}`]);
+        await git(a, ['push', 'origin', `HEAD:refs/heads/${a.base}`]);
+      } catch (e) {
+        await quiet(git(a, ['rebase', '--abort']));
+        throw e;
+      }
+      await quiet(git(a, ['push', '--quiet', 'origin', '--delete', a.branch]));
+    },
+    /**
+     * Rebases HEAD onto base (as last fetched); with `from`, only the commits after `from`. A stop whose conflicts
+     * are all files `regenerate(file)` gives a writer for is finished here: each such file is taken from the new base,
+     * written again by its writer and the rebase continues (up to 20 stops). Returns 'clean' or 'conflict' (aborted).
+     * @param {{ from?: string|null, regenerate?: (file: string) => (null | (() => Promise<void>) | Promise<null | (() => Promise<void>)>), log?: (s: string) => void }} [opts]
+     */
+    async rebase(a, { from = null, regenerate = null, log = () => {} } = {}) {
+      const args = from ? ['--onto', `origin/${a.base}`, from] : [`origin/${a.base}`];
+      try { await git(a, ['rebase', '--quiet', ...args]); return 'clean'; } catch {}
+      for (let stop = 0; regenerate && stop < 20; stop++) {
+        const files = await conflicted(a);
+        if (!files.length) break;
+        const writers = await Promise.all(files.map(f => regenerate(f)));
+        if (writers.some(w => !w)) break;
+        try {
+          for (const [i, f] of files.entries()) {
+            await git(a, ['checkout', '--ours', '--', f]); // during a rebase "ours" is the new base
+            await writers[i]();
+            await git(a, ['add', '--', f]);
+          }
+        } catch (e) {
+          log(`regenerating ${files.join(', ')} failed: ${e.message}`);
+          break;
+        }
+        try {
+          await git(a, ['rebase', '--continue'], { env: { GIT_EDITOR: 'true' } }); // keeps the message; GIT_EDITOR beats core.editor
+          log(`regenerated ${files.join(', ')}`);
+          return 'clean';
+        } catch (e) {
+          // `--continue` stopped at a later commit's conflicts: those are looked at next; anything else gives up.
+          if ((await conflicted(a)).length) continue;
+          log(`continuing failed: ${e.message}`);
+          break;
+        }
+      }
+      await quiet(git(a, ['rebase', '--abort']));
+      return 'conflict';
+    },
+    /**
+     * On the branch checked out from the first of `heads` ([name, branch] pairs on the remote): the others merged in.
+     * Returns each head's sha by name and the merged start point. A merge that conflicts is aborted and rejects with
+     * `conflict` set to the name of the head that conflicted.
+     */
+    async stack(a, heads) {
+      const shas = {};
+      for (const [name, branch] of heads) shas[name] = await git(a, ['rev-parse', `origin/${branch}`]);
+      for (const [name, branch] of heads.slice(1)) {
+        try { await git(a, [...IDENTITY, 'merge', '--quiet', '--no-edit', `origin/${branch}`]); }
+        catch (e) {
+          await quiet(git(a, ['merge', '--abort']));
+          throw Object.assign(e, { conflict: name });
+        }
+      }
+      return { shas, start: await git(a, ['rev-parse', 'HEAD']) };
+    },
+    /** Files changed in `range` (default: the agent's own change). */
+    async files(a, range = changeRange(a)) { return lines(await git(a, ['diff', '--name-only', range])); },
+    /** Lines inserted plus deleted in `range`. */
+    async size(a, range = changeRange(a)) {
+      const stat = await git(a, ['diff', '--shortstat', range]);
+      return [/(\d+) insertion/, /(\d+) deletion/].reduce((n, re) => n + Number(re.exec(stat)?.[1] || 0), 0);
+    },
+    /** `git diff --stat` of the change since base. */
+    async stat(a) { return git(a, ['diff', '--stat', `origin/${a.base}...HEAD`]); },
+    /** The patch of `range`; `context` lines around each change (git's default when null). */
+    async diff(a, range, { context = null } = {}) {
+      return git(a, ['diff', ...(context == null ? [] : [`-U${context}`]), range]);
+    },
+    /** The commits in `range`, newest first. */
+    async commits(a, range) { return lines(await git(a, ['rev-list', range])); },
+    /** The remote's tip of `branch` without a clone (`a` names the repo and where to ask from). Null when absent. */
+    async remoteHead(a, branch) {
+      const sha = (await io.lsRemote(a, `refs/heads/${branch}`)).trim().split(/\s/)[0];
+      return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+    },
+  };
+  return clone;
+}
+
+/**
+ * Production: git through the host's exec into the slot's container.
+ * @param {{ host: { run: Function, workRoot: string }, url: (a: CloneAgent) => string, env: (a: CloneAgent) => Promise<object> }} deps
+ * @returns {CloneAdapter}
+ */
+export function hostAdapter({ host, url, env }) {
+  return {
+    async git(a, args, opts = {}) { return (await host.run(a.slot, ['git', '-C', a.dir, ...args], { ...opts, env: { ...(await env(a)), ...opts.env } })).stdout.trim(); },
+    async fresh(a) {
+      await host.run(a.slot, ['rm', '-rf', a.dir]);
+      await host.run(a.slot, ['mkdir', '-p', host.workRoot]);
+      await host.run(a.slot, ['git', 'clone', '--quiet', url(a), a.dir], { env: await env(a) });
+    },
+    exists: (a) => host.run(a.slot, ['test', '-e', a.dir]).then(() => true, () => false),
+    async remove(a) { await host.run(a.slot, ['rm', '-rf', a.dir]); },
+    async lsRemote(a, ref) { return (await host.run(a.slot, ['git', 'ls-remote', url(a), ref], { env: await env(a) })).stdout; },
+  };
+}
+
+/** Runs git in `cwd` (null: anywhere); resolves trimmed stdout, rejects with stderr in the message. */
+export function runGit(cwd, args, { timeout = 60e3, input, env = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile('git', cwd ? ['-C', cwd, ...args] : args, { timeout, maxBuffer: 32 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } }, (err, stdout, stderr) => {
+      if (err) { err.message = `git ${args[0]}: ${(stderr || err.message).trim().slice(-800)}`; reject(err); }
+      else resolve(stdout.trim());
+    });
+    if (input !== undefined) child.stdin.end(input);
+  });
+}
+
+/**
+ * Tests: git on directories under `root`, every clone made from `origin` (a path or URL), whatever the agent's repo.
+ * An agent's clone lives at `root` + its `dir`.
+ * @param {{ root: string, origin: string }} opts
+ * @returns {CloneAdapter & { path(a: CloneAgent): string }}
+ */
+export function localAdapter({ root, origin }) {
+  const path = (a) => join(root, a.dir);
+  return {
+    path,
+    git: (a, args, opts) => runGit(path(a), args, opts),
+    async fresh(a) {
+      rmSync(path(a), { recursive: true, force: true });
+      mkdirSync(dirname(path(a)), { recursive: true });
+      await runGit(null, ['clone', '--quiet', origin, path(a)]);
+    },
+    exists: async (a) => existsSync(path(a)),
+    remove: async (a) => rmSync(path(a), { recursive: true, force: true }),
+    lsRemote: (a, ref) => runGit(null, ['ls-remote', origin, ref]),
+  };
+}

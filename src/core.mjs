@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import * as A from './agents.mjs';
+import { createClone, hostAdapter } from './clone.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
@@ -31,6 +32,7 @@ import { brokerAsk, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
+import { staticSettings, testLimits } from './settings.mjs';
 
 export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
 
@@ -46,8 +48,6 @@ export { START_LIMITS, STATE_BUDGETS, startLimit } from './reconcile.mjs';
  * `call(name, args, who)` is the whole API; who = {role: admin|agent|runner|satellite, agent?, host?}.
  */
 
-/** An agent is asked "Keep iterating?" at every multiple of this many test rounds (`testRoundAsk` overrides it). */
-export const TEST_ROUND_ASK = 5;
 const TEST_ELIGIBLE = `NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = q.agent AND ${A.sql.pausedOrRestarting('a')})`;
 const START_PROMPT = 'Read your brief at .hauptling/brief.md and carry it out.';
 const RESTART_PREAMBLE = 'You were restarted; continue from the current state of the branch and working tree.';
@@ -105,28 +105,13 @@ export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind ===
 /** Quiet events are delivered after this long at the latest. */
 export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
-/** A vendor with a usage window at this % or more is skipped by the rotation (`headroomPct` in config.json). */
-const HEADROOM_PCT = 80;
-/** A local (pi) worker is escalated past this many turns (`localTurns` in config.json; PRD "Local models" phase 2). */
-const LOCAL_TURNS = 80;
-/** ...or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
+/** A local (pi) worker is escalated past `localTurns` (settings) turns (PRD "Local models" phase 2), or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
 const LOCAL_GATE_ROUNDS = 3;
 const LOCAL_LOST = 2;
 /** ...or once its endpoint was down or paused this long; past the proxy's queue wait it is parked meanwhile. */
 const LOCAL_DOWN_MS = 30 * 60e3;
 /** The text of an `[escalated]` event whose respawn failed: that one wakes the delegator. */
 const ESCALATE_FAILED = 'could not be escalated';
-/** A `delegator run` delegator is rotated once its context window reaches this % (`contextPct` in config.json). */
-const CONTEXT_PCT = 60;
-/**
- * A goal's amendment answering a final review is a small fix under this estimate (PRD part 4, "Faster goal endings"):
- * its tasks skip review and the next final review is incremental. $, or 5h window points with a points budget.
- */
-const SMALL_FIX_USD = 0.2;
-/** A PR or final reviewer is mailed once per round to give its verdict after this many turns (`reviewTurns` in config.json). */
-export const REVIEW_TURNS = 15;
-/** ...and once per round when its live context passes this many thousand tokens (`reviewContextK` in config.json). */
-export const REVIEW_CONTEXT_K = 100;
 /** How a PR reviewer's brief ends (PRD "Lean review rounds"). */
 const REVIEW_ENDING = `- Then end your turn. If the worker reports again, you are started again in a fresh session with a new brief.
 - Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn.`;
@@ -138,7 +123,6 @@ const DIFF_RULES = `Keep your context small:
 export const FACTS_WAIT_MS = 120e3;
 /** How long a Score worker's start may spend on local summaries of its batch (PRD "Local models"). */
 export const SUMMARY_BATCH_MS = 4 * 60e3;
-const SMALL_FIX_POINTS = 2;
 /** The pane must stay unchanged this long after the handoff before the CLI is restarted. */
 export const ROTATE_QUIET_MS = 20e3;
 const ROTATE_CHECK_MS = 5e3;
@@ -147,8 +131,10 @@ const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
 
-export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, judgeRand = Math.random }) {
   const changing = new Set();
+  /** Validated config.json values (src/settings.mjs): read as they are, never checked here. */
+  const cfg = () => settings.get();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
   const launching = new Set();
   const merging = new Set();
@@ -546,20 +532,11 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const isGithub = (a) => Boolean(githubSlug(a.repo));
   const cloneUrl = (a) => isGithub(a) ? `https://github.com/${githubSlug(a.repo)}.git` : wslPath(a.repo);
   const authEnv = async (a) => (isGithub(a) ? github.gitAuthEnv() : {});
-  const git = async (a, args, opts = {}) => (await host.run(a.slot, ['git', '-C', a.dir, ...args], { env: await authEnv(a), ...opts })).stdout.trim();
-
+  /** The worker's clone, in intents (PRD "Deepen core": Clone). */
+  const clone = cloneOpt || createClone(hostAdapter({ host, url: cloneUrl, env: authEnv }));
   /** Commits leftover changes for the worker (Codex's sandbox can't write .git). Returns true if it committed. */
-  async function commitFor(a, message) {
-    if (!(await git(a, ['status', '--porcelain']))) return false;
-    await git(a, ['add', '-A']);
-    await git(a, ['commit', '--quiet', '-m', message]);
-    return true;
-  }
-
-  async function pushBranch(a) {
-    await git(a, ['push', '--force', 'origin', `HEAD:refs/heads/${a.branch}`]);
-    return git(a, ['rev-parse', 'HEAD']);
-  }
+  const commitFor = (a, message) => clone.commitAll(a, message);
+  const pushBranch = (a) => clone.push(a);
 
   // ---------- spawning ----------
   /** A reviewer's facts as its brief shows them (PRD "Fewer, smaller turns" item 1). */
@@ -862,7 +839,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const r = local.workerReady({ busy: localBusy({ queued: true }) });
     return r.reason ? null : r;
   }
-  const localTurns = () => { const n = Number(host.localTurns?.() ?? LOCAL_TURNS); return Number.isInteger(n) && n > 0 ? n : LOCAL_TURNS; };
+  const localTurns = () => cfg().localTurns;
   /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating}. */
   const localState = (id) => { try { return JSON.parse(kvGet(db, `local-worker:${id}`) || '{}') || {}; } catch { return {}; } };
   const setLocalState = (id, patch) => kvSet(db, `local-worker:${id}`, JSON.stringify({ ...localState(id), ...patch }));
@@ -1052,7 +1029,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Live worker containers on this host, across every delegator. */
   const workerCount = (except = null) => db.prepare(`SELECT COUNT(*) n FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND ${notIn} AND ${inActive}`).get(ids(except)).n;
   /** Host-wide cap on live workers (`maxWorkers` in ~/.hauptling/config.json, default 6), so CPU and RAM aren't overrun. */
-  const maxWorkers = () => Math.max(1, Number(host.maxWorkers?.() ?? 6) || 6);
+  const maxWorkers = () => cfg().maxWorkers;
 
   /** The agents counting toward the delegator's `max_agents`, on every host. */
   const activeOf = (d, except = null) => db.prepare(`SELECT id FROM agents WHERE delegator = ? AND ${notIn} AND (${inActive} OR (${A.sql.queued()} AND host != 'hub'))`).all(d, ids(except)).map(r => r.id);
@@ -1130,11 +1107,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const exhausted = (vendor, model) => over(vendor, model, 100).length > 0;
 
   // ---------- headroom (PRD "Token economy", stage 3; this host's readings only) ----------
-  const headroomPct = () => Math.min(100, Number(host.headroomPct?.() ?? HEADROOM_PCT) || HEADROOM_PCT);
+  const headroomPct = () => cfg().headroomPct;
   /** An amendment answering a final review estimated under this many $ is a small fix (`smallFixUsd` in config.json). */
-  const smallFixUsd = () => { const n = Number(host.smallFixUsd?.() ?? SMALL_FIX_USD); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_USD; };
+  const smallFixUsd = () => cfg().smallFixUsd;
   /** The same for a goal with a points budget: estimated 5h window points (`smallFixPoints`). */
-  const smallFixPoints = () => { const n = Number(host.smallFixPoints?.() ?? SMALL_FIX_POINTS); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_POINTS; };
+  const smallFixPoints = () => cfg().smallFixPoints;
   const headroom = (vendor, model) => !over(vendor, model, headroomPct()).length;
   /** May the rotation give this vendor a worker (running `model`) now? API billing ignores the windows. */
   const roomy = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model))));
@@ -1443,7 +1420,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- context rotation (PRD "Leaner long sessions", part C; delegators started with `delegator run`) ----------
-  const contextPct = () => Math.min(100, Number(host.contextPct?.() ?? CONTEXT_PCT) || CONTEXT_PCT);
+  const contextPct = () => cfg().contextPct;
   /** delegator id → { hash, since } of its pane, while a rotation waits for it to go quiet. */
   const panes = new Map();
   let rotateTimer = null;
@@ -1860,19 +1837,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   async function cloneWorker(a, { restart = false } = {}) {
     step(a.id, 'cloning');
-    await host.run(a.slot, ['rm', '-rf', a.dir]);
-    await host.run(a.slot, ['mkdir', '-p', host.workRoot]);
-    await host.run(a.slot, ['git', 'clone', '--quiet', cloneUrl(a), a.dir], { env: await authEnv(a) });
-    let base = a.base;
-    if (!base) base = await git(a, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const def = await clone.make(a);
+    const base = a.base || def;
     // Saved as soon as it is known: a start cut short after this still leaves a row report and recovery can use.
     if (base !== a.base && agentRow(a.id)?.base !== base) update(a.id, { base });
-    let from = `origin/${a.start_from || base}`;
-    if (restart) {
-      const branch = await git(a, ['branch', '--remotes', '--list', `origin/${a.branch}`]);
-      if (branch) from = `origin/${a.branch}`;
-    }
-    await git(a, ['checkout', '--quiet', '-B', a.branch, from]);
+    const from = restart && await clone.pushed(a) ? a.branch : a.start_from || base;
+    await clone.checkout(a, from, { fetch: false });
     // A plan task released onto unmerged dependencies: their heads (PRD "Software Factory" part 2).
     if (!restart && a.stack && !a.stack_base) return checkoutStack({ ...a, base });
     return { ...a, base };
@@ -1960,7 +1930,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     log(`start of ${a.id} ran on after it was ${A.shown(a)}: removing its container`);
     if (!a.slot) return;
     await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
-    if (A.killed(a) && a.dir) await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
+    if (A.killed(a) && a.dir) await clone.remove(a).catch(() => {});
   }
   /** Before a start's next step: true (and cleaned up) when the agent was failed or killed meanwhile. */
   async function ended(id) {
@@ -1980,8 +1950,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** The base branch: the row's, else the clone's default branch (a start cut short before it was recorded). */
   async function baseOf(a) {
     if (a.base) return a.base;
-    const ref = await git(a, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '');
-    return ref.replace(/^origin\//, '') || a.base;
+    return (await clone.defaultBranch(a)) || a.base;
   }
   /** A starting agent whose CLI is up: `working` (`blocked` with an open question), start fields cleared. */
   async function promote(a) {
@@ -2032,13 +2001,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (A.spawning(a) && a.unpark) return unparkLaunch(a);
     const restart = A.restarting(a);
     let newClone = false;
-    const tree = await git(a, ['rev-parse', '--is-inside-work-tree']).then(() => true, () => false);
+    const there = await clone.presence(a);
+    const tree = there === 'clone';
     if (!restart && (!a.step || a.step === 'cloning' || !tree)) {
       a = await cloneWorker(a); // no work in it yet: a half-made clone is cloned again
       newClone = true;
     } else if (!tree) {
-      const exists = await host.run(a.slot, ['test', '-e', a.dir]).then(() => true, () => false);
-      if (exists) throw new Error(`${a.dir} is not a git work tree`);
+      if (there === 'other') throw new Error(`${a.dir} is not a git work tree`);
       a = await cloneWorker(a, { restart: true });
       newClone = true;
     } else a = { ...a, base: await baseOf(a) };
@@ -2097,7 +2066,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced,
     busy: (id) => launching.has(id) || changing.has(id) || merging.has(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
-    relaunch, fail: failAgent, startQueued, git,
+    relaunch, fail: failAgent, startQueued, clone,
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
     watched: (a) => watched(a),
@@ -2148,7 +2117,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'plan') await savePlannerNotes(a).catch(e => log(`cleanup ${a.id}: saving planner notes failed: ${e.message}`));
     if (a.slot) {
       await host.stopWorker(a.slot, a.id, { paused: A.frozen(a) });
-      await host.run(a.slot, ['rm', '-rf', a.dir]).catch(() => {});
+      await clone.remove(a).catch(() => {});
     }
     keepTranscript(agentRow(a.id) || a); // before a parked agent's saved session is dropped
     await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));
@@ -2224,10 +2193,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Starts an unparked agent on its new slot: the kept clone, its saved session copied in and resumed (else a fresh launch). */
   async function unparkLaunch(a) {
     let newClone = false;
-    try { await git(a, ['rev-parse', '--is-inside-work-tree']); }
-    catch (e) {
-      const exists = await host.run(a.slot, ['test', '-e', a.dir]).then(() => true, () => false);
-      if (exists) throw e;
+    const there = await clone.presence(a);
+    if (there === 'other') throw new Error(`${a.dir} is not a git work tree`);
+    if (there === 'missing') {
       a = await cloneWorker(a, { restart: true });
       newClone = true;
     }
@@ -2505,8 +2473,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const from = a.stack_base;
       if (await restack(a) === 'conflict') throw new Error(`The tasks your branch builds on have merged into ${a.base}, and moving your commits onto it conflicts: ${restackHow(a, from)}`);
     }
-    const ahead = Number(await git(a, ['rev-list', '--count', `origin/${a.base}..HEAD`]));
-    const sha = ahead ? await pushBranch(a) : await git(a, ['rev-parse', 'HEAD']);
+    const ahead = await clone.ahead(a);
+    const sha = ahead ? await pushBranch(a) : await clone.head(a);
     if (a.role === 'tests') {
       // Hand the spec tests to the implementer waiting on them; no gate or PR for the test writer.
       if (!ahead) throw new Error('No commits: write the spec tests first, then report');
@@ -2518,7 +2486,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       return { sha, pushed: true, branch: a.branch, committed, note: 'Spec tests handed to the implementer. You are done; this session will close.' };
     }
     reportCheckLabels(a, { partial: fields.status === 'partial', sha });
-    if (ahead && a.role === 'impl') kvSet(db, `report-stat:${a.id}`, JSON.stringify({ sha, stat: (await git(a, ['diff', '--stat', `origin/${a.base}...HEAD`]).catch(() => '')).slice(-4000) }));
+    if (ahead && a.role === 'impl') kvSet(db, `report-stat:${a.id}`, JSON.stringify({ sha, stat: (await clone.stat(a).catch(() => '')).slice(-4000) }));
     kvDel(db, `held-merge:${a.id}`); // reported again: gate and merge start afresh on this head
     kvDel(db, `peer-woken:${a.id}`);
     kvDel(db, `question:${a.id}`);
@@ -2623,7 +2591,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const gpu = Boolean(cfg.gateGpu && Array.isArray(cfg.gpu) && await host.gpuAvailable?.());
     // A plan task's checks (PRD "Software Factory" part 4) run in the container job, on its head and its start point.
     const checks = taskChecks(a);
-    const checkFrom = checks.length ? (a.stack_base || await git(a, ['merge-base', `origin/${a.base}`, a.sha]).catch(e => { log(`checks ${a.id}: no start point: ${e.message}`); return null; })) : null;
+    const checkFrom = checks.length ? (a.stack_base || await clone.forkPoint(a, a.sha).catch(e => { log(`checks ${a.id}: no start point: ${e.message}`); return null; })) : null;
     if (heldMerge(a.id) || agentRow(a.id).sha !== a.sha) return;
     const job = ({ gpu: g = false, onHost = false }) => {
       const withChecks = !g && !onHost && checkFrom;
@@ -2650,7 +2618,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   // ---------- host tests (PRD "Host tests in the gate") ----------
   /** The repo is on the host's allowlist (`hostTests` in config.json): GitHub owner/name, or a local repo's path. */
-  const hostTestsAllowed = (repo) => { const list = host.hostTests?.() || []; return list.includes(repo) || list.includes(githubSlug(repo)); };
+  const hostTestsAllowed = (repo) => { const list = cfg().hostTests; return list.includes(repo) || list.includes(githubSlug(repo)); };
   /**
    * Whether the agent's repo has a host suite ("host" in hauptling.json on the base branch, read host-side, or
    * in the agent's head) and what happens to it here: 'run', 'not-allowed', 'satellite', or null (none).
@@ -2707,15 +2675,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function mergeAgent(a) {
     const slug = githubSlug(a.repo);
     if (a.gate === 'push') {
-      const head = await git(a, ['rev-parse', 'HEAD']);
+      const head = await clone.head(a);
       if (head !== a.sha) return headMoved(a, head);
-      try {
-        await git(a, ['fetch', '--quiet', 'origin', a.base]);
-        await git(a, ['rebase', '--quiet', `origin/${a.base}`]);
-        await git(a, ['push', 'origin', `HEAD:refs/heads/${a.base}`]);
-        await git(a, ['push', '--quiet', 'origin', '--delete', a.branch]).catch(() => {});
-      } catch (e) {
-        await git(a, ['rebase', '--abort']).catch(() => {});
+      try { await clone.pushToBase(a); }
+      catch (e) {
         reworkAgent(a.id, 'push to base failed');
         emit(a.delegator, a.id, 'gate-failed', `${a.id} tests passed but pushing to ${a.base} failed: ${e.message.slice(0, 200)}`);
         await sendMail('hauptling', a.id, `Tests passed, but your branch no longer applies on ${a.base}. Rebase onto origin/${a.base}, fix conflicts, commit, report again.`);
@@ -3515,16 +3478,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    */
   async function checkoutStack(a) {
     const heads = Object.entries(JSON.parse(a.stack));
-    const shas = {};
-    for (const [t, branch] of heads) shas[t] = await git(a, ['rev-parse', `origin/${branch}`]);
-    for (const [t, branch] of heads.slice(1)) {
-      try { await git(a, ['-c', 'user.name=hauptling', '-c', 'user.email=hauptling@localhost', 'merge', '--quiet', '--no-edit', `origin/${branch}`]); }
-      catch (e) {
-        await git(a, ['merge', '--abort']).catch(() => {});
-        throw Object.assign(new Error(`${heads.map(([n]) => n).join(' and ')} don't merge cleanly (${t}: ${shortError(e.message)}); it starts once they land on ${a.base}`), { stackWait: true });
-      }
+    let shas, base;
+    try { ({ shas, start: base } = await clone.stack(a, heads)); }
+    catch (e) {
+      if (!e.conflict) throw e;
+      throw Object.assign(new Error(`${heads.map(([n]) => n).join(' and ')} don't merge cleanly (${e.conflict}: ${shortError(e.message)}); it starts once they land on ${a.base}`), { stackWait: true });
     }
-    const base = await git(a, ['rev-parse', 'HEAD']);
     update(a.id, { stack: JSON.stringify(shas), stack_base: base });
     return { ...a, stack: JSON.stringify(shas), stack_base: base };
   }
@@ -3562,7 +3521,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const paths = taskSpecOf(p, a.task)?.paths;
     if (!paths?.length) return [];
     const res = paths.map(globRegex);
-    const files = (await git(a, ['diff', '--name-only', a.stack_base ? `${a.stack_base}..HEAD` : `origin/${a.base}...HEAD`])).split('\n').filter(Boolean);
+    const files = await clone.files(a);
     return files.filter(f => !res.some(r => r.test(f)));
   }
 
@@ -3612,18 +3571,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const cfg = await repoConfig(a);
     const globs = Array.isArray(cfg.protect) ? cfg.protect.filter(g => typeof g === 'string') : PROTECT_DEFAULT;
     const max = Number.isFinite(cfg.maxDiffLines) && cfg.maxDiffLines > 0 ? cfg.maxDiffLines : null;
-    const range = a.stack_base ? `${a.stack_base}..HEAD` : `origin/${a.base}...HEAD`;
-    const files = (await git(a, ['diff', '--name-only', range])).split('\n').filter(Boolean);
+    const files = await clone.files(a);
     const p = a.plan && planRow(a.plan);
     const own = taskSpecOf(p, a.task)?.paths || [];
     const ownRes = own.map(globRegex);
     const res = globs.map(globRegex);
     const hit = files.filter(f => res.some(r => r.test(f)) && !ownRes.some(r => r.test(f)));
     let lines = null;
-    if (max) {
-      const stat = await git(a, ['diff', '--shortstat', range]);
-      lines = [/(\d+) insertion/, /(\d+) deletion/].reduce((n, re) => n + Number(re.exec(stat)?.[1] || 0), 0);
-    }
+    if (max) lines = await clone.size(a);
     const over = max && lines > max;
     const found = hit.length || over ? { sha: a.sha, files: hit.slice(0, 50), lines, max } : null;
     update(a.id, { protected: found ? JSON.stringify(found) : null });
@@ -3669,9 +3624,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function restack(a) {
     if (!a.stack_base) return null;
     if (!githubSlug(a.repo)) { update(a.id, { stack: null, stack_base: null }); return null; }
-    await git(a, ['fetch', '--quiet', 'origin', a.base]);
-    if (A.reported(a) && await git(a, ['rev-parse', 'HEAD']) !== a.sha) return null;
-    const r = await rebase(a, ['--onto', `origin/${a.base}`, a.stack_base]);
+    await clone.fetch(a, a.base);
+    if (A.reported(a) && await clone.head(a) !== a.sha) return null;
+    const r = await rebase(a, a.stack_base);
     update(a.id, { stack: null, stack_base: null });
     return r;
   }
@@ -3686,48 +3641,30 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     '**/uv.lock': ['uv', 'lock'],
   };
   /**
-   * `git rebase <args>` in the agent's clone. A stop whose conflicts are all in generated files (the repo's
-   * `regenerate` globs, then REGENERATE) is finished here: each such file is taken from the new base and written again
-   * by its command in the worker's container (only while it has one), then the rebase continues; up to 20 stops.
-   * Returns 'clean' or 'conflict' (aborted).
+   * The agent's clone rebased onto base (only its commits after `from`, when given). A stop whose conflicts are all in
+   * generated files (the repo's `regenerate` globs, then REGENERATE) is finished by writing each again with its
+   * command in the worker's container (only while it has one). Returns 'clean' or 'conflict' (aborted).
    */
-  async function rebase(a, args) {
-    try { await git(a, ['rebase', '--quiet', ...args]); return 'clean'; } catch {}
-    const cfg = await repoConfig(a).catch(() => ({}));
-    const own = cfg.regenerate && typeof cfg.regenerate === 'object' && !Array.isArray(cfg.regenerate) ? cfg.regenerate : {};
-    const rules = [...Object.entries(own), ...Object.entries(REGENERATE)]
-      .filter(([g, argv]) => typeof g === 'string' && Array.isArray(argv) && argv.length && argv.every(x => typeof x === 'string'))
-      .map(([g, argv]) => ({ re: globRegex(g), argv }));
+  async function rebase(a, from = null) {
     const live = Boolean(host.workerExec && a.slot && A.atWork(agentRow(a.id)));
-    for (let stop = 0; live && stop < 20; stop++) {
-      const files = (await git(a, ['diff', '--name-only', '--diff-filter=U']).catch(() => '')).split('\n').filter(Boolean);
-      if (!files.length) break;
-      const plan = files.map(f => ({ f, rule: rules.find(r => r.re.test(f)) }));
-      if (plan.some(x => !x.rule)) break;
-      try {
-        for (const { f, rule } of plan) {
-          await git(a, ['checkout', '--ours', '--', f]); // during a rebase "ours" is the new base
-          const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.';
-          await host.workerExec(a.id, ['sh', '-c', 'cd "$1" && shift && exec "$@"', 'sh', dir, ...rule.argv], { timeout: 600e3 });
-          await git(a, ['add', '--', f]);
-        }
-      } catch (e) {
-        log(`rebase ${a.id}: regenerating ${files.join(', ')} failed: ${e.message}`);
-        break;
+    let rules = null;
+    const regenRule = async (f) => {
+      if (!rules) {
+        const cfg = await repoConfig(a).catch(() => ({}));
+        const own = cfg.regenerate && typeof cfg.regenerate === 'object' && !Array.isArray(cfg.regenerate) ? cfg.regenerate : {};
+        rules = [...Object.entries(own), ...Object.entries(REGENERATE)]
+          .filter(([g, argv]) => typeof g === 'string' && Array.isArray(argv) && argv.length && argv.every(x => typeof x === 'string'))
+          .map(([g, argv]) => ({ re: globRegex(g), argv }));
       }
-      try {
-        await git(a, ['-c', 'core.editor=true', 'rebase', '--continue']);
-        log(`rebase ${a.id}: regenerated ${files.join(', ')}`);
-        return 'clean';
-      } catch (e) {
-        // `--continue` stopped at a later commit's conflicts: those are looked at next; anything else gives up.
-        if (await git(a, ['diff', '--name-only', '--diff-filter=U']).catch(() => '')) continue;
-        log(`rebase ${a.id}: continuing failed: ${e.message}`);
-        break;
-      }
-    }
-    await git(a, ['rebase', '--abort']).catch(() => {});
-    return 'conflict';
+      return rules.find(r => r.re.test(f));
+    };
+    const regenerate = live ? async (f) => {
+      const rule = await regenRule(f);
+      if (!rule) return null;
+      const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.';
+      return () => host.workerExec(a.id, ['sh', '-c', 'cd "$1" && shift && exec "$@"', 'sh', dir, ...rule.argv], { timeout: 600e3 });
+    } : null;
+    return clone.rebase(a, { from, regenerate, log: (m) => log(`rebase ${a.id}: ${m}`) });
   }
   /**
    * A PR that won't merge (conflicts with base) while its worker is reported: the broker rebases it onto base itself.
@@ -3736,10 +3673,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function rebaseReported(a) {
     if (!githubSlug(a.repo) || !A.reported(a) || a.stack_base || heldMerge(a.id)) return null;
     if (kvGet(db, `rebased:${a.id}`) === a.sha) return null; // its own rebase didn't merge either: the worker takes over
-    await git(a, ['fetch', '--quiet', 'origin', a.base]);
-    if (await git(a, ['rev-parse', 'HEAD']) !== a.sha) return null;
-    if (await rebase(a, [`origin/${a.base}`]) !== 'clean') return null;
-    if (await git(a, ['rev-parse', 'HEAD']) === a.sha) return null; // nothing moved: not a conflict a rebase fixes
+    await clone.fetch(a, a.base);
+    if (await clone.head(a) !== a.sha) return null;
+    if (await rebase(a) !== 'clean') return null;
+    if (await clone.head(a) === a.sha) return null; // nothing moved: not a conflict a rebase fixes
     const sha = await pushBranch(a);
     kvSet(db, `rebased:${a.id}`, sha);
     const keep = approved(a);
@@ -4214,7 +4151,7 @@ Hauptling worker notes: you are ${a.id}, the planner of goal ${g.id}. Work only 
 
   /** A diff from a reviewer's clone as a brief shows it, or how to read it when git can't give it. */
   async function diffFor(r, range) {
-    try { return diffBlock(await git(r, ['diff', range]), { more: `\`git diff ${range} -- <file>\`` }); }
+    try { return diffBlock(await clone.diff(r, range), { more: `\`git diff ${range} -- <file>\`` }); }
     catch (e) { return `Not included (${shortError(e.message)}): run \`git diff --stat ${range}\`, then the hunks you need.`; }
   }
   /**
@@ -4228,7 +4165,7 @@ Hauptling worker notes: you are ${a.id}, the planner of goal ${g.id}. Work only 
       const full = impl.stack_base ? `${impl.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`;
       // A later round's diff starts at the last reviewed commit, while that is still behind the head.
       const prev = previousReview(impl);
-      const since = Boolean(prev && prev.sha !== impl.sha) && await git(a, ['merge-base', '--is-ancestor', prev.sha, 'HEAD']).then(() => true, () => false);
+      const since = Boolean(prev && prev.sha !== impl.sha) && await clone.contains(a, prev.sha);
       const range = since ? `${prev.sha.slice(0, 12)}..HEAD` : full;
       return { diff: await diffFor(a, range), facts: factsNow(a), range, since };
     }
@@ -4236,7 +4173,7 @@ Hauptling worker notes: you are ${a.id}, the planner of goal ${g.id}. Work only 
     if (!v) return null;
     let mixed = null;
     if (v.commits) {
-      const all = await git(a, ['rev-list', v.range]).then(x => x.split('\n').filter(Boolean), () => []);
+      const all = await clone.commits(a, v.range).catch(() => []);
       const others = all.filter(c => !v.commits.some(g => g.startsWith(c) || c.startsWith(g)));
       if (others.length) mixed = `${others.length} commit${others.length === 1 ? '' : 's'}`;
     }
@@ -4325,8 +4262,7 @@ ${footer}`;
 
   /** A planner's or final reviewer's clone moved to the latest base (the broker fetches: workers hold no credentials). */
   async function syncToBase(a) {
-    await git(a, ['fetch', '--quiet', 'origin']);
-    await git(a, ['checkout', '--quiet', '--force', '-B', a.branch, `origin/${a.base}`]);
+    await clone.checkout(a, a.base);
   }
   const lastSeen = (a) => Math.max(Date.parse(db.prepare('SELECT seen_at FROM identities WHERE identity = ?').get(a.id)?.seen_at) || 0, Date.parse(a.last_activity_at) || 0);
   const NOTES_MAX = 16384;
@@ -4801,9 +4737,8 @@ ${footer}`;
   async function goalBaseHead(g) {
     const base = g.base || 'main';
     if (!githubSlug(g.repo)) return (await host.hostGit(g.repo, ['rev-parse', `refs/heads/${base}`])).trim();
-    const out = (await host.run(slots()[0], ['git', 'ls-remote', cloneUrl(g), `refs/heads/${base}`], { env: await authEnv(g) })).stdout;
-    const sha = out.trim().split(/\s/)[0];
-    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`${base} not found on ${g.repo}`);
+    const sha = await clone.remoteHead({ ...g, slot: slots()[0] }, base);
+    if (!sha) throw new Error(`${base} not found on ${g.repo}`);
     return sha;
   }
   /** The goal's own squash commits on base, oldest first (a PR's merge commit, or a local task's merged head). */
@@ -5306,7 +5241,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         parts.push(`## ${name}: failed\n${tail(`${e.stdout || ''}\n${e.message}`)}`);
       }
     }
-    const diff = await host.run(r.slot, ['git', '-C', r.dir, 'diff', '-U0', range]).then(x => x.stdout, () => '');
+    const diff = await clone.diff(r, range, { context: 0 }).catch(() => '');
     const hits = [];
     let file = null;
     for (const line of diff.split('\n')) {
@@ -5321,7 +5256,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       parts.push(`## The task's checks (the planner's tests for it)\n${cr.checks.map(c => `- \`${c.argv.join(' ')}\`: ${how(c)}`).join('\n')}${cr.checks_changed?.length ? `\nCheck files the implementer changed (were they weakened?): ${cr.checks_changed.join(', ')}` : ''}${cr.checks_error ? `\n(${cr.checks_error})` : ''}`);
     }
     parts.push(`## Debug leftovers added by the diff\n${hits.length ? hits.slice(0, 20).join('\n') + (hits.length > 20 ? `\n… and ${hits.length - 20} more` : '') : 'none'}`);
-    const files = (await host.run(r.slot, ['git', '-C', r.dir, 'diff', '--name-only', range]).then(x => x.stdout, () => '')).split('\n').filter(Boolean);
+    const files = await clone.files(r, range).catch(() => []);
     if (codegraph.enabled(cfg) && host.workerExec && files.length) {
       const seen = [];
       for (const f of files.slice(0, 5)) {
@@ -5410,8 +5345,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   async function syncReviewer(r) {
     const a = agentRow(r.depends_on);
     if (!a) return;
-    await git(r, ['fetch', '--quiet', 'origin']);
-    await git(r, ['checkout', '--quiet', '--force', '-B', r.branch, `origin/${a.branch}`]);
+    await clone.checkout(r, a.branch);
   }
 
   /** Approved: the merge goes on where the review held it (the gate first for 'before-gate'). */
@@ -5576,7 +5510,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   // ---------- tests ----------
-  const testRoundAsk = () => Math.max(1, Math.floor(Number(host.testRoundAsk?.() ?? TEST_ROUND_ASK)) || TEST_ROUND_ASK);
+  const testRoundAsk = () => cfg().testRoundAsk;
   /**
    * `reuse`: a full-suite job that already passed on this commit (`passedOn`). The new job is then done at once
    * with that result and never runs (PRD "Faster test loop").
@@ -5648,11 +5582,11 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    * in config.json the broker starts no GPU containers and leaves GPU jobs to that runner.
    */
   /** Resource-based admission (PRD "Tests scale with the host"): on unless the host can't say what it has, or `"testScaling": "fixed"`. */
-  const scaling = () => Boolean(host.resources) && host.testScaling?.() !== 'fixed';
+  const scaling = () => Boolean(host.resources) && cfg().testScaling !== 'fixed';
   /** Most CPU jobs at once: the host's `testConcurrency` if set; else one per core when scaling, 3 when fixed. */
   const concurrency = () => {
-    const set = Math.floor(Number(host.testConcurrency?.()));
-    if (set >= 1) return set;
+    const set = cfg().testConcurrency;
+    if (set != null) return set;
     return scaling() ? Math.max(1, Number(host.resources().cores) || 1) : 3;
   };
 
@@ -5678,8 +5612,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    * above its container's limits; a repo with no measured run counts as those limits.
    */
   function estimate(t) {
-    const lim = host.testLimits?.(Boolean(t.gpu)) || {};
-    const memMax = lim.memMB || (t.gpu ? 6144 : 2560), cpuMax = lim.cpus || (t.gpu ? 4 : 3);
+    const { memMB: memMax, cpus: cpuMax } = testLimits(cfg(), Boolean(t.gpu));
     const runs = costRuns(t);
     if (!runs.length) return { memMB: memMax, cores: cpuMax, measured: false };
     const cores = Math.max(...runs.map(r => r.cores ?? cpuMax));
@@ -5786,7 +5719,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     }
   }
   async function pumpGpu() {
-    if (pumping.gpu || !host.runTestJob || host.gpuRunner?.() === 'host') return;
+    if (pumping.gpu || !host.runTestJob || cfg().gpuRunner === 'host') return;
     pumping.gpu = true;
     try {
       // Up to `gpuConcurrency` at once (default 1), each only when its VRAM fits beside the running ones.
@@ -5880,9 +5813,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   /** Locally running jobs: id → { claimed_at, abandon() }. Jobs claimed by external runners aren't watched. */
   const localRuns = new Map();
   const watchCfg = () => {
-    const c = host.testWatchdog?.() || {};
-    const n = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : d);
-    return { stallSec: Math.max(1, n(c.stallSec, 300)), retries: Math.max(0, n(c.retries, 2)) };
+    const c = cfg();
+    return { stallSec: c.testStallSec, retries: c.testRetries };
   };
 
   /**
@@ -5956,9 +5888,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   // ---------- GPU queue ----------
-  const gpuCfg = () => ({ memMB: 6144, waitMinutes: 30, ...host.gpuConfig?.() });
+  const gpuCfg = () => { const c = cfg(); return { memMB: c.gpuMemMB, waitMinutes: c.gpuWaitMinutes, concurrency: c.gpuConcurrency }; };
   /** Most GPU jobs at once: `gpuConcurrency` if set; else as many as fit when scaling, 1 when fixed. */
-  const gpuLimit = () => { const set = Math.floor(Number(gpuCfg().concurrency)); return set >= 1 ? set : scaling() ? Infinity : 1; };
+  const gpuLimit = () => gpuCfg().concurrency ?? (scaling() ? Infinity : 1);
   const gpuRunning = () => db.prepare("SELECT id, repo FROM tests WHERE state = 'running' AND gpu = 1 AND host = 'hub'").all();
 
   // ----- measured VRAM per repo (PRD "GPU jobs in parallel") -----
@@ -6148,7 +6080,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     // A reported worker's push would move the branch its merge is pinned to (PRD "Merge gate").
     if (merging.has(a.id)) throw new Error('Your report is being merged right now; request the test after it');
     await commitFor(a, `wip: ${a.title}`);
-    const local = await git(a, ['rev-parse', 'HEAD']);
+    const local = await clone.head(a);
     const cur = agentRow(a.id);
     if (awaitingMerge(cur) && local !== cur.sha) await headMoved(cur, local); // before the push: auto-merge goes off first
     const head = await pushBranch(a);
@@ -6194,7 +6126,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
         const running = gpuRunning();
         const s = shortOf(t, at);
         if (kvGet(db, 'gpu:paused')) reason = 'the GPU queue is paused (`hauptling gpu resume`)';
-        else if (host.gpuRunner?.() === 'host') reason = 'left to the host GPU runner (`hauptling runner --gpu`)';
+        else if (cfg().gpuRunner === 'host') reason = 'left to the host GPU runner (`hauptling runner --gpu`)';
         else if (running.length >= gpuLimit()) reason = `all ${gpuLimit()} GPU job slots are in use`;
         else if (s) reason = short(s);
         else {
@@ -6252,7 +6184,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    */
   function shardsFor(t) {
     if (t.selector || t.on_host || !scaling()) return 1;
-    const max = Math.floor(Number(host.testShards?.() ?? 4));
+    const max = cfg().testShards;
     if (!(max > 1)) return 1;
     const times = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = 0 AND state = 'done' AND report IS NOT NULL AND (selector IS NULL OR selector = '') ORDER BY done_at DESC LIMIT 20").all(t.repo, t.gpu ? 1 : 0)
       .map(x => { try { const r = JSON.parse(x.report); return ['pass', 'fail'].includes(r.status) && !r.reused && Number(r.test_s) > 0 ? Number(r.test_s) * (Number(r.shards) || 1) : null; } catch { return null; } });
@@ -6668,7 +6600,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
    */
   async function flakyRerun(a, failed, { infra = false } = {}) {
     if (failed.gpu || failed.on_host || (failed.report.status !== 'fail' && !infra) || failed.report.flaky) return false;
-    if (host.flakyRerun?.() === false) return false; // config.json "flakyRerun": false turns reruns off
+    if (!cfg().flakyRerun) return false; // config.json "flakyRerun": false turns reruns off
     const prior = kvGet(db, `rerun-of:${failed.id}`);
     if (prior) return ['queued', 'running'].includes(db.prepare('SELECT state FROM tests WHERE id = ?').get(prior)?.state);
     const fails = failed.report.failures || [];
@@ -7057,10 +6989,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     let attempted = false;
     try {
       // Work normally lives in a host bind mount, which survives container removal.
-      try { await git(a, ['rev-parse', '--is-inside-work-tree']); }
-      catch (e) {
-        const exists = await host.run(a.slot, ['test', '-e', a.dir]).then(() => true, () => false);
-        if (exists) throw e;
+      const there = await clone.presence(a);
+      if (there === 'other') throw new Error(`${a.dir} is not a git work tree`);
+      if (there === 'missing') {
         a = await cloneWorker(a, { restart: true });
         newClone = true;
       }
@@ -7272,8 +7203,8 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   /** Every minute: PR state for done agents (merged → free the slot; CI failure → wake the worker). */
-  const reviewTurns = () => { const n = Number(host.reviewTurns?.() ?? REVIEW_TURNS); return Number.isInteger(n) && n > 0 ? n : REVIEW_TURNS; };
-  const reviewContextK = () => { const n = Number(host.reviewContextK?.() ?? REVIEW_CONTEXT_K); return n > 0 ? n : REVIEW_CONTEXT_K; };
+  const reviewTurns = () => cfg().reviewTurns;
+  const reviewContextK = () => cfg().reviewContextK;
   /** The context a reviewer's current session holds now, in tokens, from its latest usage reading; null when unknown. */
   function liveContext(r) {
     const u = goalJson(r.usage, null);

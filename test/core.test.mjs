@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { join } from 'node:path';
@@ -9,28 +10,23 @@ import { tmpdir } from 'node:os';
 import { mkdtempSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import * as A from '../src/agents.mjs';
+import { git, settle, tempClones } from './clone-fixture.mjs';
 
-/** Fake worker host: records commands, answers git queries from a tiny model. */
+/** Fake worker host: records commands; git in the workers' clones is real (test/clone-fixture.mjs). */
 function fakeHost() {
   const calls = [];
   const typed = [];
-  const state = { dirty: '', ahead: '1', head: 'abc1234def' };
+  const state = {};
   return {
     calls, typed, state,
     async run(user, argv, opts = {}) {
       calls.push([user, ...argv]);
       if (opts.input !== undefined) state.input = opts.input;
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: `${state.head}\n` };
-      if (g?.[0] === 'status') return { stdout: state.dirty };
-      if (g?.[0] === 'rev-list') return { stdout: `${state.ahead}\n` };
       if (argv[0] === 'cat' && argv[1].endsWith('.mcp.json')) { if (!state.mcpJson) throw new Error('no file'); return { stdout: JSON.stringify(state.mcpJson) }; }
       if (argv[0] === 'cat' && argv[1].endsWith('hauptling.json')) { if (!state.config) throw new Error('no file'); return { stdout: JSON.stringify(state.config) }; }
       return { stdout: '' };
     },
     workRoot: '/hl/work',
-    flakyRerun: () => false, // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
     async startWorker({ slot, id, dir, argv, env, mcp, codegraphCache }) { calls.push(['tmux', slot, id, dir, argv, env]); state.mcp = mcp; state.codegraphCache = codegraphCache; },
     async tmuxType(user, session, text) { typed.push([session, text]); },
     async stopWorker(user, session) { calls.push(['kill', session]); },
@@ -38,33 +34,38 @@ function fakeHost() {
     async tmuxAlive() { return this.alive; },
     async tmuxCapture() { return this.screen; },
     attachArgv: (u, s) => ['wsl.exe', '-u', u, 'tmux', 'attach', '-t', s],
-    // The local repo: its branches are at the worker's head, the checked-out branch is `main`.
-    async hostGit(repo, args) { return args?.[1]?.startsWith('refs/heads/') ? state.head : 'main'; },
+    // The local repo: its branches are where the workers pushed them (`tip`: the clones' origin), `main` is checked out.
+    tip: () => null,
+    async hostGit(repo, args) { return args?.[1]?.startsWith('refs/heads/') ? this.tip(args[1].slice('refs/heads/'.length)) : 'main'; },
   };
 }
 
+/** `gh.head()`: the PR's head on GitHub (`reported` points it at the pushed branch). */
 function fakeGithub({ required = [] } = {}) {
   const log = [];
-  return {
+  const gh = {
     log,
+    head: () => undefined,
     gitAuthEnv: async () => ({ X: '1' }),
     prFind: async () => null,
     prCreate: async (slug, head, base, title) => { log.push(['create', slug, head, base, title]); return { url: `https://github.com/${slug}/pull/5`, number: 5 }; },
     requiredChecks: async () => required,
     prAutoMerge: async (s, n) => log.push(['auto', n]),
     prMerge: async (s, n) => log.push(['merge', n]),
-    prView: async () => ({ state: 'MERGED', headRefOid: 'abc1234def', statusCheckRollup: [] }),
+    prView: async () => ({ state: 'MERGED', headRefOid: gh.head(), statusCheckRollup: [] }),
   };
+  return gh;
 }
-
-const settle = () => new Promise(r => setTimeout(r, 20));
 
 function setup(gh = fakeGithub()) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const toasts = [];
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
-  return { db, host, core, gh, toasts };
+  const settings = staticSettings({ flakyRerun: false }); // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
+  const clones = tempClones();
+  host.tip = clones.tip;
+  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  return { db, host, clones, core, gh, toasts, settings };
 }
 
 test('pause holds its slot, hooks, mail, and CPU and GPU jobs until unpause restores the state', async () => {
@@ -139,7 +140,7 @@ test('restart resumes recorded Claude and Codex sessions and keeps a fresh launc
     ['agy', 'agy-session', null],
     ['claude', null, null],
   ]) {
-    const { core, db, host } = setup();
+    const { core, db, host, clones } = setup();
     await core.call('delegator.start', { repo: 'gitgiant/demo' });
     const { id } = await core.call('spawn', { brief: 'original task', vendor, mode: 'cheapest' });
     await settle();
@@ -148,6 +149,7 @@ test('restart resumes recorded Claude and Codex sessions and keeps a fresh launc
     if (sessionId) await core.call('hook', { vendor, event: 'SessionStart', sessionId }, who);
     await core.call('mail.send', { from: 'user', to: id, text: 'unread follow-up' });
     host.calls.length = 0;
+    const seen = clones.log.length;
     let options;
     host.restartWorker = async opts => { options = opts; return vendor !== 'agy'; };
     await core.call('restart', { agent: id });
@@ -164,7 +166,7 @@ test('restart resumes recorded Claude and Codex sessions and keeps a fresh launc
       assert.ok(options.resumeArgv.includes(expected[0]));
       assert.equal(options.resumeArgv.at(-2), expected[1]);
     } else assert.equal(options.resumeArgv, undefined);
-    assert.equal(host.calls.some(c => c.includes('clone') || c.includes('checkout') || c.includes('rm')), false);
+    assert.deepEqual(clones.log.slice(seen).filter(([k]) => k === 'make' || k === 'checkout' || k === 'remove'), []);
     assert.equal(host.calls.some(c => c[0] === 'tmux'), vendor === 'agy', 'a missing container reuses the existing clone');
     assert.equal(db.prepare('SELECT seen_at FROM mail WHERE recipient = ?').get(id).seen_at, null);
     const updated = db.prepare('SELECT state, branch FROM agents WHERE id = ?').get(id);
@@ -176,7 +178,7 @@ test('restart resumes recorded Claude and Codex sessions and keeps a fresh launc
 });
 
 test('spawn → hooks → mail wake → report → PR without required checks → gate test → merge → slot freed', async () => {
-  const { db, host, core, gh } = setup();
+  const { db, host, clones, core, gh } = setup();
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', cli: 'claude' });
   const s = await core.call('spawn', { brief: '# Add thing\nDo it.', model: 'haiku-5-5', vendor: 'claude' });
   assert.equal(s.state, 'spawning');
@@ -190,7 +192,8 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   assert.equal(argv[argv.indexOf('--model') + 1], 'claude-haiku-5-5');
   assert.equal(argv[argv.indexOf('--effort') + 1], 'low', 'tier 1 gets the tier-1 effort');
   assert.equal(tmux[5].HAUPTLING_AGENT, s.id);
-  assert.ok(host.calls.some(c => c.includes('clone') && c.includes('https://github.com/gitgiant/demo.git')));
+  assert.ok(clones.log.some(([k, id]) => k === 'make' && id === s.id));
+  assert.equal(clones.git(s.id, 'rev-parse', '--abbrev-ref', 'HEAD'), `hl/${s.id}`);
 
   const who = core.authenticate(a.token, 'ADMIN');
   assert.deepEqual(who, { role: 'agent', agent: s.id });
@@ -206,12 +209,14 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   const post = await core.call('hook', { vendor: 'claude', event: 'PostToolUse' }, who);
   assert.match(post.context, /second note/);
 
-  host.state.dirty = ' M x.js';
-  host.run = ((orig) => async (u, argv, o) => { if (argv.includes('commit')) host.state.dirty = ''; return orig(u, argv, o); })(host.run);
+  clones.started(s.id);
+  clones.dirty(s.id, 'x.js');
   const r = await core.call('report', { text: 'Added thing with tests' }, who);
   assert.equal(r.committed, true, 'leftover changes are committed for the worker');
+  assert.equal(clones.git(s.id, 'status', '--porcelain'), '');
   assert.equal(r.pushed, true);
-  assert.ok(host.calls.some(c => c.includes('push') && c.includes(`HEAD:refs/heads/hl/${s.id}`)));
+  const head = clones.head(s.id);
+  assert.equal(clones.tip(`hl/${s.id}`), head);
   await settle();
   assert.deepEqual(gh.log[0], ['create', 'gitgiant/demo', `hl/${s.id}`, 'main', 'Add thing']);
   const ev = await core.call('wait', { timeout: 1 });
@@ -220,9 +225,9 @@ test('spawn → hooks → mail wake → report → PR without required checks �
 
   const runner = core.authenticate('RUN', 'ADMIN');
   const { job } = await core.call('test.claim', { wait: 0 }, runner);
-  assert.equal(job.sha, 'abc1234def');
+  assert.equal(job.sha, head);
   await assert.rejects(core.call('test.report', { id: job.id, report: { sha: 'other', status: 'pass' } }, runner), /rejected/);
-  await core.call('test.report', { id: job.id, report: { sha: 'abc1234def', status: 'pass', passed: 3, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
+  await core.call('test.report', { id: job.id, report: { sha: head, status: 'pass', passed: 3, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
   assert.deepEqual(gh.log.at(-1), ['merge', 5]);
   const after = db.prepare('SELECT state FROM agents WHERE id = ?').get(s.id);
   assert.equal(after.state, 'merged');
@@ -233,28 +238,29 @@ test('spawn → hooks → mail wake → report → PR without required checks �
 });
 
 test('a newer report supersedes the agent\'s older gate jobs; only the newest sha merges', async () => {
-  const { db, core, host, gh } = setup();
+  const { db, core, host, clones, gh } = setup();
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
+  clones.started(id);
   const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
   const gates = () => db.prepare("SELECT sha, state, report FROM tests WHERE agent = ? AND purpose = 'gate' ORDER BY created_at, rowid").all(id);
   const runner = core.authenticate('RUN', 'ADMIN');
   const pass = (job) => core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
   // Queued gate for sha A is cancelled by a second report (sha B).
-  host.state.head = 'aaaa111';
+  const shaA = clones.head(id);
   await core.call('report', { text: 'first' }, who); await settle();
-  host.state.head = 'bbbb222';
+  const shaB = clones.commit(id);
   await core.call('report', { text: 'second' }, who); await settle();
-  assert.deepEqual(gates().map(g => [g.sha, g.state]), [['aaaa111', 'done'], ['bbbb222', 'queued']]);
+  assert.deepEqual(gates().map(g => [g.sha, g.state]), [[shaA, 'done'], [shaB, 'queued']]);
   assert.equal(JSON.parse(gates()[0].report).status, 'cancelled');
   const { job } = await core.call('test.claim', { wait: 0 }, runner);
-  assert.equal(job.sha, 'bbbb222', 'only the newest gate runs');
+  assert.equal(job.sha, shaB, 'only the newest gate runs');
   assert.equal((await core.call('test.claim', { wait: 0 }, runner)).job, null);
   // A running gate for B is stopped when C is reported; its late result merges nothing.
   const killed = [];
   host.killTestJob = async (tid) => { killed.push(tid); };
-  host.state.head = 'cccc333';
+  const shaC = clones.commit(id);
   await core.call('report', { text: 'third' }, who); await settle();
   assert.deepEqual(killed, [job.id]);
   await assert.rejects(pass(job), /already reported/);
@@ -262,7 +268,7 @@ test('a newer report supersedes the agent\'s older gate jobs; only the newest sh
   const evs = db.prepare("SELECT kind FROM events WHERE kind LIKE 'gate-%'").all();
   assert.deepEqual(evs, []);
   const c = (await core.call('test.claim', { wait: 0 }, runner)).job;
-  assert.equal(c.sha, 'cccc333');
+  assert.equal(c.sha, shaC);
   await pass(c);
   assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state, 'merged');
@@ -319,8 +325,8 @@ test('required checks → auto-merge; queue beyond 3; ask → toast → answer; 
 
 test('testRoundAsk in the host config overrides the test-round cap; an unusable value falls back to 5', async () => {
   for (const [setting, asks] of [[2, [2, 4, 6]], ['nope', [5]], [0, [5]]]) {
-    const { db, core, host, toasts } = setup();
-    host.testRoundAsk = () => setting;
+    const { db, core, host, toasts, settings } = setup();
+    settings.set({ testRoundAsk: setting });
     await core.call('delegator.start', { repo: 'gitgiant/demo', rules: false });
     const { id } = await core.call('spawn', { brief: 'task', mode: 'cheapest' });
     await settle();
@@ -392,7 +398,7 @@ test('watch: idle without reporting (nudge off) → blocked + notified once; und
 });
 
 test('pushToMain: no PR; passing gate test rebases and pushes to base', async () => {
-  const { db, core, host, gh } = setup();
+  const { db, core, host, clones, gh } = setup();
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -403,13 +409,19 @@ test('pushToMain: no PR; passing gate test rebases and pushes to base', async ()
   assert.equal(gh.log.length, 0, 'no PR');
   const runner = core.authenticate('RUN', 'ADMIN');
   const { job } = await core.call('test.claim', { wait: 0 }, runner);
+  const landed = clones.land({ 'other.txt': 'meanwhile\n' }); // base moved: the push rebases onto it
   await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
-  assert.ok(host.calls.some(c => c.includes('push') && c.includes('HEAD:refs/heads/main')));
+  await settle();
+  const main = clones.tip('main');
+  assert.equal(git(clones.origin, 'rev-parse', `${main}^`), landed);
+  assert.equal(git(clones.origin, 'diff', '--name-only', landed, main), git(clones.origin, 'diff', '--name-only', `${job.sha}^`, job.sha));
+  assert.equal(clones.exists(id), false, 'its clone is removed');
+  assert.equal(clones.tip(`hl/${id}`), null, 'its branch is deleted');
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state, 'merged');
 });
 
 test('test writer: runs first on the task branch; implementer starts from its commits', async () => {
-  const { db, core, host } = setup();
+  const { db, core, host, clones } = setup();
   await core.call('delegator.start', { repo: 'x/y' });
   const r = await core.call('spawn', { brief: '# Save format v2\nRound-trips.', vendor: 'claude', model: 'opus-5-5', testWriter: { vendor: 'codex' } });
   await settle();
@@ -427,7 +439,11 @@ test('test writer: runs first on the task branch; implementer starts from its co
   const impl = db.prepare('SELECT * FROM agents WHERE id = ?').get(r.id);
   assert.equal(impl.state, 'working');
   assert.equal(impl.start_from, `hl/${r.id}`);
-  assert.ok(host.calls.some(c => c.includes('checkout') && c.includes(`origin/hl/${r.id}`) && c.includes(impl.dir)));
+  assert.ok(clones.log.some(([k, id, ref]) => k === 'checkout' && id === r.id && ref === `hl/${r.id}`));
+  const tests = clones.tip(`hl/${r.id}`);
+  assert.equal(tests, rep.sha, 'the test writer pushed its commits');
+  assert.notEqual(tests, clones.tip('main'));
+  assert.equal(clones.head(r.id), tests);
   const kinds = (await core.call('wait', { timeout: 1 })).events.map(e => e.kind);
   assert.deepEqual(kinds, ['tests-ready']);
 });
@@ -439,7 +455,6 @@ async function gpuSetup(cfg, { free = 8000, available = true } = {}) {
   host.gpu = { available, free, runs: [], killed: [] };
   host.gpuAvailable = async () => host.gpu.available;
   host.gpuFreeMB = async () => host.gpu.free;
-  host.gpuConfig = () => ({ memMB: 6144, waitMinutes: 30 });
   host.killTestJob = async (id) => { host.gpu.killed.push(id); host.gpu.runs.find(r => r.job.id === id)?.done(null); };
   // Jobs block until the test calls done(report); a killed job resolves null (→ error report, discarded).
   host.runTestJob = (job) => new Promise(resolve => host.gpu.runs.push({ job, done: (r) => resolve(r || { id: job.id, sha: job.sha, status: 'error', passed: 0, failed: 0, skipped: 0, failures: [], duration_s: 0, notes: 'killed' }) }));
@@ -493,7 +508,7 @@ test('gpu: held while VRAM is short; error after the wait limit; gpuMemMB overri
 
 test('gpuRunner host: no GPU container; runner claims one job at a time, behind pause and the VRAM wait', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'], gpuMemMB: 2000 }, { free: 1000 });
-  g.host.gpuRunner = () => 'host';
+  g.settings.set({ gpuRunner: 'host' });
   const runner = g.core.authenticate('RUN', 'ADMIN');
   const a = await g.core.call('test.request', { gpu: true }, g.who);
   const b = await g.core.call('test.request', { gpu: true }, g.who);
@@ -517,7 +532,7 @@ test('gpuRunner host: no GPU container; runner claims one job at a time, behind 
 
 test('test.heartbeat: an external runner\'s progress is kept while its job runs, ignored for another attempt, cleared on report', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'] });
-  g.host.gpuRunner = () => 'host';
+  g.settings.set({ gpuRunner: 'host' });
   const runner = g.core.authenticate('RUN', 'ADMIN');
   const a = await g.core.call('test.request', { gpu: true }, g.who);
   await g.core.call('test.heartbeat', { id: a.id, progress: { step: 'tests', line: 'early', results: 1 } }, runner);
@@ -694,7 +709,7 @@ test('a worker\'s test job: the result arrives as mail, and it is not nudged whi
   run.done({ ...g.pass(run.job), status: 'fail', passed: 3, failed: 1, failures: [{ test_id: 'adds numbers', message: 'x' }] });
   await settle();
   assert.equal(g.host.typed.length, 1);
-  assert.match(g.host.typed[0][1], new RegExp(`Test job ${r.id} on abc1234d fail: 3 passed, 1 failed — adds numbers\\. \`hauptling test get ${r.id}\` for details\\.`));
+  assert.match(g.host.typed[0][1], new RegExp(`Test job ${r.id} on ${g.clones.head(g.id).slice(0, 8)} fail: 3 passed, 1 failed — adds numbers\\. \`hauptling test get ${r.id}\` for details\\.`));
   assert.equal(g.db.prepare('SELECT state FROM agents WHERE id = ?').get(g.id).state, 'working');
   // The user's own job (no agent) mails no one.
   await g.core.call('test.request', { repo: 'gitgiant/other', sha: 'def' });
@@ -807,8 +822,8 @@ function blockingRunner(host) {
 }
 
 test('kill cancels the agent\'s queued and running test jobs; cancelled gates emit nothing', async () => {
-  const { db, core, host, gh } = setup();
-  host.testConcurrency = () => 1;
+  const { db, core, host, gh, settings } = setup();
+  settings.set({ testConcurrency: 1 });
   const r = blockingRunner(host);
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const a = (await core.call('spawn', { brief: 'task a', vendor: 'claude', mode: 'cheapest' })).id;
@@ -837,8 +852,8 @@ test('kill cancels the agent\'s queued and running test jobs; cancelled gates em
 });
 
 test('CPU jobs: up to testConcurrency at once, one per repo, FIFO; Run now starts one past the limit', async () => {
-  const { db, core, host } = setup();
-  host.testConcurrency = () => 2;
+  const { db, core, host, settings } = setup();
+  settings.set({ testConcurrency: 2 });
   const r = blockingRunner(host);
   const req = (repo) => core.call('test.request', { repo, sha: `sha-${repo}` }).then(x => x.id);
   const x1 = await req('gitgiant/a');
@@ -862,12 +877,11 @@ test('CPU jobs: up to testConcurrency at once, one per repo, FIFO; Run now start
 
 test('delegator merge settings: default gated; gate off merges at once; toggling off cancels a queued gate; auto-merge off stops at [ready]', async () => {
   const kinds = (db) => db.prepare('SELECT kind FROM events ORDER BY id').all().map(e => e.kind);
-  const spawnReport = async (ctx, d, head) => {
-    const { db, core, host } = ctx;
+  const spawnReport = async (ctx, d) => {
+    const { db, core } = ctx;
     const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest', delegator: d });
     await settle();
     const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
-    host.state.head = head;
     await core.call('report', { text: 'done' }, who); await settle();
     return id;
   };
@@ -878,14 +892,14 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
   let ctx = setup();
   const { id: dd } = await ctx.core.call('delegator.start', { repo: 'gitgiant/demo' });
   assert.deepEqual({ ...ctx.db.prepare('SELECT gate, automerge FROM delegators WHERE id = ?').get(dd) }, { gate: 1, automerge: 1 });
-  await spawnReport(ctx, dd, 'aaaa111');
+  await spawnReport(ctx, dd);
   assert.deepEqual(gateJobs(ctx.db), ['queued']);
   assert.equal(ctx.gh.log.filter(l => l[0] === 'merge').length, 0);
 
   // Gate off at start: the report merges, no test job, no gate-* events.
   ctx = setup();
   const { id: d1 } = await ctx.core.call('delegator.start', { repo: 'gitgiant/demo', gate: false });
-  const a1 = await spawnReport(ctx, d1, 'aaaa111');
+  const a1 = await spawnReport(ctx, d1);
   assert.deepEqual(gateJobs(ctx.db), []);
   assert.deepEqual(ctx.gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
   assert.equal(state(ctx.db, a1), 'merged');
@@ -894,7 +908,7 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
   // Toggling off cancels the queued gate and merges.
   ctx = setup();
   const { id: d2 } = await ctx.core.call('delegator.start', { repo: 'gitgiant/demo' });
-  const a2 = await spawnReport(ctx, d2, 'aaaa111');
+  const a2 = await spawnReport(ctx, d2);
   assert.deepEqual(gateJobs(ctx.db), ['queued']);
   assert.deepEqual(await ctx.core.call('delegator.set', { delegator: d2, gate: false }), { delegator: d2, gate: false, automerge: true, nudge: true, review: false, reviewOrder: 'after-gate', fixRounds: 3, rules: true });
   assert.deepEqual(gateJobs(ctx.db), ['done']);
@@ -908,16 +922,16 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
 
   // Local repo, gate off: merges like `hauptling merge`.
   ctx = setup();
-  ctx.host.hostGit = async (repo, args) => (args[0] === 'status' ? '' : args[1]?.startsWith('refs/heads/') ? ctx.host.state.head : 'main');
+  ctx.host.hostGit = async (repo, args) => (args[0] === 'status' ? '' : args[1]?.startsWith('refs/heads/') ? ctx.clones.tip(args[1].slice('refs/heads/'.length)) : 'main');
   const { id: d3 } = await ctx.core.call('delegator.start', { repo: '/tmp/demo', gate: false });
-  const a3 = await spawnReport(ctx, d3, 'aaaa111');
+  const a3 = await spawnReport(ctx, d3);
   assert.equal(state(ctx.db, a3), 'merged');
   assert.deepEqual(gateJobs(ctx.db), []);
 
   // Auto-merge off: [ready], no merge, then a manual merge.
   ctx = setup();
   const { id: d4 } = await ctx.core.call('delegator.start', { repo: 'gitgiant/demo', gate: false, automerge: false });
-  const a4 = await spawnReport(ctx, d4, 'aaaa111');
+  const a4 = await spawnReport(ctx, d4);
   assert.equal(state(ctx.db, a4), 'done');
   assert.deepEqual(ctx.gh.log.filter(l => l[0] === 'merge'), []);
   assert.deepEqual(kinds(ctx.db), ['report', 'ready']);
@@ -939,19 +953,19 @@ test('migration: a delegators table from before the merge settings gains gate an
 });
 
 /** Test watchdog: jobs block until finished; liveness per job is set by the test (docker and clock stubbed). */
-function watchedRunner(host, { stallSec = 300, retries = 2 } = {}) {
+function watchedRunner(host, settings, { stallSec = 300, retries = 2 } = {}) {
   const r = blockingRunner(host);
   const live = {};
   host.testLiveness = async (id) => live[id] || { state: 'preparing' };
-  host.testWatchdog = () => ({ stallSec, retries });
+  settings.set({ testStallSec: stallSec, testRetries: retries });
   return { ...r, live };
 }
 const testRow = (db, id) => db.prepare('SELECT state, attempt, retry_note, report FROM tests WHERE id = ?').get(id);
 
 test('watchdog: a vanished container is killed and requeued at the front of its repo', async () => {
-  const { db, core, host } = setup();
-  host.testConcurrency = () => 1;
-  const w = watchedRunner(host);
+  const { db, core, host, settings } = setup();
+  settings.set({ testConcurrency: 1 });
+  const w = watchedRunner(host, settings);
   const first = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's1' })).id;
   const later = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's2' })).id;
   await settle();
@@ -975,8 +989,8 @@ test('watchdog: a vanished container is killed and requeued at the front of its 
 });
 
 test('watchdog: no heartbeat past testStallSec → killed and requeued; a long test with heartbeats is not', async () => {
-  const { db, core, host } = setup();
-  const w = watchedRunner(host, { stallSec: 300 });
+  const { db, core, host, settings } = setup();
+  const w = watchedRunner(host, settings, { stallSec: 300 });
   const id = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's1' })).id;
   await settle();
   const t0 = Date.now();
@@ -998,8 +1012,8 @@ test('watchdog: no heartbeat past testStallSec → killed and requeued; a long t
 });
 
 test('watchdog: a run that comes back lost (container ended without a result) is requeued', async () => {
-  const { db, core, host } = setup();
-  watchedRunner(host);
+  const { db, core, host, settings } = setup();
+  watchedRunner(host, settings);
   const runs = [];
   host.runTestJob = (job) => new Promise(resolve => runs.push({ job, resolve }));
   const id = (await core.call('test.request', { repo: 'gitgiant/a', sha: 's1' })).id;
@@ -1014,8 +1028,8 @@ test('watchdog: a run that comes back lost (container ended without a result) is
 });
 
 test('watchdog: retries exhausted → the gate fails with "runner unresponsive (3 attempts)"', async () => {
-  const { db, core, host } = setup();
-  const w = watchedRunner(host);
+  const { db, core, host, settings } = setup();
+  const w = watchedRunner(host, settings);
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id: agent } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -1047,7 +1061,7 @@ test('watchdog: a hung GPU job releases the GPU queue before it is requeued', as
   g.host.killTestJob = async (id) => { g.host.gpu.killed.push(id); };
   const live = {};
   g.host.testLiveness = async (id) => live[id] || { state: 'preparing' };
-  g.host.testWatchdog = () => ({ stallSec: 300, retries: 2 });
+  g.settings.set({ testStallSec: 300, testRetries: 2 });
   const t = await g.core.call('test.request', { gpu: true }, g.who);
   const next = await g.core.call('test.request', { gpu: true }, g.who);
   await settle();
@@ -1103,8 +1117,8 @@ test('slots per vendor: a second claude agent never shares a slot with an active
 });
 
 test('maxWorkers caps live workers across every delegator; freeing one starts the next', async () => {
-  const { core, db, host } = setup();
-  host.maxWorkers = () => 2;
+  const { core, db, host, settings } = setup();
+  settings.set({ maxWorkers: 2 });
   await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });
   await core.call('delegator.start', { repo: 'gitgiant/other', max: 6 });
   const d = db.prepare('SELECT id, repo FROM delegators').all();
@@ -1129,6 +1143,7 @@ async function reported(gh = fakeGithub()) {
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
   const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  gh.head = () => env.clones.tip(row().branch);
   await core.call('report', { text: 'done' }, core.authenticate(row().token, 'ADMIN'));
   await settle();
   const events = () => db.prepare('SELECT kind, text FROM events ORDER BY id').all();
@@ -1144,7 +1159,7 @@ async function reported(gh = fakeGithub()) {
 const refusing = (opts) => {
   const gh = fakeGithub(opts);
   const refuse = async () => { throw new Error('gh pr merge: Pull request #5 is not mergeable: the merge commit cannot be cleanly created.'); };
-  Object.assign(gh, { prMerge: refuse, prAutoMerge: refuse, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) });
+  Object.assign(gh, { prMerge: refuse, prAutoMerge: refuse, prView: async () => ({ state: 'OPEN', headRefOid: gh.head(), statusCheckRollup: [] }) });
   return gh;
 };
 
@@ -1180,7 +1195,7 @@ test('hauptling merge: a refused PR merge fails the call and tells the delegator
 
 test('a gh error on a PR that did merge counts as merged', async () => {
   const gh = refusing();
-  gh.prView = async () => ({ state: 'MERGED', headRefOid: 'abc1234def', statusCheckRollup: [] });
+  gh.prView = async () => ({ state: 'MERGED', headRefOid: gh.head(), statusCheckRollup: [] });
   const env = await reported(gh);
   await env.passGate();
   assert.equal(env.row().state, 'merged');
@@ -1236,8 +1251,8 @@ const states = (db, ids) => ids.map(id => db.prepare('SELECT state FROM tests WH
 test('per-repo testConcurrency: two jobs of a repo that allows two run at once, a third waits; the default stays one', async () => {
   const gh = fakeGithub();
   baseConfigs(gh, { 'gitgiant/a@': { testConcurrency: 2 }, 'gitgiant/bad@': { testConcurrency: '5' } });
-  const { db, core, host } = setup(gh);
-  host.testConcurrency = () => 10;
+  const { db, core, host, settings } = setup(gh);
+  settings.set({ testConcurrency: 10 });
   const r = blockingRunner(host);
   const req = async (repo, n) => (await core.call('test.request', { repo, sha: `${repo}-${n}` })).id;
   const a = [], plain = [], bad = [];
@@ -1256,7 +1271,7 @@ test('per-repo testConcurrency: the host cap still binds; external runners follo
   const gh = fakeGithub();
   baseConfigs(gh, { 'gitgiant/a@': { testConcurrency: 3 } });
   const ctx = setup(gh);
-  ctx.host.testConcurrency = () => 2;
+  ctx.settings.set({ testConcurrency: 2 });
   blockingRunner(ctx.host);
   const ids = [];
   for (const n of [1, 2, 3]) ids.push((await ctx.core.call('test.request', { repo: 'gitgiant/a', sha: `s${n}` })).id);
@@ -1277,8 +1292,8 @@ test('per-repo testConcurrency: read from the base branch host-side, never the a
   for (const [onBase, second] of [[1, 'queued'], [2, 'running']]) {
     const gh = fakeGithub();
     const reads = baseConfigs(gh, { 'gitgiant/demo@main': { testConcurrency: onBase }, 'gitgiant/demo@hl/x': { testConcurrency: 5 } });
-    const { db, core, host } = setup(gh);
-    host.testConcurrency = () => 5;
+    const { db, core, host, settings } = setup(gh);
+    settings.set({ testConcurrency: 5 });
     host.state.config = { testConcurrency: 5 }; // the worker's clone
     blockingRunner(host);
     await core.call('delegator.start', { repo: 'gitgiant/demo' });
@@ -1293,8 +1308,8 @@ test('per-repo testConcurrency: read from the base branch host-side, never the a
 });
 
 test('per-repo testConcurrency: a local-path repo is read from the host checkout', async () => {
-  const { db, core, host } = setup();
-  host.testConcurrency = () => 5;
+  const { db, core, host, settings } = setup();
+  settings.set({ testConcurrency: 5 });
   const shown = [];
   host.hostGit = async (repo, args) => { shown.push([repo, ...args]); return JSON.stringify({ testConcurrency: 2 }); };
   blockingRunner(host);
@@ -1309,7 +1324,7 @@ test('tests scale with the host: jobs start while measured RAM and cores fit; un
   const g = await gpuSetup({ gpu: ['run-gpu'] });
   const res = { memFreeMB: 6200, memTotalMB: 8000, cores: 8, load1: 0 };
   g.host.resources = () => res;
-  g.host.testLimits = (gpu) => (gpu ? { memMB: 6144, cpus: 4 } : { memMB: 2560, cpus: 3 });
+  g.settings.set({ gpuMemory: '6144m', gpuCpus: 4, memory: '2560m', cpus: 3 });
   const done = (id, extra = {}) => { const r = g.host.gpu.runs.find(x => x.job.id === id); r.done({ ...g.pass(r.job), duration_s: 100, ...extra }); };
   // Unmeasured: 2560 MiB each; 6200 free less a 1024 margin fits one beside the first, not two.
   const a = await g.core.call('test.request', {}, g.who), b = await g.core.call('test.request', {}, g.who), c = await g.core.call('test.request', {}, g.who);
@@ -1333,7 +1348,7 @@ test('tests scale with the host: jobs start while measured RAM and cores fit; un
   await g.core.poll();
   await settle();
   assert.equal(g.state(more[2].id).state, 'queued', 'so does short RAM');
-  g.host.testScaling = () => 'fixed';
+  g.settings.set({ testScaling: 'fixed' });
   assert.equal(g.core.testScale().scaling, false);
 });
 
@@ -1341,7 +1356,7 @@ test('host info: why the next queued test job of each queue waits', async () => 
   const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
   const res = { memFreeMB: 6200, memTotalMB: 8000, cores: 8, load1: 0 };
   g.host.resources = () => res;
-  g.host.testLimits = (gpu) => (gpu ? { memMB: 2000, cpus: 2 } : { memMB: 2560, cpus: 3 });
+  g.settings.set({ gpuMemory: '2000m', gpuCpus: 2, memory: '2560m', cpus: 3 });
   assert.deepEqual(await g.core.testWaits(), [], 'nothing queued');
   const a = await g.core.call('test.request', {}, g.who), b = await g.core.call('test.request', {}, g.who), c = await g.core.call('test.request', {}, g.who), d = await g.core.call('test.request', {}, g.who);
   await settle();
@@ -1352,9 +1367,9 @@ test('host info: why the next queued test job of each queue waits', async () => 
   res.memFreeMB = 30000; res.load1 = 7;
   assert.equal((await g.core.testWaits())[0].reason, 'short on cores: needs 3, 1 idle');
   res.load1 = 0;
-  g.host.testConcurrency = () => 2;
+  g.settings.set({ testConcurrency: 2 });
   assert.equal((await g.core.testWaits())[0].reason, 'all 2 CPU job slots are in use');
-  g.host.testConcurrency = () => 0;
+  g.settings.set({ testConcurrency: 0 });
   assert.equal((await g.core.testWaits())[0].reason, 'short on cores: needs 3, 2 idle', 'two running jobs count as 3 cores each');
   res.cores = 16;
   assert.equal((await g.core.testWaits())[0].reason, 'nothing: it starts on the next check');
@@ -1373,8 +1388,8 @@ test('host info: why the next queued test job of each queue waits', async () => 
 test('host info: a queue whose every job belongs to a paused or restarting agent says which', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
   g.host.resources = () => ({ memFreeMB: 30000, memTotalMB: 32000, cores: 16, load1: 0 });
-  g.host.testLimits = () => ({ memMB: 2000, cpus: 2 });
-  g.host.testConcurrency = () => 1;
+  g.settings.set({ gpuMemory: '2000m', gpuCpus: 2, memory: '2000m', cpus: 2 });
+  g.settings.set({ testConcurrency: 1 });
   await g.core.call('test.request', {}, g.who);
   const t = await g.core.call('test.request', {}, g.who);
   await settle();
@@ -1388,7 +1403,7 @@ test('host info: a queue whose every job belongs to a paused or restarting agent
 test('gpu in parallel: a repo measured alone is counted by its VRAM peak; a second job starts only when it fits beside the first', async () => {
   const g = await gpuSetup({ gpu: ['run-gpu'] }, { free: 7000 });
   g.host.resources = () => ({ memFreeMB: 30000, memTotalMB: 32000, cores: 16, load1: 0 });
-  g.host.testLimits = () => ({ memMB: 2000, cpus: 2 });
+  g.settings.set({ gpuMemory: '2000m', gpuCpus: 2, memory: '2000m', cpus: 2 });
   const run = (id) => g.host.gpu.runs.find(x => x.job.id === id);
   const a = await g.core.call('test.request', { gpu: true }, g.who), b = await g.core.call('test.request', { gpu: true }, g.who);
   await settle();
@@ -1411,7 +1426,7 @@ test('gpu in parallel: a repo measured alone is counted by its VRAM peak; a seco
   await settle();
   assert.deepEqual((await g.core.call('gpu.status')).measured[0].peaksMB, [2000], 'a run that shared the GPU is not measured');
   assert.equal(g.state(d.id).state, 'running', '3000 free, c counted as claimed: 4000 of its 2656 already taken');
-  g.host.gpuConfig = () => ({ memMB: 6144, waitMinutes: 30, concurrency: 1 });
+  g.settings.set({ gpuConcurrency: 1 });
   const e = await g.core.call('test.request', { gpu: true }, g.who);
   g.host.gpu.free = 8000;
   await g.core.poll(); await settle();
@@ -1422,7 +1437,7 @@ test('faster test loop stage 3: a slow full suite is sharded by free cores; a wo
   const g = await gpuSetup({});
   const res = { memFreeMB: 30000, memTotalMB: 32000, cores: 8, load1: 0 };
   g.host.resources = () => res;
-  g.host.testLimits = () => ({ memMB: 2560, cpus: 3 });
+  g.settings.set({ gpuMemory: '2560m', gpuCpus: 3, memory: '2560m', cpus: 3 });
   const run = (id) => g.host.gpu.runs.find(r => r.job.id === id);
   const first = await g.core.call('test.request', {}, g.who);
   await settle();
@@ -1435,7 +1450,7 @@ test('faster test loop stage 3: a slow full suite is sharded by free cores; a wo
   assert.equal(run(second.id).job.shards, 4, 'median 390 s: as many as free cores allow, at most testShards (4)');
   run(second.id).done({ ...g.pass(run(second.id).job), duration_s: 110, test_s: 100, shards: 4 });
   await settle();
-  g.host.testShards = () => 2;
+  g.settings.set({ testShards: 2 });
   const third = await g.core.call('test.request', {}, g.who);
   await settle();
   assert.equal(run(third.id).job.shards, 2, 'a sharded run counts as its time × shards (400 s), so it stays sharded');

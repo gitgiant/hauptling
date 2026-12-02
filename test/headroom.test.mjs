@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import { headline } from '../src/dashboard.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
@@ -19,10 +20,9 @@ async function setup({ keys = {}, pct } = {}) {
     async startWorker() {}, async stopWorker() {}, async tmuxType() {},
     async tmuxAlive() { return true; }, async tmuxCapture() { return ''; },
     attachArgv: () => [], async hostGit() { return 'main'; },
-    headroomPct: () => pct,
   };
   const toasts = [];
-  const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}), prFind: async () => null }, notify: t => toasts.push(t),
+  const core = createCore({ db, host, settings: staticSettings({ headroomPct: pct }), github: { gitAuthEnv: async () => ({}), prFind: async () => null }, notify: t => toasts.push(t),
     keys: { ...keyStore, getKey: () => null, getBudget: () => null, getExhausted: () => null, ...keys },
     models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });

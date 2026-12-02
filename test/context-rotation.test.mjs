@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb, kvGet } from '../src/db.mjs';
 import { createCore, ROTATE_QUIET_MS } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 
@@ -16,8 +17,8 @@ async function setup({ contextPct } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-rotate-'));
   const db = openDb(join(dir, 'hauptling.db'));
   const sessions = { pane: 'idle prompt', restarts: [], async screen() { return sessions.pane; }, async restart(sid) { sessions.restarts.push(sid); return { sid }; }, async endAfterExit() {}, async list() { return []; } };
-  const host = { contextPct: () => contextPct, async run() { return { stdout: '' }; } };
-  const core = createCore({ db, host, sessions, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(dir, 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
+  const host = { async run() { return { stdout: '' }; } };
+  const core = createCore({ db, host, settings: staticSettings(contextPct == null ? {} : { contextPct }), sessions, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(dir, 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
   const { id: delegator } = await core.call('delegator.start', { repo: 'gitgiant/demo', cli: 'claude', tmux: SID });
   const reading = (pct, session = SID) => core.call('usage.host', { vendor: 'claude', payload: { context_window: { used_percentage: pct } }, session });
   const dues = () => db.prepare("SELECT text FROM events WHERE kind = 'handoff-due'").all().map(e => e.text);

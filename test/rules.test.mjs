@@ -7,9 +7,9 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { settle, tempClones } from './clone-fixture.mjs';
 import { classifyFailure, ruleFor, RULES } from '../src/rules.mjs';
 
-const settle = (ms = 30) => new Promise(r => setTimeout(r, ms));
 
 function fakeHost() {
   const calls = [];
@@ -18,10 +18,6 @@ function fakeHost() {
     workRoot: '/hl/work',
     async run(user, argv) {
       calls.push(argv.join(' '));
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'rev-parse' && g[1] === '--abbrev-ref') return { stdout: 'main\n' };
-      if (g?.[0] === 'symbolic-ref') return { stdout: 'origin/main\n' };
-      if (g?.[0] === 'rev-parse') return { stdout: 'abc1234\n' };
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -41,14 +37,15 @@ async function setup({ rules = true } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const toasts = [];
-  const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const clones = tempClones();
+  const core = createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'x/y', rules });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
   db.prepare('DELETE FROM events').run();
   const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const events = () => db.prepare('SELECT kind, text, quiet, data FROM events ORDER BY id').all().map(e => ({ ...e, data: e.data ? JSON.parse(e.data) : null }));
-  return { db, host, core, toasts, d, id, row, events };
+  return { db, host, clones, core, toasts, d, id, row, events };
 }
 
 test('failure classes: foreign error texts map to a fixed class; anything else to none', () => {
@@ -86,7 +83,7 @@ test('[exited] with rules on: the broker restarts it and the event is quiet; the
   const s = await setup();
   s.host.cli = 'gone';
   await s.core.watch();
-  await settle(60);
+  await settle(3);
   let ev = s.events();
   assert.equal(ev[0].kind, 'exited');
   assert.equal(ev[0].quiet, 1);
@@ -96,7 +93,7 @@ test('[exited] with rules on: the broker restarts it and the event is quiet; the
   assert.ok(ev.some(e => e.kind === 'restarted'));
   s.db.prepare('DELETE FROM events').run();
   await s.core.watch();
-  await settle(60);
+  await settle(3);
   ev = s.events();
   assert.equal(ev[0].kind, 'exited');
   assert.equal(ev[0].quiet, 0, 'limit spent: the delegator decides');
@@ -107,7 +104,7 @@ test('[exited] with rules off: no action, the event wakes as before', async () =
   const s = await setup({ rules: false });
   s.host.cli = 'gone';
   await s.core.watch();
-  await settle(60);
+  await settle(3);
   const ev = s.events();
   assert.equal(ev[0].kind, 'exited');
   assert.equal(ev[0].quiet, 0);
@@ -120,7 +117,7 @@ test('a rule whose action fails sends the event again, waking, with why; no seco
   s.host.cli = 'gone';
   s.host.restartFails = true;
   await s.core.watch();
-  await settle(80);
+  await settle(4);
   const ev = s.events().filter(e => e.kind === 'exited');
   assert.equal(ev.length, 2);
   assert.equal(ev[0].quiet, 1);
