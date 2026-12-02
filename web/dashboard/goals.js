@@ -1,38 +1,9 @@
 // Goal panel (PRD "Software Factory", part 4): a goal's state, blocks, budget, planner and task graph, above its cards.
 // Pure DOM building from the board snapshot's `goals`; `h` is app.js's element helper, `act` posts /dash/do/<call>.
-import { mapLine, mapShort } from './maps.js';
+import { mapLine } from './maps.js';
+import { graphLayout, taskGraph } from './taskgraph.js';
 
-const SVG = 'http://www.w3.org/2000/svg';
-const svgEl = (tag, attrs = {}, ...kids) => {
-  const el = document.createElementNS(SVG, tag);
-  for (const [k, v] of Object.entries(attrs)) if (v != null) el.setAttribute(k, v);
-  for (const k of kids) if (k != null) el.append(k instanceof Node ? k : document.createTextNode(String(k)));
-  return el;
-};
-
-/** Task graph layout: columns by dependency depth, rows in plan order. [{task, x, y}] and the size. */
-export function graphLayout(tasks, { w = 132, hgt = 34, gx = 36, gy = 12 } = {}) {
-  const depth = new Map();
-  const of = (name, seen = new Set()) => {
-    if (depth.has(name)) return depth.get(name);
-    if (seen.has(name)) return 0;
-    seen.add(name);
-    const t = tasks.find(x => x.task === name);
-    const d = t && t.dependsOn.length ? 1 + Math.max(...t.dependsOn.map(n => of(n, seen))) : 0;
-    depth.set(name, d);
-    return d;
-  };
-  const rows = new Map();
-  const nodes = tasks.map(t => {
-    const col = of(t.task);
-    const row = rows.get(col) || 0;
-    rows.set(col, row + 1);
-    return { ...t, col, row, x: col * (w + gx), y: row * (hgt + gy) };
-  });
-  const cols = Math.max(1, ...nodes.map(n => n.col + 1));
-  const maxRows = Math.max(1, ...rows.values());
-  return { nodes, w, h: hgt, width: cols * w + (cols - 1) * gx, height: maxRows * hgt + (maxRows - 1) * gy };
-}
+export { graphLayout };
 
 /** A goal's state as one short line. */
 export function goalLine(g) {
@@ -124,7 +95,7 @@ export function goalPanel(h, g, { act, select, selected }) {
   const verdict = g.verdict ? h('ul', { class: 'goal-verdict' }, g.requirements.map(r => { const v = g.verdict.find(x => x.id === r.id); return h('li', { class: v?.met ? 'met' : 'gap', text: `${r.id} ${v?.met ? '✓' : '✗'} ${r.text}${v && !v.met ? ` — ${v.reason}` : ''}` }); })) : null;
   return h('div', { class: `goal-panel g-${g.state}`, 'data-goal': g.id },
     h('p', { class: 'goal-line' }, h('strong', { text: g.title }), ' · ', h('span', { text: goalLine(g) })),
-    blocks, bar, facts, roles, g.tasks.length ? taskGraph(h, g, { select, selected }) : null, taskTable, verdict, controls, specBox);
+    blocks, bar, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, controls, specBox);
 }
 
 /** Swaps in a textarea with Save/Cancel under the spec (the board re-renders on the next snapshot anyway). */
@@ -139,32 +110,4 @@ function editSpec(h, button, g, act) {
   button.hidden = true;
   box.append(form);
   area.focus();
-}
-
-/** The plan as an SVG graph: a box per task colored by its agent's state; click opens the agent. */
-function taskGraph(h, g, { select, selected }) {
-  const L = graphLayout(g.tasks);
-  const pad = 4;
-  const svg = svgEl('svg', { class: 'goal-graph', width: L.width + pad * 2, height: L.height + pad * 2, viewBox: `${-pad} ${-pad} ${L.width + pad * 2} ${L.height + pad * 2}`, role: 'img', 'aria-label': `Task graph of goal ${g.id}` });
-  const at = new Map(L.nodes.map(n => [n.task, n]));
-  for (const n of L.nodes) for (const d of n.dependsOn) {
-    const s = at.get(d);
-    if (!s) continue;
-    const x1 = s.x + L.w, y1 = s.y + L.h / 2, x2 = n.x, y2 = n.y + L.h / 2, mx = (x1 + x2) / 2;
-    svg.append(svgEl('path', { class: 'edge', d: `M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}` }));
-  }
-  for (const n of L.nodes) {
-    const label = `${n.task}: ${n.state || 'not started'}${n.map ? ` · ${mapLine(n.map)}` : ''}${n.status ? ` · ${n.status}` : ''}${n.retries ? ` · retried ${n.retries}×` : ''}`;
-    const node = svgEl('g', { class: `node s-${n.state || 'none'}${selected && selected === n.agent ? ' selected' : ''}`, transform: `translate(${n.x} ${n.y})`, tabindex: n.agent ? '0' : null, role: n.agent ? 'button' : null, 'aria-label': label },
-      svgEl('title', {}, label),
-      svgEl('rect', { width: L.w, height: L.h, rx: 6 }),
-      svgEl('text', { x: 8, y: 14 }, n.task.length > 18 ? `${n.task.slice(0, 17)}…` : n.task),
-      svgEl('text', { x: 8, y: 27, class: 'sub' }, `${n.state || '—'}${n.map ? ` · ${mapShort(n.map)}` : n.covers.length ? ` · ${n.covers.join(',')}` : ''}`.slice(0, 22)));
-    if (n.agent) {
-      node.addEventListener('click', () => select(n.agent));
-      node.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(n.agent); } });
-    }
-    svg.append(node);
-  }
-  return h('div', { class: 'goal-graph-wrap' }, svg);
 }
