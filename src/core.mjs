@@ -103,14 +103,23 @@ const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'bra
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest', 'escalated']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
-export const isQuietEvent = (kind, text) => QUIET_KINDS.has(kind) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
+export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind === 'escalated' && String(text).includes(ESCALATE_FAILED))) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
 export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
 /** A vendor with a usage window at this % or more is skipped by the rotation (`headroomPct` in config.json). */
 const HEADROOM_PCT = 80;
+/** A local (pi) worker is escalated past this many turns (`localTurns` in config.json; PRD "Local models" phase 2). */
+const LOCAL_TURNS = 80;
+/** ...or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
+const LOCAL_GATE_ROUNDS = 3;
+const LOCAL_LOST = 2;
+/** ...or once its endpoint was down or paused this long; past the proxy's queue wait it is parked meanwhile. */
+const LOCAL_DOWN_MS = 30 * 60e3;
+/** The text of an `[escalated]` event whose respawn failed: that one wakes the delegator. */
+const ESCALATE_FAILED = 'could not be escalated';
 /** A `delegator run` delegator is rotated once its context window reaches this % (`contextPct` in config.json). */
 const CONTEXT_PCT = 60;
 /**
@@ -238,6 +247,14 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     }
     let quiet = isQuietEvent(kind, text);
     let line = String(text);
+    // A local worker that failed, was lost twice or failed its gate 3 rounds goes to a paid vendor instead of the rules.
+    const escalation = agent ? localTrigger(agentRow(agent), kind, text, data) : null;
+    if (escalation) {
+      data = { ...data, noRule: true, escalate: escalation };
+      line = `${line.slice(0, 480)} → escalating to a paid vendor (local worker: ${escalation})`;
+      quiet = true;
+      later(`escalate ${agent}`, () => escalate(agent, escalation));
+    }
     // A leftovers follow-up lost (map tasks, part 5): the rules spawn it again once; lost twice, this event wakes.
     let lostFollowup = agent && LOST_KINDS.includes(kind) && !data?.noRule ? followupOf(agent) : null;
     if (lostFollowup && planRow(lostFollowup.plan)?.state !== 'active') lostFollowup = null; // a cancelled plan: just lost
@@ -260,7 +277,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     log(`event ${kind} ${agent || ''}: ${line}`);
     const ruled = r && r.action !== 'wake' ? r : null;
     // A goal's events go to its engine (PRD "Software Factory" part 4), after the rules engine.
-    goalEvent(delegator, Number(ins.lastInsertRowid), agent, kind, String(text), data, Boolean(ruled));
+    goalEvent(delegator, Number(ins.lastInsertRowid), agent, kind, String(text), data, Boolean(ruled) || Boolean(escalation));
     return ruled;
   }
 
@@ -486,9 +503,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     vendor ||= model && impliedVendor(cfg, model);
     // What the rotation needs to move a queued agent to another vendor; null when the caller chose the vendor.
     const auto = vendor || model ? null : JSON.stringify({ mode, difficulty, allowTier: Boolean(allowTier), effort: effort ?? null });
+    // Easy work goes to a local worker first while an endpoint can take one (PRD "Local models" phase 2).
+    const where = wantHost ?? drow.host;
+    const lp = !vendor && !model && mode === 'rule' && difficulty === 'easy' && (!where || where === 'hub') ? localPick() : null;
+    if (vendor === 'local' && local) { // by name: refused when no model qualifies; a busy endpoint just queues it
+      const r = local.workerReady({ model });
+      if (r.reason) throw new Error(`No local worker now: ${r.reason}`);
+      model ||= r.model;
+    }
     const picked = (v, m) => { try { return (m ? findModel(cfg, v, m) : pick(cfg, v, mode, difficulty)).id; } catch { return null; } };
-    vendor ||= rotate(cfg, v => picked(v, model));
-    const entry = checkTier(cfg, vendor, model ? findModel(cfg, vendor, model) : pick(cfg, vendor, mode, difficulty), allowTier);
+    vendor ||= lp ? 'local' : rotate(cfg, v => picked(v, model));
+    const entry = checkTier(cfg, vendor, model ? findModel(cfg, vendor, model) : lp ? findModel(cfg, 'local', lp.model) : pick(cfg, vendor, mode, difficulty), allowTier);
     const eff = effortFor(cfg, vendor, entry, effort);
     if (vendor === 'local' && entry.ctx != null && entry.ctx < WORKER_MIN_CTX) throw new Error(`local ${entry.id} has ${entry.ctx} tokens of context; a worker needs at least ${WORKER_MIN_CTX} (raise --ctx-size on ${entry.endpoint})`);
     if (!brief?.trim()) throw new Error('Brief is empty');
@@ -556,6 +581,166 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const v = tried.find(v => roomy(v, modelOf(v))) || tried.find(v => !refused(v, modelOf(v))) || tried[0] || nextVendor(db, cfg);
     kvSet(db, 'rr_vendor', v);
     return v;
+  }
+
+  // ---------- local workers (PRD "Local models" phase 2) ----------
+  /** The endpoint a local model belongs to. */
+  const localEndpoint = (model, cfg = models()) => cfg.vendors.local?.models.find(m => m.id === model)?.endpoint ?? null;
+  /**
+   * endpoint → the local worker on it (this host; a paused one parked for room holds nothing). `queued`: queued ones
+   * count too (a spawn's choice). One local worker per endpoint: its GPU runs one request at a time.
+   */
+  function localBusy({ except = null, queued = false } = {}) {
+    const cfg = models(), out = new Map();
+    for (const r of db.prepare(`SELECT id, model FROM agents WHERE vendor = 'local' AND host = 'hub' AND ${notIn} AND (${inActive}${queued ? " OR state = 'queued'" : ''}) ORDER BY rowid`).all(ids(except), ...ACTIVE)) {
+      const ep = localEndpoint(r.model, cfg);
+      if (ep && !out.has(ep)) out.set(ep, r.id);
+    }
+    return out;
+  }
+  local?.setWorkers?.(() => Object.fromEntries(localBusy()));
+  /** May a local worker of `model` start now: its endpoint ready (when this broker knows endpoints) and free. */
+  function localFree(model, except = null) {
+    const busy = localBusy({ except });
+    if (!local) return !busy.has(localEndpoint(model));
+    return !local.workerReady({ model, busy }).reason;
+  }
+  /** Why a queued local worker waits, or null. */
+  function localWait(a) {
+    if (a.vendor !== 'local' || localFree(a.model)) return null;
+    const busy = localBusy();
+    return local ? local.workerReady({ model: a.model, busy }).reason : `${busy.get(localEndpoint(a.model))} runs on its endpoint`;
+  }
+  /** The rotation's pick for an easy task: {endpoint, model} while an endpoint can take a worker, else null. */
+  function localPick() {
+    if (!local || isDisabled(models(), 'local')) return null;
+    const r = local.workerReady({ busy: localBusy({ queued: true }) });
+    return r.reason ? null : r;
+  }
+  const localTurns = () => { const n = Number(host.localTurns?.() ?? LOCAL_TURNS); return Number.isInteger(n) && n > 0 ? n : LOCAL_TURNS; };
+  /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating}. */
+  const localState = (id) => { try { return JSON.parse(kvGet(db, `local-worker:${id}`) || '{}') || {}; } catch { return {}; } };
+  const setLocalState = (id, patch) => kvSet(db, `local-worker:${id}`, JSON.stringify({ ...localState(id), ...patch }));
+  /** A local implementer's event that escalates it: why, else null. Counts its exits and failed gate rounds. */
+  function localTrigger(a, kind, text, data) {
+    if (satellite || a?.vendor !== 'local' || a.role !== 'impl' || a.host !== 'hub' || a.escalated || localState(a.id).escalating) return null;
+    if (kind === 'failed') return `failed: ${String(data?.error || text).replace(/^\S+ failed:? */, '').slice(0, 120)}`;
+    if (kind === 'exited') {
+      if (data?.ruleFailed) return 'lost, and restarting it failed'; // its rule's restart failed: the same exit again
+      const lost = (localState(a.id).lost || 0) + 1;
+      setLocalState(a.id, { lost });
+      return lost >= LOCAL_LOST ? `lost ${lost} times` : null;
+    }
+    if (kind === 'gate-failed' && data?.job != null) {
+      const gates = [...new Set([...(localState(a.id).gates || []), data.sha ?? data.job])];
+      setLocalState(a.id, { gates });
+      return gates.length >= LOCAL_GATE_ROUNDS ? `failed its gate ${gates.length} rounds` : null;
+    }
+    return null;
+  }
+  /** The model the rotation's next paid vendor runs at tier 1 (closest tier if it has none). */
+  const tierOne = (cfg, v) => { const ms = cfg.vendors[v]?.models || []; return ms.find(m => m.tier === 1) || [...ms].sort((x, y) => Math.abs(x.tier - 1) - Math.abs(y.tier - 1))[0] || null; };
+  /**
+   * A local worker is killed and its task respawned once on the rotation's next paid vendor at tier 1, from its branch
+   * (what it has is committed and pushed first). A plan or goal task stays that task; mail to the old id reaches the
+   * new one. `[escalated]` is quiet unless the respawn fails (then the local worker is left as it is). The ended row
+   * keeps `escalated` (JSON {why, to}), which the self-improvement loop records as a local failure.
+   */
+  async function escalate(id, why, tries = 0) {
+    const a0 = agentRow(id);
+    if (!a0 || a0.vendor !== 'local' || a0.escalated || ENDED.includes(a0.state) || localState(id).escalating) return null;
+    if (changing.has(id) || merging.has(id)) { // another lifecycle action first
+      if (tries < 20) { const t = setTimeout(() => escalate(id, why, tries + 1).catch(e => log(`escalate ${id}: ${e.message}`)), 3000); t.unref?.(); }
+      return null;
+    }
+    setLocalState(id, { escalating: true });
+    return lifecycle(id, async a => {
+      let made, vendor, entry, from = null;
+      try {
+        if (a.dir && a.slot) {
+          try {
+            await commitFor(a, 'wip: local worker escalated (hauptling)');
+            await pushBranch(a);
+            from = a.branch;
+          } catch (e) { log(`escalate ${a.id}: keeping its branch failed: ${e.message}`); }
+        }
+        const cfg = models();
+        vendor = rotate(cfg, v => tierOne(cfg, v)?.id ?? null);
+        entry = tierOne(cfg, vendor);
+        if (!entry) throw new Error(`no ${vendor} model`);
+        await readPlanSlots();
+        const p = a.plan && planRow(a.plan);
+        const task = p?.state === 'active' && a.task && taskAgent(p.id, a.task)?.id === a.id ? taskSpecOf(p, a.task) : null;
+        made = allOrNothing(() => {
+          let r;
+          if (task) {
+            const { testWriter: _tw, ...spec } = task;
+            r = spawnRows(taskSpawn(p.delegator, p.id, { ...spec, vendor, model: entry.id }, false, planReqs(p)));
+          } else {
+            r = spawnRows({ delegator: a.delegator, vendor, model: entry.id, repo: a.repo, base: a.base || undefined, brief: a.brief, title: a.title, gpu: Boolean(a.gpu), host: a.want_host || undefined, review: Boolean(a.review), allowTier: true });
+          }
+          if (from) update(r.id, { start_from: from });
+          db.prepare('INSERT INTO aliases (old, new) VALUES (?, ?)').run(a.id, r.id);
+          update(a.id, { escalated: JSON.stringify({ why, to: r.id, at: now() }) });
+          return r;
+        });
+      } catch (e) {
+        setLocalState(a.id, { escalating: 'failed' });
+        emit(a.delegator, a.id, 'escalated', `${a.id} ${ESCALATE_FAILED} (${why}): ${shortError(e.message)}. It is left as it is: \`hauptling restart ${a.id}\`, or kill it and spawn the task on a paid vendor.`, now(), { why, failed: true, noRule: true });
+        return null;
+      }
+      await cleanup(a, 'handed-off', { resumeQueue: false });
+      setStatus(a.id, `escalated: ${why} → ${made.id}`.slice(0, STATUS_MAX));
+      const slug = githubSlug(a.repo);
+      if (slug && a.pr_number && github.prClose) Promise.resolve(github.prClose(slug, a.pr_number, `Escalated (${why}): ${made.id} goes on from this branch (hauptling).`)).catch(e => log(`close PR ${a.id}: ${e.message}`));
+      emit(a.delegator, a.id, 'escalated', `${a.id} (local ${a.model}) escalated: ${why} → ${made.id} (${vendor} ${entry.id})${from ? `, going on from ${from}` : ', from base'}`, now(), { why, to: made.id, vendor, model: entry.id, from, plan: a.plan || null, task: a.task || null, noRule: true });
+      await startQueued(a.delegator);
+      return { escalated: a.id, to: made.id, vendor, model: entry.id, from };
+    });
+  }
+  /** Parks a local worker whose endpoint stays away (it resumes when the endpoint is back). */
+  async function parkLocal(a, why) {
+    await freeze({ agent: a.id });
+    changing.add(a.id);
+    try { if (await parkPaused(a.id, null, `${why}; it resumes when the endpoint is back`)) setLocalState(a.id, { parked: true }); }
+    finally { changing.delete(a.id); }
+  }
+  /**
+   * Every minute (hub): a local worker whose endpoint is down or paused waits (its requests queue in the proxy) up to
+   * the proxy's wait, is parked after it and escalated after LOCAL_DOWN_MS; parked ones resume once it is back. A local
+   * worker past `localTurns` turns is escalated. kv `local:unavail:<endpoint>` = since when it is away.
+   */
+  async function localWatch(at = Date.now()) {
+    if (!local || satellite) return;
+    const cfg = models();
+    const running = db.prepare("SELECT * FROM agents WHERE vendor = 'local' AND role = 'impl' AND host = 'hub' AND escalated IS NULL AND state IN ('working', 'blocked', 'paused')").all()
+      .filter(a => a.state !== 'paused' || (a.parked && localState(a.id).parked));
+    for (const e of local.list().endpoints) {
+      const key = `local:unavail:${e.name}`;
+      const mine = running.filter(a => localEndpoint(a.model, cfg) === e.name);
+      if (!e.paused && e.up !== false) {
+        kvDel(db, key);
+        for (const a of mine.filter(x => x.state === 'paused')) {
+          setLocalState(a.id, { parked: false });
+          await unpause({ agent: a.id }).catch(err => log(`local: resuming ${a.id}: ${err.message}`));
+        }
+        continue;
+      }
+      let since = Date.parse(kvGet(db, key) || '');
+      if (!Number.isFinite(since)) { since = at; kvSet(db, key, new Date(at).toISOString()); }
+      const away = `${e.name} ${e.paused ? 'paused' : 'down'}`;
+      for (const a of mine) {
+        if (at - since >= LOCAL_DOWN_MS) await escalate(a.id, `${away} for ${Math.round((at - since) / 60e3)} min`).catch(err => log(`escalate ${a.id}: ${err.message}`));
+        else if (at - since >= (local.waitMs ?? 600e3) && a.state === 'working' && !changing.has(a.id)) await parkLocal(a, `local endpoint ${away}`).catch(err => log(`local: parking ${a.id}: ${err.message}`));
+      }
+    }
+    if (!host.transcriptSources) return;
+    const budget = localTurns();
+    for (const a of running.filter(x => x.state !== 'paused' && x.session_id)) {
+      const file = improve.liveTranscriptFile({ sources: host.transcriptSources({ slot: a.slot, vendor: a.vendor, id: a.id }), vendor: a.vendor, sessionId: a.session_id });
+      const turns = file ? improve.turnCount(file) : null;
+      if (turns != null && turns > budget) await escalate(a.id, `passed ${budget} turns (${turns})`).catch(err => log(`escalate ${a.id}: ${err.message}`));
+    }
   }
 
   // ---------- placement (PRD "Part 2") ----------
@@ -708,7 +893,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const smallFixPoints = () => { const n = Number(host.smallFixPoints?.() ?? SMALL_FIX_POINTS); return Number.isFinite(n) && n >= 0 ? n : SMALL_FIX_POINTS; };
   const headroom = (vendor, model) => !over(vendor, model, headroomPct()).length;
   /** May the rotation give this vendor a worker (running `model`) now? API billing ignores the windows. */
-  const roomy = (vendor, model) => !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model)));
+  const roomy = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model))));
   /** Only a vendor the rotation chose is held below 100%; an unparking agent was already running. */
   const headroomGated = (a) => Boolean(a.auto) && !a.unpark;
   /** The model each vendor would run for queued agent `a`: its own, or what the rotation would pick elsewhere. */
@@ -848,8 +1033,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     return freed;
   }
-  /** Parks a frozen worker for `by`: session saved, container removed; it stays paused. The caller holds `changing`. */
-  async function parkPaused(id, by) {
+  /** Parks a frozen worker for `by`: session saved, container removed; it stays paused. The caller holds `changing`. `why`: another reason than a slot. */
+  async function parkPaused(id, by, why = null) {
     const a = agentRow(id);
     if (!a || a.state !== 'paused' || isHeld(a) || !a.slot || a.host !== 'hub') return false;
     let saved = [];
@@ -860,7 +1045,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // A reported worker is an ordinary parked one from here; one mid-task resumes when unpaused.
     update(id, cur.paused_state === 'done' ? { paused_state: 'parked', idle: 0 } : { parked: 1, idle: 0 });
     setStatus(id, `paused (parked): ${a.title}`.slice(0, STATUS_MAX));
-    emit(a.delegator, id, 'parked', `${id} parked: paused, slot needed by ${by}${saved.length ? '' : ' (no session saved: it will start fresh)'}. \`hauptling unpause ${id}\` queues it again.`);
+    emit(a.delegator, id, 'parked', `${id} parked: ${why || `paused, slot needed by ${by}`}${saved.length ? '' : ' (no session saved: it will start fresh)'}. \`hauptling unpause ${id}\` queues it again.`);
     return true;
   }
 
@@ -880,6 +1065,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (stranded(a)) return `waiting: ${a.vendor} is disabled; it moves when an enabled vendor can take it`;
     const holders = (vendor) => db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND (? IS NULL OR vendor = ?) AND ${inActive} ORDER BY slot, id`).all(vendor, vendor, ...ACTIVE);
     if (workerCount() >= maxWorkers()) return `waiting for a free worker (maxWorkers ${maxWorkers()}, busy: ${holders(null).map(w => w.id).join(', ')})`;
+    const lw = localWait(a);
+    if (lw) return `waiting for local: ${lw}`;
     if (!slotsFor(a).length) {
       const busy = [...holders(a.vendor).map(w => `${w.slot} busy: ${w.id}`), ...slots().filter(s => held.get(`${s}:${a.vendor}`) === 'refreshing usage').map(s => `${s} refreshing usage`)];
       return `waiting for a free ${a.vendor} slot${busy.length ? ` (${busy.join(', ')})` : ''}`;
@@ -976,7 +1163,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const b = budgetState(vendor);
     return !b || (b.spent < b.stop_at && !keyOut(vendor)) ? 'api' : 'plan';
   }
-  const startable = (vendor, model) => !refused(vendor, model) && (billingFor(vendor, model) === 'api' || !exhausted(vendor, model));
+  const startable = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || !exhausted(vendor, model)));
   /** { tier, name } of the vendor's API ceiling, else null. */
   function ceiling(vendor) {
     const tier = getKey(vendor) && getUpTo(vendor);
@@ -3603,7 +3790,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return { ...goals.pointsRoom(use, enabledVendors(models())), use };
   }
   /** A queued agent whose goal has spent its points on the agent's vendor (`room`: its goal's goalRoom). */
-  const pointsCapped = (a, room = goalRoom(goalOf(a.delegator))) => Boolean(room) && !room.room.includes(a.vendor);
+  const pointsCapped = (a, room = goalRoom(goalOf(a.delegator))) => Boolean(room) && a.vendor !== 'local' && !room.room.includes(a.vendor); // local costs no points
   /**
    * A queued goal agent at its goal's cap on its vendor moves to the next enabled vendor with room under the caps
    * and a free slot here, at the same tier (a rotation-chosen one as the rotation would pick). The planner (it
@@ -4309,6 +4496,7 @@ ${footer}`;
       'review-stuck': () => `${agent} (task ${a?.task || '?'}): its review still requests changes after the fix rounds. Mail it what to do, or amend.`,
       report: () => (data.status === 'partial' ? `${agent} (task ${a?.task || '?'}) reported partial work: ${String(a?.report || text).slice(0, 160)}. Mail it what to finish, or amend.` : null),
       'gate-error': () => `${agent}: ${String(text).slice(0, 180)}`,
+      escalated: () => (data.failed ? `${agent} (task ${a?.task || '?'}, a local worker): ${String(text).slice(0, 200)}` : null),
       'map-sample': () => `${agent} (script map ${a?.task || '?'}): its sample run didn't come out clean (${data.counts ? countsLine(data.counts) : data.flow || '?'}); \`hauptling goal status\` shows its digest. Fix the script, then \`hauptling goal map-script ${a?.task || 'TASK'} FILE\`.`,
       'map-rework': () => `${agent} (script map ${a?.task || '?'}) is needed again but has no worker: ${String(text).replace(/^.*?is needed again /, '').slice(0, 160)}`,
       'checks-weak': () => `${agent} (task ${a?.task || '?'}): ${String(text).replace(/^\S+: /, '').slice(0, 170)}. Mail it stronger tests, or amend the task's checks.`,
@@ -6811,6 +6999,7 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     syncTests();
     goalTick();
     await reviewTurnBudget().catch(e => log(`review turns: ${e.message}`));
+    await localWatch().catch(e => log(`local workers: ${e.message}`));
     for (const a of db.prepare("SELECT * FROM agents WHERE state IN ('done','parked','working','queued','spawning','blocked') AND pr_number IS NOT NULL AND host = 'hub'").all()) {
       if (!['done', 'parked', 'working'].includes(a.state) && !peerWoken(a.id)) continue;
       try {
@@ -7278,5 +7467,5 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
   if (satellite) syncTests();
 
-  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker };
+  return { call, authenticate, emit, goalPanel: () => db.prepare("SELECT id FROM goals WHERE state NOT IN ('done', 'killed') OR COALESCE(done_at, updated_at) >= ? ORDER BY created_at DESC LIMIT 30").all(new Date(Date.now() - 7 * 86400e3).toISOString()).map(x => goalStatus({ goal: x.id })), planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, syncTests, freeSlots, headroomNote, blockerNote, planWaits, mapPanel, spend, testProgress, testScale, testWaits, repoCosts, hostCounts, gpuSample, poll, watch, watchTests, startQueued, bus, askForPage, answer, pump, recover, gpuReady, refreshUsage, refreshAllUsage, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate };
 }

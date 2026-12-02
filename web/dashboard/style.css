@@ -3,13 +3,13 @@
   color-scheme: dark;
   --bg: #161615; --panel: #1f1f1d; --line: #33322f; --text: #e8e7e3; --muted: #9a9993;
   --accent: #7ea2ff; --ok: #5cc28a; --bad: #ff7a6b; --warn: #f0b04a; --idle: #7d7c77; --on-accent: #10131c;
-  --v-claude-bg: #d98a5f; --v-claude-fg: #1c1209; --v-codex-bg: #5cc2b4; --v-codex-fg: #07201c; --v-agy-bg: #a98bf0; --v-agy-fg: #170d33; --v-unknown-bg: #5e5d59; --v-unknown-fg: #f2f1ed;
+  --v-claude-bg: #d98a5f; --v-claude-fg: #1c1209; --v-codex-bg: #5cc2b4; --v-codex-fg: #07201c; --v-agy-bg: #a98bf0; --v-agy-fg: #170d33; --v-local-bg: #9fb86a; --v-local-fg: #141c06; --v-unknown-bg: #5e5d59; --v-unknown-fg: #f2f1ed;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 :root[data-theme=light] {
   color-scheme: light;
   --bg: #f6f6f4; --panel: #ffffff; --line: #e3e2de; --text: #1d1d1b; --muted: #6b6a66;
-  --v-claude-bg: #b4532a; --v-claude-fg: #fff; --v-codex-bg: #0f7a6c; --v-codex-fg: #fff; --v-agy-bg: #6f48d0; --v-agy-fg: #fff; --v-unknown-bg: #6e6d68; --v-unknown-fg: #fff;
+  --v-claude-bg: #b4532a; --v-claude-fg: #fff; --v-codex-bg: #0f7a6c; --v-codex-fg: #fff; --v-agy-bg: #6f48d0; --v-agy-fg: #fff; --v-local-bg: #55702a; --v-local-fg: #fff; --v-unknown-bg: #6e6d68; --v-unknown-fg: #fff;
   --accent: #2f5fd0; --ok: #2e7d4f; --bad: #c0392b; --warn: #b26b00; --idle: #8a8984; --on-accent: #fff;
 }
 * { box-sizing: border-box; }
@@ -138,6 +138,7 @@ body.resizing { user-select: none; }
 .mini-icon.ring-claude { border-color: var(--v-claude-bg); }
 .mini-icon.ring-codex { border-color: var(--v-codex-bg); }
 .mini-icon.ring-agy { border-color: var(--v-agy-bg); }
+.mini-icon.ring-local { border-color: var(--v-local-bg); }
 .mini-icon.ring-unknown { border-color: var(--v-unknown-bg); }
 .mini-dots { display: grid; grid-template-columns: repeat(3, 12px); grid-auto-rows: 12px; }
 .mini-dot { display: grid; place-items: center; width: 12px; height: 12px; padding: 0; background: none; border: 0; border-radius: 50%; }
@@ -361,6 +362,7 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 .v-claude { background: var(--v-claude-bg); color: var(--v-claude-fg); }
 .v-codex { background: var(--v-codex-bg); color: var(--v-codex-fg); }
 .v-agy { background: var(--v-agy-bg); color: var(--v-agy-fg); }
+.v-local { background: var(--v-local-bg); color: var(--v-local-fg); }
 .v-unknown { background: var(--v-unknown-bg); color: var(--v-unknown-fg); }
 .card .aid .mono { overflow-wrap: anywhere; }
 .prefer { display: block; margin: 0 0 12px; }

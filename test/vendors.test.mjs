@@ -6,6 +6,7 @@ test('vendorBadge maps the known vendors', () => {
   assert.deepEqual(vendorBadge('claude'), { key: 'claude', label: 'Claude', glyph: 'C' });
   assert.equal(vendorBadge('codex').glyph, 'X');
   assert.equal(vendorBadge('agy').glyph, 'G');
+  assert.equal(vendorBadge('local').glyph, 'L');
 });
 
 test('vendorBadge falls back to a neutral "?" badge', () => {

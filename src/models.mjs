@@ -99,7 +99,8 @@ export function setLocalEndpoint(name, url, override = join(home(), 'models.json
 /** Switches a vendor off for new work (`vendors.<v>.enabled: false` in the override file) or back on (removes it). */
 export function setVendorEnabled(vendor, enabled, override = join(home(), 'models.json')) {
   const cfg = loadModels(override);
-  if (!Object.hasOwn(cfg.vendors, vendor)) throw new Error(`Unknown vendor ${vendor} (have: ${Object.keys(cfg.vendors).join(', ')})`);
+  // `local` (pi workers on local endpoints) isn't in `vendors` until disabled; it is never the last enabled one.
+  if (!Object.hasOwn(cfg.vendors, vendor) && vendor !== 'local') throw new Error(`Unknown vendor ${vendor} (have: ${[...Object.keys(cfg.vendors), 'local'].join(', ')})`);
   if (!enabled && enabledVendors(cfg).every(v => v === vendor)) throw new Error(`${vendor} is the last enabled vendor: enable another one before disabling it`);
   editOverride(override, cur => {
     if (!enabled) { ((cur.vendors ||= {})[vendor] ||= {}).enabled = false; return; }

@@ -616,7 +616,10 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
           .filter(x => x.limits.length);
       }
     }
-    return { vendors, local: local?.chips() || [], spend: spend(), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
+    // Vendor `local` (pi workers, PRD "Local models" phase 2): its own card, not a paid vendor (no sign-ins or windows).
+    const chips = local?.chips() || [];
+    const localVendor = chips.length || core.vendorOff('local') ? { vendor: 'local', enabled: !core.vendorOff('local'), endpoints: chips } : null;
+    return { vendors, local: chips, localVendor, spend: spend(), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
   }
 
   /** The Hosts panel: each satellite's link state, sign-ins, free slots, GPU and live workers against its cap. */

@@ -258,6 +258,8 @@ const ADDED_COLUMNS = [
   ['goals', ['notes TEXT', 'notes_at TEXT', 'notes_by TEXT']],
   // Fewer, smaller turns: per-turn measures of an agent's transcript (src/improve.mjs TURN_METRICS).
   ['agent_metrics', ['turns INTEGER', 'ctx_avg INTEGER', 'ctx_max INTEGER', 'parallel_share REAL', 'big_outputs INTEGER']],
+  // Local models phase 2: a local (pi) worker escalated to a paid vendor, JSON {why, to, at}; its metrics' state is 'escalated'.
+  ['agents', ['escalated TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
@@ -327,7 +329,7 @@ export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
 
 /** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends. */
-export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait', 'rules', 'allowed', 'protected-told', 'rerun-of', 'review-facts', 'rebased', 'planner-digest', 'checks-told'];
+export const AGENT_KV_PREFIXES = ['screen', 'held-gate', 'held-land', 'held-merge', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'cleared', 'dep-lost', 'stack-wait', 'rules', 'allowed', 'protected-told', 'rerun-of', 'review-facts', 'rebased', 'planner-digest', 'checks-told', 'local-worker'];
 export function kvCleanAgent(db, id) {
   const del = db.prepare('DELETE FROM kv WHERE key = ?');
   // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.

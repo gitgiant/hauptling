@@ -1292,11 +1292,28 @@ async function loadUsage() {
             h('button', { disabled: Boolean(s.busy), title: s.busy ? `Locked while ${s.busy} runs: refresh tokens rotate, so a second sign-in could sign it out mid-task.` : s.login, onclick: () => startLogin(s.slot, v.vendor) }, s.signed_in ? 'Sign in again' : 'Sign in'),
             s.signed_in ? h('button', { disabled: Boolean(s.busy), title: s.busy ? `Locked while ${s.busy} runs.` : `Removes ${s.slot}'s ${v.vendor} sign-in, so "Sign in" asks for an account. To switch accounts, do it for every sign-in listed here.`, onclick: () => signOut(s.slot, v.vendor) }, 'Sign out') : null,
             s.busy ? h('span', { class: 'resets', text: `locked: ${s.busy} running` }) : null))));
-    })));
+    }), u.localVendor ? localVendorCard(u.localVendor) : null));
     renderSpend(u.spend);
     renderHosts(u.hosts);
   } catch (e) { if (state.view === 'usage') toast(e.message, true); }
   finally { usageTimer = setTimeout(loadUsage, state.view === 'usage' ? 15e3 : 30e3); }
+}
+/** Vendor `local`: pi workers on the local endpoints (tier 0, free, one per endpoint); no sign-ins, no usage windows. */
+function localVendorCard(v) {
+  const on = v.enabled !== false;
+  return h('section', { class: 'vendor' },
+    h('h3', { text: 'local' }),
+    h('div', { class: 'vstate' },
+      on ? null : h('span', { class: 'no', text: 'Disabled: no new local workers' }),
+      h('button', { 'aria-label': `${on ? 'Disable' : 'Enable'} local`,
+        title: on ? 'No new local workers; running ones and those queued for it by name keep going.' : 'Easy tasks may go to a local worker again.',
+        onclick: () => setVendor('local', !on) }, on ? 'Disable' : 'Enable')),
+    h('p', { class: 'resets', text: 'Tier 0, $0, no usage windows. Easy tasks go here first while an endpoint is up; one worker per endpoint. Pause: hauptling local pause' }),
+    v.endpoints.length ? v.endpoints.map(e => h('div', { class: 'slotrow' },
+      h('span', { class: 'mono', text: e.name }),
+      h('span', { class: e.state === 'up' ? 'ok' : 'no', title: e.error || null, text: e.state }),
+      h('span', { class: 'resets', text: e.worker ? `worker: ${e.worker}` : 'no worker' })))
+    : h('p', { class: 'resets', text: 'No local endpoints. Add one: hauptling local add NAME URL' }));
 }
 /** "up to sonnet (tier 2)" for a vendor whose API key has a ceiling. */
 const upTo = (v) => `up to ${v.up_to.name} (tier ${v.up_to.tier})`;
