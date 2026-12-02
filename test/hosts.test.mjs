@@ -296,7 +296,7 @@ test('without satellites the hub answers as before and has none to list', async 
 
 // ---------- part 2: placement, commands, mirror ----------
 
-/** A worker host that records what it is asked to do; the dashboard's diff is canned, test jobs pass. */
+/** A worker host that records what it is asked to do; test jobs pass (git runs on real clones: test/clone-fixture.mjs). */
 function fakeHost({ gpu = false } = {}) {
   const calls = [];
   const typed = [];
@@ -304,11 +304,6 @@ function fakeHost({ gpu = false } = {}) {
     calls, typed, workRoot: '/hl/work',
     async run(slot, argv) {
       calls.push([slot, ...argv]);
-      // The dashboard's own diff (core's git runs on real clones: test/clone-fixture.mjs).
-      const g = argv[0] === 'git' ? argv.slice(3) : null;
-      if (g?.[0] === 'merge-base') return { stdout: 'abc1234def567\n' };
-      if (g?.[0] === 'diff' && g[1] === '--stat=120') return { stdout: ' a.txt | 1 +\n' };
-      if (g?.[0] === 'diff') return { stdout: 'diff --git a/a.txt b/a.txt\n+made on sat1\n' };
       if (argv[0] === 'cat') throw new Error('no file');
       return { stdout: '' };
     },
@@ -882,11 +877,14 @@ test('hauptling attach on the hub relays a satellite agent: screen, keys, Ctrl-]
 });
 
 test('diff and events of a satellite agent come through the link; offline they say so', async (t) => {
-  const { hub, sat, spawn, satRow } = await twoHosts(t);
+  const { hub, sat, clones, spawn, satRow } = await twoHosts(t);
   const { id } = await spawn();
   await waitFor(() => hub.db.prepare('SELECT dir FROM agents WHERE id = ?').get(id).dir, 'dir mirrored');
+  clones.started(id);
+  clones.reset(id);
+  clones.commit(id, { 'a.txt': 'made on sat1\n' });
   const d = (await hub.dashReq(`/dash/agent/${id}/diff`)).json;
-  assert.equal(d.stat, ' a.txt | 1 +\n');
+  assert.match(d.stat, /^ a\.txt \| 1 \+\n/);
   assert.deepEqual(d.files.map(f => f.path), ['a.txt']);
   assert.match(d.files[0].patch, /made on sat1/);
 
