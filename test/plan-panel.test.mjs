@@ -85,7 +85,11 @@ test('Retry only for lost tasks, after confirm', () => {
   assert.deepEqual(no.calls, []);
 });
 
-test('Detach for an unmerged task with dependencies', () => {
+test('Detach for an unmerged task with dependencies, after confirm', () => {
+  const no = render(plan(), { yes: false });
+  buttons(no.el, 'Detach')[0].attrs.onclick();
+  assert.equal(no.asked.length, 1);
+  assert.deepEqual(no.calls, []);
   const p = plan();
   p.tasks.push({ task: 'done', agent: 'a_d', state: 'merged', dependsOn: ['api'] });
   const { el, calls } = render(p);

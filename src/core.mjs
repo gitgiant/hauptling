@@ -3241,17 +3241,19 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     return { task: name, ...(name !== a.task ? { batchTask: a.task } : {}), ...(followupOf(a.id) ? { isFollowup: true } : {}), ...mapShow(p, t) };
   }
 
-  /** `hauptling plan retry P TASK`: a killed, failed or closed task is spawned again; its dependents follow the task name. */
+  /** `hauptling plan retry P TASK`: a killed, failed, closed or exited task is spawned again; its dependents follow the task name. */
   async function planRetry({ plan, task, vendor, model, brief }) {
     const p = mustPlan(plan);
     if (p.state !== 'active') throw new Error(`Plan ${p.id} is ${p.state}`);
     const tasks = planTasks(p);
     const t = taskSpecOf(p, task);
     if (!t) throw new Error(`Plan ${p.id} has no task ${task} (has: ${tasks.map(x => x.name).join(', ')})`);
-    const cur = taskAgent(p.id, task);
-    if (cur && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed or closed task`);
+    let cur = taskAgent(p.id, task);
+    if (cur && cur.state !== 'exited' && !TASK_LOST.includes(cur.state)) throw new Error(`${task} is ${cur.state} (${cur.id}): retry is for a killed, failed, closed or exited task`);
+    if (brief != null && !String(brief).trim()) throw new Error('Brief is empty'); // before an exited worker is given up
+    if (brief != null && t.map?.script && !followupOf(cur?.id)) throw new Error(`${task} is a script map: amend the plan to change it`);
+    if (cur?.state === 'exited') cur = await giveUpExited(cur);
     if (cur && followupOf(cur.id)) { // a lost leftovers follow-up: spawned again, its brief and start kept
-      if (brief != null && !String(brief).trim()) throw new Error('Brief is empty');
       const r = await spawnFollowup(cur, 'leftovers-lost', { retry: true, vendor, model, brief });
       if (!r) throw new Error(`${task}'s follow-up ${cur.id} can't be spawned again now`);
       return r;
@@ -3262,9 +3264,8 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     if (model) { spec.model = model; if (!vendor) delete spec.vendor; }
     if (vendor) spec.vendor = vendor;
     if (brief != null) {
-      if (!String(brief).trim()) throw new Error('Brief is empty');
       // A map task's --brief is its batches' brief.
-      if (spec.map) { if (spec.map.script) throw new Error(`${task} is a script map: amend the plan to change it`); spec.map = { ...spec.map, brief: String(brief) }; }
+      if (spec.map) spec.map = { ...spec.map, brief: String(brief) };
       else { spec.brief = String(brief); delete spec.goal; delete spec.acceptance; delete spec.notes; }
     }
     await readPlanSlots();
@@ -3280,11 +3281,24 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
     const now_ = agentRow(mail.resolve(db, made.id));
     return { plan: p.id, task, id: now_.id, replaces: cur?.id ?? null, state: now_.state };
   }
+  /** An exited worker still holds its slot: it is killed (on its host) before its task is retried. Its row after. */
+  async function giveUpExited(a) {
+    if (a.host !== 'hub' && hub) {
+      await onItsHost('kill', kill)({ agent: a.id });
+      if (!ENDED.includes(agentRow(a.id).state)) update(a.id, { state: 'killed', idle: 0 }); // its state isn't mirrored yet
+    } else {
+      // No `[killed]` event: on a goal's plan it would retry the task a second time.
+      await lifecycle(a.id, async x => {
+        if (x.state !== 'exited') throw new Error(`${x.task} is ${x.state} (${x.id}) now: not retried`);
+        await cleanup(x, 'killed', { resumeQueue: false });
+      });
+    }
+    return agentRow(a.id);
+  }
   /** A lost batch of a map task, spawned again (its `--vendor/--model/--brief` kept for later retries of it). */
   async function batchRetry(p, mapName, task, cur, { vendor, model, brief }) {
     const rec = mapRec(p, mapName);
     if (!rec?.batches?.length) throw new Error(`Map task ${mapName} has no batches now: retry ${mapName} itself`);
-    if (brief != null && !String(brief).trim()) throw new Error('Brief is empty');
     const batches = rec.batches.map(b => {
       if (b.name !== task) return b;
       const nb = { ...b };

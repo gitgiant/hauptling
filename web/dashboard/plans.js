@@ -17,8 +17,8 @@ export function planLine(p) {
 export function planPanel(h, p, { act, select, selected = null, svg, confirm = (text) => globalThis.confirm(text) }) {
   const live = p.state === 'active';
   const button = (text, title, onclick) => h('button', { type: 'button', class: 'minibtn', title, onclick }, text);
-  const retry = (t) => { if (confirm(`Retry task ${t.task}?`)) act('plan.retry', { plan: p.plan, task: t.task }, `${t.task}: retry`); };
-  const detach = (t) => act('plan.detach', { plan: p.plan, task: t.task }, `${t.task}: detach`);
+  const retry = (t) => { if (confirm(`Retry task ${t.task}?${t.state === 'exited' ? ' Its exited worker is killed first: uncommitted work is lost.' : ''}`)) act('plan.retry', { plan: p.plan, task: t.task }, `${t.task}: retry`); };
+  const detach = (t) => { if (confirm(`Detach task ${t.task}? It stops waiting for ${t.dependsOn.join(', ')}.`)) act('plan.detach', { plan: p.plan, task: t.task }, `${t.task}: detach`); };
   const row = (t) => h('li', {},
     h('div', { class: 'plan-row' },
       t.agent

@@ -163,6 +163,21 @@ test('completed and cancelled plans expire from the board one day after ending',
   assert.deepEqual((await dash.snapshot()).plans, []);
 });
 
+test('dashboard plan.retry takes an exited task: its worker is killed, freeing the slot', async (t) => {
+  const { db, submit, post } = await setup(t);
+  const { plan, tasks } = await submit([task('api'), task('ui', { dependsOn: ['api'] })]);
+  const api = tasks.find(row => row.task === 'api').id;
+  db.prepare("UPDATE agents SET state = 'exited' WHERE id = ?").run(api);
+  const retried = await post('plan.retry', { plan, task: 'api' });
+  assert.equal(retried.code, 200, retried.json.error);
+  assert.equal(retried.json.result.replaces, api);
+  assert.notEqual(retried.json.result.state, 'queued', 'the old worker no longer holds a place');
+  const old = db.prepare('SELECT state, slot FROM agents WHERE id = ?').get(api);
+  assert.equal(old.state, 'killed');
+  const now = db.prepare('SELECT slot FROM agents WHERE id = ?').get(retried.json.result.id);
+  assert.equal(now.slot, old.slot, 'the freed slot is used again');
+});
+
 test('dashboard plan actions require the header and goal plans use goal.task', async (t) => {
   const { db, core, submit, goalPlan, post } = await setup(t);
   const { plan, tasks } = await submit([task('api'), task('ui', { dependsOn: ['api'] })]);
