@@ -86,8 +86,8 @@ const CHECKS = [
     const noStuck = b && /^waiting (for the |for headroom )/.test(b)
       || b && /^waiting: .* is (paused|disabled)/.test(b)
       || b && /^waiting: .* API credit/.test(b)
-      || b && /^waiting for local/.test(b)
-      || b && /^waiting for the .* reset$/.test(b);
+      || b && /^waiting for local: .* (is paused|runs )/.test(b)
+      || b && /^waits for .* reset\b/.test(b);
     return { what: `unparking (${a.unpark})`, todo: `${b || 'waiting for a free slot'}; free one (pause or kill another worker) or wait`, noStuck };
   })() ],
   // The watcher blocked a running worker (core `stuckBlock`): one row per cause, reported with what it saw.

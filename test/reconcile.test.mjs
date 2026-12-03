@@ -513,7 +513,7 @@ test('no [stuck] for vendor reset and local endpoint waits; real stalls still do
   // Paused local endpoint: also no [stuck].
   const db2 = openDb(':memory:');
   db2.prepare("INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, unpark, token, created_at, updated_at) VALUES ('q2', 'd1', 'claude', 'm', 'r', '', 'hl/q2', 'b', 't', 'queued', 'mail', 'tok', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')").run();
-  const { emitted: emitted2, rec: rec2 } = makeReconciler(db2, () => 'waiting for local: endpoint paused');
+  const { emitted: emitted2, rec: rec2 } = makeReconciler(db2, () => 'waiting for local: hl-w1 is paused');
   await twoPasses(rec2, t0);
   assert.equal(emitted2.length, 0, 'no [stuck] for local endpoint wait');
   const stuckData2 = JSON.parse(db2.prepare("SELECT stuck FROM agents WHERE id = 'q2'").get().stuck);
@@ -549,4 +549,23 @@ test('no [stuck] for headroom/waiting for headroom and API credit waits', async 
   assert.equal(emitted2.length, 0, 'no [stuck] for API credit wait');
   const stuckData2 = JSON.parse(db2.prepare("SELECT stuck FROM agents WHERE id = 'q2'").get().stuck);
   assert.equal(stuckData2[0].noStuck, true);
+});
+
+test('no [stuck] for the real reset-wait, paused-endpoint and busy-endpoint strings; down endpoints still do', async () => {
+  const cases = [
+    ['waits for codex 5h reset · 1h 36m (needs ~18 pts)', false],
+    ['waits for agy Gemini 5h reset · 15m', false],
+    ['waiting for local: hl-w1 is paused', false],
+    ['waiting for local: hl-w1 runs hl-w2-job', false],
+    ['waiting for local: hl-w1 is down (ECONNREFUSED)', true],
+  ];
+  for (const [blocker, quiet] of cases) {
+    const db = openDb(':memory:');
+    db.prepare("INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, unpark, token, created_at, updated_at) VALUES ('q1', 'd1', 'claude', 'm', 'r', '', 'hl/q1', 'b', 't', 'queued', 'mail', 'tok', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')").run();
+    const { emitted, rec } = makeReconciler(db, () => blocker);
+    await twoPasses(rec, Date.now());
+    assert.equal(emitted.length, quiet ? 1 : 0, blocker);
+    const row = JSON.parse(db.prepare("SELECT stuck FROM agents WHERE id = 'q1'").get().stuck)[0];
+    assert.equal(row.noStuck, !quiet, blocker);
+  }
 });
