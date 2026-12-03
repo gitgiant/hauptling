@@ -1461,3 +1461,12 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
   - no re-gate after a clean rebase onto a base that touches none of the PR's files;
   - dropping redundant rerun or host-test steps.
 - Nothing changes until the user picks.
+
+## Concise agent-to-agent text (user, 2026-12-03)
+
+Picked 1, 2, 4, 5 of the proposals; over-limit reports stay trimmed with a warning ("Report hygiene"), not refused.
+
+- **Findings, structured and short:** `review changes --file` takes at most 8 findings, each `text` ≤ 200 characters, `severity` one of `blocking|minor`. An earlier round's finding still not fixed is `{"still": <its index in that round>}` (optional `text` ≤ 100 for what changed), never restated; the broker renders it from the earlier round. Over the limits the CLI refuses with what to shorten. The `[review-changes]` event's summary is the broker's (counts: "3 blocking, 2 minor, 2 still open") plus the first blocking text.
+- **Reports carry judgment only:** `hauptling report` keeps its ≤ 300-char text but the preamble and skills say: what changed and why, what is left open; not tests passed, PR link, cost, file lists or branch, which the broker adds itself (the `spent:` line, gate result, PR). `--open "<text>"` (repeatable, ≤ 150 each) replaces "followups:" prose.
+- **Brief and handoff limits:** `spawn` warns when a brief is over 2 KB ("point at the PRD section instead of copying it"); the delegator skill says the same. `hauptling handoff` warns over 30 lines or 2500 characters (HANDOFF.md's limits). Warnings, not refusals.
+- **Measure it:** the broker records the length (characters) of every brief, report, mail, ask, answer, review round (findings JSON) and handoff note, with agent, vendor, model and kind (new table `message_sizes`). `hauptling usage --messages` and a "Message sizes" card on the dashboard's usage view show, per kind, the median and p90 over the last 7 days and the top 5 models by median; the card links nothing and shows no text.
