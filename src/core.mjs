@@ -1438,9 +1438,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const headroom = (vendor, model) => !overReserve(vendor, model).length;
   /** May a worker of this vendor (running `model`) start now? API billing ignores the plan windows. */
   const roomy = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model))));
-  const autoOpts = (a) => { if (!a?.auto) return null; try { return JSON.parse(a.auto); } catch { return null; } };
+  const localReviewer = (a) => a?.role === 'review' && agentRow(a.depends_on)?.vendor === 'local';
+  const localReviewOpts = { tier: 1, allowTier: true, effort: 'low' };
+  const autoOpts = (a) => json(a?.auto, null) || (localReviewer(a) ? localReviewOpts : null);
   /** True for unpinned and non-forced pinned spawns (both are held by reserve / re-scored at start); false for forced or unparking. */
-  const headroomGated = (a) => Boolean(a.auto) && (!a.unpark || autoOpts(a)?.quota);
+  const headroomGated = (a) => localReviewer(a) || (Boolean(a.auto) && (!a.unpark || autoOpts(a)?.quota));
   /** True only for unpinned spawns (not explicit pins or forced spawns). */
   const isUnpinned = (a) => headroomGated(a) && !autoOpts(a)?.pinned;
   /** Safe effort computation when moving a task to another vendor (e.g. claude --effort high → agy which has no effortArgs). */
@@ -1506,6 +1508,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Evaluates `rankVendors` for a queued agent `a`, returning its ranked candidates and availability. */
   function rankForAgent(a, { room = goalEngine.room(a.delegator), allowLocal = false, except = null, ignoreFit = false, ignoreWait = false } = {}) {
     const cfg = models();
+    if (localReviewer(a)) {
+      return rankLocalReview(localReviewModels(cfg, a.dir ? a : null), {
+        only: room?.room || null,
+        ignoreFit: ignoreFit || isStartNow(a),
+        tieOrder: [a.vendor, ...vendorsAfter(cfg, a.vendor)],
+      });
+    }
     const o = autoOpts(a) || {};
     const tier = o.tier ?? neededTier(cfg, { mode: o.mode, difficulty: o.difficulty, allowTier: Boolean(o.allowTier) })
       ?? cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier ?? null;
@@ -1951,8 +1960,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** A stretch with every vendor full ends as soon as one has headroom: the next one is announced again. */
   function endHeadroomStretch() {
     if (!kvGet(db, 'headroom:stretch') || allFull()) return;
-    const queued = db.prepare(`SELECT * FROM agents WHERE ${A.sql.queued()} AND host = 'hub' AND auto IS NOT NULL`).all();
-    if (!queued.some(a => !manualResetWait(a) && headroomNote(a))) kvDel(db, 'headroom:stretch');
+    const queued = db.prepare(`SELECT * FROM agents WHERE ${A.sql.queued()} AND host = 'hub'`).all();
+    if (!queued.some(a => headroomGated(a) && !manualResetWait(a) && headroomNote(a))) kvDel(db, 'headroom:stretch');
   }
   /** Once per stretch: one `[headroom]` event per delegator with a held spawn, and one notification. */
   function announceHeadroom(d) {
@@ -5189,7 +5198,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function reviewOf(a) {
     if (!a || a.role !== 'impl' || a.host !== 'hub') return null;
     const d = delegatorRow(a.delegator);
-    if (!d || a.review === 0 || !(a.review || d.review)) return null;
+    if (!d || (a.vendor !== 'local' && (a.review === 0 || !(a.review || d.review)))) return null;
     return { order: REVIEW_ORDERS.includes(d.review_order) ? d.review_order : 'after-gate', rounds: Math.max(0, Number(d.fix_rounds ?? 3)) };
   }
   const approved = (a) => a.review_state === 'approved' && a.review_sha === a.sha;
@@ -5202,12 +5211,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     a = agentRow(a.id);
     if (['reviewing', 'stuck'].includes(a.review_state) && a.review_sha === a.sha) return;
     const round = (a.review_round || 0) + 1;
-    update(a.id, { review_state: 'reviewing', review_sha: a.sha, review_round: round });
-    a = agentRow(a.id);
     let r = a.reviewer ? agentRow(a.reviewer) : null;
     if (r && A.settled(r)) r = null;
-    if (!r) {
-      r = spawnReviewer(a, quotaVendor);
+    const fresh = !r;
+    if (fresh) r = spawnReviewer({ ...a, review_round: round }, quotaVendor);
+    update(a.id, { review_state: 'reviewing', review_sha: a.sha, review_round: round });
+    a = agentRow(a.id);
+    if (fresh) {
       kvSet(db, `review-turns:${r.id}`, JSON.stringify({ round, since: null })); // a new reviewer: its whole session counts
       emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: reviewer ${r.id} (${r.vendor} ${r.model}${effortNote(r.model, r.effort)})${r.note ? `; ${r.note}` : ''}`);
       later(`review ${a.id}`, () => startQueued(a.delegator));
@@ -5388,11 +5398,37 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return list.filter(m => rank(m) === best).sort((x, y) => price(x) - price(y));
   }
 
+  /** Eligible paid models for a local implementer's review. A returning reviewer keeps its model. */
+  function localReviewModels(cfg, returning = null) {
+    const vendors = Object.fromEntries(Object.entries(cfg.vendors).map(([vendor, v]) => [vendor, {
+      ...v,
+      models: (v.models || []).filter(m => vendor !== 'local' && m.tier === 1
+        && (v.effortArgs?.length || shownEffort(m.id) === 'low')
+        && (!returning || (returning.vendor === vendor && returning.model === m.id))),
+    }]));
+    return { ...cfg, vendors };
+  }
+
+  function rankLocalReview(cfg, opts = {}) {
+    return rankVendors(balanceOpts({ cfg, ...localReviewOpts, review: true, waitForReserve: true, ...opts }));
+  }
+
   /**
    * The reviewer's vendor and model: the implementer's tier, at least 2; scored by headroom excluding the implementer's
    * vendor, else the implementer's vendor with a different model at that tier or higher. `review_with` overrides.
    */
   function reviewerChoice(cfg, a, quotaVendor) {
+    if (a.vendor === 'local') {
+      const paid = localReviewModels(cfg);
+      const other = quotaVendor && rankLocalReview(paid, { exclude: [quotaVendor] }).chosen;
+      const rank = rankLocalReview(paid);
+      // Keep a paid row even if every pool is blocked or every eligible vendor is disabled.
+      const pick = (other?.available ? other : null) || rank.chosen || rank.ranked[0];
+      if (pick) return { vendor: pick.vendor, entry: pick.entry };
+      const vendor = Object.keys(paid.vendors).find(v => paid.vendors[v].models.length);
+      if (vendor) return { vendor, entry: paid.vendors[vendor].models[0] };
+      throw new Error('No paid tier 1 model supports low effort for local review');
+    }
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];
     const tier = Math.max(2, own.find(m => m.id === a.model)?.tier ?? 0);
@@ -5426,7 +5462,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const cfg = models();
     const { vendor, entry, note } = reviewerChoice(cfg, a, quotaVendor);
     // A successor taking over after a verdict is a follow-up round too.
-    const { model, effort } = roundEffort(cfg, a, { vendor, model: entry.id, effort: effortFor(cfg, vendor, entry) });
+    const requested = a.vendor === 'local' ? localReviewOpts.effort : undefined;
+    const { model, effort } = roundEffort(cfg, a, { vendor, model: entry.id, effort: effortForMoved(cfg, vendor, entry, requested) });
     const id = `${vendor}_${sanitizeModel(model)}_${hex(3).slice(0, 5)}`;
     const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(a.delegator).n;
     agents.create({ id, delegator: a.delegator, vendor, model, repo: a.repo, base: a.base, brief: a.brief, title: `Review: ${a.title}`.slice(0, 72), role: 'review', depends_on: a.id, start_from: a.branch, effort, want_host: 'hub', priority: front });
@@ -6877,6 +6914,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (review === false) {
       // Turned off: reports held only by their review go on to merge.
       for (const a of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND host = 'hub' AND ${A.sql.reported()} AND review IS NULL AND review_state IN ('reviewing', 'changes', 'stuck') AND review_sha = sha`).all(d)) {
+        if (reviewOf(a)) continue;
         if (!awaitingMerge(a) || heldMerge(a.id)) continue;
         update(a.id, { review_state: null });
         await landing.advance(a.id, 'review-off').catch(e => emit(d, a.id, 'gate-error', `${a.id}: ${e.message}`));

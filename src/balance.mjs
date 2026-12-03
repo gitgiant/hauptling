@@ -396,6 +396,7 @@ export function rankVendors({
   review = false,
   exactTier = true,
   forceHint = true,
+  waitForReserve = false,
 } = {}) {
   const tier = wantTier ?? pin?.tier ?? neededTier(cfg, { mode, difficulty, allowTier });
   const hard = wantHard != null ? Boolean(wantHard) : (difficulty === 'hard' || (tier != null && tier >= 3));
@@ -454,8 +455,8 @@ export function rankVendors({
   const pinEst = pin?.vendor && !ignoreFit && !forceVendor && pinBillEarly === 'plan'
     ? estimateTaskCost(history, { vendor: pin.vendor, model: pin.model, difficulty })
     : null;
-  // Escalations also track the earliest reset when only reserve readings are available.
-  const useFitMode = !ignoreFit && (fitWithoutHistory || specs.some(s => s.est != null) || pinEst != null);
+  // Escalations track the earliest reset; reserve waits and history enable fits-until-reset.
+  const useFitMode = !ignoreFit && (fitWithoutHistory || waitForReserve || specs.some(s => s.est != null) || pinEst != null);
   const effResetSoon = ignoreFit || useFitMode ? 0 : resetSoonMin;
 
   const matchingReadings = (vendor, pool) => (readings || []).filter(r => (!r.vendor || r.vendor === vendor) && windowPool(r.window) === pool);
