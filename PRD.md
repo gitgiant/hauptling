@@ -1184,3 +1184,10 @@ Decided 2026-12-02 after an agy reviewer sat 40 min on "⚠ Third-party quota re
 - **Detect quota screens** for every CLI (agy "quota reached … Resets in …", Claude/Codex usage-limit notices) as a usage limit, not a prompt. Parse the reset time where shown; record that pool as at 100% until then, so the balancer stops sending work to it.
 - **Act:** a blocked reviewer is replaced by one on the best other vendor (as a kill does today); a blocked worker is parked and re-queued to wait for the reset or move (reset-aware balancing), like other usage-limit stops.
 - **Escalate when rules fail:** when a rules action (`unstick`, restart) leaves the same cause in place on its next check, the delegator is woken with `[stuck] … rules: unstick did not clear it`, and the item joins Needs you once overdue.
+
+## Rework skips max_agents (2026-12-02)
+
+Decided by the user, 2026-12-02. Two reported workers needing rework (a failed gate, a merge conflict) sat "unparking … waiting for max_agents" while vendor slots, `maxWorkers` and headroom all had room. `max_agents` predates `maxWorkers`, per-vendor slots and the headroom balancer; it is a concurrency cap for new work, not merge ordering (plan dependencies and rebase-on-merge order merges).
+
+- An agent unparking for rework (failed gate or CI, merge refused or conflicting, review changes, a reply or mail to a reported worker) does not count toward, and is not held by, its delegator's `max_agents`. It still needs a vendor slot, room under `maxWorkers` and headroom (reset-aware balancing), and queues ahead of new tasks as today.
+- New tasks, plan tasks and reviewers still respect `max_agents`; rework running past the cap counts toward it, so new work waits until the delegator is under the cap again.
