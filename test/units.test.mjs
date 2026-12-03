@@ -171,6 +171,27 @@ test('prefer caps the worker tier: above it only with allowTier; rule mode clamp
   assert.throws(() => setPrefer('free', file), /prefer must be/);
 });
 
+test('prefer local: tier ≤ 1 routes to local, tier 2+ capped at 1, table mentions local', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'hl-')), 'models.json');
+  writeFileSync(file, JSON.stringify({ order: ['claude'] }));
+  setPrefer('local', file);
+  const cfg = loadModels(file);
+  // maxTier returns 1 for local (same as cheap)
+  const { maxTier, isLocalPrefer } = await import('../src/models.mjs');
+  assert.equal(maxTier(cfg), 1);
+  assert.equal(isLocalPrefer(cfg), true);
+  // tier 2+ still capped at 1 without --allow-tier
+  const sonnet = cfg.vendors.claude.models.find(m => m.tier === 2);
+  assert.throws(() => checkTier(cfg, 'claude', sonnet), /--allow-tier/);
+  assert.equal(pick(cfg, 'claude', 'rule', 'normal').tier, 1);
+  // table text mentions local
+  const tbl = table(cfg);
+  assert.match(tbl, /prefer: local/);
+  assert.match(tbl, /local \(tier ≤ 1 → local/);
+  // invalid prefer still rejected
+  assert.throws(() => setPrefer('free', file), /prefer must be/);
+});
+
 test('spend line: a window that reset mid-task or had no reading at launch shows no delta', () => {
   const line = spendLine({
     usage: { tokens_in: 1.5e6, tokens_out: 4e4, cost_usd: 1.2, cost_estimated: true },

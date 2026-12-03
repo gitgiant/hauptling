@@ -505,9 +505,24 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = queue.row(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
     const update = updater?.available();
     const dashboard_url = await dashboardUrl();
+    // Local-down state for the banner: all worker endpoints are down/paused.
+    let localDown = null;
+    if (local) {
+      try {
+        const eps = local.list()?.endpoints || [];
+        const allDown = eps.length > 0 && eps.every(e => e.paused || e.up === false);
+        if (allDown) {
+          localDown = eps.filter(e => e.paused || e.up === false).map(e => ({ name: e.name, paused: Boolean(e.paused), down: e.up === false }));
+        }
+      } catch {
+        // ignore
+      }
+    }
     return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length, dashboard_url,
       ...(update ? { update } : {}),
-      ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false, paused: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at), paused: Boolean(h.paused) }))] } : {}) };
+      ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false, paused: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at), paused: Boolean(h.paused) }))] } : {}),
+      ...(localDown ? { localDown } : {}),
+    };
   }
 
   // One ticker for all open streams; it only runs while someone is watching.

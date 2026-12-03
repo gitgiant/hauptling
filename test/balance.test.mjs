@@ -842,3 +842,55 @@ test('core: unused headroom emits waking [use-it] once per window and shows on u
   await core.poll();
   assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE delegator = ? AND kind = 'use-it'").get(d).n, 1);
 });
+
+// ---------- `local` model preference (PRD "Local endpoints and local-priority mode") ----------
+
+test('prefer local: tier <= 1 waits for local when every worker is busy, instead of going paid', () => {
+  const lcfg = { ...cfg, prefer: 'local' };
+  const readings = [{ vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) }];
+  const busy = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'easy', local: { free: false, reason: 'desk runs a1' } });
+  assert.equal(busy.chosen.vendor, 'local');
+  assert.equal(busy.chosen.queued, true);
+  assert.equal(busy.reason, 'waits for local (desk runs a1)');
+  const normal = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'normal', local: { free: false, reason: 'busy' } });
+  assert.equal(normal.chosen.queued, true, 'normal is tier 1 under local, so it queues too');
+});
+
+test('prefer local: tier 2+ (--allow-tier) goes paid, uncapped only by --allow-tier', () => {
+  const lcfg = { ...cfg, prefer: 'local' };
+  const readings = [
+    { vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) },
+    { vendor: 'codex', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) },
+  ];
+  const res = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'hard', allowTier: true, local: { free: false, reason: 'busy' } });
+  assert.notEqual(res.chosen.vendor, 'local');
+  assert.ok(!res.chosen.queued);
+  assert.equal(res.tier, 3, 'hard with --allow-tier is tier 3 before the cap');
+  const capped = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'hard', allowTier: true, local: { free: false } });
+  const unforced = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'hard', local: { free: false } });
+  assert.equal(unforced.chosen.queued, true, 'without --allow-tier, hard is capped to tier 1 and queues for local');
+  const picked = lcfg.vendors[capped.chosen.vendor].models.find(m => m.id === capped.chosen.model);
+  assert.ok(picked && picked.tier >= 2, '--allow-tier lifts the cap, so the paid pick may be tier 2+');
+});
+
+test('prefer local: with every worker endpoint down for 15 min, queued small tasks overflow to paid as cheap', () => {
+  const lcfg = { ...cfg, prefer: 'local' };
+  const readings = [{ vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) }];
+  const down = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'easy', local: { free: false, reason: 'desk is down' } });
+  assert.equal(down.chosen.queued, true);
+  const overflow = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'easy', local: { free: false, reason: 'desk is down' }, localDownOverflow: true });
+  assert.notEqual(overflow.chosen.vendor, 'local');
+  assert.equal(overflow.chosen.vendor, 'claude');
+  assert.equal(overflow.chosen.model, 'haiku-5-5', 'cheap-capped paid pick');
+});
+
+test('prefer local: a free endpoint still runs tier <= 1 work locally, and a reviewer off-local never queues for local', () => {
+  const lcfg = { ...cfg, prefer: 'local' };
+  const readings = [{ vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) }];
+  const free = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'easy', local: { free: true, model: 'Qwen', endpoint: 'desk' } });
+  assert.equal(free.chosen.vendor, 'local');
+  assert.equal(free.chosen.queued, undefined);
+  const noLocal = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'easy', localAllowed: false, local: { free: false, reason: 'elsewhere' } });
+  assert.notEqual(noLocal.chosen.vendor, 'local');
+  assert.ok(!noLocal.chosen.queued);
+});

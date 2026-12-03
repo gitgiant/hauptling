@@ -213,6 +213,7 @@ const LOCAL_GATE_ROUNDS = 3;
 const LOCAL_LOST = 2;
 /** ...or once its endpoint was down or paused this long; past the proxy's queue wait it is parked meanwhile. */
 const LOCAL_DOWN_MS = 30 * 60e3;
+const LOCAL_OVERFLOW_MS = 15 * 60e3;
 /** The text of an `[escalated]` event whose respawn failed: that one wakes the delegator. */
 const ESCALATE_FAILED = 'could not be escalated';
 /** How a PR reviewer's brief ends (PRD "Lean review rounds"). */
@@ -972,12 +973,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         allowTier: Boolean(allowTier),
         effort,
         local: localOpt(),
+        localAllowed: allowLocal,
       }));
       scores = res.scoresText || null;
       const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
       if (!picked) throw new Error('No enabled vendor has a matching model');
+      // `local` preference, every local worker busy: the task queues for the local model it will start on.
+      const queuedModel = picked.queued ? localQueueModel(difficulty, allowTier) : null;
       vendor = picked.vendor;
-      entry = checkTier(cfg, vendor, placementModel(cfg, vendor, picked.model, picked.endpoint), allowTier);
+      entry = checkTier(cfg, vendor, queuedModel ? placementModel(cfg, 'local', queuedModel.model, queuedModel.endpoint) : placementModel(cfg, vendor, picked.model, picked.endpoint), allowTier);
       eff = effortForMoved(cfg, vendor, entry, effort);
       if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
       auto = JSON.stringify({ mode, difficulty, tier: wantTier, allowTier: Boolean(allowTier), effort: effort ?? null });
@@ -1149,6 +1153,16 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.vendor !== 'local' || autoOpts(a)?.paidOnly) return null;
     return roomForLocalAgent(a, a.id).reason;
   }
+  /** The local model a queued task waits for: the best worker model for its difficulty, on any endpoint (busy or not). */
+  function localQueueModel(difficulty, allowTier) {
+    const cap = allowTier ? Infinity : maxTier(models());
+    const r = local?.workerReady?.({ difficulty, maxTier: cap });
+    if (r && !r.reason) return { model: r.model, endpoint: r.endpoint };
+    const cands = (models().vendors.local?.models || []).filter(m => m.tier <= cap && (m.ctx == null || m.ctx >= WORKER_MIN_CTX));
+    const pick = [...cands].sort((a, b) => (difficulty === 'easy' ? a.tier - b.tier : b.tier - a.tier))[0];
+    if (!pick) throw new Error('No local worker model within the preference');
+    return { model: pick.id, endpoint: pick.endpoint };
+  }
   function localCandidate({ queued = true, except = null, reserveRework = true, ...selection } = {}) {
     if (!local?.workerReady || isDisabled(models(), 'local')) return null;
     const r = local.workerReady({ ...selection, busy: localBusy({ queued, except, reserveRework }) });
@@ -1270,7 +1284,31 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const cfg = models();
     const running = db.prepare(`SELECT * FROM agents WHERE vendor = 'local' AND role = 'impl' AND host = 'hub' AND escalated IS NULL AND (${A.sql.midTask()} OR ${A.sql.paused()})`).all()
       .filter(a => !A.paused(a) || (A.gaveWay(a) && localState(a.id).parked));
-    for (const e of local.list().endpoints) {
+    // Track global local-down state for [local-down] event.
+    const eps = local.list().endpoints;
+    const allDown = eps.length > 0 && eps.every(e => e.paused || e.up === false);
+    const downKey = 'local:down-since';
+    if (allDown) {
+      let downSince = Date.parse(kvGet(db, downKey) || '');
+      if (!Number.isFinite(downSince)) { downSince = at; kvSet(db, downKey, new Date(at).toISOString()); }
+      // Emit [local-down] once when first detected.
+      if (!kvGet(db, 'local:down-told')) {
+        kvSet(db, 'local:down-told', '1');
+        const names = eps.filter(e => e.paused || e.up === false).map(e => `${e.name}${e.paused ? ' (paused)' : ` (down)`}`).join(', ');
+        for (const d of db.prepare("SELECT id FROM delegators WHERE active = 1").all()) {
+          emit(d.id, null, 'local-down', `All local worker endpoints are down: ${names}. Tasks of tier ≤ 1 queue for local; after 15 min without any endpoint back, queued tasks go to paid vendors (cheap cap).`);
+        }
+      }
+      // After 15 min with no endpoint up: flag to overflow queued small tasks to paid.
+      if (at - downSince >= LOCAL_OVERFLOW_MS && !kvGet(db, 'local:down-overflow')) {
+        kvSet(db, 'local:down-overflow', '1');
+      }
+    } else {
+      kvDel(db, downKey);
+      kvDel(db, 'local:down-told');
+      kvDel(db, 'local:down-overflow');
+    }
+    for (const e of eps) {
       const key = `local:unavail:${e.name}`;
       const mine = running.filter(a => localEndpoint(a, cfg) === e.name);
       if (!e.paused && e.up !== false) {
@@ -1598,6 +1636,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       refused: (v, mod) => refused(v, mod),
       signedIn: (v, mod) => planSignedIn(v, mod),
       tieOrder: vendorsAfter(m, kvGet(db, 'rr_vendor')),
+      localDownOverflow: kvGet(db, 'local:down-overflow') === '1',
       ...extra,
     };
   }
@@ -1640,6 +1679,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         effort: o.effort ?? null,
         only: room?.room || null,
         local: localOpt,
+        localAllowed: allowLocal,
         tieOrder: vendorsAfter(cfg, kvGet(db, 'rr_vendor')),
       }));
     }
@@ -1661,6 +1701,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       effort: o.effort ?? null,
       only: room?.room || null,
       local: localOpt,
+      localAllowed: allowLocal,
       tieOrder,
     }));
   }
