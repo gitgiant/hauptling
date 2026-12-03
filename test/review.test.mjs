@@ -271,7 +271,7 @@ async function reviewerFor(extra, overrides = null) {
   return [r.vendor, r.model];
 }
 
-test('reviewer tier follows the implementer, at least tier 2, at the lowest price within it', async () => {
+test('reviewer tier follows the implementer: floor tier 2 under best, lowest price within the tier', async () => {
   assert.deepEqual(await reviewerFor({ model: 'haiku-5-5' }), ['codex', 'gpt-6.2-sol'], 'tier 1 implementer → tier 2');
   assert.deepEqual(await reviewerFor({ model: 'sonnet-5-5' }), ['codex', 'gpt-6.2-sol']);
   assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }), ['codex', 'gpt-6.2-astra'], 'tier 3 → tier 3');
@@ -294,6 +294,18 @@ test('balanced prefer: a tier-2 implementer gets a tier-2 reviewer', async () =>
 test('prefer cap: no reviewer exceeds the prefer tier', async () => {
   assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, { prefer: 'cheap' }), ['codex', 'gpt-6-luna'], 'tier 3 implementer → tier 1 when prefer=cheap');
   assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, { prefer: 'balanced' }), ['codex', 'gpt-6.2-sol'], 'tier 3 implementer → tier 2 when prefer=balanced');
+});
+
+test('agy usage readings under prefer=cheap: the agy reviewer is gemini-3.8-flash-medium', async () => {
+  const onlyAgy = { vendors: { claude: { enabled: false }, codex: { enabled: false } }, prefer: 'cheap' };
+  const t = await setup({ review: true }, onlyAgy);
+  t.db.prepare("INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', 'agy', '5h', 40, ?, ?)")
+    .run(new Date(Date.now() + 3600e3).toISOString(), new Date().toISOString());
+  const id = await t.spawnImpl({ allowTier: true, vendor: 'agy', model: 'gemini-4-neon-high' });
+  await t.core.call('report', { text: 'done' }, t.as(id)); await settle();
+  await t.pass(await t.claim()); await settle();
+  const r = t.row(t.row(id).reviewer);
+  assert.deepEqual([r.vendor, r.model], ['agy', 'gemini-3.8-flash-medium'], 'agy tier 3 → agy tier 1 with readings present');
 });
 
 test('floor: prefer=cheap allows tier-1 reviewer for tier-1 implementer', async () => {
@@ -319,19 +331,16 @@ test('same-vendor fallback respects prefer cap', async () => {
 });
 
 test('vendor with no models at prefer tier falls back gracefully', async () => {
-  // Claude with only tier-2+ models, prefer=cheap (cap=1)
+  // Claude with only tier-2+ models, prefer=cheap (cap=1), and no other vendor enabled.
   const noTier1Claude = {
     vendors: {
       claude: { models: [{ id: 'sonnet-5-5', tier: 2, usd_in: 2, usd_out: 10 }, { id: 'opus-5-5', tier: 3, usd_in: 4, usd_out: 20 }] }
     },
     prefer: 'cheap',
   };
-  const onlyClaude = { vendors: { ...noTier1Claude.vendors, codex: { enabled: false }, agy: { enabled: false } } };
-  // Implementer is claude/sonnet-5-5 (tier 2), prefer=cheap (cap=1)
-  // No tier-1 model in claude → falls back to cheapest available (sonnet-5-5 itself is excluded, so opus-5-5 is tried first as no-tier-1)
-  // Actually: own=['sonnet-5-5','opus-5-5'], others=[], implementer tier-2 > cap-1
-  // Fallback chain: others=[], own.find(==model && <=cap)=null, own.find(<=cap)=null, own.find(≠model)='opus-5-5'
-  assert.deepEqual(await reviewerFor({ vendor: 'claude', model: 'sonnet-5-5' }, onlyClaude), ['claude', 'opus-5-5'], 'no tier-1: falls back to any other model');
+  const onlyClaude = { vendors: { ...noTier1Claude.vendors, codex: { enabled: false }, agy: { enabled: false } }, prefer: 'cheap' };
+  // Nothing under the cap in claude and no other vendor: the lowest-tier model, never opus (tier 3) over the cap.
+  assert.deepEqual(await reviewerFor({ vendor: 'claude', model: 'sonnet-5-5' }, onlyClaude), ['claude', 'sonnet-5-5'], 'no tier-1: lowest tier, not above the cap');
 });
 
 test('--review-vendor and --review-model override the tier rule', async () => {

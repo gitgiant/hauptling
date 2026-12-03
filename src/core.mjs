@@ -5912,8 +5912,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];
-    const floor = cfg.prefer === 'cheap' ? 1 : 2;
-    const cap = PREFER[cfg.prefer] ?? 3;
+    const floor = preferOf(cfg) === 'cheap' ? 1 : 2;
+    const cap = maxTier(cfg);
     const implTier = own.find(m => m.id === a.model)?.tier ?? 0;
     const tier = Math.min(cap, Math.max(floor, implTier));
     const hard = tier >= 3;
@@ -5936,12 +5936,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const other = rank([a.vendor]);
     if (other) return { vendor: other.vendor, entry: findModel(cfg, other.vendor, other.model) };
-    const others = own.filter(m => m.id !== a.model && m.tier <= cap);
+    // Never above the prefer cap: same vendor first, then any other enabled vendor with a model under it,
+    // else the lowest-tier model of this vendor (said in the note).
+    const under = own.filter(m => m.tier <= cap);
+    if (!under.length) {
+      const alt = Object.keys(cfg.vendors).filter(v => v !== a.vendor && !isDisabled(cfg, v))
+        .flatMap(v => (cfg.vendors[v]?.models || []).filter(m => m.tier <= cap).map(m => ({ vendor: v, entry: m })))
+        .sort((x, y) => x.entry.tier - y.entry.tier || x.entry.usd_out - y.entry.usd_out)[0];
+      if (alt) return { ...alt, note: `${a.vendor} has no model at or under the prefer cap; ${alt.vendor} used` };
+    }
+    const others = under.filter(m => m.id !== a.model);
     const entry = reviewModels(others, tier)[0]
-      || own.find(m => m.id === a.model && m.tier <= cap)
-      || own.find(m => m.tier <= cap)
-      || own.find(m => m.id !== a.model) || own[0];
-    return { vendor: a.vendor, entry, note: 'same vendor: no other has headroom' };
+      || under.find(m => m.id === a.model)
+      || under[0]
+      || [...own].sort((x, y) => x.tier - y.tier)[0];
+    const note = under.length ? 'same vendor: no other has headroom' : `${a.vendor} has no model at or under the prefer cap; its lowest tier used`;
+    return { vendor: a.vendor, entry, note };
   }
 
   /** A reviewer row for the implementer, queued ahead of its delegator's new tasks (behind unparking agents), on the hub. */
