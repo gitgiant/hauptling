@@ -14,7 +14,7 @@ export const PI_PROVIDER = 'hauptling-local';
  * --offline: no pi.dev calls. MCP servers come only from ~/.pi/agent/mcp.json (written by `hauptling prepare local`).
  */
 export const PI_LAUNCH = ['pi', '--provider', PI_PROVIDER, '--model', '{model}', '--session-dir', PI_SESSIONS, '--no-approve', '--offline',
-  '--tools', 'read,bash,edit,write,grep,find,ls,read_many,mcp__*', '{prompt}'];
+  '--tools', 'read,bash,edit,write,grep,find,ls,read_many,report,ask,mcp__*', '{prompt}'];
 
 /** pi event → the hook event `hauptling hook local <event>` gets (the same flow as the other vendors' hooks). */
 export const HOOK_EVENT = {
@@ -33,6 +33,29 @@ export const READ_MANY_MAX = 8000;
 export const BRIEF_GUARD_MAX = 24000;
 /** Consecutive turns with a single read-only call before injecting a batching nudge. */
 export const SERIAL_READ_NUDGE = 4;
+
+/** The broker owns status and text limit validation so pi receives the same errors as the CLI. */
+export const REPORT_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string', description: 'Report summary, up to 300 characters.' },
+    status: { type: 'string', description: 'done (default), partial, or question.' },
+    followups: { type: 'array', items: { type: 'string' }, description: 'Follow-up items, up to 300 characters each.' },
+    questions: { type: 'array', items: { type: 'string' }, description: 'Required for question status. Up to 300 characters each.' },
+  },
+  required: ['summary'],
+  additionalProperties: false,
+};
+
+export const ASK_SCHEMA = {
+  type: 'object',
+  properties: {
+    question: { type: 'string', description: 'Question for the user, up to 300 characters.' },
+    choices: { type: 'array', items: { type: 'string' }, description: 'At least one choice, up to 80 characters each. The user can also answer freely.' },
+  },
+  required: ['question', 'choices'],
+  additionalProperties: false,
+};
 
 /** JSON Schema for the `read_many` custom pi tool (plain object, no typebox dependency). */
 export const READ_MANY_SCHEMA = {

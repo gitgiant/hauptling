@@ -52,7 +52,7 @@ test('piFiles: the broker proxy as the only provider, real context, early compac
   assert.equal(s.defaultProvider, PI_PROVIDER);
   assert.equal(s.defaultModel, 'Qwen3.6-35B-A3B');
   assert.equal(s.defaultProjectTrust, 'never');
-  assert.deepEqual(s.defaultTools, ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'read_many', 'mcp__*']);
+  assert.deepEqual(s.defaultTools, ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'read_many', 'report', 'ask', 'mcp__*']);
   // Early: compaction starts with 40% of the context still free (pi's own default is 16k tokens).
   assert.equal(s.compaction.modelOverrides[`${PI_PROVIDER}/Qwen3.6-35B-A3B`].reserveTokens, Math.round(65536 * 0.4));
   assert.ok(s.httpIdleTimeoutMs >= 600e3, 'outlasts a wait in the broker queue');
@@ -63,7 +63,7 @@ test('piFiles: the broker proxy as the only provider, real context, early compac
   const mcp = JSON.parse(f['mcp.json']);
   assert.equal(mcp.autoEnableCodemode, false);
   assert.deepEqual(mcp.mcpServers.codegraph, { exposure: 'direct', ...CODEGRAPH_SERVER });
-  assert.match(f['APPEND_SYSTEM.md'], /hauptling report/);
+  assert.match(f['APPEND_SYSTEM.md'], /Use `report`.*call `ask`.*`hauptling report --file`/);
   assert.match(f['APPEND_SYSTEM.md'], /codegraph_explore.*definitions.*callers/i);
   assert.match(f['APPEND_SYSTEM.md'], /Example exploration/i);
   assert.match(f['APPEND_SYSTEM.md'], /read_many/);
@@ -99,7 +99,7 @@ test('prepare local writes the agent dir and mcp.json; launch argv and sessions 
   assert.equal(argv[argv.indexOf('--session-dir') + 1], PI_SESSIONS);
   assert.ok(argv.includes('--no-approve'), 'no project-trust prompt; the repo\'s .pi config stays out');
   assert.equal(argv.includes('--no-mcp'), false, 'MCP enabled so ~/.pi/agent/mcp.json loads');
-  assert.equal(argv[argv.indexOf('--tools') + 1], 'read,bash,edit,write,grep,find,ls,read_many,mcp__*');
+  assert.equal(argv[argv.indexOf('--tools') + 1], 'read,bash,edit,write,grep,find,ls,read_many,report,ask,mcp__*');
   assert.ok(PI_SESSIONS.startsWith(`/home/worker/.vendor/${VENDOR_DIRS.local[0]}/`), 'sessions live in the mounted slot dir');
   assert.deepEqual(VENDOR_DIRS.local, ['pi'], 'a pi worker mounts no other vendor\'s credentials');
 });

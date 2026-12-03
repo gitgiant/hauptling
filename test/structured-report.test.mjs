@@ -1,12 +1,17 @@
 // Structured reports and auto-fix (PRD "Software Factory" part 3, deterministic core).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { hauptlingExtension } from '../src/pi/hauptling.mjs';
+import { brokerHandler } from '../src/server.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
 
 /** The host: the repo's hauptling.json and the worker's container exec (`fix` makes the clone dirty); git runs in real clones. */
@@ -114,6 +119,55 @@ test('report fields are validated', async () => {
   await assert.rejects(s.core.call('report', { text: 'x', status: 'question' }, s.who), /needs at least one --question/);
   await assert.rejects(s.core.call('report', { text: 'x', followups: 'nope' }, s.who), /list of strings/);
   await assert.rejects(s.core.call('report', { text: 'x', followups: Array(11).fill('a') }, s.who), /At most 10/);
+});
+
+test('pi worker tools submit literal text and return broker validation errors', async (t) => {
+  const s = await setup();
+  const server = createServer(brokerHandler({ core: s.core, dash: { handle: async () => false }, adminToken: 'ADMIN' }));
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  for (const [key, value] of Object.entries({
+    HAUPTLING_BROKER: `http://127.0.0.1:${server.address().port}`,
+    HAUPTLING_TOKEN: s.row().token,
+  })) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+
+  const cwd = mkdtempSync(join(tmpdir(), 'hl-pi-report-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, '.hauptling'));
+  writeFileSync(join(cwd, '.hauptling', 'decisions.md'), 'Keep the original schema.');
+  const tools = {};
+  hauptlingExtension({ registerTool: tool => { tools[tool.name] = tool; }, on() {} }, { hasCodegraph: false });
+  const invoke = (name, params) => tools[name].execute('call', params, undefined, undefined, { cwd });
+
+  await assert.rejects(invoke('report', { summary: 'x'.repeat(301) }), { message: 'Report must contain 1–300 characters; say less' });
+  await assert.rejects(invoke('report', { summary: 'Work', status: 'maybe' }), { message: '--status is done, partial, question; got "maybe"' });
+  await assert.rejects(invoke('report', { summary: 'Work', status: 'question' }), /needs at least one --question/);
+  await assert.rejects(invoke('ask', { question: 'Which?', choices: [] }), /Give at least one --choice/);
+  await assert.rejects(invoke('ask', { question: 'Which?', choices: ['x'.repeat(81)] }), { message: 'Choice must contain 1–80 characters; say less' });
+
+  const question = 'Which table?';
+  const choices = ['users', 'accounts'];
+  const ask = await invoke('ask', { question, choices });
+  assert.match(ask.content[0].text, /End your turn now/);
+  assert.equal(s.row().state, 'blocked');
+  const event = s.events().find(e => e.kind === 'question');
+  assert.deepEqual(event.data.questions, [question]);
+  assert.deepEqual(event.data.choices, choices);
+  await s.core.call('reply', { agent: s.id, text: 'users' });
+  await s.core.call('hook', { vendor: 'claude', event: 'UserPromptSubmit' }, s.who);
+
+  const summary = 'Filter `files` and `windows`.';
+  const report = await invoke('report', { summary, status: 'partial', followups: ['Check the dashboard.'] });
+  assert.match(report.content[0].text, /^Reported as partial\./);
+  assert.equal(s.row().report, summary);
+  assert.deepEqual(JSON.parse(s.row().followups), ['Check the dashboard.']);
+  await settle();
+  assert.match(s.gh.log.find(([kind]) => kind === 'create')[1], /Keep the original schema\./);
 });
 
 test('auto-fix: the repo\'s fix command runs in the container before the push; its changes are one commit', async () => {
