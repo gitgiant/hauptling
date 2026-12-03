@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { claudeReset } from './usage-refresh.mjs';
 
 /*
  * What a worker's screen says about it (PRD "No stuck agents, part 2"): known prompts and notices at the bottom of a
@@ -28,7 +29,7 @@ export const SCREENS = {
     permission: [/Do you want to proceed\?/],
     trust: [/Quick safety check: Is this a project you created or one you trust\?/i, /Yes, I trust this folder/, /To trust this folder, first make the window taller/],
     login: [/Select login method:/],
-    limit: [/You['’]ve hit your limit/, /You['’]re out of extra usage/, /Usage is paused for your organization/],
+    limit: [/You['’]ve hit your (?:usage )?limit/i, /You['’]re out of extra usage/, /Usage is paused for your organization/],
     resize: [/This terminal is too (?:short|narrow|small)\b/],
     // The footer pill: "1 shell", "2 shells", "1 monitor", "1 background agent".
     background: [/\b\d+ (?:shells?|monitors?|background agents?)\b/],
@@ -46,7 +47,7 @@ export const SCREENS = {
     permission: [/Yes, grant permission for /],
     trust: [/Do you trust the contents of this project\?/, /Yes, I trust this folder/],
     login: [],
-    limit: [],
+    limit: [/\b(?:(?:third[- ]party|gemini)\s+)?quota\s+(?:reached|exceeded)\b/i],
     resize: [],
     background: [],
   },
@@ -58,16 +59,31 @@ export function bottom(screen, n = BOTTOM_LINES) {
 }
 
 /**
- * What the bottom of a screen shows: `{ prompt: kind|null, what: name|null, background: bool }`.
+ * What the bottom of a screen shows: `{ prompt: kind|null, what: name|null, background: bool, resetsAt: ISO|null }`.
  * Kinds are checked in PROMPT_NAMES order; the generic permission words count only when no vendor pattern matched.
  */
-export function readScreen(vendor, screen) {
+export function readScreen(vendor, screen, at = Date.now()) {
   const tail = bottom(screen);
   const table = SCREENS[vendor] || {};
   let prompt = Object.keys(PROMPT_NAMES).find(k => (table[k] || []).some(re => re.test(tail))) || null;
   if (!prompt && GENERIC_PERMISSION.test(tail)) prompt = 'permission';
   const background = (table.background || []).some(re => re.test(tail));
-  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, background };
+  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, background, resetsAt: prompt === 'limit' ? quotaReset(vendor, tail, at) : null };
+}
+
+/** The reset shown in a quota notice. Worker containers use UTC when the notice gives only a clock time. */
+function quotaReset(vendor, screen, at) {
+  const relative = /\bresets\s+in\s+(?=\d)(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s\b)?/i.exec(screen);
+  if (relative) {
+    const [, days = 0, hours = 0, minutes = 0, seconds = 0] = relative;
+    const reset = at + (+days * 86400 + +hours * 3600 + +minutes * 60 + +seconds) * 1000;
+    if (reset > at && reset <= 8.64e15) return new Date(reset).toISOString();
+  }
+  const absolute = vendor === 'claude' ? /\bresets ([^\n]+\(UTC\))/i.exec(screen)
+    : vendor === 'codex' ? /\btry again at (\d{1,2}(?::\d{2})?\s*[ap]m)\b/i.exec(screen) : null;
+  if (!absolute) return null;
+  const reset = claudeReset(vendor === 'codex' ? `${absolute[1]} (UTC)` : absolute[1], at, 0);
+  return Date.parse(reset) > at ? reset : null;
 }
 
 /** A short hash of a screen, for "unchanged since". */

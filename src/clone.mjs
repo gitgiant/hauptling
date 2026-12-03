@@ -200,8 +200,10 @@ export function createClone(io) {
     // A repo the user keeps on the host (local repos, through `repoAdapter`): Landing's local merge target, base reads.
     /** The commit a local branch points at. */
     async tip(a, branch) { return git(a, ['rev-parse', `refs/heads/${branch}`]); },
-    /** Uncommitted changes to tracked files. */
-    async dirty(a) { return Boolean(await git(a, ['status', '--porcelain', '--untracked-files=no'])); },
+    /** Uncommitted changes to tracked files, with untracked files included when requested. */
+    async dirty(a, { untracked = false } = {}) {
+      return Boolean(await git(a, ['status', '--porcelain', untracked ? '--untracked-files=normal' : '--untracked-files=no']));
+    },
     /** Commit `sha` merged into the checked-out branch with a merge commit; a merge that fails is aborted. */
     async mergeCommit(a, sha, message) {
       try { await git(a, ['merge', '--no-ff', '-m', message, sha]); }

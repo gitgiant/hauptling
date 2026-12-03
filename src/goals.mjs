@@ -915,11 +915,11 @@ ${footer}`;
   }
 
   /** Respawn a goal's planner or final reviewer (called from core's `respawn`). */
-  async function respawnGoalWorker(a) {
+  async function respawnGoalWorker(a, { quotaVendor } = {}) {
     const g = goalRow(a.delegator);
     if (!g) throw new Error(`${a.id} has no goal`);
     if (!A.ended(agentRow(a.id))) await cleanup(agentRow(a.id), 'closed');
-    if (a.role === 'verify') { await goalVerify(g); return { id: json(goalRow(g.id).final, {}).verifier }; }
+    if (a.role === 'verify') { await goalVerify(g, quotaVendor); return { id: json(goalRow(g.id).final, {}).verifier }; }
     const r = spawnPlanner(g);
     await startQueued(g.id);
     return r;
@@ -1390,14 +1390,15 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
   }
 
   /** The final gate passed: a fresh reviewer (another vendor than the planner's ranked by headroom) judges each requirement. */
-  async function goalVerify(g) {
+  async function goalVerify(g, quotaVendor) {
     g = goalRow(g.id);
     const fin = json(g.final, {});
     const commits = fin.commits?.length ? fin.commits : await goalCommits(g);
     const m = models();
-    const finalRes = rankVendors({ cfg: m, tier: 3, hard: true, exclude: ['claude'], review: true, allowTier: true, exactTier: false });
-    const vendor = finalRes.chosen?.vendor || 'claude';
-    const entry = vendor === 'claude' ? plannerModel(m, null) : findModel(m, vendor, finalRes.chosen.model);
+    const rank = (exclude) => rankVendors({ cfg: m, tier: 3, hard: true, exclude, review: true, allowTier: true, exactTier: false }).chosen;
+    const choice = (quotaVendor && (rank(['claude', quotaVendor]) || rank([quotaVendor]))) || rank(['claude']);
+    const vendor = choice?.vendor || 'claude';
+    const entry = choice ? findModel(m, vendor, choice.model) : plannerModel(m, null);
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
     const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(g.id).n;
     agents.create({ id, delegator: g.id, vendor, model: entry.id, repo: g.repo, base: g.base || '', brief: g.spec, title: `Final review: ${g.title}`.slice(0, 72), role: 'verify', effort: effortFor(m, vendor, entry), want_host: 'hub', priority: front });
