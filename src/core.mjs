@@ -5919,7 +5919,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const fitting = (v) => reviewModels(cfg.vendors[v]?.models || [], tier);
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
     const rank = (exclude) => rankVendors(balanceOpts({
-      cfg, tier, hard, exclude, review: true, allowTier: true, exactTier: false,
+      cfg, tier, hard, exclude, review: true, exactTier: false,
       tieOrder: vendorsAfter(cfg, a.vendor),
     })).chosen;
     if (quotaVendor) {
@@ -5935,7 +5935,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const other = rank([a.vendor]);
     if (other) return { vendor: other.vendor, entry: findModel(cfg, other.vendor, other.model) };
-    const others = own.filter(m => m.id !== a.model);
+    const others = own.filter(m => m.id !== a.model && m.tier <= cap);
     const entry = reviewModels(others, tier)[0] || own.find(m => m.id === a.model);
     return { vendor: a.vendor, entry, note: 'same vendor: no other has headroom' };
   }
