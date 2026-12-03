@@ -763,6 +763,9 @@ export const lintHits = (db, agent) => db.prepare('SELECT lint, at, note FROM li
 /** `agent_metrics.tools` as {kind: {calls, errors}}; rows measured before the errors were kept hold a bare call count. */
 export const toolCounts = (v) => Object.fromEntries(Object.entries(v && typeof v === 'object' ? v : {}).map(([k, x]) =>
   [k, typeof x === 'number' ? { calls: x, errors: null } : { calls: Number(x?.calls) || 0, errors: Number.isFinite(x?.errors) ? x.errors : null }]));
+/** `improve show` tool line: `read 9 (1 failed), shell 4`; rows without kept errors print the call count only. */
+export const toolSummary = (tools) => Object.entries(toolCounts(tools))
+  .map(([k, { calls, errors }]) => `${k} ${calls}${errors ? ` (${errors} failed)` : ''}`).join(', ') || 'none';
 const readRow = (r) => (r ? { ...r, tools: toolCounts(parse(r.tools, {})), outliers: parse(r.outliers, []), fix_wakes: parse(r.fix_wakes, []) } : null);
 
 /** `improve show`: an agent's metrics, lint hits and kept transcript (null when it was never measured). */

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { openDb } from '../src/db.mjs';
-import { localTurnStats, measure, parsePi, toolCounts, toolKind, transcriptMetrics } from '../src/improve.mjs';
+import { localTurnStats, measure, parsePi, toolCounts, toolKind, toolSummary, transcriptMetrics } from '../src/improve.mjs';
 import { localStatsSummary, localStatsText, localTaskStats, PI_HARNESS_MERGED_AT } from '../src/local-stats.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/transcripts/pi-session.jsonl', import.meta.url), 'utf8');
@@ -90,4 +90,10 @@ test('stored tools read back with errors, and rows from before the errors were k
   assert.deepEqual(toolCounts({ shell: { calls: 4, errors: 2 } }), { shell: { calls: 4, errors: 2 } });
   assert.deepEqual(toolCounts({ shell: 4 }), { shell: { calls: 4, errors: null } });
   assert.deepEqual(toolCounts(null), {});
+});
+
+test('improve show prints tool calls with failures; rows from before the errors were kept print the count only', () => {
+  assert.equal(toolSummary({ read: { calls: 9, errors: 1 }, shell: { calls: 4, errors: 0 } }), 'read 9 (1 failed), shell 4');
+  assert.equal(toolSummary({ read: 9, shell: 4 }), 'read 9, shell 4');
+  assert.equal(toolSummary(null), 'none');
 });
