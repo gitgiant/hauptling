@@ -63,7 +63,29 @@ const goalsData = [
     requirements: goalReqs.slice(0, 2), verdict: goalReqs.slice(0, 2).map(r => ({ id: r.id, met: true, reason: '' })), final: { stage: 'done' }, spec: '# Coupon codes', created_at: ago(1500), done_at: ago(1380) },
 ];
 delegators.push({ id: 'g_4b1c2e', repo: 'example/shop', cli: null, kind: 'goal', created_at: ago(80), handoff_waiting: false });
-const board = { agents, delegators, goals: goalsData, blocked: 1, gpu: { available: true, paused: false, freeMB: 6210, running: [{ id: 'g12', agent: agents[0].id }], queued: [{ id: 'g13', waiting_since: ago(1) }] } };
+// An interactive plan showing every task-graph review state (none, in progress, approved, changes).
+const planReviewers = [
+  { id: 'codex_gpt-5.5_r1a2b', vendor: 'codex', model: 'gpt-5.5-codex', role: 'review', state: 'closed', ended: true, depends_on: agents[8].id, title: 'Review: schema', headline: 'Approved round 1' },
+  { id: 'codex_gpt-5.5_r2c3d', vendor: 'codex', model: 'gpt-5.5-codex', role: 'review', state: 'working', ended: false, depends_on: agents[0].id, title: 'Review: api', headline: `Reviewing ${agents[0].id}` },
+  { id: 'codex_gpt-5.5_r3e4f', vendor: 'codex', model: 'gpt-5.5-codex', role: 'review', state: 'queued', ended: false, depends_on: agents[3].id, title: 'Review: auth', headline: 'Waits for codex 5h reset' },
+  { id: 'agy_gemini-3.8-flash_r4g5h', vendor: 'agy', model: 'gemini-3.8-flash', role: 'review', state: 'parked', ended: false, depends_on: agents[1].id, title: 'Review: worker', headline: 'Changes requested (round 1)' },
+].map((r, i) => ({ ...agent(20 + i, agents[0].delegator, agents[0].repo), ...r, shown: r.state, is: { ended: r.ended, live: !r.ended } }));
+agents.push(...planReviewers);
+const plansData = [{
+  plan: 'p_preview1', title: 'Task graph review states', state: 'active', delegator: agents[0].delegator, merged: 1, ended_at: null,
+  tasks: [
+    { task: 'schema', agent: agents[8].id, state: 'merged', dependsOn: [], pr: 'https://github.com/example/hauptling/pull/48', is: { merged: true },
+      review: { reviewer: planReviewers[0].id, round: 1, state: 'approved', verdict: 'approve', summary: 'Clean migration and indexes.' } },
+    { task: 'api', agent: agents[0].id, state: 'done', dependsOn: ['schema'], is: {},
+      review: { reviewer: planReviewers[1].id, round: 2, state: 'reviewing', verdict: null } },
+    { task: 'auth', agent: agents[3].id, state: 'done', dependsOn: ['schema'], is: {},
+      review: { reviewer: planReviewers[2].id, round: 1, state: 'waiting for codex reset', verdict: null } },
+    { task: 'worker', agent: agents[1].id, state: 'working', dependsOn: [], is: {},
+      review: { reviewer: planReviewers[3].id, round: 1, state: 'changes', verdict: 'changes', summary: 'Handle retry timeout when queue is full.' } },
+    { task: 'ui', agent: agents[4].id, state: 'waiting', dependsOn: ['api', 'auth'], is: {} },
+  ],
+}];
+const board = { agents, delegators, goals: goalsData, plans: plansData, blocked: 1, gpu: { available: true, paused: false, freeMB: 6210, running: [{ id: 'g12', agent: agents[0].id }], queued: [{ id: 'g13', waiting_since: ago(1) }] } };
 const host = { name: 'preview-host-with-a-long-name', cpu: 37, mem: 61, gpu: 88, every_s: 5, hist: { cpu: wave(120, i => 30 + 20 * Math.sin(i / 9)), mem: wave(120, i => 55 + i / 20), gpu: wave(120, i => (i % 40 < 25 ? 90 : 5)) } };
 const vendor = (v, l5, lw, extra = {}) => ({ vendor: v, key: null, limits: [{ window: '5h', used_pct: l5, resets_at: ago(-90), at: ago(3) }, { window: '7d', used_pct: lw, resets_at: ago(-3000), at: ago(3) }],
   slots: ['hl-w1', 'hl-w2', 'hl-w3'].map((s, i) => ({ slot: s, signed_in: i < 3, busy: i === 0 ? agents[0].id : null, login: `${v} login` })), ...extra });

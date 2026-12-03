@@ -428,7 +428,8 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .goal-facts { margin: 0; color: var(--muted); font-size: .85rem; }
 .goal-controls { display: flex; flex-wrap: wrap; gap: .3rem; }
 .goal-controls button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
-.goal-graph-wrap { overflow-x: auto; }
+.goal-graph-wrap { position: relative; overflow-x: auto; }
+.goal-graph { display: block; }
 .goal-graph .edge { fill: none; stroke: var(--muted); stroke-width: 1.2; }
 .goal-graph .node rect { fill: color-mix(in srgb, var(--idle) 25%, transparent); stroke: var(--idle); }
 .goal-graph .node text { font-size: 11px; fill: currentColor; }
@@ -440,6 +441,16 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .goal-graph .node.s-done rect, .goal-graph .node.s-parked rect { stroke: var(--ok); fill: color-mix(in srgb, var(--ok) 15%, transparent); }
 .goal-graph .node.s-merged rect { stroke: var(--ok); fill: color-mix(in srgb, var(--ok) 35%, transparent); }
 .goal-graph .node.s-failed rect, .goal-graph .node.s-exited rect, .goal-graph .node.s-killed rect, .goal-graph .node.s-closed rect { stroke: var(--bad); fill: color-mix(in srgb, var(--bad) 15%, transparent); }
+.goal-graph-wrap .review-btn { position: absolute; width: 22px; height: 22px; padding: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; line-height: 1; background: var(--panel); border: 1px solid var(--line); }
+.goal-graph-wrap .review-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.goal-graph-wrap .review-btn.selected { border-color: var(--accent); box-shadow: 0 0 0 1.5px var(--accent); }
+.goal-graph-wrap .review-btn.r-progress { border-color: var(--accent); color: var(--accent); }
+.goal-graph-wrap .review-btn.r-approve { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, var(--panel)); }
+.goal-graph-wrap .review-btn.r-changes { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 15%, var(--panel)); }
+.goal-graph-wrap .review-ico { display: block; overflow: visible; }
+.goal-graph-wrap .review-ico .review-ring { fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-dasharray: 22 19; transform-origin: 8px 8px; animation: spin 1.2s linear infinite; }
+.goal-graph-wrap .review-ico .review-lens, .goal-graph-wrap .review-ico .review-handle { fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
+@media (prefers-reduced-motion: reduce) { .goal-graph-wrap .review-ico .review-ring { animation: none; stroke-dasharray: none; opacity: .55; } }
 .goal-verdict { margin: 0; padding-left: 1.1rem; font-size: .85rem; }
 .goal-verdict .gap { color: var(--bad); }
 .goal-verdict .minor { color: var(--warn); }

@@ -408,10 +408,15 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     };
     const since = new Date(Date.now() - 24 * 3600e3).toISOString();
     const plans = core.planPanel ? core.planPanel() : [];
+    // Goals (PRD "Software Factory" part 4): live ones, and those that ended in the last 24 h (the board's Recent).
+    const goals = core.goalPanel ? core.goalPanel() : [];
     const planAgents = new Set();
     for (const plan of plans) for (const task of plan.tasks) {
-      for (const id of [task.agent, task.testWriter, task.map?.followup?.agent]) if (id) planAgents.add(id);
+      for (const id of [task.agent, task.testWriter, task.review?.reviewer, task.map?.followup?.agent]) if (id) planAgents.add(id);
       for (const batch of task.map?.batches || []) if (batch.agent) planAgents.add(batch.agent);
+    }
+    for (const goal of goals) for (const task of goal.tasks || []) {
+      for (const id of [task.agent, task.review?.reviewer]) if (id) planAgents.add(id);
     }
     const rows = db.prepare(`
       SELECT * FROM agents
@@ -475,8 +480,6 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     // GPU status is cached for 10 s; the running job's progress is read fresh.
     const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = queue.row(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
     const update = updater?.available();
-    // Goals (PRD "Software Factory" part 4): live ones, and those that ended in the last 24 h (the board's Recent).
-    const goals = core.goalPanel ? core.goalPanel() : [];
     return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length,
       ...(update ? { update } : {}),
       ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at) }))] } : {}) };

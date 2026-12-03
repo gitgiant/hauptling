@@ -60,7 +60,7 @@ export function plannerNotesBox(h, g) {
     h('pre', { text: g.notes }));
 }
 
-export function goalPanel(h, g, { act, select, selected }) {
+export function goalPanel(h, g, { act, select, selected, svg }) {
   const ask = (what, label) => { const text = prompt(label); if (text && text.trim()) act(what, { goal: g.id, text: text.trim() }, `Sent to goal ${g.id}`); };
   const live = !['done', 'killed'].includes(g.state);
   const blocks = g.blocks.map(b => h('div', { class: `goal-block k-${b.kind}`, role: 'alert' },
@@ -128,7 +128,7 @@ export function goalPanel(h, g, { act, select, selected }) {
   const notesBox = plannerNotesBox(h, g);
   return h('div', { class: `goal-panel g-${g.state}`, 'data-goal': g.id },
     h('p', { class: 'goal-line' }, h('strong', { text: g.title }), ' · ', h('span', { text: goalLine(g) })),
-    blocks, bar, estimate, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, followBox, controls, specBox, notesBox);
+    blocks, bar, estimate, facts, roles, g.tasks.length ? taskGraph(h, g.tasks, { select, selected, svg, label: `Task graph of goal ${g.id}` }) : null, taskTable, verdict, followBox, controls, specBox, notesBox);
 }
 
 /** Swaps in a textarea with Save/Cancel under the spec (the board re-renders on the next snapshot anyway). */
