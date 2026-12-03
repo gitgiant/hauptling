@@ -1,7 +1,8 @@
 // Standing checks (PRD "Starts never stay stuck" → "Standing checks"): an agent's open [stuck] causes, on its card
 // and detail header, and a toast for each new one. `h` (app.js) is passed in, so node:test covers it (test/stuck.test.mjs).
+// `noStuck: true` items are legitimate waits (vendor reset, reserve, local endpoint) — shown as "waiting" not "stuck".
 
-/** The agent's open causes: `[{ cause, text, since }]` (the broker sends `stuck` as JSON). */
+/** The agent's open causes: `[{ cause, text, since, noStuck? }]` (the broker sends `stuck` as JSON). */
 export function stuckOf(a) {
   if (!a?.stuck) return [];
   try { const v = typeof a.stuck === 'string' ? JSON.parse(a.stuck) : a.stuck; return Array.isArray(v) ? v.filter(s => s && s.text) : []; } catch { return []; }
@@ -11,7 +12,10 @@ export function stuckOf(a) {
 export function stuckLines(h, a) {
   const all = stuckOf(a);
   if (!all.length) return null;
-  return h('div', { class: 'stuck', role: 'status' }, ...all.map(s => h('div', { title: s.text, text: `⚠ ${s.text.replace(/^\S+ stuck: /, 'stuck: ')}` })));
+  return h('div', { class: 'stuck', role: 'status' }, ...all.map(s => {
+    const label = s.noStuck ? '⏳ waiting:' : `⚠ ${s.text.replace(/^\S+ stuck: /, 'stuck: ')}`;
+    return h('div', { class: s.noStuck ? 'waiting' : undefined, title: s.text, text: label });
+  }));
 }
 
 /**

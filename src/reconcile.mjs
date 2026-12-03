@@ -80,9 +80,16 @@ const CHECKS = [
         : a.gate === 'ci' && !a.pr_number ? 'no PR' : null;
     return lost && { what: `reported with nothing pending (${lost})`, todo: `\`hauptling merge ${a.id}\`, or reply to it to rework it` };
   }],
-  ['unparking', (a, x) => A.queued(a) && A.unparking(a) && {
-    what: `unparking (${a.unpark})`, todo: `${x.blocker(a) || 'waiting for a free slot'}; free one (pause or kill another worker) or wait`,
-  }],
+  ['unparking', (a, x) => A.queued(a) && A.unparking(a) && (() => {
+    const b = x.blocker(a);
+    // PRD "Waiting isn't stuck": vendor reset, vendor reserve, or paused/busy local → no [stuck], just waiting.
+    const noStuck = b && /^waiting (for the |for headroom )/.test(b)
+      || b && /^waiting: .* is (paused|disabled)/.test(b)
+      || b && /^waiting: .* API credit/.test(b)
+      || b && /^waiting for local/.test(b)
+      || b && /^waiting for the .* reset$/.test(b);
+    return { what: `unparking (${a.unpark})`, todo: `${b || 'waiting for a free slot'}; free one (pause or kill another worker) or wait`, noStuck };
+  })() ],
   // The watcher blocked a running worker (core `stuckBlock`): one row per cause, reported with what it saw.
   ...['prompt on screen', 'stalled', 'quiet', 'background work', 'idle without report'].map(cause => [cause, (a, x) => {
     const v = x.watched(a);
@@ -230,10 +237,12 @@ export function createReconciler(ctx) {
       let park = null;
       for (const [cause, f] of open.get(id) || []) {
         let e = prev[cause];
-        if (!e || (Number.isFinite(f.since) && e.since !== f.since)) e = { since: Number.isFinite(f.since) ? f.since : at };
+        if (!e || (Number.isFinite(f.since) && e.since !== f.since)) e = { since: Number.isFinite(f.since) ? f.since : at, noStuck: f.noStuck };
+        else if (e.noStuck !== f.noStuck) e.noStuck = f.noStuck;
         const minutes = f.minutes ?? STATE_BUDGETS[cause];
         if (action?.cause === cause) {
           const a = byId.get(id);
+          e.noStuck = f.noStuck;
           e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo} (rules: ${action.action} did not clear it)`;
           emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since), noRule: true, wake: true });
           out.stuck.push({ id, cause });
@@ -241,15 +250,18 @@ export function createReconciler(ctx) {
         } else if (!e.text && at - e.since >= minutes * 60e3) {
           const a = byId.get(id) || agentRow(id);
           e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo}`;
+          e.noStuck = f.noStuck;
           let ruled = null;
           // `once`: told once per `since`, even when the cause cleared meanwhile (a pause) and came back.
-          if (!f.once || kvGet(db, `question-told:${id}`) !== String(e.since)) {
+          // `noStuck`: legitimate wait (vendor reset, reserve, local endpoint) — record for the dashboard, no [stuck].
+          if (!f.noStuck && (!f.once || kvGet(db, `question-told:${id}`) !== String(e.since))) {
             ruled = emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since) });
             out.stuck.push({ id, cause });
           }
           if (f.once) kvSet(db, `question-told:${id}`, String(e.since));
           if (f.park && !ruled && A.blockedRunning(a)) park ||= f.park;
         } else if (e.text && f.park && !action && !kvGet(db, ruleKey) && A.blockedRunning(byId.get(id))) {
+          e.noStuck = f.noStuck;
           park ||= f.park;
         }
         next[cause] = e;
@@ -258,7 +270,7 @@ export function createReconciler(ctx) {
       for (const cause of Object.keys(prev)) if (!next[cause] && prev[cause].text) line(id, `no longer stuck: ${cause}`);
       const value = Object.keys(next).length ? JSON.stringify(next) : null;
       if (value) kvSet(db, key, value); else kvDel(db, key);
-      const shown = Object.entries(next).filter(([, e]) => e.text).map(([cause, e]) => ({ cause, text: e.text, since: new Date(e.since).toISOString() }));
+      const shown = Object.entries(next).filter(([, e]) => e.text).map(([cause, e]) => ({ cause, text: e.text, since: new Date(e.since).toISOString(), noStuck: e.noStuck }));
       const col = shown.length ? JSON.stringify(shown) : null;
       const row = agentRow(id);
       if (row && (row.stuck ?? null) !== col) {
