@@ -2,7 +2,7 @@
 // No DOM access here, so node:test can cover it (test/layout.test.mjs).
 
 /** Media query under which split views stack (list above, detail below). */
-export const STACKED_QUERY = '(max-width: 800px), (orientation: portrait)';
+export const STACKED_QUERY = '(max-width: 640px), (pointer: coarse) and (max-width: 800px)';
 
 /** Thickness of the header handle (a horizontal splitter; same as the 1rem pane splitter), px. */
 export const HANDLE_PX = 16;

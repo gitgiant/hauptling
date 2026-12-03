@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { clampRatio, parseRatio, defaultRatio, splitKey, keyRatio, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle, STRIP_PX, SNAP_PX, STRIP_CLASS, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter } from '../web/dashboard/layout.js';
+import { clampRatio, parseRatio, defaultRatio, splitKey, keyRatio, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle, STRIP_PX, SNAP_PX, STRIP_CLASS, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, STACKED_QUERY } from '../web/dashboard/layout.js';
 
 test('clampRatio keeps both panes at their minimum', () => {
   assert.equal(clampRatio(0.4, 1000, 200, 300), 0.4);
@@ -121,6 +121,25 @@ test('header markup: the title leads to the board, no nav tabs, never a second r
   assert.match(css, /\.top \{[^}]*flex-wrap: nowrap/);
   assert.doesNotMatch(css, /\.top[^{]*\{[^}]*flex-wrap: wrap|h-phone|\.tabs/);
   for (const s of HEADER_STEPS.slice(1)) assert.ok(css.includes(`.top.h-${s} `) || css.includes(`.top.h-${s},`), `h-${s} has a style`);
+});
+
+test('phone foundation: one shared breakpoint, compact menu, and a single-column Usage page', () => {
+  const read = (f) => readFileSync(new URL(`../web/dashboard/${f}`, import.meta.url), 'utf8');
+  const css = read('style.css');
+  const app = read('app.js');
+  const phoneQuery = '(max-width: 640px), (pointer: coarse) and (max-width: 800px)';
+  assert.equal(STACKED_QUERY, phoneQuery);
+  assert.equal(css.split(`@media ${phoneQuery}`).length - 1, 1, 'one CSS phone breakpoint');
+  assert.match(css, /\.usage\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.top \.top-handle, #top-handle\s*\{\s*display:\s*none/);
+  assert.match(css, /\.top \.more-btn::before\s*\{[^}]*content:\s*"☰"/);
+  assert.match(css, /\.top \.conn:not\(\.live\):not\(\.down\)::before/);
+  assert.match(css, /\.phone-view\s*\{\s*display:\s*none/);
+  assert.match(css, /\.usagebar \.uchip:not\(\.phone-worst\)\s*\{\s*display:\s*none/);
+  assert.match(app, /link\('usage', 'Usage'\)/);
+  assert.match(app, /class: 'phone-host-link'/);
+  assert.match(app, /classList\.add\('phone-worst'\)/);
+  assert.match(app, /top\.offsetHeight \+ \(phoneLayout\.matches \? 0 : HANDLE_PX\)/);
 });
 
 

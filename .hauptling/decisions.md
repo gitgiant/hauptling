@@ -1,11 +1,6 @@
-- Image: `ripgrep fd-find` via apt; `fd` symlinked to `fdfind` (`ln -sf`). Pi's ability to use them is unverified (no docker here).
-- `GIT_EDITOR=true` and `NODE_OPTIONS=--disable-warning=UNDICI-EHPA` set image-wide; only that one warning is silenced.
-- Pi prompt: "never push or fetch." Kept short: the prompt must stay under 1500 chars (test in pi-worker.test).
-- `parsePi`: shell result matching `(no output)` [+ "Command exited with code 1"] with isError is not an error. Assumes pi's text format; verify on a real transcript.
-- Error table and causes written from the host's tally in the brief; not re-derived from transcripts.
-- Timeouts and edit mismatches left alone, as the brief says.
-- `--shots` now uses spawn (stdio ignored) and resolves on the browser's exit, not stdio close: Edge helpers can hold a pipe open after the PNG is written. 60 s SIGKILL kept.
-- The script calls process.exit after the shots so a leftover server socket can't hold it.
-- Board blank cause: app.js threw on `a.is.paused` because fake agents had no `is`. Fixed in the fake data (scripts/dash-preview.mjs), not in app.js. The SSE stub sends one snapshot and never reconnects; app.js handles that fine.
-- `--no-sandbox` on Linux only: Chromium aborts without it in this container; Windows Edge unchanged.
-- Tests: test/dash-preview-browser.test.mjs 3/3 pass. The PNGs were read, not diffed.
+Decisions and why
+- CSS and splitter behavior share the PRD phone query so touch and width transitions stay aligned.
+- Phones omit the header handle's height and temporarily keep the header visible, so its menu stays reachable.
+- The header shows the vendor with the highest current usage; spend is the fallback when no vendor meters exist.
+- Reuse the current detail popover for Usage navigation, host load, and GPU controls.
+- Preview captures all five PRD viewport sizes in dark and light themes.
