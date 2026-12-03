@@ -369,7 +369,7 @@ test('report checks: a new report that no longer fires merges; a partial report 
   const first = calls(s.db, 'report-unfinished').filter(r => r.subject === `${s.id}@${sha.slice(0, 12)}`);
   assert.equal(first.length, 1);
   assert.equal(first[0].truth, 'yes', 'the work changed after the hold');
-  assert.equal(calls(s.db, 'report-untested').find(r => r.subject === `${s.id}@${sha.slice(0, 12)}`).truth, 'yes');
+  assert.equal(calls(s.db, 'report-untested').find(r => r.subject === `${s.id}@${sha.slice(0, 12)}`).truth, null, 'report-untested is labelled by its gate, not by the rework');
 });
 
 test('report checks: merged and not reverted for 7 days → labelled no (hourly, from poll)', async () => {
@@ -385,6 +385,37 @@ test('report checks: merged and not reverted for 7 days → labelled no (hourly,
   assert.equal(bd.reportTruth({ merged: true, mergedAt: ago(3 * 1440) }), null, 'too soon');
   assert.equal(bd.reportTruth({ merged: true, mergedAt: ago(8 * 1440), reverted: true }), null, 'reverted: no label');
   assert.equal(bd.reportTruth({ laterPartial: true }), 'yes');
+});
+
+test('report-untested: its head\'s gate labels it (failed run → yes, passed → no); report-unfinished is not touched', async () => {
+  const f = await gated({ answers: { 'report-untested': true, 'report-unfinished': false, 'gate-class': 'tests' } });
+  const sub = `${f.id}@${f.row().sha.slice(0, 12)}`;
+  await f.core.call('test.report', { id: f.job.id, report: { sha: f.job.sha, status: 'fail', passed: 9, failed: 1, failures: [{ test_id: 'a', loc: 'test/a.test.mjs:1' }] } });
+  await settle();
+  const { job: r2 } = await f.core.call('test.claim', { wait: 0 });
+  await f.core.call('test.report', { id: r2.id, report: { sha: r2.sha, status: 'fail', passed: 0, failed: 1 } });
+  await settle();
+  assert.equal(calls(f.db, 'report-untested').find(r => r.subject === sub).truth, 'yes');
+  assert.ok(calls(f.db, 'report-unfinished').every(r => r.subject !== sub || r.truth === null), 'report-unfinished untouched');
+  const p = await gated({ answers: { 'report-untested': true } });
+  const sub2 = `${p.id}@${p.row().sha.slice(0, 12)}`;
+  await p.core.call('test.report', { id: p.job.id, report: { sha: p.job.sha, status: 'pass', passed: 10, failed: 0 } });
+  await settle();
+  assert.equal(calls(p.db, 'report-untested').find(r => r.subject === sub2).truth, 'no');
+  assert.equal(bd.untestedTruth('error'), null, 'an errored run labels nothing');
+});
+
+test('calibration runs once a day from the poll: fits what has labels, then waits a day', async () => {
+  const s = await setup({ local: false });
+  for (let i = 0; i < D.ADVISORY_UNDER; i++) D.labelDecision(s.db, D.logCall(s.db, { question: 'screen-state', version: 1, type: 'choice', model: 'kev', p: 0.95, answer: 'waiting', subject: 'seed', at: ago(60) }), 'waiting');
+  const now = Date.now();
+  const first = s.core.calibrateNightly(now);
+  assert.ok(first.some(r => r.question === 'screen-state' && !r.advisory), 'fitted');
+  assert.ok(s.db.prepare('SELECT 1 FROM decision_calls WHERE question = ?').get('screen-state'));
+  assert.equal(s.core.calibrateNightly(now + 3600e3), null, 'an hour later: not due');
+  assert.ok(s.core.calibrateNightly(now + 864e5 + 1), 'a day later: due again');
+  assert.equal(bd.calibrateDue(null, now), true);
+  assert.equal(bd.calibrateDue(new Date(now).toISOString(), now + 864e5 - 1), false);
 });
 
 test('report checks: no decision model (or a satellite) → merges as today', async () => {

@@ -113,6 +113,20 @@ test('decision job: hard questions go to the second model (loaded on request); c
   assert.ok(!listed.find(m => m.id === 'qwen').jobs.includes('decision'));
 });
 
+test('local decisions: the call outcomes of the last 24 h, failures by reason', async (t) => {
+  const g = await fakeRouter({ status: 501 });
+  t.after(g.close);
+  const { local } = setup(g.url);
+  await local.decide({ state: 'x', questions: { q: Q.bad } });
+  local.setPaused('desk', true);
+  await local.decide({ state: 'x', questions: { q: Q.bad } });
+  const rows = await local.api('local.decisionOutcomes');
+  assert.deepEqual(rows.map(r => [r.outcome, r.n]).sort(), [['error', 1], ['paused', 1]]);
+  assert.equal(D.outcomesText(rows), 'Decision calls in the last 24 h: 0 ok of 2 (100% failed: error 1, paused 1).');
+  assert.equal(D.outcomesText([]), 'Decision calls in the last 24 h: none.');
+  assert.equal(D.outcomesText([{ outcome: 'ok', n: 3 }]), 'Decision calls in the last 24 h: 3 ok of 3 (0% failed).');
+});
+
 test('decision job: fallbacks per question (paused, off, error, bad answer, too long), never thrown', async (t) => {
   const f = await fakeRouter();
   t.after(f.close);

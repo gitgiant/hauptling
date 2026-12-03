@@ -522,6 +522,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   /** `local.decide({state, questions, model?, subject?, agent?, timeoutMs?})`: see `decisions.ask`. */
   const decide = (a) => decisions.ask({ db, now, catalogue: questions(), post: (o) => systemone({ ...o, endpoint: a.endpoint ?? null }), ...a });
   /** For the dashboard: decision calls per question in the last 24 h (count, advisory or threshold). */
+  /** The decision job's calls since `since` by outcome (`ok`, or why it failed: busy, timeout, down, error, …), from the call log. */
+  const decisionOutcomes = (since) => db.prepare("SELECT outcome, COUNT(*) AS n FROM local_calls WHERE job = 'decision' AND at >= ? GROUP BY outcome ORDER BY n DESC, outcome").all(since);
   const decisionChips = () => decisions.summary(db, questions(), { since: new Date(now() - 86400e3).toISOString() }).filter(r => r.recent)
     .map(r => ({ question: r.question, version: r.version, model: r.model, calls: r.recent, advisory: r.advisory, threshold: r.threshold }));
 
@@ -768,6 +770,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       case 'local.pause': return { endpoints: setPaused(args.endpoint, args.paused !== false) };
       case 'local.set': return setJob(args.job, args.on !== false);
       case 'local.decisions': return decisions.summary(db, questions());
+      case 'local.decisionOutcomes': return decisionOutcomes(new Date(now() - 86400e3).toISOString());
       case 'local.calibrate': return decisions.calibrate(db, { question: args.question || null, ...(args.target != null ? { target: Number(args.target) } : {}), at: new Date(now()).toISOString() });
       case 'local.label': return decisions.labelDecision(db, Number(args.id), args.truth, { at: new Date(now()).toISOString(), catalogue: questions() });
       default: throw new Error(`Unknown call ${name}`);

@@ -325,6 +325,15 @@ export function summaryText(rows) {
     ? `advisory (${r.labelled}/${ADVISORY_UNDER} labels)` : r.threshold == null ? `never sure (no threshold reaches ${r.target ?? TARGET_PRECISION})` : `threshold ${r.threshold}${r.precision != null ? ` (precision ${r.precision})` : ''}`}${r.current === false ? '  (old version)' : ''}`).join('\n');
 }
 
+/** The decision job's call outcomes in the last 24 h (`local_calls` rows: outcome, n): how many failed, and why. */
+export function outcomesText(rows) {
+  const n = rows.reduce((s, r) => s + r.n, 0);
+  if (!n) return 'Decision calls in the last 24 h: none.';
+  const ok = rows.find(r => r.outcome === 'ok')?.n ?? 0;
+  const failed = rows.filter(r => r.outcome !== 'ok').map(r => `${r.outcome} ${r.n}`).join(', ');
+  return `Decision calls in the last 24 h: ${ok} ok of ${n} (${Math.round(100 * (n - ok) / n)}% failed${failed ? `: ${failed}` : ''}).`;
+}
+
 export const calibrateText = (rows) => (rows.length ? rows.map(r => `${r.question} v${r.version} ${r.model ?? '-'}: ${r.advisory ? `advisory, ${r.labelled}/${ADVISORY_UNDER} labelled`
   : r.threshold == null ? `no threshold reaches precision ${r.target} (${r.labelled} labelled)` : `threshold ${r.threshold}, precision ${r.precision} over ${r.support} of ${r.labelled} labelled`}`).join('\n') : 'No decision calls to calibrate.');
 
