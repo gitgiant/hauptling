@@ -6,7 +6,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { tempClones, waitFor } from './clone-fixture.mjs';
 
 /** Map tasks (PRD "Software Factory" part 5) on test/plans.test.mjs's fakes; git runs in real clones. */
 function fakeHost() {
@@ -60,17 +60,21 @@ async function setup(settings = { automerge: false }) {
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
   const runner = core.authenticate('RUN', 'ADMIN');
-  const passAll = async () => {
-    for (let job; (job = (await core.call('test.claim', { wait: 0 }, runner)).job);) {
-      await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
-    }
-    await settle();
+  const passGate = async (id) => {
+    const job = await waitFor(async () => (await core.call('test.claim', { wait: 0 }, runner)).job, `gate for ${id}`);
+    assert.equal(job.sha, row(id).sha);
+    await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
   };
   const events = (kind) => db.prepare('SELECT text FROM events WHERE kind = ? ORDER BY id').all(kind).map(e => e.text);
-  const submit = async (tasks, extra = {}) => { const r = await core.call('plan.submit', { delegator: d, plan: { tasks, ...extra } }); await settle(); return r; };
+  const waitState = (id, state) => waitFor(() => row(id)?.state === state, `${id} to be ${state}`);
+  const waitEvent = (kind, id) => waitFor(() => db.prepare('SELECT 1 FROM events WHERE kind = ? AND agent = ?').get(kind, id), `${kind} for ${id}`);
+  const submit = (tasks, extra = {}) => core.call('plan.submit', { delegator: d, plan: { tasks, ...extra } });
   const ids = (r) => Object.fromEntries(r.tasks.map(t => [t.task, t.id]));
-  const report = async (id) => { await core.call('report', { text: `done ${row(id).task}` }, as(id)); await settle(); };
-  return { db, host, gh, clones, core, d, row, as, passAll, events, submit, ids, report };
+  const report = async (id) => {
+    await waitState(id, 'working');
+    await core.call('report', { text: `done ${row(id).task}` }, as(id));
+  };
+  return { db, host, gh, clones, core, d, row, as, passGate, events, waitState, waitEvent, submit, ids, report };
 }
 
 const task = (name, extra = {}) => ({ name, brief: `# ${name}\nDo ${name}.`, paths: [`src/${name}/**`], vendor: 'claude', model: 'haiku-5-5', ...extra });
@@ -78,7 +82,11 @@ const mapTask = (name, map, extra = {}) => ({ name, paths: [`src/${name}/**`], v
 const letters = (n) => Array.from({ length: n }, (_, i) => `item-${i + 1}`);
 const status = (db, id) => db.prepare('SELECT text FROM status WHERE identity = ?').get(id)?.text;
 /** Reports, gates and merges a task's current agent. */
-async function land(t, id) { await t.report(id); await t.passAll(); await t.core.call('merge', { agent: id }); await settle(); }
+async function land(t, id) {
+  await t.report(id);
+  await t.passGate(id);
+  await t.core.call('merge', { agent: id });
+}
 
 test('plan submit refuses bad map tasks, every problem at once, and creates nothing', async () => {
   const { db, core, d } = await setup();
@@ -116,7 +124,7 @@ test('batch size follows difficulty (easy 20, normal 10, hard 5); "batch" overri
     mapTask('h', { brief: 'Do it', items: letters(12) }, { difficulty: 'hard' }),
     mapTask('b', { brief: 'Do it', items: letters(15), batch: 7 }, { difficulty: 'hard' }),
   ]);
-  await settle();
+  await Promise.all(r.tasks.map(({ id }) => t.waitEvent('map-started', id)));
   const shown = Object.fromEntries((await t.core.call('plan.show', { plan: r.plan })).tasks.map(x => [x.task, x.map]));
   assert.deepEqual(shown.e.batches.map(b => b.items), [20, 5]);
   assert.deepEqual(shown.n.batches.map(b => b.items), [10, 10, 5]);
@@ -134,13 +142,14 @@ test('an item map fans out into batch tasks with the map brief and their items; 
     task('after', { dependsOn: ['mig'] }),
   ], { title: 'Port' });
   const { mig, after } = t.ids(r);
-  await settle();
+  await t.waitEvent('map-started', mig);
   assert.equal(row(mig).state, 'waiting', 'the map task\'s own row never runs');
   assert.equal(row(after).state, 'waiting');
   const shown = (await core.call('plan.show', { plan: r.plan })).tasks.find(x => x.task === 'mig');
   assert.equal(shown.map.kind, 'items');
   assert.equal(shown.map.items, 3);
   const [b1, b2] = shown.map.batches.map(b => b.agent);
+  await Promise.all([b1, b2].map(id => t.waitState(id, 'working')));
   assert.equal(row(b1).task, 'mig.1');
   assert.equal(row(b1).plan, r.plan);
   assert.equal(row(b1).state, 'working');
@@ -155,16 +164,19 @@ test('an item map fans out into batch tasks with the map brief and their items; 
   assert.match(events('map-started')[0], /3 items in 2 batches of up to 2/);
   assert.match(status(db, mig), /map: 0\/2 batches merged/);
   await land(t, b1);
+  await waitFor(() => status(db, mig)?.startsWith('map: 1/2 batches merged'), 'map progress after the first merge');
   assert.equal(row(b1).state, 'merged');
   assert.equal(row(mig).state, 'waiting');
   assert.equal(row(after).state, 'waiting', 'one batch merged is not enough');
   assert.match(status(db, mig), /map: 1\/2 batches merged/);
   assert.equal(events('plan-done').length, 0);
   await land(t, b2);
+  await t.waitState(after, 'working');
   assert.equal(row(mig).state, 'merged', 'every batch merged: the map task is done');
   assert.equal(row(after).state, 'working');
   assert.equal(row(after).start_from, null, 'from base');
   await land(t, after);
+  await waitFor(() => events('plan-done')[0], 'plan completion');
   assert.match(events('plan-done')[0], /Port.*every task merged/);
 });
 
@@ -174,11 +186,12 @@ test('a map task starts only after its dependencies merged; itemsFrom then lists
   host.itemsOut = 'src/x.mjs\n\n  src/y.mjs  \n';
   const r = await t.submit([task('api'), mapTask('m', { brief: 'Touch it.', itemsFrom: ['git', 'ls-files', 'src/*.mjs'] }, { dependsOn: ['api'] })]);
   const { api, m } = t.ids(r);
-  await t.report(api); await t.passAll();
+  await t.report(api); await t.passGate(api);
   assert.equal(row(api).state, 'done', 'passed, not merged (auto-merge off)');
   assert.equal(row(m).state, 'waiting', 'a map task doesn\'t start from a cleared head');
   assert.equal(host.items.length, 0, 'itemsFrom runs when the task starts, not at submit');
-  await core.call('merge', { agent: api }); await settle();
+  await core.call('merge', { agent: api });
+  await t.waitEvent('map-started', m);
   assert.equal(host.items.length, 1);
   const [job] = host.items[0];
   assert.deepEqual(job.argv, ['git', 'ls-files', 'src/*.mjs']);
@@ -197,13 +210,13 @@ test('itemsFrom: a JSON array is taken as the items; no items completes the map 
   const { host, core, row } = t;
   host.itemsOut = '["one", "two", {"id": 3}]';
   const r = await t.submit([mapTask('m', { brief: 'Each.', itemsFrom: ['./list'] })]);
-  await settle();
+  await t.waitEvent('map-started', t.ids(r).m);
   const shown = (await core.call('plan.show', { plan: r.plan })).tasks[0];
   assert.match(row(shown.map.batches[0].agent).brief, /- one\n- two\n- \{"id":3\}/);
   host.itemsOut = '\n';
   const r2 = await t.submit([mapTask('e', { brief: 'Each.', itemsFrom: ['./list'] }), task('next', { dependsOn: ['e'] })]);
   const { e, next } = t.ids(r2);
-  await settle();
+  await t.waitState(next, 'working');
   assert.equal(row(e).state, 'merged', 'nothing to do');
   assert.equal(row(next).state, 'working');
 });
@@ -214,14 +227,15 @@ test('itemsFrom failing fails the map task: dependents are held; plan retry list
   host.itemsOut = new Error('ls: no such file');
   const r = await t.submit([mapTask('m', { brief: 'Each.', itemsFrom: ['ls', 'nope'] }), task('next', { dependsOn: ['m'] })]);
   const { m, next } = t.ids(r);
-  await settle();
+  await t.waitEvent('dep-lost', m);
   assert.equal(row(m).state, 'failed');
   assert.match(events('failed').at(-1), /map task m\) failed: "itemsFrom" \(ls nope\) failed: ls: no such file/);
   assert.match(events('dep-lost')[0], /held until it is redone: next/);
   assert.equal(row(next).state, 'waiting');
   assert.match((await core.call('plan.show', { plan: r.plan })).tasks[0].map.error, /no such file/);
   host.itemsOut = 'a\n';
-  const again = await core.call('plan.retry', { plan: r.plan, task: 'm' }); await settle();
+  const again = await core.call('plan.retry', { plan: r.plan, task: 'm' });
+  await t.waitEvent('map-started', again.id);
   assert.equal(again.replaces, m);
   assert.equal(host.items.length, 2);
   const shown = (await core.call('plan.show', { plan: r.plan })).tasks[0];
@@ -235,18 +249,21 @@ test('a lost batch holds the map and its dependents; plan retry redoes that batc
   const { core, row, events } = t;
   const r = await t.submit([mapTask('m', { brief: 'Each.', items: ['x', 'y'], batch: 1 }), task('next', { dependsOn: ['m'] })]);
   const { m, next } = t.ids(r);
-  await settle();
+  await t.waitEvent('map-started', m);
   const [b1, b2] = (await core.call('plan.show', { plan: r.plan })).tasks[0].map.batches.map(b => b.agent);
-  await core.call('kill', { agent: b2 }); await settle();
+  await t.waitState(b2, 'working');
+  await core.call('kill', { agent: b2 });
+  await t.waitEvent('dep-lost', b2);
   assert.match(events('dep-lost')[0], /batch m\.2 of map task m\) killed; the map waits for it, and so do next .*`hauptling plan retry p_\w+ m\.2`/);
   await land(t, b1);
   assert.equal(row(m).state, 'waiting');
-  const again = await core.call('plan.retry', { plan: r.plan, task: 'm.2', model: 'sonnet-5-5' }); await settle();
+  const again = await core.call('plan.retry', { plan: r.plan, task: 'm.2', model: 'sonnet-5-5' });
   assert.equal(again.replaces, b2);
   assert.equal(row(again.id).task, 'm.2');
   assert.equal(row(again.id).model, 'sonnet-5-5');
   assert.match(row(again.id).brief, /- y/);
   await land(t, again.id);
+  await t.waitState(next, 'working');
   assert.equal(row(m).state, 'merged');
   assert.equal(row(next).state, 'working');
 });

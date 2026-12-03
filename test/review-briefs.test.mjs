@@ -2,15 +2,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
-import { openDb } from '../src/db.mjs';
+import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { kvGet, openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { diffBlock, diffStat, BATCH_RULES } from '../src/reviewbrief.mjs';
 import { liveTranscriptFile } from '../src/improve.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { tempClones, waitFor } from './clone-fixture.mjs';
 
 // Leaner reviewers (PRD "Fewer, smaller turns" items 1–4): the brief carries the diff and the facts, each round's
 // file the diff since the last verdict, and a turn budget mails the reviewer once per round.
@@ -88,15 +88,23 @@ async function reviewed(hostOpts) {
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
   const runner = core.authenticate('RUN', 'ADMIN');
-  const passGate = async () => { const { job } = await core.call('test.claim', { wait: 0 }, runner); await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner); await settle(); };
+  const waitWorking = (id) => waitFor(() => row(id)?.state === 'working', `${id} to be working`);
+  const passGate = async (id, round) => {
+    const job = await waitFor(async () => (await core.call('test.claim', { wait: 0 }, runner)).job, `gate for review round ${round}`);
+    assert.equal(job.sha, row(id).sha);
+    await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
+    return waitFor(() => {
+      const { reviewer, review_round } = row(id);
+      return review_round === round && reviewer && row(reviewer)?.state === 'working' && reviewer;
+    }, `reviewer to start round ${round}`);
+  };
   const { id } = await core.call('spawn', { brief: '# Add thing\nDo the thing carefully.', vendor: 'claude', model: 'haiku-5-5' });
-  await settle();
+  await waitWorking(id);
   const head = clones.commit(id, { 'src/x.mjs': X });
-  await core.call('report', { text: 'done' }, as(id)); await settle();
-  await passGate();
-  const rid = row(id).reviewer;
+  await core.call('report', { text: 'done' }, as(id));
+  const rid = await passGate(id, 1);
   const brief = () => host.files.get(`${row(rid).dir}/.hauptling/brief.md`);
-  return { db, host, clones, core, row, as, id, rid, head, brief, passGate, settings };
+  return { db, host, clones, core, row, as, id, rid, head, brief, passGate, waitWorking, settings };
 }
 
 test('reviewer brief: the implementer\'s brief, the review facts (run before the CLI starts) and the full diff', async () => {
@@ -118,16 +126,17 @@ test('reviewer brief when the facts are not ready by launch: it says so and poin
 });
 
 test('round 2: the reviewer starts with no resume; its brief has the last sha, the findings, the report and the new diff', async () => {
-  const { db, host, clones, core, row, as, id, rid, brief, head, passGate } = await reviewed();
+  const { db, host, clones, core, row, as, id, rid, brief, head, passGate, waitWorking } = await reviewed();
   const starts = [];
   const start = host.startWorker;
   host.startWorker = async (o) => { starts.push(o); return start(o); };
   await core.call('hook', { vendor: row(rid).vendor, event: 'SessionStart', sessionId: 'sess-old' }, as(rid));
-  await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid)); await settle();
+  await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid));
+  await waitWorking(id);
   const fixed = clones.commit(id, { 'src/x.mjs': X.replace('line 1', 'fixed line 1') });
   const since = head.slice(0, 12);
-  await core.call('report', { text: 'fixed the bound' }, as(id)); await settle();
-  await passGate(); await settle();
+  await core.call('report', { text: 'fixed the bound' }, as(id));
+  await passGate(id, 2);
   assert.equal(row(id).reviewer, rid, 'the same reviewer row');
   const [o, ...more] = starts.filter(s => s.id === rid);
   assert.equal(more.length, 0);
@@ -152,15 +161,16 @@ for (const [name, from, to, line] of [
   ['a medium round 1 stays', { vendor: 'claude', model: 'sonnet-5-5', effort: 'medium' }, { model: 'sonnet-5-5', effort: 'medium' }, /\(effort medium\)/],
 ]) {
   test(`round 2 effort: ${name}`, async () => {
-    const { db, host, clones, core, row, as, id, rid, passGate } = await reviewed();
+    const { db, host, clones, core, row, as, id, rid, passGate, waitWorking } = await reviewed();
     db.prepare('UPDATE agents SET vendor = ?, model = ?, effort = ? WHERE id = ?').run(from.vendor, from.model, from.effort, rid);
     const starts = [];
     const start = host.startWorker;
     host.startWorker = async (o) => { starts.push(o); return start(o); };
-    await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid)); await settle();
+    await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid));
+    await waitWorking(id);
     clones.commit(id);
-    await core.call('report', { text: 'fixed' }, as(id)); await settle();
-    await passGate(); await settle();
+    await core.call('report', { text: 'fixed' }, as(id));
+    await passGate(id, 2);
     const r = row(rid);
     assert.deepEqual({ model: r.model, effort: r.effort }, to);
     assert.equal(starts.filter(s => s.id === rid).length, 1, 'started again');
@@ -185,14 +195,15 @@ test('context budget: a reviewer past reviewContextK is mailed once per round', 
 });
 
 /** Claude transcript lines: `n` assistant turns from `at` on, a second apart. */
-function turns(file, n, at = Date.now()) {
+function turns(file, n, at) {
   const lines = Array.from({ length: n }, (_, i) => JSON.stringify({ sessionId: 'sess-1234', type: 'assistant', timestamp: new Date(at + i * 1000).toISOString(), message: { id: `m${at}-${i}`, role: 'assistant', content: [{ type: 'text', text: 'hm' }], usage: { input_tokens: 10, cache_read_input_tokens: 100, output_tokens: 5 } } }));
   appendFileSync(file, lines.join('\n') + '\n');
 }
 
-test('turn budget: the reviewer is mailed once at reviewTurns turns; a new round counts afresh', async () => {
-  const { db, host, clones, core, row, as, id, rid, passGate, settings } = await reviewed();
+test('turn budget: the reviewer is mailed once at reviewTurns turns; a new round counts afresh', async (t) => {
+  const { db, host, clones, core, row, as, id, rid, passGate, waitWorking, settings } = await reviewed();
   const dir = mkdtempSync(join(tmpdir(), 'hl-turns-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, '-work'));
   const file = join(dir, '-work', 'sess-1234.jsonl');
   writeFileSync(file, '');
@@ -215,19 +226,26 @@ test('turn budget: the reviewer is mailed once at reviewTurns turns; a new round
   await core.poll();
   assert.equal(budgetMail().length, 1, 'once per round');
   // Round 2: the count starts again from the round's start.
-  await core.call('review.submit', { verdict: 'changes', summary: 'x', findings: [{ file: 'a', severity: 'low', text: 'y' }] }, as(rid)); await settle();
+  await core.call('review.submit', { verdict: 'changes', summary: 'x', findings: [{ file: 'a', severity: 'low', text: 'y' }] }, as(rid));
+  await waitWorking(id);
   clones.commit(id);
   db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run(vendor, rid); // it starts again as what it is
-  await core.call('report', { text: 'fixed' }, as(id)); await settle();
-  await passGate(); await settle();
+  await core.call('report', { text: 'fixed' }, as(id));
+  assert.equal(await passGate(id, 2), rid);
   db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run('claude', rid);
   await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'sess-1234' }, as(rid));
-  await new Promise(r => setTimeout(r, 1100));
-  turns(file, 3, Date.now());
+  const { since } = JSON.parse(kvGet(db, `review-turns:${rid}`));
+  const roundStart = Date.parse(since);
+  assert.ok(Number.isFinite(roundStart), 'round 2 has a recorded start time');
+  turns(file, 3, roundStart);
   await core.poll();
   assert.equal(budgetMail().length, 1, 'the earlier turns do not count in round 2');
-  turns(file, 1, Date.now() + 5000);
+  turns(file, 1, roundStart + 3000);
   await core.poll();
   assert.equal(budgetMail().length, 2);
+  assert.ok(budgetMail().every(({ text }) => text.startsWith('Turn budget: 4 turns')));
+  turns(file, 1, roundStart + 4000);
+  await core.poll();
+  assert.equal(budgetMail().length, 2, 'once in round 2 as well');
   db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run(vendor, rid);
 });

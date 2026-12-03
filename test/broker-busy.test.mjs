@@ -24,7 +24,12 @@ const [stallMs, mode] = [Number(process.argv[4]), process.argv[5]];
 let waits = 0, healths = 0;
 const server = createServer((req, res) => {
   if (req.url === '/api/wait' && mode === 'drop' && !waits++) { req.socket.destroy(); setImmediate(block, stallMs); return; }
-  if (req.url === '/health' && mode !== 'drop' && stallMs > 0 && !healths++) block(stallMs);
+  if (req.url === '/health' && mode !== 'drop' && stallMs > 0 && !healths++) {
+    block(stallMs);
+    // Even if the client was descheduled long enough to miss its timeout, it has to retry.
+    res.writeHead(503).end();
+    return;
+  }
   res.end(JSON.stringify(req.url === '/health' ? { ok: true } : { ok: true, result: { events: [process.pid] } }));
 });
 server.listen(0, '127.0.0.1', () => {
@@ -43,9 +48,7 @@ const noSpawn = () => assert.fail('spawned a second broker');
 
 test('a live broker that answers /health only after 5 s is waited for, not replaced', async (t) => {
   const child = await fakeBroker(t, 5000);
-  const t0 = performance.now();
-  assert.equal((await ensureBroker({ spawn: noSpawn })).pid, child.pid);
-  assert.ok(performance.now() - t0 >= 4000);
+  assert.equal((await ensureBroker({ graceMs: 60_000, spawn: noSpawn })).pid, child.pid);
 });
 
 test('a live broker that stays unresponsive is reported with its pid and not replaced', async (t) => {

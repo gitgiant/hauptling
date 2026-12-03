@@ -1263,3 +1263,9 @@ Decided by the user, 2026-12-03, from today's eight local workers (items numbere
 - **(5) `start-now` counts local:** a free local endpoint is an eligible target for tasks local may take (tier ≤ 1, as placement does), named on the button.
 - **(6) Local work is always reviewed:** every local worker's report gets a review by a cheap paid reviewer (tier 1, effort low, a vendor with headroom), whatever the delegator's review setting; the usual fix rounds apply. Seen: a local fix wrote a stack-trace parser that captures one character, caught only by reading the diff. With no paid vendor fitting, the review waits for the earliest reset like any queued reviewer.
 - **(8) Measure local workers:** per local task: turns per round, tool calls, re-reads, serial-read streaks, input tokens (cached/uncached), peak context tokens, wall time, gate rounds, escalated or merged. `hauptling local stats` lists them with medians (before/after the pi harness, #127), and the dashboard's detail pane shows the task's line. Peak context informs whether `--parallel 2` (half context per slot) would fit.
+
+### Timing-sensitive gate tests (2026-12-03)
+
+- Decided while building: map and review tests wait for the specific start, gate job or completion they rely on, with a bounded timeout. The shared fixed-delay fixture stays available to other suites.
+- The turn-budget fixture dates synthetic turns against the recorded review-round boundary. The busy-broker fixture forces the first health probe to fail after the stall so success proves the client retried.
+- Watchdog tests take the simulated poll time from the recorded step or last-seen timestamp, so minute counts are exact under load and clock adjustments.

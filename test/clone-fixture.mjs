@@ -7,6 +7,7 @@
  * that off; `clones.started(id)` does it now (before reading the clone directly).
  */
 import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -24,6 +25,17 @@ let inflight = 0;
  */
 export async function settle(n = 3) {
   for (let i = 0; i < n; i++) { await sleep(25); while (inflight) await sleep(2); }
+}
+
+/** Waits for an observable result of background work, returning the first truthy value. */
+export async function waitFor(read, description) {
+  const deadline = performance.now() + 30_000;
+  do {
+    const value = await read();
+    if (value) return value;
+    await sleep(10);
+  } while (performance.now() < deadline);
+  assert.fail(`Timed out waiting for ${description}`);
 }
 process.on('exit', () => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
