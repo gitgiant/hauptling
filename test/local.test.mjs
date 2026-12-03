@@ -404,8 +404,9 @@ test('test: bypasses job-on check (decision off in config still works)', async (
   assert.deepEqual(r[0].decision, { answer: 'yes', p: 0.95 });
 });
 
-/** A fake llama.cpp router that tracks loaded/unloaded state and supports /models/unload. */
-async function fakeLlamaUnload({ delayMs = 0 } = {}) {
+/** A fake llama.cpp router that tracks loaded/unloaded state and supports /models/unload.
+ * `failUnload` makes the server return HTTP 500 on /models/unload. */
+async function fakeLlamaUnload({ delayMs = 0, failUnload = false } = {}) {
   const models = { qwen: { loaded: true, ctx: 65536 }, gemma: { loaded: true, ctx: 8192 }, llama: { loaded: false, ctx: 4096 } };
   const seen = [];
   const s = createServer(async (req, res) => {
@@ -416,10 +417,12 @@ async function fakeLlamaUnload({ delayMs = 0 } = {}) {
     if (url.pathname === '/v1/models') return json(200, { data: Object.entries(models).map(([id, m]) => ({ id, status: { value: m.loaded ? 'loaded' : 'unloaded', args: [`--ctx-size`, String(m.ctx)] } })) });
     if (url.pathname === '/props') return json(200, { default_generation_settings: { n_ctx: models[url.searchParams.get('model')]?.ctx ?? 0 } });
     if (url.pathname === '/models/unload') {
+      seen.push({ action: 'unload' });
+      if (failUnload) return json(500, { error: 'internal error' });
       const body = JSON.parse(raw);
       const modelId = body.model;
       const target = models[modelId];
-      if (target) { target.loaded = false; seen.push({ action: 'unload', id: modelId }); }
+      if (target) { target.loaded = false; seen[seen.length - 1].id = modelId; }
       return json(200, { success: true });
     }
     if (url.pathname === '/v1/chat/completions') {
@@ -500,4 +503,20 @@ test('pause without --unload: does not unload loaded models', async (t) => {
   const loadedAfter = local.list().endpoints[0].models.filter(m => m.loaded).map(m => m.id).sort();
   assert.deepEqual(loadedBefore, loadedAfter); // models remain loaded
   assert.equal(f.seen.length, 0); // no unload requests
+});
+
+test('pause --unload: reports failure when unload fails, but still pauses endpoint', async (t) => {
+  const f = await fakeLlamaUnload({ failUnload: true });
+  t.after(f.close);
+  const { local } = setup(f.url);
+  await local.refresh();
+  // Unload will fail (server returns 500), endpoint should still pause
+  await local.setPaused('desk', true, { unload: true });
+  // Endpoint is paused even though unload failed
+  const listAfter = local.list();
+  assert.equal(listAfter.endpoints[0].paused, true);
+  // Models are still loaded because unload failed
+  assert.equal(listAfter.endpoints[0].models.filter(m => m.loaded).length, 2);
+  // Unload requests were attempted
+  assert.equal(f.seen.filter(s => s.action === 'unload').length, 2);
 });

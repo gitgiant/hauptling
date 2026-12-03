@@ -605,7 +605,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
 
   /** Pauses (or unpauses) one endpoint or all: every job takes its fallback at once, queued ones too.
    * When `unload` is true and pausing, unloads every loaded model first so the endpoint doesn't keep them.
-   * Always re-checks the endpoint afterward so `local list` isn't stale. */
+   * Always re-checks the endpoint afterward so `local list` isn't stale.
+   * Returns `{paused, unloaded, failed}` for the caller to report. */
   async function setPaused(name, on, { unload: doUnload = false } = {}) {
     const names = name ? [name] : endpoints().map(e => e.name);
     if (name && !find(name)) throw new Error(`No local endpoint "${name}"`);
@@ -618,7 +619,9 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
           const ep = find(n);
           const st = stateOf(n);
           const loadedModels = st.models.filter(m => m.loaded);
-          await Promise.all(loadedModels.map(m => unload(n, m.id, { timeoutMs: checkTimeoutMs })));
+          const results = await Promise.all(loadedModels.map(m => unload(n, m.id, { timeoutMs: checkTimeoutMs })));
+          const failed = results.filter(r => r && !r.ok);
+          log(failed.length ? `local: unload of ${failed.length}/${results.length} model(s) on ${n} failed` : `local: unloaded ${results.length} model(s) on ${n}`);
           await check(ep);
         }
       } else {
@@ -626,11 +629,6 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       }
     }
     log(`local: ${on ? 'paused' : 'unpaused'} ${names.join(', ') || '(no endpoints)'}`);
-    // Re-check the endpoint so `local list` isn't stale.
-    for (const n of names) {
-      const ep = find(n);
-      if (ep) await check(ep);
-    }
     return names;
   }
 
