@@ -535,3 +535,14 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
 .imp-chart .fix line { stroke: var(--ok); stroke-width: 1; stroke-dasharray: 3 3; }
 .imp-chart .fix .hit { stroke: transparent; stroke-width: 8; }
 .imp-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+
+/* Local-down banner (PRD "local in Model preference") */
+.banner.local-down {
+  background: var(--warn, #f5a623);
+  color: #fff;
+  padding: 0.4rem 1rem;
+  font-size: 0.85rem;
+  text-align: center;
+  border-radius: 4px;
+  margin: 0.3rem 0;
+}

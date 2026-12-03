@@ -95,10 +95,13 @@ export function ceilingTier(cfg, vendor, value) {
     : `--up-to takes a tier 1–3, off, or a ${vendor} model name; got "${value}" (have: ${have})`);
 }
 
-/** Cheaper-model preference → highest tier spawn may use without --allow-tier. */
-export const PREFER = { cheap: 1, balanced: 2, best: 3 };
+/** Cheaper-model preference → highest tier spawn may use without --allow-tier. `local` routes tier ≤ 1 to local (queue when busy); tier 2+ go paid capped at 1. */
+export const PREFER = { cheap: 1, balanced: 2, best: 3, local: 1 };
 export const preferOf = (cfg) => (cfg.prefer in PREFER ? cfg.prefer : 'best');
 export const maxTier = (cfg) => PREFER[preferOf(cfg)];
+
+/** Whether `prefer` is `local` — tier ≤ 1 goes local-first-and-queue; tier 2+ goes paid capped at 1. */
+export const isLocalPrefer = (cfg) => preferOf(cfg) === 'local';
 
 /** Changes the user's override file, keeping everything else in it. */
 function editOverride(override, change) {
@@ -291,7 +294,10 @@ export function launchArgv(cfg, vendor, entry, prompt, effort = null) {
 }
 
 export function table(cfg) {
-  const lines = [`prefer: ${preferOf(cfg)} (workers up to tier ${maxTier(cfg)}; above it only with --allow-tier). Change: hauptling models prefer cheap|balanced|best`];
+  const pref = preferOf(cfg);
+  const cap = maxTier(cfg);
+  const hint = pref === 'local' ? 'tier ≤ 1 → local (queues when busy); tier 2+ → paid capped at 1' : `workers up to tier ${cap}; above it only with --allow-tier`;
+  const lines = [`prefer: ${pref} (${hint}). Change: hauptling models prefer cheap|balanced|best|local`];
   for (const v of cfg.order || Object.keys(cfg.vendors)) {
     const name = isDisabled(cfg, v) ? `${v} (disabled)` : v;
     for (const m of cfg.vendors[v]?.models || []) {

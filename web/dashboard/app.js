@@ -444,6 +444,7 @@ function render() {
   document.title = b.blocked ? `(${b.blocked}) Hauptling` : 'Hauptling';
   renderGpu(b.gpu, b.tests);
   renderSys();
+  renderLocalDown(b.localDown);
   renderBoard(b);
   if (state.view === 'improve') renderImproveWorkers();
   if (isDelegatorSel(state.selected)) renderDelegator();
@@ -822,6 +823,21 @@ function mergeToggle(d, delegator, kind) {
       if (kind === 'review' && on && !confirm(`Turn review off for ${d}? Reports waiting only on their review will merge.`)) return;
       act('delegator.set', { delegator: d, [kind]: !on }, `${SETTING_NAMES[kind]} ${on ? 'off' : 'on'} for ${d}`);
     } }, svg);
+}
+/** Local-down banner: shown when all worker endpoints are down/paused. */
+function renderLocalDown(localDown) {
+  const el = $('#local-down-banner');
+  if (localDown) {
+    if (!el) {
+      const banner = h('div', { id: 'local-down-banner', class: 'banner local-down', role: 'alert' },
+        h('span', { text: `⚠ All local worker endpoints down: ${localDown.map(e => e.name + (e.paused ? ' (paused)' : ' (down)')).join(', ')}` }));
+      put($('#header'), banner);
+    } else {
+      el.querySelector('span').textContent = `⚠ All local worker endpoints down: ${localDown.map(e => e.name + (e.paused ? ' (paused)' : ' (down)')).join(', ')}`;
+    }
+  } else if (el) {
+    el.remove();
+  }
 }
 function renderBoard(b) {
   if (drag) return; // replacing the cards would end the drag
@@ -1365,7 +1381,7 @@ async function loadUsage() {
     renderUsageBar(u);
     if (state.view !== 'usage') return;
     const prefer = h('select', { 'aria-label': 'Cheaper-model preference', onchange: (e) => act('models.prefer', { value: e.target.value }, `New workers: ${e.target.value}`) },
-      [['cheap', 'cheap (tier 1)'], ['balanced', 'balanced (up to tier 2)'], ['best', 'best (any tier)']].map(([v, t]) => h('option', { value: v, selected: v === u.prefer, text: t })));
+      [['cheap', 'cheap (tier 1)'], ['balanced', 'balanced (up to tier 2)'], ['best', 'best (any tier)'], ['local', 'local (tier ≤ 1 → local, queues; tier 2+ → paid capped at 1)']].map(([v, t]) => h('option', { value: v, selected: v === u.prefer, text: t })));
     put($('#vendors'), h('label', { class: 'prefer', title: 'Highest model tier new workers may use; the delegator can still pass --allow-tier' }, 'Model preference ', prefer), h('div', { class: 'vendors' }, u.vendors.map(v => {
       const signed = v.slots.filter(s => s.signed_in).length;
       const on = v.enabled !== false, last = on && u.vendors.filter(x => x.enabled !== false).length === 1;
