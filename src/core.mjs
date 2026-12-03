@@ -150,6 +150,8 @@ const SEVERITIES = ['blocking', 'minor'];
 /** Findings per verdict (PRD "Concise agent-to-agent text"): at most 8, each text ≤ 200 characters; a `still` entry's note ≤ 100. */
 const FINDINGS_MAX = 8;
 const FINDING_TEXT_MAX = 200;
+/** The findings limits as briefs state them (round 1 and later rounds): the validator's own numbers, so they cannot drift. */
+export const FINDINGS_LIMITS = `(severity ${SEVERITIES.join(' or ')}; at most ${FINDINGS_MAX}; text ≤${FINDING_TEXT_MAX} characters)`;
 const STILL_NOTE_MAX = 100;
 /** One finding as text: `**blocking** (still open from #2, matched by kev) file:line: text. Now: note`. */
 function findingLine(f) {
@@ -794,7 +796,7 @@ You are the adversarial reviewer of another worker's change: ${a.depends_on} on 
 - This brief carries what you need to start: the task brief, the review facts (what Hauptling already checked for this head: the repo's lint, typecheck and coverage commands when it has them, debug leftovers the diff adds, where changed files are used) and the diff. Don't repeat those checks; judge design and behaviour. \`hauptling review facts\` refreshes the facts.
 - The change: \`git diff ${range}\` and \`git log ${range.replace('...', '..')}\`${impl?.stack_base ? ' (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)' : ''}${ctx ? ', below' : ''}. Run its tests if that helps you judge it.
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
-- Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
+- Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] ${FINDINGS_LIMITS}, then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
 ${REVIEW_ENDING}
 
 ${DIFF_RULES}
@@ -891,7 +893,7 @@ You are the adversarial reviewer of another worker's change: ${impl.id} on branc
 - ${handover ? `Verify that the earlier findings below were addressed, using the implementer's replies, then review the new head with \`git diff ${full}\`.` : `${since ? `Review only \`git diff ${last}..HEAD\` (the change since the last reviewed commit ${last})` : `The last reviewed commit ${last} is not behind this head (rebased, or nothing new): review \`git diff ${range}\``}, then confirm that each earlier finding below is fixed. Don't review the rest again (the whole change: \`git diff ${full}\`).`}
 - Judge design and behaviour against the task brief; the review facts below are already checked (\`hauptling review facts\` refreshes them).
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
-- Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] (severity blocking or minor; at most 8), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. An earlier finding still unfixed: \`{"still": <its number in the last verdict above>, "text": "optional: what changed, ≤100 chars"}\`, never restated. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
+- Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] ${FINDINGS_LIMITS}, then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. An earlier finding still unfixed: \`{"still": <its number in the last verdict above>, "text": "optional: what changed, ≤100 chars"}\`, never restated. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
 ${REVIEW_ENDING}
 
 ${DIFF_RULES}
