@@ -1283,7 +1283,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (!kvGet(db, 'local:down-told')) {
         kvSet(db, 'local:down-told', '1');
         const names = eps.filter(e => e.paused || e.up === false).map(e => `${e.name}${e.paused ? ' (paused)' : ` (down)`}`).join(', ');
-        for (const d of db.prepare("SELECT id FROM delegators WHERE consumed_at IS NULL").all()) {
+        for (const d of db.prepare("SELECT id FROM delegators WHERE active = 1").all()) {
           emit(d.id, null, 'local-down', `All local worker endpoints are down: ${names}. Tasks of tier ≤ 1 queue for local; after 15 min without any endpoint back, queued tasks go to paid vendors (cheap cap).`);
         }
       }

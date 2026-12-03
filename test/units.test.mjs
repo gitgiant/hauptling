@@ -171,7 +171,7 @@ test('prefer caps the worker tier: above it only with allowTier; rule mode clamp
   assert.throws(() => setPrefer('free', file), /prefer must be/);
 });
 
-test('prefer local: tier ≤ 1 routes to local, tier 2+ capped at 1, table mentions local', () => {
+test('prefer local: tier ≤ 1 routes to local, tier 2+ capped at 1, table mentions local', async () => {
   const file = join(mkdtempSync(join(tmpdir(), 'hl-')), 'models.json');
   writeFileSync(file, JSON.stringify({ order: ['claude'] }));
   setPrefer('local', file);
