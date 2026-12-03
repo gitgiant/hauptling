@@ -59,18 +59,36 @@ const two = () => [
 ]
 
 test('wide: name, model, ctx % and circle per agent; signed in with the cookie', async ($, on) => {
-  const w = world(on, board(two()))
+  const w = world(on, board(two(), [delegator()], { dashboard_url: 'https://box.tail1.ts.net' }))
   await start($, on)
   const ui = await $.ui.mount(band(200))
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(2)
   expect((await ui.find({ type: 'Button', key: 'claude_opus-5-5_aaaaa' }))?.props.hotkey).toBe('1')
-  const shown = await texts(ui)
+  const link = await ui.find({ type: 'Link' })
+  expect(link?.props.href).toBe('https://box.tail1.ts.net')
+  expect(link?.props.label).toBe('Hauptling dashboard')
+  const allTexts = await ui.findAll({ type: 'Text' })
+  expect(allTexts[0]?.text).toBe('H')
+  expect(allTexts[0]?.props.bold).toBe(true)
+  const shown = allTexts.map(t => t.text).join('')
   expect(shown).toContain('claude·vaporwave opus-5-5 42% ●')
   expect(shown).toContain('codex·gate gpt-6-luna — ●')
   expect(w.fetched[0]).toEqual({ url: 'http://127.0.0.1:47800/dash/board', headers: { cookie: `hl_dash=${TOKEN}` } })
-  // The token goes in the cookie and nowhere else: not drawn, not toasted.
+  // The token goes in the cookie and nowhere else: not drawn, not toasted, never in the Link href.
+  expect(link?.props.href).not.toContain(TOKEN)
   expect(shown).not.toContain(TOKEN)
   expect(w.toasts.join(' ')).not.toContain(TOKEN)
+  await ui.unmount()
+})
+
+test('dashboard link: falls back to loopback when no tailnet URL is reported, and never holds the token', async ($, on) => {
+  world(on, board(two()))
+  await start($, on)
+  const ui = await $.ui.mount(band(200))
+  const link = await ui.find({ type: 'Link' })
+  expect(link?.props.href).toBe('http://127.0.0.1:47800')
+  expect(link?.props.label).toBe('Hauptling dashboard')
+  expect(link?.props.href).not.toContain(TOKEN)
   await ui.unmount()
 })
 
@@ -107,15 +125,27 @@ test('the count opens the pane at Completed, its newest row selected', async ($,
   await pane.unmount()
 })
 
-test('narrow: collapses to circle plus initials', async ($, on) => {
-  world(on, board(two()))
+test('narrow: collapses to circle plus initials, keeping the H link', async ($, on) => {
+  world(on, board(two(), [delegator()], { dashboard_url: 'https://box.tail1.ts.net' }))
   await start($, on)
   const ui = await $.ui.mount(band(20))
+  const link = await ui.find({ type: 'Link' })
+  expect(link?.props.href).toBe('https://box.tail1.ts.net')
+  expect(link?.props.label).toBe('Hauptling dashboard')
   const shown = await texts(ui)
+  expect(shown).toContain('H')
   expect(shown).toContain('● cv')
   expect(shown).toContain('● cg')
   expect(shown).not.toContain('vaporwave')
   await ui.unmount()
+
+  // Even when too narrow for any agent cell, H and +N stay.
+  const tiny = await $.ui.mount(band(8))
+  expect((await tiny.find({ type: 'Link' }))?.props.href).toBe('https://box.tail1.ts.net')
+  const tinyText = await texts(tiny)
+  expect(tinyText).toContain('H')
+  expect(tinyText).toContain('+2')
+  await tiny.unmount()
 })
 
 test('no delegator for this repo: no band', async ($, on) => {
@@ -123,6 +153,7 @@ test('no delegator for this repo: no band', async ($, on) => {
   await start($, on)
   const ui = await $.ui.mount(band(200))
   expect(await ui.find({ type: 'Button' })).toBeUndefined()
+  expect(await ui.find({ type: 'Link' })).toBeUndefined()
   await ui.unmount()
 })
 

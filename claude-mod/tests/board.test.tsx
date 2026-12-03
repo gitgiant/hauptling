@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import {
-  alertsOf, bandModel, cellSize, circleOf, ctxText, fit, isEnded, isListed, listed, newAlerts, parseSignIn,
+  BRAND_TEXT, alertsOf, bandModel, brandWidth, cellSize, circleOf, ctxText, dashboardHref, fit, isEnded, isListed, listed, newAlerts, parseSignIn,
   repoMatches, repoSlug, shortNames, sseParser, titleWord,
 } from '../hooks/board'
 import { NOW, agent, board, delegator, iso, merged } from './fixtures'
@@ -91,7 +91,7 @@ describe('finished agents leave the band', () => {
 
   test('the count takes room in the row', async () => {
     const agents = [sky, fog, ...merged(5)]
-    const need = model(agents).cells.reduce((w, c, i) => w + (i ? 2 : 0) + cellSize(c, 'full'), 0) + 5 // the gap, `✓ 5`
+    const need = brandWidth(true) + model(agents).cells.reduce((w, c, i) => w + (i ? 2 : 0) + cellSize(c, 'full'), 0) + 5 // H + gap, cells, gap + `✓ 5`
     expect(model(agents, need).mode).toBe('full')
     expect(model(agents, need - 1).mode).toBe('short')
   })
@@ -162,15 +162,28 @@ describe('collapse to fit', () => {
   test('full while every cell fits, else circle plus initials, else +N', async () => {
     const wide = model(200)
     expect(wide.mode).toBe('full')
-    const need = wide.cells.reduce((w, c, i) => w + (i ? 2 : 0) + cellSize(c, 'full'), 0)
+    const need = brandWidth(true) + wide.cells.reduce((w, c, i) => w + (i ? 2 : 0) + cellSize(c, 'full'), 0)
     expect(model(need).mode).toBe('full')
     expect(model(need - 1).mode).toBe('short')
-    const tiny = model(11) // `1: ● cv` (7), the gap (2), `+1` (2)
+    const tiny = model(14) // `H` (1), gap (2), `1: ● cv` (7), gap (2), `+1` (2)
     expect(tiny.mode).toBe('short')
     expect(tiny.cells.length).toBe(1)
     expect(tiny.more).toBe(1)
-    expect(model(10).cells.length).toBe(0)
+    expect(model(13).cells.length).toBe(0)
     expect(fit([], 0)).toEqual({ mode: 'full', shown: 0 })
+    expect(BRAND_TEXT).toBe('H')
+  })
+
+  test('dashboard link href: prefers tailnet URL from board, falls back to loopback, strips query/token', async () => {
+    expect(dashboardHref('https://box.tail1.ts.net')).toBe('https://box.tail1.ts.net')
+    expect(dashboardHref('https://box.tail1.ts.net:8443/?k=SECRET#frag')).toBe('https://box.tail1.ts.net:8443')
+    expect(dashboardHref(null)).toBe('http://127.0.0.1:47800')
+    expect(dashboardHref(undefined, 'http://127.0.0.1:47801')).toBe('http://127.0.0.1:47801')
+    expect(dashboardHref('not-a-url', 'http://127.0.0.1:47802/?k=SECRET')).toBe('http://127.0.0.1:47802')
+    const tailnet = bandModel(board(agents, [delegator()], { dashboard_url: 'https://box.tail1.ts.net' }), HERE, { now: NOW, columns: 200 })!
+    expect(tailnet.href).toBe('https://box.tail1.ts.net')
+    const local = bandModel(board(agents), HERE, { now: NOW, columns: 200, fallbackUrl: 'http://127.0.0.1:47801' })!
+    expect(local.href).toBe('http://127.0.0.1:47801')
   })
 
   test('no delegator for this repo: no band; several: one tab each', async () => {

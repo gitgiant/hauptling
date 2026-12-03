@@ -6,6 +6,7 @@ import { acquireLock, brokerFile, readBrokerFile, startedBy } from './brokerfile
 import { openDb } from './db.mjs';
 import { createCore } from './core.mjs';
 import { createDashboard } from './dashboard.mjs';
+import { tailnetUrl } from './dashboard-link.mjs';
 import { createHub } from './hub.mjs';
 import { createSatellite, readSatellite } from './satellite.mjs';
 import { createHostStats } from './hoststats.mjs';
@@ -188,7 +189,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, local, hostStats, settings, log });
   const updater = createUpdater({ log, announce: (from, to) => core.call('update.announce', { from, to }) });
   // The dashboard's host features (Hosts panel, relayed terminal/diff) are the hub's; a joined satellite has none.
-  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, local, hostStats, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
+  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, local, hostStats, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, publicUrl: base, tailnet: tailnetUrl, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
 
   // Recovery acts on containers and the queue, so it waits for the port: a second broker must fail before touching anything.
   let bound;

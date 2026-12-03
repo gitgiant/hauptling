@@ -73,6 +73,8 @@ export type Delegator = {
 export type Board = {
   agents: Agent[]
   delegators: Delegator[]
+  /** Remote dashboard URL (tailnet HTTPS when proxied, else loopback), without any token. */
+  dashboard_url?: string | null
   tests?: unknown
   gpu?: unknown
   blocked?: number

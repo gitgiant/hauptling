@@ -43,6 +43,11 @@ let signInArgv: readonly string[] | null = null
 /** Forgets the token (a 401: it was rotated with `hauptling dashboard --new-token`). */
 export const signOut = () => { session = null }
 
+/** The loopback origin this client talks to (never carries the token). */
+export function brokerOrigin(): string {
+  return session?.origin ?? DEFAULT_ORIGIN
+}
+
 type SignInTry = { argv: readonly string[]; started: boolean; exitCode: number | null; stdout: string }
 
 async function trySignIn($: $, argv: readonly string[]): Promise<SignInTry> {
