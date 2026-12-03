@@ -250,8 +250,8 @@ test('the local vendor: endpoint models as a vendor entry, Qwen tier 1 / others 
   const v = localVendor(cfg, found);
   assert.deepEqual(v.launch, PI_LAUNCH);
   assert.deepEqual(v.models.map(m => [m.id, m.endpoint, m.tier, m.ctx, m.reasoning]), [
-    ['gemma4-12b', 'desktop', 0, 32768, false], ['Qwen3.6-35B-A3B', 'desktop', 1, 65536, true], ['small', 'desktop', 1, null, true], ['tiny', 'laptop', 0, null, false],
-  ], 'jobs.worker limits the desktop\'s; a model on two endpoints is the first one\'s');
+    ['gemma4-12b', 'desktop', 0, 32768, false], ['Qwen3.6-35B-A3B', 'desktop', 1, 65536, true], ['small', 'desktop', 1, null, true], ['Qwen3.6-35B-A3B', 'laptop', 1, null, true], ['tiny', 'laptop', 0, null, false],
+  ], 'jobs.worker limits the desktop\'s; a shared model has an entry for each endpoint');
   assert.equal(v.models[0].usd_in, 0);
   const all = withLocalVendor(cfg, found);
   assert.deepEqual(all.order, ['claude'], 'not in the rotation');

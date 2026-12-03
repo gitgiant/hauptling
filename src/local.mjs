@@ -12,7 +12,7 @@ export { ENDPOINT_TYPES, checkEndpointType, adapterFor };
 
 /**
  * Local model endpoints (PRD "Local models"): llama.cpp servers or routers on the tailnet, OpenAI-compatible.
- * The broker (hub only) checks them every minute, picks a model per job, runs one request at a time per endpoint
+ * The broker (hub only) checks them every minute, picks a model per job, limits concurrent requests per endpoint
  * in priority order, and serves broker-side jobs (`call`) and workers (`handle`, the `/local/<endpoint>/v1/...` proxy).
  * Nothing waits on an endpoint: `call` answers `{fallback: reason}` instead of throwing, and the job takes its own.
  */
@@ -73,6 +73,8 @@ export const DEFAULT_WORKER_CTX = WORKER_MIN_CTX;
 /** Default tier of a local worker model when models.json doesn't set one: Qwen counts as tier 1 (PRD "Balancing by headroom"), others 0. */
 export const defaultLocalTier = (id) => (/qwen/i.test(String(id || '')) ? 1 : 0);
 
+const modelTier = (ep, id) => Number.isInteger(ep.models[id]?.tier) ? ep.models[id].tier : defaultLocalTier(id);
+
 /** Worker model ids advertised by or configured for an endpoint, including unloaded models. */
 const workerModels = (ep, found) => new Set(
   [...found.map(m => m.id), ...Object.keys(ep.models)].filter(id => jobAllows(ep, 'worker', id)),
@@ -81,17 +83,15 @@ const workerModels = (ep, found) => new Set(
 /**
  * The `local` worker vendor as a models.json vendor entry (it isn't one: `local` is a top-level key): every endpoint's
  * models its `jobs.worker` allows (default: all but decision models), discovered (`discovered`, from `createLocal().discovered()`) or
- * configured, tier 1 for Qwen / 0 otherwise unless set, price 0. A model on several endpoints belongs to the first.
+ * configured, tier 1 for Qwen / 0 otherwise unless set, price 0. Each entry describes one model on one endpoint.
  */
 export function localVendor(cfg, discovered = null) {
-  const models = [], seen = new Set();
+  const models = [];
   for (const ep of localConfig(cfg).endpoints) {
     const found = discovered?.endpoints?.find(e => e.name === ep.name)?.models || [];
     for (const id of workerModels(ep, found)) {
-      if (seen.has(id)) continue;
-      seen.add(id);
       const m = found.find(x => x.id === id) || {}, c = ep.models[id] || {};
-      models.push({ id, model: id, tier: Number.isInteger(c.tier) ? c.tier : defaultLocalTier(id), endpoint: ep.name, ctx: m.ctx ?? c.ctx ?? null, loaded: m.loaded ?? null,
+      models.push({ id, model: id, tier: modelTier(ep, id), endpoint: ep.name, ctx: m.ctx ?? c.ctx ?? null, loaded: m.loaded ?? null,
         reasoning: typeof c.reasoning === 'boolean' ? c.reasoning : /qwen/i.test(id), usd_in: 0, usd_out: 0, usd_cache: 0, notes: `local, endpoint ${ep.name}` });
     }
   }
@@ -103,8 +103,8 @@ export function localVendor(cfg, discovered = null) {
 export const withLocalVendor = (cfg, discovered = null) => ({ ...cfg, vendors: { ...cfg.vendors, local: localVendor(cfg, discovered) } });
 
 /** What a pi worker's `hauptling prepare local` needs (env HAUPTLING_LOCAL): its endpoint and that endpoint's worker models. */
-export function workerLocalEnv(vendorEntry, model) {
-  const m = vendorEntry.models.find(x => x.id === model);
+export function workerLocalEnv(vendorEntry, model, endpoint = null) {
+  const m = vendorEntry.models.find(x => x.id === model && (!endpoint || x.endpoint === endpoint));
   if (!m) throw new Error(`No local model "${model}"`);
   const models = vendorEntry.models.filter(x => x.endpoint === m.endpoint).map(x => ({ id: x.id, ctx: x.ctx || DEFAULT_WORKER_CTX, reasoning: x.reasoning }));
   return JSON.stringify({ endpoint: m.endpoint, models });
@@ -201,7 +201,7 @@ function usageOf(j, into) {
  * @param {typeof fetch} [o.fetch]
  */
 export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000, catalogueDir = decisions.CATALOGUE_DIR, secret = getSecret }) {
-  /** name → {up, checkedAt, error, models, busy, waiters, ctx} */
+  /** name → {up, checkedAt, error, models, active, waiters, ctx} */
   const states = new Map();
   let seq = 0, timer = null;
   const endpoints = () => {
@@ -209,11 +209,11 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   };
   const find = (name) => endpoints().find(e => e.name === name);
   const stateOf = (name) => {
-    if (!states.has(name)) states.set(name, { up: null, checkedAt: null, error: null, models: [], busy: false, waiters: [], ctx: new Map(), instances: new Map(), type: null });
+    if (!states.has(name)) states.set(name, { up: null, checkedAt: null, error: null, models: [], active: 0, waiters: [], ctx: new Map(), instances: new Map(), type: null });
     return states.get(name);
   };
   const paused = (name) => kvGet(db, `local:paused:${name}`) === '1';
-  /** endpoint → the pi worker running there; the core sets it (`setWorkers`), for `local list`. */
+  /** endpoint → the IDs of pi workers running there; the core sets it (`setWorkers`), for `local list`. */
   let workersOf = () => ({});
   const jobOn = (job) => kvGet(db, `local:off:${job}`) !== '1';
 
@@ -291,6 +291,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const eps = endpoints().filter(e => !name || e.name === name);
     if (name && !eps.length) throw new Error(`No local endpoint "${name}" (have: ${endpoints().map(e => e.name).join(', ') || 'none; add one with hauptling local add NAME URL'})`);
     for (const n of states.keys()) if (!endpoints().some(e => e.name === n)) states.delete(n);
+    for (const ep of eps) drain(ep.name, stateOf(ep.name));
     await Promise.all(eps.map(check));
     return list();
   }
@@ -308,90 +309,104 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   function usable(ep, job) {
     const st = stateOf(ep.name);
     const ids = st.models.map(m => m.id);
-    const kind = ids.filter(id => jobAllows(ep, job, id));
+    const ordered = job === 'worker' ? [...new Set([...Object.keys(ep.models), ...ids])].filter(id => ids.includes(id)) : ids;
+    const kind = ordered.filter(id => jobAllows(ep, job, id));
     const prefs = Array.isArray(ep.jobs[job])
       ? [...ep.jobs[job].filter(id => kind.includes(id)), ...kind.filter(id => !ep.jobs[job].includes(id))]
       : job === 'decision' ? decisions.decisionOrder(kind) : kind;
     return prefs.map(id => st.models.find(m => m.id === id)).filter(m => m.loaded || ep.models[m.id]?.load === true);
   }
 
-  /**
-   * Can an endpoint take a pi worker now (PRD "Local models" phase 2)? Synchronous (no check runs): per endpoint in
-   * config order, not paused, up, job `worker` on, and a worker model (its `jobs.worker` list, loaded or `load: true`)
-   * with real context of at least 48k. `model`: that model only, and an unknown context counts as enough (an explicit
-   * spawn; the rotation wants it known). `busy`: endpoint name → the worker running or queued for rework there.
-   * Returns {endpoint, model} or {reason} (the first endpoint's).
+  /** Rank eligible worker models by tier, spare worker slots, then config order.
+   * A pinned model can use an unknown context. Automatic placement requires a known 48k context.
+   * `busy` maps each endpoint to the IDs of workers running or reserved there.
    */
-  function workerReady({ model = null, busy = new Map() } = {}) {
-    const eps = endpoints();
-    if (!eps.length) return { reason: 'no local endpoint' };
+  function workerReady({ model = null, endpoint = null, busy = new Map(), difficulty = 'normal', maxTier = Infinity } = {}) {
+    const eps = endpoints().filter(ep => !endpoint || ep.name === endpoint);
+    if (!eps.length) return { reason: endpoint ? `no local endpoint ${endpoint}` : 'no local endpoint' };
     if (!jobOn('worker')) return { reason: 'job worker is off (hauptling local set worker on)' };
-    let first = null;
-    const seen = new Set();
+    let first = null, best = null;
     for (const ep of eps) {
       const st = stateOf(ep.name);
-      // Launch uses the first endpoint advertising this model (see localVendor).
-      const owned = workerModels(ep, st.models);
-      for (const id of owned) {
-        if (seen.has(id)) owned.delete(id);
-        else seen.add(id);
-      }
-      if (model && !owned.has(model)) continue;
-      const ctx = (m) => m.ctx ?? ep.models[m.id]?.ctx ?? null;
-      const fits = usable(ep, 'worker').filter(m => owned.has(m.id) && (!model || m.id === model) && (ctx(m) == null ? model != null : ctx(m) >= WORKER_MIN_CTX));
-      let reason = null;
+      if (model && !workerModels(ep, st.models).has(model)) continue;
+      const holder = busy.get(ep.name);
+      const holders = typeof holder === 'string' ? [holder] : holder || [];
+      const free = ep.workers - holders.length;
+      let reason;
       if (paused(ep.name)) reason = `${ep.name} is paused`;
       else if (st.up === null) reason = `${ep.name} is not checked yet`;
       else if (!st.up) reason = `${ep.name} is down${st.error ? ` (${st.error})` : ''}`;
-      else if (!fits.length) reason = `${ep.name} has no worker model${model ? ` ${model}` : ''} (loaded or load: true, ${WORKER_MIN_CTX / 1024}k context or more)`;
-      else if (busy.has(ep.name)) reason = `${ep.name} runs ${busy.get(ep.name)}`;
-      if (!reason) return { endpoint: ep.name, model: fits[0].id };
+      else if (free <= 0) reason = `${ep.name} runs ${holders.join(', ')}`;
+      else {
+        for (const m of usable(ep, 'worker')) {
+          if (model && m.id !== model) continue;
+          const ctx = m.ctx ?? ep.models[m.id]?.ctx;
+          if (ctx == null ? !model : ctx < WORKER_MIN_CTX) continue;
+          const tier = modelTier(ep, m.id);
+          if (tier > maxTier) continue;
+          const rank = difficulty === 'easy' ? -tier : tier;
+          if (!best || rank > best.rank || (rank === best.rank && free > best.free)) {
+            best = { model: m.id, endpoint: ep.name, rank, free };
+          }
+        }
+        reason = `${ep.name} has no worker model${model ? ` ${model}` : ''} (loaded or load: true, ${WORKER_MIN_CTX / 1024}k context or more)`;
+      }
       first ||= reason;
     }
-    return { reason: first || `no local endpoint has ${model}` };
+    return best ? { endpoint: best.endpoint, model: best.model } : { reason: first || `no local endpoint has ${model}` };
   }
 
-  /** Endpoint and model for a job, or the fallback reason of the first endpoint. `pick` chooses among the usable models. */
-  async function choose(job, only, pick = (l) => l[0]) {
+  /** Choose by free request slots. Reserve synchronously with selection for concurrent broker calls. */
+  async function choose(job, only, pick = (l) => l[0], deadline = null) {
     const eps = endpoints().filter(e => !only || e.name === only);
     if (!eps.length) return { fallback: 'no endpoint' };
-    let first = null;
+    await Promise.all(eps.filter(ep => !paused(ep.name) && stateOf(ep.name).up === null).map(check));
+    let first = null, best = null, mostFree = -1;
     for (const ep of eps) {
       const st = stateOf(ep.name);
-      let reason = null;
-      if (paused(ep.name)) reason = 'paused';
-      else {
-        if (st.up === null) await check(ep); // never checked yet (the broker just started)
-        if (!st.up) reason = 'down';
-        else if (!pick(usable(ep, job))) reason = 'no model';
-      }
-      if (!reason) return { ep, model: pick(usable(ep, job)).id };
-      first ||= reason;
+      const model = pick(usable(ep, job));
+      const reason = paused(ep.name) ? 'paused' : !st.up ? 'down' : !model ? 'no model' : null;
+      if (reason) { first ||= reason; continue; }
+      const free = Math.max(0, ep.workers - st.active);
+      if (free > mostFree) { best = { ep, model: model.id }; mostFree = free; }
     }
-    return { fallback: first };
+    if (!best) return { fallback: first };
+    if (deadline != null) best.slot = await acquire(best.ep.name, PRIORITY[job] ?? PRIORITY.worker, deadline - now());
+    return best;
   }
 
-  /**
-   * One request at a time per endpoint; waiters go by priority, then arrival.
-   * Resolves `{ok: true, release}` or `{ok: false, reason: 'busy' | 'paused'}` (waited past `waitMs`, or paused meanwhile).
-   */
+  /** Fill newly available request slots from the priority/FIFO queue. Re-read the limit after config edits. */
+  function drain(name, st) {
+    const capacity = find(name)?.workers ?? 0;
+    while (st.waiters.length && st.active < capacity) st.waiters[0].grant();
+  }
+
   function acquire(name, prio, waitMs, signal) {
     const st = stateOf(name);
-    const release = () => {
-      const next = st.waiters.shift();
-      if (next) next.grant(); else st.busy = false;
+    if (signal?.aborted) return Promise.resolve({ ok: false, reason: 'gone' });
+    if (paused(name)) return Promise.resolve({ ok: false, reason: 'paused' });
+    const claim = () => {
+      st.active++;
+      let held = true;
+      return { ok: true, release() {
+        if (!held) return;
+        held = false;
+        st.active--;
+        drain(name, st);
+      } };
     };
-    if (!st.busy) { st.busy = true; return Promise.resolve({ ok: true, release }); }
+    if (!st.waiters.length && st.active < (find(name)?.workers ?? 0)) return Promise.resolve(claim());
     return new Promise(resolve => {
       const w = { prio, seq: seq++ };
       const done = (r) => { clearTimeout(w.timer); signal?.removeEventListener('abort', w.abort); const i = st.waiters.indexOf(w); if (i >= 0) st.waiters.splice(i, 1); resolve(r); };
-      w.grant = () => done({ ok: true, release });
+      w.grant = () => done(claim());
       w.refuse = (reason) => done({ ok: false, reason });
       w.timer = setTimeout(() => w.refuse('busy'), Math.max(0, waitMs));
       w.abort = () => w.refuse('gone');
       signal?.addEventListener('abort', w.abort);
       st.waiters.push(w);
       st.waiters.sort((a, b) => a.prio - b.prio || a.seq - b.seq);
+      drain(name, st);
     });
   }
 
@@ -407,19 +422,19 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const t0 = now();
     const fb = (fallback, extra = {}) => { record({ job, agent, outcome: fallback, ms: now() - t0, ...extra }); return { fallback, ...(extra.detail ? { detail: extra.detail } : {}) }; };
     if (job !== 'test' && !jobOn(job)) return fb('off');
-    const pick = await choose(job, endpoint);
+    const pick = await choose(job, endpoint, undefined, t0 + timeoutMs);
     if (pick.fallback) return fb(pick.fallback, { endpoint });
-    const { ep, model } = pick;
-    const slot = await acquire(ep.name, PRIORITY[job] ?? PRIORITY.worker, timeoutMs - (now() - t0));
+    const { ep, model, slot } = pick;
     if (!slot.ok) return fb(slot.reason, { endpoint: ep.name, model });
-    const unready = await load(ep, model, t0 + timeoutMs);
-    if (unready) { slot.release(); return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail }); }
     const ctl = new AbortController();
-    const left = timeoutMs - (now() - t0);
-    const timer = setTimeout(() => ctl.abort(), Math.max(0, left));
-    const sent = now();
+    let timer;
     try {
+      const unready = await load(ep, model, t0 + timeoutMs);
+      if (unready) return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail });
+      const sent = now();
+      const left = timeoutMs - (sent - t0);
       if (left <= 0) return fb('busy', { endpoint: ep.name, model });
+      timer = setTimeout(() => ctl.abort(), left);
       const body = adapterFor(ep.type).chatBody({
         model, messages, stream: false, max_tokens: think ? maxTokens + THINK_TOKENS : maxTokens,
         ...(json ? { response_format: { type: 'json_object' } } : {}),
@@ -462,10 +477,9 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const job = 'decision', t0 = now();
     const fb = (fallback, extra = {}) => { record({ job, agent, outcome: fallback, ms: now() - t0, ...extra }); return { fallback, ...(extra.detail ? { detail: extra.detail } : {}) }; };
     if (!jobOn(job)) return fb('off');
-    const pick = await choose(job, endpoint, (l) => (want ? l.find(m => m.id === want) : hard ? l[1] || l[0] : l[0]));
+    const pick = await choose(job, endpoint, (l) => (want ? l.find(m => m.id === want) : hard ? l[1] || l[0] : l[0]), t0 + timeoutMs);
     if (pick.fallback) return fb(pick.fallback, { endpoint, detail: want && pick.fallback === 'no model' ? `${want} isn't a usable decision model` : undefined });
-    const { ep, model } = pick;
-    const slot = await acquire(ep.name, PRIORITY[job], timeoutMs - (now() - t0));
+    const { ep, model, slot } = pick;
     if (!slot.ok) return fb(slot.reason, { endpoint: ep.name, model });
     const ctl = new AbortController();
     let timer = null;
@@ -538,8 +552,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     res.on('close', () => gone.abort());
     const slot = await acquire(ep.name, PRIORITY[job], proxyWaitMs, gone.signal);
     if (!slot.ok) return slot.reason === 'gone' ? undefined : fb(503, slot.reason, { model });
-    let released = false;
-    const release = () => { if (!released) { released = true; slot.release(); } };
+    const { release } = slot;
     if (model) {
       if (stateOf(ep.name).up === null) await check(ep);
       const unready = await load(ep, model, now() + loadMs, gone.signal);
@@ -618,14 +631,16 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
 
   /** Every endpoint's state and models, for `local list`, `models` and the dashboard. */
   function list() {
+    const holders = workersOf();
     return {
       endpoints: endpoints().map(ep => {
         const st = stateOf(ep.name);
+        const ids = holders[ep.name] || [];
         return {
           name: ep.name, url: ep.url, type: ep.type, workers: ep.workers, key_set: Boolean(keyOf(ep)),
           up: st.up, paused: paused(ep.name), checked_at: st.checkedAt ? new Date(st.checkedAt).toISOString() : null,
-          error: st.error, busy: st.busy, queued: st.waiters.length, worker: workersOf()[ep.name] ?? null,
-          models: st.models.map(m => ({ ...m, tier: Number.isInteger(ep.models[m.id]?.tier) ? ep.models[m.id].tier : defaultLocalTier(m.id), load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => jobAllows(ep, j, m.id)) })),
+          error: st.error, busy: st.active > 0, queued: st.waiters.length, worker: ids[0] ?? null, worker_ids: ids, workers_used: ids.length,
+          models: st.models.map(m => ({ ...m, tier: modelTier(ep, m.id), load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => jobAllows(ep, j, m.id)) })),
         };
       }),
       off: JOBS.filter(j => !jobOn(j)),
@@ -635,7 +650,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   }
 
   /** Small chips for the dashboard header: up, down or paused per endpoint. */
-  const chips = () => list().endpoints.map(e => ({ name: e.name, state: e.paused ? 'paused' : e.up ? 'up' : e.up === false ? 'down' : 'unknown', error: e.error, busy: e.busy, queued: e.queued, worker: e.worker, models: e.models.filter(m => m.loaded).map(m => m.id) }));
+  const chips = () => list().endpoints.map(e => ({ name: e.name, state: e.paused ? 'paused' : e.up ? 'up' : e.up === false ? 'down' : 'unknown', error: e.error, busy: e.busy, queued: e.queued, worker: e.worker, worker_ids: e.worker_ids, workers_used: e.workers_used, workers: e.workers, models: e.models.filter(m => m.loaded).map(m => m.id) }));
 
   /** `local test [endpoint]`: a tiny call; latency or the fallback reason. */
   async function test(name) {
@@ -769,9 +784,9 @@ export function listText(r) {
   for (const e of r.endpoints) {
     const state = e.paused ? 'paused' : e.up ? 'up' : e.up === false ? `down${e.error ? ` (${e.error})` : ''}` : 'not checked yet';
     const type = e.type && e.type !== 'llama.cpp' ? `  [${e.type}]` : '';
-    const workers = e.workers && e.workers > 1 ? `  workers: ${e.workers}` : '';
+    const workers = `  workers: ${e.workers_used ?? Number(Boolean(e.worker))}/${e.workers ?? 1}`;
     const key = e.key_set ? '  key set' : '';
-    lines.push(`${e.name}  ${e.url}${type}  ${state}${e.busy ? `  busy, ${e.queued} queued` : ''}${e.worker ? `  worker: ${e.worker}` : ''}${workers}${key}`);
+    lines.push(`${e.name}  ${e.url}${type}  ${state}${e.busy ? `  busy, ${e.queued} queued` : ''}${e.worker ? `  worker: ${e.worker_ids?.join(', ') || e.worker}` : ''}${workers}${key}`);
     for (const m of e.models) lines.push(`  ${m.id.padEnd(30)} ${m.loaded ? 'loaded  ' : 'unloaded'}  ctx ${m.ctx ? `${Math.round(m.ctx / 1024)}k` : '?'}${m.tier != null ? `  tier ${m.tier}` : ''}${m.load ? '  load: true' : ''}  jobs: ${m.jobs.join(',') || '-'}`);
     if (e.up && !e.models.length) lines.push('  (no models listed)');
   }

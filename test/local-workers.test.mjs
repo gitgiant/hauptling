@@ -1,5 +1,5 @@
 // Local (pi) workers in the rotation (PRD "Local models" phase 2, scheduling): tier 0, easy work first while an
-// endpoint can take it, one worker per endpoint, no paid slot or usage window, and escalation to a paid vendor.
+// endpoint can take it, configured slots per endpoint, no paid slot or usage window, and escalation to a paid vendor.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -28,7 +28,7 @@ function fakeHost() {
       return { stdout: '' };
     },
     workRoot: '/hl/work',
-    async startWorker({ slot, id, argv }) { calls.push(['tmux', slot, id, argv]); },
+    async startWorker({ slot, id, argv, env }) { calls.push(['tmux', slot, id, argv, env.HAUPTLING_LOCAL]); },
     async tmuxType() {},
     async stopWorker(slot, id) { calls.push(['kill', id]); },
     async pauseWorker(slot, id) { calls.push(['pause', id]); },
@@ -69,17 +69,18 @@ function fakeFetch(ep) {
   };
 }
 
-async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, withLocal = true, parkDelayMs, mutateModels } = {}) {
+async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, extraEndpoints = [], rules, withLocal = true, parkDelayMs, mutateModels } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
   const ep = { models: found, down: false };
-  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931', ...endpoint }] } };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931', ...endpoint }, ...extraEndpoints] } };
   const local = withLocal ? createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) }) : null;
   await local?.refresh();
   const flags = { localOff: false };
   const models = () => {
     const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg };
+    if (rules) m.rules = rules;
     if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } };
     if (mutateModels) mutateModels(m);
     return m;
@@ -94,7 +95,7 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
   const reading = (vendor, used, minutes) => db.prepare(
     "INSERT OR REPLACE INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', ?, '5h', ?, ?, ?)",
   ).run(vendor, used, new Date(Date.now() + minutes * 60e3).toISOString(), new Date().toISOString());
-  return { db, host, gh, clones, ep, local, core, d, row, events, easy, flags, settings, reading };
+  return { db, host, gh, clones, cfg, ep, local, core, d, row, events, easy, flags, settings, reading };
 }
 
 test('rotation: easy work goes to a local worker first while its endpoint can take one; other work never', async () => {
@@ -135,7 +136,7 @@ test('one local worker per endpoint: a second easy task goes to the paid rotatio
   assert.equal(row(c.id).state, 'working', 'the endpoint is free: the queued one starts');
 });
 
-test('a second endpoint advertising the same model cannot bypass the first endpoint’s reservation', async () => {
+test('a shared model can use a second endpoint when the first has reserved all slots', async () => {
   const db = openDb(':memory:');
   const endpoints = [{ name: 'desk', url: 'http://desk:9931' }, { name: 'spare', url: 'http://spare:9931' }];
   const shared = { id: 'shared', loaded: true, ctx: 65536 };
@@ -148,9 +149,75 @@ test('a second endpoint advertising the same model cannot bypass the first endpo
     fetch: (url) => (new URL(url).hostname === 'desk' ? desk(url) : spare(url)),
   });
   await local.refresh();
-  const busy = new Map([['desk', 'worker waiting for rework']]);
-  assert.match(local.workerReady({ model: shared.id, busy }).reason, /desk runs worker waiting for rework/);
-  assert.deepEqual(local.workerReady({ busy }), { endpoint: 'spare', model: unique.id });
+  const busy = new Map([['desk', ['worker waiting for rework']]]);
+  assert.deepEqual(local.workerReady({ model: shared.id, busy }), { endpoint: 'spare', model: shared.id });
+  assert.deepEqual(local.workerReady({ busy }), { endpoint: 'spare', model: shared.id });
+});
+
+test('placement fills shared model slots by available capacity and launches each worker on the selected endpoint', async () => {
+  const s = await setup({ extraEndpoints: [{ name: 'spare', url: 'http://spare', workers: 2 }] });
+  const agents = await Promise.all([s.easy(), s.easy(), s.easy()]);
+  await settle();
+  assert.deepEqual(agents.map(a => a.vendor), ['local', 'local', 'local']);
+  const launched = id => JSON.parse(s.host.calls.find(call => call[0] === 'tmux' && call[2] === id)[4]).endpoint;
+  assert.deepEqual(agents.map(a => launched(a.id)), ['spare', 'desk', 'spare']);
+  assert.deepEqual(s.local.chips().map(e => [e.name, e.workers_used, e.workers]), [['desk', 1, 1], ['spare', 2, 2]]);
+  assert.match(listText(s.local.list()), /workers: 2\/2/);
+  assert.notEqual((await s.easy()).vendor, 'local');
+});
+
+test('a queued model pin starts on the endpoint that frees a slot', async () => {
+  const s = await setup({ extraEndpoints: [{ name: 'spare', url: 'http://spare' }] });
+  await s.easy();
+  const second = await s.easy();
+  const pinned = await s.core.call('spawn', { delegator: s.d, brief: 'pin', vendor: 'local', model: second.model });
+  assert.equal(s.row(pinned.id).state, 'queued');
+  await s.core.call('kill', { agent: second.id });
+  await settle();
+  assert.equal(s.row(pinned.id).state, 'working');
+  assert.deepEqual(s.local.list().endpoints[1].worker_ids, [pinned.id]);
+});
+
+test('a pinned paid vendor moving to a shared local model records and launches on the free endpoint', async () => {
+  const s = await setup({ extraEndpoints: [{ name: 'spare', url: 'http://spare' }] });
+  const first = await s.easy();
+  await settle();
+  assert.deepEqual(s.local.list().endpoints[0].worker_ids, [first.id]);
+  // Put claude in reserve and pause starts so the queued move must reserve spare (not busy desk).
+  s.reading('claude', 95, 60);
+  s.db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(s.d);
+  const moved = await s.core.call('spawn', { delegator: s.d, brief: 'moved from claude', vendor: 'claude', mode: 'rule', difficulty: 'easy' });
+  assert.equal(moved.vendor, 'local');
+  assert.notEqual((await s.easy('overflow')).vendor, 'local', 'moved worker reserved spare, leaving no free local slot');
+  s.db.prepare('UPDATE delegators SET max_agents = 6 WHERE id = ?').run(s.d);
+  await s.core.startQueued(s.d);
+  await settle();
+  assert.equal(s.row(moved.id).state, 'working');
+  const launchedEp = JSON.parse(s.host.calls.find(call => call[0] === 'tmux' && call[2] === moved.id)[4]).endpoint;
+  assert.equal(launchedEp, 'spare');
+  assert.deepEqual(s.local.list().endpoints.map(e => e.worker_ids), [[first.id], [moved.id]]);
+});
+
+test('easy and normal placements rank eligible models by tier before spare capacity', async () => {
+  const found = ['small', 'strong', 'too-short', 'disabled'].map(id => ({ id, loaded: true, ctx: id === 'too-short' ? 4096 : 65536 }));
+  const s = await setup({ models: found, rules: { easy: 1, normal: 1 }, endpoint: { workers: 2, models: {
+    strong: { tier: 2 }, small: { tier: 1 }, 'too-short': { tier: 0 }, disabled: { tier: 3, jobs: ['digest'] },
+  } } });
+  assert.equal((await s.easy()).model, 'small');
+  const normal = await s.core.call('spawn', { delegator: s.d, brief: 'normal task', mode: 'rule', difficulty: 'normal' });
+  assert.equal(normal.model, 'strong');
+  await settle();
+  assert.equal(s.row(normal.id).state, 'working');
+});
+
+test('tier takes precedence over spare slots, with configured model order breaking the final tie', async () => {
+  const models = ['b', 'a', 'tiny'].map(id => ({ id, loaded: true, ctx: 65536 }));
+  const { local } = await setup({ models, endpoint: { jobs: { worker: ['tiny'] } }, extraEndpoints: [
+    { name: 'wide', url: 'http://wide', workers: 3, models: { a: { tier: 2 }, b: { tier: 2 }, tiny: { jobs: [] } } },
+  ] });
+  assert.deepEqual(local.workerReady({ difficulty: 'easy' }), { endpoint: 'desk', model: 'tiny' });
+  assert.deepEqual(local.workerReady({ difficulty: 'normal' }), { endpoint: 'wide', model: 'a' });
+  assert.deepEqual(local.workerReady({ difficulty: 'normal', maxTier: 1 }), { endpoint: 'desk', model: 'tiny' });
 });
 
 test('a rotation-chosen local worker still queued moves to a paid vendor once its endpoint is taken', async () => {
@@ -222,12 +289,13 @@ async function running(s) {
 }
 const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
 
-test('local rework taking mail during parking gets the endpoint ahead of another delegator’s queued task', async () => {
+for (const capacity of [1, 2]) test(`queued rework reserves one of ${capacity} local slots ahead of another delegator`, async () => {
   const s = await setup({ parkDelayMs: 0 });
   const id = await running(s);
   const { id: other } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 6, label: 'other' });
   const fresh = await s.core.call('spawn', { delegator: other, brief: 'new work', vendor: 'local' });
   assert.equal(s.row(fresh.id).state, 'queued');
+  const next = await s.core.call('spawn', { delegator: other, brief: 'another pinned worker', vendor: 'local' });
   s.clones.started(id);
   s.clones.commit(id);
   const who = s.core.authenticate(s.row(id).token, 'ADMIN');
@@ -243,13 +311,16 @@ test('local rework taking mail during parking gets the endpoint ahead of another
   await settle();
   assert.ok(s.events('parked').some(e => e.agent === id));
   assert.equal(s.row(id).state, 'queued');
+  s.cfg.local.endpoints[0].workers = capacity;
   s.local.setPaused('desk', false);
   await s.core.startQueued(other);
-  assert.equal(s.row(fresh.id).state, 'queued', 'the other delegator cannot take the reserved endpoint');
+  await settle();
+  assert.equal(s.row(fresh.id).state, capacity === 2 ? 'working' : 'queued');
+  assert.equal(s.row(next.id).state, 'queued', 'new work cannot take the slot reserved for rework');
   await s.core.startQueued(s.d);
   await settle();
   assert.equal(s.row(id).state, 'working', 'the mailed worker is back');
-  assert.equal(s.row(fresh.id).state, 'queued', 'the new worker still waits for the endpoint');
+  assert.equal(s.row(next.id).state, 'queued');
 });
 
 test('escalation retries local once with its branch, then waits for a paid fit and never bounces back', async () => {
@@ -303,7 +374,8 @@ test('escalation retries local once with its branch, then waits for a paid fit a
 });
 
 test('start-now names and starts a free local endpoint for an eligible task held for reset', async () => {
-  const s = await setup();
+  const s = await setup({ endpoint: { workers: 2 } });
+  await running(s);
   s.local.setPaused('desk', true);
   s.reading('claude', 30, 90);
   s.db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(s.d);

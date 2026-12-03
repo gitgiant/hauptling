@@ -124,6 +124,44 @@ test('queue: one request at a time, decide and digest before summary before tria
   assert.deepEqual(f.seen.map(s => s.tag), ['first', 'g', 'd', 's', 't', 'w']);
 });
 
+test('request slots honor live capacity changes and preserve priority and FIFO across releases', async (t) => {
+  const f = await fakeLlama();
+  t.after(f.close);
+  const { local, cfg } = setup(f.url, { workers: 2 });
+  const take = priority => local.acquire('desk', priority, 3000);
+  const first = await take(3), second = await take(3);
+  const low = take(3), high = take(0), nextHigh = take(0);
+  assert.equal(local.list().endpoints[0].queued, 3);
+  cfg.local.endpoints[0].workers = 1;
+  first.release();
+  first.release();
+  assert.equal(local.list().endpoints[0].queued, 3);
+  second.release();
+  const admitted = await high;
+  assert.equal(local.list().endpoints[0].queued, 2);
+  cfg.local.endpoints[0].workers = 2;
+  await local.refresh();
+  const peer = await nextHigh;
+  assert.equal(local.list().endpoints[0].queued, 1);
+  peer.release();
+  (await low).release();
+  assert.equal(local.list().endpoints[0].busy, true);
+  admitted.release();
+  assert.equal(local.list().endpoints[0].busy, false);
+});
+
+test('simultaneous broker calls spread over eligible per-model job lists and free request slots', async (t) => {
+  const servers = await Promise.all([fakeLlama(), fakeLlama(), fakeLlama()]);
+  servers.forEach(f => t.after(f.close));
+  const { cfg, local } = setup(servers[0].url, { workers: 4, models: { qwen: { jobs: ['digest'] } } });
+  cfg.local.endpoints.push({ name: 'wide', url: servers[1].url, workers: 2 }, { name: 'last', url: servers[2].url });
+  await local.refresh();
+  const results = await Promise.all(['a', 'b', 'c'].map(tag => local.call('triage', { messages: msg(tag) })));
+  assert.deepEqual(results.map(r => r.endpoint), ['wide', 'wide', 'last']);
+  assert.equal((await local.call('digest', { messages: msg('d') })).endpoint, 'desk');
+  assert.equal((await local.call('summary', { endpoint: 'desk', messages: msg('pinned') })).fallback, 'no model');
+});
+
 test('timeouts: queued past the timeout → busy; no answer in time → timeout', async (t) => {
   const f = await fakeLlama();
   t.after(f.close);
