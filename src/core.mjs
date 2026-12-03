@@ -503,7 +503,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   /** One request to the local decision model; null without one (a satellite, no endpoints). Never throws. */
   async function brokerDecide(o) {
     if (typeof local?.decide !== 'function' || satellite) return null;
-    try { return await local.decide(o); } catch (e) { log(`decide ${Object.values(o.questions || {}).map(q => q?.id ?? q).join(',')}: ${e.message}`); return null; }
+    try { return await local.decide({ logState: cfg().decisionStateLog, ...o }); } catch (e) { log(`decide ${Object.values(o.questions || {}).map(q => q?.id ?? q).join(',')}: ${e.message}`); return null; }
   }
   /** Labels a logged answer; a bad label is logged, never thrown. */
   const label = (id, truth) => { try { if (id) labelDecision(db, id, truth); } catch (e) { log(`label ${id}: ${e.message}`); } };

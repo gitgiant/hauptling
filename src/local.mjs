@@ -22,6 +22,8 @@ export const PRIORITY = { test: 0, decide: 0, decision: 0, digest: 0, summary: 1
 export const JOBS = ['triage', 'summary', 'decide', 'decision', 'digest', 'worker'];
 /** Extra tokens a call that lets the model think gets on top of its answer's. */
 export const THINK_TOKENS = 4096;
+/** kv key of a model that answered 501 "not a decision model" on an endpoint. */
+export const notDecisionKey = (endpoint, model) => `local:not-decision:${endpoint}:${model}`;
 
 /** Trivial valid noul question for `local test` on decision-only endpoints (`/v1/systemone`). */
 const TEST_DECISION = decisions.normalise({
@@ -310,7 +312,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const st = stateOf(ep.name);
     const ids = st.models.map(m => m.id);
     const ordered = job === 'worker' ? [...new Set([...Object.keys(ep.models), ...ids])].filter(id => ids.includes(id)) : ids;
-    const kind = ordered.filter(id => jobAllows(ep, job, id));
+    const kind = ordered.filter(id => jobAllows(ep, job, id) && !(job === 'decision' && notDecision(ep, id)));
     const prefs = Array.isArray(ep.jobs[job])
       ? [...ep.jobs[job].filter(id => kind.includes(id)), ...kind.filter(id => !ep.jobs[job].includes(id))]
       : job === 'decision' ? decisions.decisionOrder(kind) : kind;
@@ -501,6 +503,12 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
         Object.assign(st, { up: false, error: e.cause?.code || e.message, checkedAt: now() });
         return fb('down', { endpoint: ep.name, model, detail: st.error });
       }
+      const why = String(j?.error?.message || j?.error || '');
+      if (r.status === 501 && /not a decision model/i.test(why)) {
+        // llama.cpp's "not a decision model": keep it out of decision picks until models.json says otherwise.
+        kvSet(db, notDecisionKey(ep.name, model), '1');
+        return fb('no model', { endpoint: ep.name, model, detail: `${model} is not a decision model (501)` });
+      }
       if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || j?.error || '').slice(0, 200)}` });
       const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
       const ms = now() - sent;
@@ -512,6 +520,9 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       slot.release();
     }
   }
+
+  /** A model that answered 501 to `/v1/systemone` (flag in kv); an explicit `decision` in models.json overrides the flag. */
+  const notDecision = (ep, id) => kvGet(db, notDecisionKey(ep.name, id)) === '1' && typeof ep.models?.[id]?.decision !== 'boolean';
 
   let catalogue = null;
   /** decisions/*.json, loaded once; a bad catalogue is logged and leaves only inline questions. */

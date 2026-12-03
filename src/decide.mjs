@@ -94,7 +94,8 @@ export async function decide(local, args, { agent = null } = {}) {
   if (sq) {
     const t0 = Date.now();
     const r = (await local.decide({ state: q.input, questions: { q: sq }, agent, timeoutMs }))?.q;
-    if (r && (!r.fallback || ['timeout', 'busy', 'paused'].includes(r.fallback))) return fromSystemOne(q, r);
+    if (r && !r.fallback) return fromSystemOne(q, r); // success: return the answer
+    // Transient or missing: try chat fallback with remaining time.
     const left = timeoutMs - (Date.now() - t0);
     if (left < 1000) return { fallback: r?.fallback || 'timeout' };
     return chat(local, q, left, agent);
