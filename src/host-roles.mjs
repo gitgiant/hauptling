@@ -33,20 +33,21 @@ const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 /**
  * Local model endpoints are configured and probed by the hub, so their load is read from `local.list()`, not from
  * a satellite's own stats. An endpoint counts for a host when its URL names that host; the hub's own endpoints also
- * count when they are on loopback.
+ * count when they are on loopback. An endpoint is busy while a request is in flight or a local worker holds it
+ * (`holding`: endpoint names with a live worker, between requests too), so the role does not flap per request.
  * @param {string} host lower-case host name
- * @param {Array<{ url?: string, busy?: boolean, models?: Array<{ loaded?: boolean }> }>} endpoints
- * @param {{ isHub?: boolean }} [opts]
+ * @param {Array<{ name?: string, url?: string, busy?: boolean, models?: Array<{ loaded?: boolean }> }>} endpoints
+ * @param {{ isHub?: boolean, holding?: Set<string> }} [opts]
  * @returns {{ busy: boolean, loaded: boolean }}
  */
-export function endpointLoadOn(host, endpoints = [], { isHub = false } = {}) {
+export function endpointLoadOn(host, endpoints = [], { isHub = false, holding = new Set() } = {}) {
   let busy = false;
   let loaded = false;
   for (const e of endpoints) {
     let h;
     try { h = new URL(e?.url).hostname.toLowerCase(); } catch { continue; }
     if (!(h === host || (isHub && LOOPBACK.has(h)))) continue;
-    busy ||= e.busy === true;
+    busy ||= e.busy === true || holding.has(e.name);
     loaded ||= (e.models ?? []).some(m => m?.loaded === true);
   }
   return { busy, loaded };

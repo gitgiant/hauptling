@@ -1450,10 +1450,16 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** One observation per host (the hub and every joined satellite) from its latest stats and live agents. */
   function observeRoles() {
     const names = ['hub', ...db.prepare('SELECT name FROM hosts WHERE key_hash IS NOT NULL').all().map(r => r.name)];
+    // Endpoints a live local worker holds (any state but ended or queued), between requests too.
+    const holding = new Set();
+    for (const r of db.prepare(`SELECT id, model FROM agents WHERE vendor = 'local' AND host = 'hub' AND NOT (${A.sql.ended()}) AND NOT (${A.sql.inQueue()})`).all()) {
+      const e = localEndpoint(r, models());
+      if (e) holding.add(e);
+    }
     for (const name of names) {
       const pin = name === 'hub' ? null : db.prepare('SELECT role_pin FROM hosts WHERE name = ?').get(name)?.role_pin ?? null;
       const llm = hostStats?.latest(name)?.llm ?? null;
-      const ep = endpointLoadOn(name, local?.list?.().endpoints ?? [], { isHub: name === 'hub' });
+      const ep = endpointLoadOn(name, local?.list?.().endpoints ?? [], { isHub: name === 'hub', holding });
       const busy = (llm?.slotsBusy ?? 0) > 0 || (name === 'hub' && localBusy().size > 0) || ep.busy;
       const loaded = busy || Boolean(llm?.model) || ep.loaded;
       const agentsLive = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND vendor != 'local' AND ${A.sql.live()}`).get(name).n;
