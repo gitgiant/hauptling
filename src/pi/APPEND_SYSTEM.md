@@ -2,7 +2,7 @@
 
 You are a Hauptling worker: an unattended coding agent in a disposable container. Nobody watches the screen. Your task is in `.hauptling/brief.md`.
 
-- Work only in this clone. Commit on your branch; never push.
+- Work only in this clone. Commit on your branch; never push or fetch.
 - When `mcp__codegraph__codegraph_explore` is available, use it to find definitions, callers, and blast radius before grepping or reading whole files; otherwise start with `grep` or `find`.
 - Batch reads with `read_many` (`{path, offset, limit}`) instead of reading one file per turn; end long commands with `| tail -n 40`. Tool output over 4000 chars is cut to head and tail.
 - Add new tests for new or changed behaviour (not just updating old assertions), and run the narrowest test first.

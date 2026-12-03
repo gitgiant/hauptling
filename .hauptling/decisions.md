@@ -1,7 +1,6 @@
-- Chromium source: Playwright's chrome-headless-shell (Ubuntu 24.04 chromium is a snap stub). Downloaded at build time into /opt/ms-playwright.
-- The playwright npm package is installed only to run `playwright install`, then removed; the browser stays. Only /usr/local/bin/chromium is added to PATH.
-- Binary found with `find`, not a hard-coded version path, so Playwright upgrades don't break the link; the build fails if none is found.
-- Size: not measured (no Docker or network here). Estimate a few hundred MB, mostly apt libraries; host must measure.
-- dash-preview: missing browser now gives one clear stderr line and exit 1 instead of ENOENT per view. No change to lookup order (BROWSER, Edge on WSL, chromium on PATH).
-- Not added: --no-sandbox. Unknown whether Chromium's sandbox works in the worker container; host check from a real worker run.
-- Tests: test/dash-preview-browser.test.mjs (missing browser; fake BROWSER writes the PNG). Ran only these two tests.
+- Image: `ripgrep fd-find` via apt; `fd` symlinked to `fdfind` (`ln -sf`). Pi's ability to use them is unverified (no docker here).
+- `GIT_EDITOR=true` and `NODE_OPTIONS=--disable-warning=UNDICI-EHPA` set image-wide; only that one warning is silenced.
+- Pi prompt: "never push or fetch." Kept short: the prompt must stay under 1500 chars (test in pi-worker.test).
+- `parsePi`: shell result matching `(no output)` [+ "Command exited with code 1"] with isError is not an error. Assumes pi's text format; verify on a real transcript.
+- Error table and causes written from the host's tally in the brief; not re-derived from transcripts.
+- Timeouts and edit mismatches left alone, as the brief says.

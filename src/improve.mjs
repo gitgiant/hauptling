@@ -321,7 +321,10 @@ export function parsePi(text) {
       if (s.trim()) t.messages.push({ i: seq++, at, role: 'user', text: s });
     } else if (m.role === 'toolResult') {
       const call = pending.get(m.toolCallId);
-      if (call) setResult(call, textOf(own(m.content)), m.isError);
+      // A shell command that exits 1 with no output (grep found nothing) is not a failure: pi marks it isError.
+      const text = textOf(own(m.content));
+      const quiet = call?.kind === 'shell' && /^\s*\(no output\)(\s*Command exited with code 1)?\s*$/.test(text);
+      if (call) setResult(call, text, m.isError && !quiet);
     }
   }
   if (any) t.usage = u;

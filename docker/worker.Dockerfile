@@ -3,7 +3,7 @@
 FROM ubuntu:24.04
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl gnupg git tmux less procps python3 python3-pip python3-venv build-essential \
+ && apt-get install -y --no-install-recommends ca-certificates curl gnupg git tmux less procps python3 python3-pip python3-venv build-essential ripgrep fd-find \
  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/*
@@ -41,7 +41,11 @@ RUN chmod 0755 /opt/hauptling/bin/hauptling.mjs \
  && node -e "import('/opt/hauptling/src/vendors.mjs').then(m => m.writeManagedFiles())" \
  && git config --system safe.directory '*' \
  && mkdir -p /home/worker /work && chmod 1777 /home/worker /work \
- && ln -s /home/worker/.vendor/gemini /home/worker/.gemini
+ && ln -s /home/worker/.vendor/gemini /home/worker/.gemini \
+ && ln -sf /usr/bin/fdfind /usr/local/bin/fd
 # Vendor config lives in the slot's credentials dir, mounted at /home/worker/.vendor.
+# GIT_EDITOR: `git rebase --continue` / `commit` would otherwise open an editor that does not exist.
+# NODE_OPTIONS: silences only Node's experimental-proxy notice, which led the output of most bash calls.
+ENV GIT_EDITOR=true NODE_OPTIONS=--disable-warning=UNDICI-EHPA
 ENV CODEGRAPH_TELEMETRY=0 HOME=/home/worker CLAUDE_CONFIG_DIR=/home/worker/.vendor/claude CODEX_HOME=/home/worker/.vendor/codex
 WORKDIR /work
