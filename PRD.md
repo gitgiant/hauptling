@@ -1366,6 +1366,7 @@ Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (
   - **When local work returns:** the host stops taking new agents, and returns to `local` once its agents finish.
   - **Pinning:** `hauptling satellite role HOST local|agents|mixed|auto`, or the host menu.
   - **Running work:** a role change never interrupts it.
+  - **Paused host (user, 2026-12-03: desktop is gaming):** `hauptling satellite pause|resume HOST` stops new placements on a satellite: no new agents, gates, host tests or unparks land there; running work finishes and moves nothing. `satellite list`, the hosts panel and the host chip show `paused`; the pause persists across broker restarts. It ships before roles; roles later add `off` as the pin it maps to.
   - **Interaction with the local-endpoints plan:** placement for Docker workers and for local worker slots both read the role.
 - **Where it shows:**
   - **Host switcher:** the header CPU/Mem chip becomes a host switcher. Each host gets one compact row: name, role badge, CPU/GPU/Mem/VRAM % with sparklines, and its hottest temperature.
