@@ -77,8 +77,8 @@ export function createClone(io) {
     async ahead(a) { return Number(await git(a, ['rev-list', '--count', `origin/${a.base}..HEAD`])); },
     /** Whether `sha` is a commit the clone has. */
     async has(a, sha) { return git(a, ['cat-file', '-e', `${sha}^{commit}`]).then(() => true, () => false); },
-    /** Whether `sha` is HEAD or one of its ancestors. */
-    async contains(a, sha) { return git(a, ['merge-base', '--is-ancestor', sha, 'HEAD']).then(() => true, () => false); },
+    /** Whether `sha` is the given ref or one of its ancestors. */
+    async contains(a, sha, ref = 'HEAD') { return git(a, ['merge-base', '--is-ancestor', sha, ref]).then(() => true, () => false); },
     /** Where `sha` left base. */
     async forkPoint(a, sha) { return git(a, ['merge-base', `origin/${a.base}`, sha]); },
     /** Commits everything uncommitted (new files too). Returns true if there was anything. */
@@ -185,14 +185,14 @@ export function createClone(io) {
       return 'conflict';
     },
     /**
-     * On the branch checked out from the first of `heads` ([name, branch] pairs on the remote): the others merged in.
+     * Merge the given [name, branch] pairs into the current checkout. Normally the first is already checked out.
      * Returns each head's sha by name and the merged start point. A merge that conflicts is aborted and rejects with
      * `conflict` set to the name of the head that conflicted.
      */
-    async stack(a, heads) {
+    async stack(a, heads, { fromBase = false } = {}) {
       const shas = {};
       for (const [name, branch] of heads) shas[name] = await git(a, ['rev-parse', `origin/${branch}`]);
-      for (const [name, branch] of heads.slice(1)) {
+      for (const [name, branch] of fromBase ? heads : heads.slice(1)) {
         try { await git(a, [...IDENTITY, 'merge', '--quiet', '--no-edit', `origin/${branch}`]); }
         catch (e) {
           await quiet(git(a, ['merge', '--abort']));

@@ -1351,6 +1351,7 @@ Grilled with the user. Goal: run more work on local hardware across several host
 Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (WSL), plus `desktop` and `old`, which also serve llama.cpp. They join as satellites (`hub token`, `satellite join`).
 
 - **Collection:** each satellite samples its stats every 5 s and sends them to the hub in a batch, separate from the 30 s heartbeat. The hub samples itself the same way.
+  - **Decided while building:** the batch test waits for the hub to store the samples and for the satellite to receive the HTTP response and clear its buffer.
   - **Stats:**
     - CPU %, GPU %, memory %, VRAM %.
     - CPU and GPU temperatures. CPU temperature shows as n/a where it can't be read, e.g. inside WSL.
@@ -1398,4 +1399,11 @@ User: "have reviewer give up and give someone else". Revises "Local workers run 
 Seen: plan p_d7b504 step `slots` failed at spawn with `'origin/hl/<dep>' is not a commit`. Its dependency had merged and its branch was deleted, and no event reached the delegator.
 
 - When every dependency has merged, a dependent starts from the base branch (main) at its current head, not from a dependency's branch.
+- If a dependency branch disappears before the dependent starts, use the base if it contains the dependency's reported commit. If GitHub already recorded a squash merge, use its merge commit for the ancestry check. If the work is missing from base, the spawn fails with the dependency and branch named.
 - A plan step that fails at spawn emits a waking `[plan-step-failed]` event with the error and `hauptling plan retry PLAN TASK`.
+
+## max_agents: 3 per host (2026-12-03)
+
+User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online at spawn time (the hub plus joined, non-revoked satellites). With the hub, desktop and old, that is 9. The running cap follows host joins and revokes; an explicit `--max` sets a fixed number instead. `hauptling delegator set --max N|auto` changes it (auto = 3 per host), and `delegator start --max` accepts `auto`.
+
+**Decided while building:** Recheck queued stacks in the fresh clone. If any saved head is now in base, start from the refreshed base and merge any remaining heads. Keep the existing failure event for automation and send the plan event with the retry command. If a plan's test writer fails to spawn, fail its waiting implementer too so the command can retry the step.
