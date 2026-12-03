@@ -1191,3 +1191,12 @@ Decided by the user, 2026-12-02. Two reported workers needing rework (a failed g
 
 - An agent unparking for rework (failed gate or CI, merge refused or conflicting, review changes, a reply or mail to a reported worker) does not count toward, and is not held by, its delegator's `max_agents`. It still needs a vendor slot, room under `maxWorkers` and headroom (reset-aware balancing), and queues ahead of new tasks as today.
 - New tasks, plan tasks and reviewers still respect `max_agents`; rework running past the cap counts toward it, so new work waits until the delegator is under the cap again.
+
+## Blocked workers give up their place (2026-12-02)
+
+Decided by the user, 2026-12-02. A worker blocked mid-task keeps its container, so it holds its vendor slot, a place under `maxWorkers` and one under its delegator's `max_agents` until someone acts; rules try `unstick` once. Today an agy reviewer held all three for ~40 min on a quota screen.
+
+- **Park on an uncleared block:** a running worker whose block waits on the user or a reset (login prompt, trust dialog, usage-limit or quota screen, an unanswered question or `ask`, a permission prompt `unstick` couldn't answer) and that is still blocked once its stuck budget is spent and the rules' action had its check is parked like a reported worker: last screen and session saved, container removed, all three places freed, the next queued task starts. Its card says why ("parked: login prompt").
+- **Back when answered:** an answer, reply or mail to it, a sign-in, or the window's reset (reset-aware balancing) unparks it with its session, ahead of new tasks; a reset may move it to another vendor only if it hadn't started editing (no commits, clean tree), otherwise it waits for its own vendor.
+- **Shown:** it joins Needs you when the block is the user's (login, trust, question to the user, permission); a delegator's unanswered question follows the 20-minute escalation.
+- Not parked: stalled, quiet or background-work causes (the worker may still be busy), and paused workers (they already give way).
