@@ -12,7 +12,7 @@ import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels, setVendorEnabled } from '../src/models.mjs';
 import { BRIEF_GUARD_MAX, guardContent, guardMaxFor, guardText } from '../src/pi/worker.mjs';
-import { git, settle, tempClones } from './clone-fixture.mjs';
+import { git, settle, tempClones, waitFor } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
 
@@ -42,11 +42,18 @@ function fakeHost() {
 
 function fakeGithub() {
   const log = [];
+  const merged = new Set();
+  let next = 5;
   return {
     log, gitAuthEnv: async () => ({}), prFind: async () => null, requiredChecks: async () => [],
-    prCreate: async (slug, head) => { log.push(['create', head]); return { url: `https://github.com/${slug}/pull/5`, number: 5 }; },
-    prAutoMerge: async () => {}, prMerge: async () => {}, prClose: async (slug, n, text) => { log.push(['close', n, text]); },
-    prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
+    prCreate: async (slug, head) => {
+      log.push(['create', head]);
+      const number = next++;
+      return { url: `https://github.com/${slug}/pull/${number}`, number };
+    },
+    prAutoMerge: async () => {}, prMerge: async (slug, n) => { log.push(['merge', n]); merged.add(n); },
+    prClose: async (slug, n, text) => { log.push(['close', n, text]); },
+    prView: async (slug, n) => ({ state: merged.has(n) ? 'MERGED' : 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
   };
 }
 
@@ -210,7 +217,7 @@ async function running(s) {
 }
 const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
 
-test('local rework taking mail during parking gets the endpoint ahead of another delegator’s queued task', async () => {
+test('local rework taking mail during parking gets the endpoint ahead of another delegator's queued task', async () => {
   const s = await setup({ parkDelayMs: 0 });
   const id = await running(s);
   const { id: other } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 6, label: 'other' });
@@ -307,6 +314,72 @@ test('start-now names and starts a free local endpoint for an eligible task held
   assert.equal(started.target, 'local');
   assert.equal(s.row(started.id).vendor, 'local');
   assert.equal(s.row(started.id).state, 'working');
+});
+
+async function reportAndGate({ core, row }, id) {
+  const runner = core.authenticate('RUN', 'ADMIN');
+  await core.call('report', { text: 'done' }, core.authenticate(row(id).token, 'ADMIN'));
+  const job = await waitFor(async () => (await core.call('test.claim', { wait: 0 }, runner)).job, 'report gate');
+  assert.equal(job.sha, row(id).sha);
+  assert.equal(row(id).reviewer, null, 'default order runs the gate first');
+  await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
+}
+
+test('local reports require paid review when review is off, but paid reports merge directly', async () => {
+  const s = await setup();
+  const { core, d, row, gh, events } = s;
+  const id = await running(s);
+  await reportAndGate(s, id);
+  const reviewer = await waitFor(() => {
+    const r = row(row(id).reviewer);
+    return r?.state === 'working' && r;
+  }, 'paid reviewer to start');
+  const entry = loadModels(join(tmpdir(), 'none.json')).vendors[reviewer.vendor].models.find(m => m.id === reviewer.model);
+  assert.equal(entry.tier, 1);
+  assert.equal(reviewer.effort, 'low');
+  assert.equal(events('review-requested').length, 1);
+  await core.call('delegator.set', { delegator: d, review: false });
+  assert.equal(row(id).reviewer, reviewer.id);
+  assert.equal(row(id).review_state, 'reviewing');
+  assert.equal(gh.log.filter(([kind]) => kind === 'merge').length, 0);
+  await core.call('review.submit', { verdict: 'approve' }, core.authenticate(reviewer.token, 'ADMIN'));
+  await waitFor(() => row(id).state === 'merged', 'local report to merge after approval');
+
+  const paid = await core.call('spawn', { delegator: d, brief: 'Paid work', vendor: 'claude', model: 'haiku-5-5' });
+  await waitFor(() => row(paid.id).state === 'working', 'paid implementer to start');
+  await reportAndGate(s, paid.id);
+  await waitFor(() => row(paid.id).state === 'merged', 'paid report to merge');
+  assert.equal(row(paid.id).reviewer, null);
+  assert.equal(events('review-requested').length, 1);
+});
+
+test('a local reviewer waits for paid headroom and starts when a vendor becomes available', async () => {
+  const s = await setup();
+  const { core, db, d, row, events } = s;
+  const id = await running(s);
+  const early = new Date(Date.now() + 3_600_000).toISOString();
+  const later = new Date(Date.now() + 7_200_000).toISOString();
+  const at = new Date().toISOString();
+  const reading = db.prepare('INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)');
+  reading.run('hl-w1', 'claude', '5h', 95, later, at);
+  reading.run('hl-w1', 'codex', '5h', 99, early, at);
+  await reportAndGate(s, id);
+  await waitFor(() => events('review-requested').length, 'review to be requested');
+  await core.startQueued(d);
+  const reviewer = row(row(id).reviewer);
+  assert.equal(reviewer.state, 'queued');
+  assert.equal(reviewer.vendor, 'codex');
+  assert.match(core.headroomNote(reviewer), /codex/);
+  assert.equal(row(id).review_state, 'reviewing');
+  db.prepare("UPDATE slot_usage SET used_pct = 10 WHERE vendor = 'claude'").run();
+  await core.startQueued(d);
+  const started = await waitFor(() => {
+    const r = row(row(id).reviewer);
+    return r?.state === 'working' && r;
+  }, 'reviewer on the vendor with headroom');
+  assert.equal(started.vendor, 'claude');
+  assert.equal(started.effort, 'low');
+});
 });
 
 function piTranscript(host, sessionId) {
