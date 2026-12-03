@@ -1424,3 +1424,14 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
 
 - **Decided while building:** persist auto mode separately from the fixed integer cap; auto counts joined satellites by non-null host key (including offline hosts), and CLI/status/dashboard show the live effective cap. New delegators default to auto; explicit numeric caps remain fixed.
 - **Review effort (user, 2026-12-03):** local-work reviews and handovers use low effort where the vendor can set it. Otherwise they use the vendor's lowest fixed effort for a tier 1 model, e.g. agy `gemini-3.8-flash-medium`. Seen: a handover found no eligible vendor while agy had Gemini headroom, because flash-medium never counted as low.
+
+## Small fixes from 2026-12-03 (user: local workers, cheap reviewers)
+
+- **Mail race:** a reply that a worker received before its report (mail `at` earlier than the report) never holds that report's merge. A worker that's brought back and ends its turn with no new commit and no new report has its earlier report stand again: the gate is queued once more.
+- **Waiting isn't stuck:** an agent that is only waiting for a vendor reset, its vendor's reserve, or a paused or busy local endpoint gets no `[stuck]` event. It shows as waiting with the reason and the reset time. `[stuck]` is kept for real stalls.
+- **`hauptling local pause ENDPOINT --unload`** also unloads the endpoint's loaded models. Paused endpoints never auto-load `load: true` models. `local list` re-reads the server after a pause, unload or unpause.
+- **CLI:** `--help` / `-h` after a command name (`local --help`) prints that command's usage. `plan retry PLAN TASK --model M` also works on a task that hasn't started (waiting or queued): it replaces the agent. `spawn --difficulty 1|2|3` means easy|normal|hard.
+- **Hand-off after the last fix round:** when a local worker's review is still `changes` after its last fix round (`[review-stuck]`), the broker kills it, closes its PR with a note, and spawns a cheap paid worker (the reviewer tier, `prefer` cap) that takes over the branch with the open findings as its brief. Event `[review-handoff]`.
+- **Decision failures:** find why local decision calls fail (246/387 ok over the last 24 h on 2026-12-03), using `decision_calls`, and fix or route around the main cause. Decision inputs are logged (bounded, opt-out) so benchmarks can replay them.
+- **dash-preview shots:** `node scripts/dash-preview.mjs --shots` shows the fake data on every view before the screenshot fires. Today the board came out blank, showing only "Pick an agent".
+- **Report hygiene:** a report over the 300-character limit is trimmed with a warning to the worker, not rejected. A follow-up that says a push failed is checked against the remote branch, and if the branch is there it is dropped with a note.
