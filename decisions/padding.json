@@ -1,0 +1,7 @@
+{
+  "id": "padding",
+  "type": "noul",
+  "version": 1,
+  "instructions": "The state is a message a worker or reviewer sends its delegator: a report or the findings of a review. Is it padded: filler, praise, a restatement of the task or the brief, the same point said twice, or long text with little in it?",
+  "criteria": "Yes when much of the message is filler, praise or restated task text, or says the same thing more than once. No when every sentence says something the delegator needs: what changed, why, what is left open, or what is wrong and where."
+}

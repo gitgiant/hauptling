@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
-import { recordMessageSize, messageSizeStats } from './message-sizes.mjs';
+import { recordMessageSize, messageSizeStats, setMessageFlags } from './message-sizes.mjs';
 import * as A from './agents.mjs';
 import { createRoleTracker, endpointLoadOn, ROLE_PINS } from './host-roles.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
@@ -3862,7 +3862,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function report(who, { text, status = 'done', followups = [], questions = [], decisions = null }) {
     const a = agentRow(who.agent);
     const body = bounded(text, MAIL_MAX, 'Report');
-    sized('report', body, a);
+    const sizeId = sized('report', body, a);
     const fields = reportFields({ status, followups, questions });
     if (!A.atWork(a)) throw new Error(`Agent is ${A.shown(a)}`);
     if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
@@ -3871,6 +3871,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'score') throw new Error('A Score worker submits scores instead of a report: `hauptling improve submit .hauptling/scores.json`');
     if (fields.status === 'question') return reportQuestion(a, body, fields);
     labelBrief(a.id, 'yes');
+    padCheck(a, 'report', body, sizeId);
     if (a.role === 'rebaser') return reportRebaser(a, body, fields);
     const committed = await commitFor(a, a.title);
     const fixNote = a.role === 'impl' ? await autoFix(a) : null;
@@ -6183,7 +6184,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: a.review_sha, verdict, summary: text };
     db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(rev.agent, rev.reviewer, rev.round, rev.sha, verdict, text, JSON.stringify(list), now());
-    sized('review', JSON.stringify(list), r);
+    const sizeId = sized('review', JSON.stringify(list), r);
+    padCheck(r, 'review verdict', [text, ...list.map(f => `${f.file ? `${f.file}: ` : ''}${f.text}`)].join('\n'), sizeId);
     agents.report(r.id, { report: text || verdict, idle: 0, gate: 'none' });
     setStatus(r.id, `done: reviewed ${a.id} (${verdict === 'approve' ? 'approved' : 'changes requested'})`.slice(0, STATUS_MAX));
     const slug = githubSlug(a.repo);
@@ -6280,6 +6282,24 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!call) return;
     kvDel(db, `brief-call:${agent}`);
     label(Number(call), truth);
+  }
+
+  /**
+   * PRD "Decision models for agent-to-agent traffic", item 4: a report or a review verdict goes to restates-broker-facts and
+   * padding (one request), in the background, and never blocks. Flags go to its message_sizes row; a sure yes also sends
+   * the author one warning line. Advisory answers are logged only.
+   */
+  function padCheck(a, what, text, sizeId) {
+    const state = bd.paddingState(text);
+    if (!state || !sizeId || satellite || typeof local?.decide !== 'function') return;
+    later(`padding ${a.id}`, async () => {
+      const res = await brokerDecide({ state, questions: { restates: bd.RESTATES, padding: bd.PADDING }, subject: a.id, agent: a.id, timeoutMs: bd.TIMEOUT_MS.pad });
+      setMessageFlags(db, sizeId, bd.padFlags(res));
+      const acted = bd.padActs(res);
+      if (!acted.length) return;
+      const why = [acted.includes(bd.RESTATES) ? 'restates what the broker already shows (tests, PR, cost, files)' : null, acted.includes(bd.PADDING) ? 'is padded' : null].filter(Boolean).join(' and ');
+      await sendMail('hauptling', a.id, `Your ${what} ${why}. Say only what changed and why, and what is left open.`.slice(0, MAIL_MAX));
+    });
   }
 
   async function ask(who, { question, choices = [], still = false }) {

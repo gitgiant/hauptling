@@ -1,0 +1,7 @@
+{
+  "id": "restates-broker-facts",
+  "type": "noul",
+  "version": 1,
+  "instructions": "The state is a message a worker or reviewer sends its delegator: a report or the findings of a review. The broker already shows the diff stat, the test results, the PR link, the cost and the file list. Does the message restate any of those?",
+  "criteria": "Yes when the message lists test results or counts, a PR link or number, the branch, commit hashes, cost or token figures, or the files changed, which the broker shows anyway. No when it only says what changed and why, what is left open, or what a reviewer found."
+}

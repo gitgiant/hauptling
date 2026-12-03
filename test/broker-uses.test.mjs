@@ -601,3 +601,48 @@ test('brief answers, calibrated: a sure yes and no re-ask, then a report, labels
   await s.core.call('report', { text: 'done' }, s.who); await settle();
   assert.equal(calls(s.db, BRIEF_Q)[0].truth, 'yes');
 });
+
+// ---------- padding flags (PRD "Decision models for agent-to-agent traffic", item 4) ----------
+const RESTATES_Q = 'restates-broker-facts';
+const PADDING_Q = 'padding';
+const padRow = (db, id) => db.prepare("SELECT flags FROM message_sizes WHERE agent = ? AND kind = 'report' ORDER BY id DESC LIMIT 1").get(id);
+
+test('padding: the state is the text, bounded; nothing to check for empty text', () => {
+  assert.equal(BD.paddingState('  '), null);
+  assert.match(BD.paddingState('Fixed the parser.'), /^Message:\nFixed the parser\.$/);
+  assert.equal(BD.paddingState('x'.repeat(BD.PAD_MAX + 50)).length, 'Message:\n'.length + BD.PAD_MAX);
+});
+
+test('padding: flags are the questions answered yes; only sure ones act', () => {
+  const r = { restates: { answer: 'yes', sure: true }, padding: { answer: 'yes', sure: false } };
+  assert.deepEqual(BD.padFlags(r), [RESTATES_Q, PADDING_Q]);
+  assert.deepEqual(BD.padActs(r), [RESTATES_Q]);
+  assert.deepEqual(BD.padFlags({ restates: { answer: 'no' }, padding: { fallback: 'down' } }), []);
+  assert.deepEqual(BD.padFlags(null), []);
+});
+
+test('padding, advisory: both questions are asked and logged, the flags are recorded, and no line is sent', async () => {
+  const s = await setup({ answers: { [RESTATES_Q]: 'yes', [PADDING_Q]: 'yes' } });
+  await s.core.call('report', { text: 'Done. Tests passed.' }, s.who); await settle();
+  assert.equal(calls(s.db, RESTATES_Q).length, 1, 'restates asked, logged');
+  assert.equal(calls(s.db, PADDING_Q).length, 1, 'padding asked, logged');
+  assert.equal(padRow(s.db, s.id).flags, `${RESTATES_Q},${PADDING_Q}`);
+  assert.deepEqual(s.mails(), [], 'advisory: nothing sent to the worker');
+});
+
+test('padding, calibrated: a sure restates yes sends one warning line; an unsure padding yes adds nothing', async () => {
+  const s = await setup({ answers: { [RESTATES_Q]: 'yes', [PADDING_Q]: 'yes' }, sure: [RESTATES_Q] });
+  await s.core.call('report', { text: 'Done. 12 tests pass, PR #5.' }, s.who); await settle();
+  const warn = s.mails();
+  assert.equal(warn.length, 1);
+  assert.match(warn[0], /^Your report restates what the broker already shows \(tests, PR, cost, files\)\. Say only what changed and why/);
+  assert.doesNotMatch(warn[0], /is padded/);
+  assert.equal(padRow(s.db, s.id).flags, `${RESTATES_Q},${PADDING_Q}`, 'both flags recorded, advisory or not');
+});
+
+test('padding, calibrated: a no answer sends nothing and records no flags', async () => {
+  const s = await setup({ answers: { [RESTATES_Q]: 'no', [PADDING_Q]: 'no' }, sure: [RESTATES_Q, PADDING_Q] });
+  await s.core.call('report', { text: 'Fixed the parser: the old split dropped the last field.' }, s.who); await settle();
+  assert.deepEqual(s.mails(), []);
+  assert.equal(padRow(s.db, s.id).flags, null);
+});
