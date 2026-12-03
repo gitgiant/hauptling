@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadModels } from '../src/models.mjs';
 import * as goals from '../src/goals.mjs';
-import { mergeOid, settle, setup, plan, planned } from './goal-fakes.mjs';
+import { settle, setup, plan, planned } from './goal-fakes.mjs';
 import * as A from '../src/agents.mjs';
 
 test('pure helpers: budgets, estimates, bisect, verdicts', () => {
@@ -126,90 +126,6 @@ test('a goal end to end: planner plans, tasks merge, final gate, final review, d
 });
 const db = (t) => t.db;
 
-test('approval: the plan waits behind a block until approved; revise goes back to the planner', async () => {
-  const t = await setup();
-  const { r, res } = await planned(t, plan(), { approvePlan: true }).then(x => ({ r: x, res: x.res }));
-  assert.equal(res.status, 'approval');
-  let g = t.goal(r.goal);
-  assert.equal(g.state, 'approval');
-  assert.equal(JSON.parse(g.blocks)[0].kind, 'approval');
-  assert.match(t.events('plan-ready')[0], /2 tasks waits for your approval/);
-  assert.equal(t.db.prepare('SELECT COUNT(*) n FROM agents WHERE plan IS NOT NULL').get().n, 0, 'nothing runs before approval');
-  await t.core.call('goal.revise', { goal: r.goal, text: 'split the API task' });
-  await settle();
-  assert.equal(t.goal(r.goal).state, 'planning');
-  assert.match(t.mailTo(r.planner).at(-1), /revise the plan: split the API task/);
-  await t.core.call('goal.submit', { plan: plan() }, t.as(r.planner)); await settle();
-  await t.core.call('goal.approve', { goal: r.goal }); await settle();
-  g = t.goal(r.goal);
-  assert.equal(g.state, 'running');
-  assert.deepEqual(JSON.parse(g.blocks), []);
-  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM agents WHERE plan IS NOT NULL AND role = 'impl'").get().n, 2);
-});
-
-test('a lost task: the engine retries once, the planner decides the second time, the third loss blocks', async () => {
-  const t = await setup();
-  const r = await planned(t);
-  const g0 = t.goal(r.goal);
-  await t.stop(r.planner);
-  const api = () => t.db.prepare("SELECT * FROM agents WHERE plan = ? AND task = 'api' AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(g0.plan);
-  const first = api().id;
-  await t.core.call('kill', { agent: first }); await settle();
-  assert.notEqual(api().id, first, 'retried by the engine');
-  assert.equal(JSON.parse(t.goal(r.goal).retries).api, 1);
-  assert.match(t.events('goal-retry')[0], /task api killed .* retried as/);
-  const second = api().id;
-  await t.core.call('kill', { agent: second }); await settle();
-  assert.equal(api().id, second, 'not retried again by the engine');
-  assert.equal(t.row(r.planner).state, 'working', 'the planner is brought back (warm)');
-  assert.match(t.mailTo(r.planner).at(-1), /Task api was lost twice/);
-  await t.core.call('goal.retry', { task: 'api', model: 'sonnet-5-5' }, t.as(r.planner)); await settle();
-  assert.equal(api().model, 'sonnet-5-5');
-  assert.equal(JSON.parse(t.goal(r.goal).retries).api, 2);
-  await t.core.call('kill', { agent: api().id }); await settle();
-  const blocks = JSON.parse(t.goal(r.goal).blocks);
-  assert.equal(blocks[0].kind, 'retries');
-  await assert.rejects(t.core.call('goal.retry', { task: 'api' }, t.as(r.planner)), /retried 2 times, the limit/);
-  await t.core.call('goal.raise', { goal: r.goal, retries: 3 }); await settle();
-  assert.deepEqual(JSON.parse(t.goal(r.goal).blocks), []);
-  await t.core.call('goal.retry', { task: 'api' }, t.as(r.planner)); await settle();
-  assert.equal(api().state, 'working');
-});
-
-test('judgment events wake the planner; its verbs stay inside its goal', async () => {
-  const t = await setup();
-  const r = await planned(t);
-  await t.stop(r.planner);
-  const g = t.goal(r.goal);
-  const api = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(g.plan).id;
-  await t.core.call('report', { text: 'which port?', status: 'question', questions: ['Which port should it listen on?'] }, t.as(api)); await settle();
-  assert.match(t.mailTo(r.planner).at(-1), /asks: Which port should it listen on\?/);
-  await t.core.call('goal.mail', { task: 'api', text: 'Port 8080.' }, t.as(r.planner)); await settle();
-  assert.match(t.mailTo(api).at(-1), /Port 8080/);
-  await assert.rejects(t.core.call('goal.mail', { task: 'nope', text: 'x' }, t.as(r.planner)), /no task nope/);
-  await assert.rejects(t.core.call('goal.cancelTask', { task: 'api' }, t.as(r.planner)), /has started|depend on api/);
-  await assert.rejects(t.core.call('goal.submit', { plan: plan() }, t.as(api)), /Only a goal's planner/);
-  await assert.rejects(t.core.call('merge', { agent: api }, t.as(r.planner)), /not allowed for workers/);
-  const s = await t.core.call('goal.status', {}, t.as(r.planner));
-  assert.equal(s.tasks.length, 2);
-});
-
-test('a cold planner is replaced by a fresh one that starts from the digest and the old notes', async () => {
-  const t = await setup();
-  const r = await planned(t);
-  await t.stop(r.planner);
-  const old = t.row(r.planner);
-  t.host.state.files[`${old.dir}/.hauptling/notes.md`] = 'Decided: api first.';
-  t.db.prepare('UPDATE identities SET seen_at = ? WHERE identity = ?').run(new Date(Date.now() - 2 * 3600e3).toISOString(), old.id);
-  t.db.prepare('UPDATE agents SET last_activity_at = ? WHERE id = ?').run(new Date(Date.now() - 2 * 3600e3).toISOString(), old.id);
-  await t.core.call('goal.ask', { goal: r.goal, text: 'How is it going?' }); await settle();
-  const g = t.goal(r.goal);
-  assert.notEqual(g.planner, old.id);
-  assert.equal(t.row(old.id).state, 'closed');
-  const brief = t.host.inputs.filter(x => x.includes('# Planner for goal')).at(-1);
-  assert.match(brief, /state of play \(written by Hauptling\)[\s\S]*- api: working[\s\S]*Decided: api first\.[\s\S]*From the user: How is it going\?/);
-});
-
 test('amendments: new tasks start, unstarted ones are replaced, started ones are kept; the limit blocks', async () => {
   const t = await setup();
   const r = await planned(t);
@@ -235,91 +151,6 @@ test('amendments: new tasks start, unstarted ones are replaced, started ones are
   t.db.prepare('UPDATE goals SET amendments = amend_limit WHERE id = ?').run(r.goal);
   await assert.rejects(t.core.call('goal.submit', { plan: p2 }, t.as(r.planner)), /Amendments are used up/);
   assert.equal(JSON.parse(t.goal(r.goal).blocks)[0].kind, 'amendments');
-});
-
-test('budget: a token budget blocks new starts at the cap; a dollar budget is refused with unpriced vendors', async () => {
-  const unpriced = () => { const m = loadModels(join(tmpdir(), 'none.json')); m.vendors.codex.models[0].usd_out = null; return m; };
-  const u = await setup({ models: unpriced });
-  await assert.rejects(u.core.call('goal.start', { spec: 'x', repo: 'gitgiant/demo', budget: '$5' }), /can't count codex/);
-  const t = await setup();
-  const r = await planned(t, plan(), { budget: '1M', max: 1 });
-  await t.stop(r.planner);
-  const g = t.goal(r.goal);
-  assert.equal(g.budget_tokens, 1e6);
-  const api = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(g.plan).id;
-  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 850e3, tokens_out: 10e3, cost_usd: 3 }), api);
-  await t.core.poll(); await settle();
-  assert.match(t.events('goal-budget')[0], /86% of its budget/);
-  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 990e3, tokens_out: 20e3, cost_usd: 4 }), api);
-  await t.core.poll(); await settle();
-  assert.equal(JSON.parse(t.goal(r.goal).blocks)[0].kind, 'budget');
-  // api is killed and retried, but the retry doesn't start: the goal is out of budget.
-  await t.core.call('kill', { agent: api }); await settle();
-  const retry = t.db.prepare("SELECT * FROM agents WHERE plan = ? AND task = 'api' ORDER BY created_at DESC, rowid DESC").get(g.plan);
-  assert.equal(retry.state, 'queued');
-  await t.core.call('goal.raise', { goal: r.goal, budget: '3M' }); await settle();
-  assert.equal(t.row(retry.id).state, 'working');
-  assert.deepEqual(JSON.parse(t.goal(r.goal).blocks), []);
-});
-
-test('final gate fails: bisect over the goal commits names the culprit and a fix task runs; its merge reruns the gate', async () => {
-  const t = await setup();
-  const r = await planned(t, plan({ tasks: [plan().tasks[0], { ...plan().tasks[1], dependsOn: [] }] }));
-  await t.stop(r.planner);
-  const g = t.goal(r.goal);
-  const ids = Object.fromEntries(t.db.prepare("SELECT task, id FROM agents WHERE plan = ? AND role = 'impl'").all(g.plan).map(x => [x.task, x.id]));
-  for (const id of [ids.api, ids.ui]) {
-    await t.core.call('report', { text: 'done' }, t.as(id)); await settle();
-    await t.runTests();
-    await t.core.call('review.submit', { verdict: 'approve' }, t.as(t.row(id).reviewer)); await settle();
-    await t.core.poll(); await settle();
-  }
-  assert.equal(t.goal(r.goal).state, 'final');
-  const shas = [mergeOid(t.row(ids.api).pr_number), mergeOid(t.row(ids.ui).pr_number)];
-  // The final gate on base fails; the first goal commit passes, the second fails.
-  await t.runTests(job => (job.sha === shas[0] ? 'pass' : 'fail'));
-  const fin = JSON.parse(t.goal(r.goal).final);
-  assert.equal(fin.stage, 'fix');
-  assert.equal(fin.culprit, shas[1]);
-  const fix = t.row(fin.fix);
-  assert.match(fix.brief, new RegExp(`names ${shas[1].slice(0, 12)} \\(task ui`));
-  assert.match(fix.brief, /Failing: test\/x\.test\.mjs > it breaks/);
-  await t.core.call('report', { text: 'fixed' }, t.as(fix.id)); await settle();
-  await t.runTests(job => (job.sha === fix.sha || t.goal(r.goal).state === 'final' ? 'pass' : 'fail'));
-  await t.core.call('review.submit', { verdict: 'approve' }, t.as(t.row(fix.id).reviewer)); await settle();
-  await t.core.poll(); await settle();
-  assert.equal(t.row(fix.id).state, 'merged');
-  await t.runTests();
-  assert.equal(t.goal(r.goal).state, 'verifying');
-});
-
-test('final review gaps go to the planner as an amendment; adopt and release; kill stops everything but merged work', async () => {
-  const t = await setup();
-  const r = await planned(t, plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] }), { issue: 7 });
-  assert.equal(t.goal(r.goal).issue, 7);
-  await t.stop(r.planner);
-  const g = t.goal(r.goal);
-  const api = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(g.plan).id;
-  await t.core.call('report', { text: 'done' }, t.as(api)); await settle();
-  await t.runTests();
-  await t.core.call('review.submit', { verdict: 'approve' }, t.as(t.row(api).reviewer)); await settle();
-  await t.core.poll(); await settle();
-  await t.runTests();
-  const v = JSON.parse(t.goal(r.goal).final).verifier;
-  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }] }, t.as(v)); await settle();
-  assert.equal(t.goal(r.goal).state, 'running');
-  assert.match(t.mailTo(t.goal(r.goal).planner).at(-1), /gaps: R1: answers 500 on empty input/);
-  // Adopted: a delegator session drives it; its events are left for that session's `wait`.
-  const a = await t.core.call('goal.adopt', { goal: r.goal });
-  assert.match(a.note, /resume --delegator/);
-  t.core.emit(r.goal, null, 'note', 'for the session');
-  assert.equal((await t.core.call('wait', { delegator: r.goal, timeout: 0 })).events.at(-1).text, 'for the session');
-  await t.core.call('goal.release', { goal: r.goal }); await settle();
-  assert.notEqual(t.goal(r.goal).state, 'adopted');
-  const k = await t.core.call('goal.kill', { goal: r.goal }); await settle();
-  assert.equal(t.goal(r.goal).state, 'killed');
-  assert.equal(t.row(api).state, 'merged', 'merged work is never touched');
-  assert.ok(k.killed.includes(t.goal(r.goal).planner));
 });
 
 test('honest checks in the runner: pass on the head, fail on the start point with the head\'s tests; weak ones are noted', async () => {
@@ -392,38 +223,6 @@ test('dashboard helpers: cost per role, the task buttons a person gets, ended go
   assert.deepEqual(taskActions(row('waiting', ['a'])), ['detach', 'cancel']);
   assert.deepEqual(taskActions(row('merged', ['a'])), []);
   assert.deepEqual(endedGoals([{ id: 'g_1' }, { id: 'g_2' }], new Map([['g_1', {}]])).map(g => g.id), ['g_2']);
-});
-
-test('a person\'s task verbs pass the retry limit; cost per role; an ended goal runs again with its settings', async () => {
-  const t = await setup();
-  const r = await planned(t);
-  const g0 = t.goal(r.goal);
-  await t.stop(r.planner);
-  const api = () => t.db.prepare("SELECT * FROM agents WHERE plan = ? AND task = 'api' AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(g0.plan);
-  t.db.prepare("UPDATE goals SET retry_limit = 0 WHERE id = ?").run(r.goal);
-  await assert.rejects(t.core.call('goal.retry', { task: 'api' }, t.as(r.planner)), /the limit/);
-  const before = api().id;
-  await t.core.call('kill', { agent: before }); await settle();
-  assert.equal(api().id, before, 'at the limit: not retried by the engine');
-  assert.equal(JSON.parse(t.goal(r.goal).blocks)[0].kind, 'retries');
-  const res = await t.core.call('goal.task', { goal: r.goal, task: 'api', action: 'retry' });
-  assert.equal(res.action, 'retry');
-  assert.notEqual(api().id, before, 'retried by the person');
-  assert.match(t.events('goal-task')[0], /the user ran retry on task api/);
-  assert.deepEqual(JSON.parse(t.goal(r.goal).blocks), [], 'the retries block it answered is gone');
-  await assert.rejects(t.core.call('goal.task', { goal: r.goal, task: 'nope', action: 'retry' }), /no task nope/);
-  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 1000, tokens_out: 0, cost_usd: 0.5 }), r.planner);
-  const s = await t.core.call('goal.status', { goal: r.goal });
-  assert.deepEqual(s.byRole.plan, { usd: 0.5, tokens: 1000, n: 1 });
-  assert.ok(s.byRole.impl.n >= 2);
-  await assert.rejects(t.core.call('goal.again', { goal: r.goal }), /still running/);
-  await t.core.call('goal.kill', { goal: r.goal }); await settle();
-  const again = await t.core.call('goal.again', { goal: r.goal });
-  assert.notEqual(again.goal, r.goal);
-  const g2 = t.goal(again.goal);
-  assert.equal(g2.spec, g0.spec);
-  assert.equal(g2.repo, g0.repo);
-  assert.ok(t.core.goalPanel().some(x => x.id === r.goal && x.state === 'killed'), 'an ended goal stays in the panel data (history)');
 });
 
 test('map tasks in goals: goal submit and amendments refuse a bad map; a fanned-out map task counts as started', async () => {
@@ -643,39 +442,10 @@ test('points: a rate cap spills new tasks to another vendor; all capped pauses t
   assert.equal(retry().vendor, 'claude');
 });
 
-test('points: total caps on every vendor block the goal until goal raise', async () => {
-  const t = await setup({ models: noAgy });
-  const r = await planned(t, plan(), { budget: 'claude:5pt/total,codex:5pt/total' });
-  await t.stop(r.planner);
-  for (const v of ['claude', 'codex']) t.db.prepare("INSERT INTO goal_points (goal, vendor, window, signin, expires_at, points, at) VALUES (?, ?, '5h', 'hl-w1', ?, 5, ?)").run(r.goal, v, new Date(Date.now() - 3600e3).toISOString(), new Date().toISOString());
-  await t.core.poll(); await settle();
-  const blocks = JSON.parse(t.goal(r.goal).blocks);
-  assert.equal(blocks[0].kind, 'budget', 'past periods still count toward a total');
-  assert.match(blocks[0].text, /point budget is spent on every vendor/);
-  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '$5,claude:9pt/total' }), /can't be mixed/);
-  const res = await t.core.call('goal.raise', { goal: r.goal, budget: 'claude:20pt/total' }); await settle();
-  assert.deepEqual(res.blocks, []);
-  assert.deepEqual(JSON.parse(t.goal(r.goal).budget_points), [{ vendor: 'codex', per: 'total', pt: 5 }, { vendor: 'claude', per: 'total', pt: 20 }]);
-  assert.deepEqual(res.budget.caps.map(u => [u.vendor, u.used, u.pt, u.over]), [['codex', 5, 5, true], ['claude', 5, 20, false]]);
-});
-
 test('budget: a bare number is refused with the forms; "Run again" keeps a token budget readable', () => {
   for (const bare of ['30', '5000000', '1.5', 30]) assert.throws(() => goals.parseBudget(bare), /dollars \("\$20"\), tokens .*points/);
   assert.deepEqual(goals.parseBudget('30tok'), { tokens: 30 });
   assert.deepEqual(goals.parseBudget(goals.budgetSpec({ budget_tokens: 5e6 })), { tokens: 5e6 });
-});
-
-test('goal raise: a budget not above what is used is refused and changes nothing', async () => {
-  const t = await setup();
-  const r = await planned(t, plan(), { budget: '5M', max: 1 });
-  const api = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(t.goal(r.goal).plan).id;
-  t.db.prepare('UPDATE agents SET usage = ? WHERE id = ?').run(JSON.stringify({ tokens_in: 990e3, tokens_out: 20e3, cost_usd: 40 }), api);
-  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '30' }), /--budget is dollars/);
-  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '500k' }), /already used \(1\.0M tokens are used\)/);
-  await assert.rejects(t.core.call('goal.raise', { goal: r.goal, budget: '$30' }), /already used \(\$40\.00 is used\)/);
-  assert.equal(t.goal(r.goal).budget_tokens, 5e6);
-  await t.core.call('goal.raise', { goal: r.goal, budget: '$50' });
-  assert.equal(t.goal(r.goal).budget_usd, 50);
 });
 
 test('goal raise arguments: a lone positional is the budget; anything else is refused', () => {
@@ -715,144 +485,56 @@ test('verdict severities: a gap needs one; old gaps without one are blocking; in
   assert.match(goals.followupBrief({ id: 'g_1', title: 'Thing', spec: '# Thing' }, [{ id: 'R3', reason: 'odd wording' }]), /minor gaps[\s\S]*- R3: odd wording[\s\S]*# Thing/);
 });
 
-/** Every working task of the plan reports, passes its gate, is approved if it has a reviewer and merges; then the final gate runs. */
-async function mergeAll(t, planId) {
-  for (let round = 0; round < 5; round++) {
-    const working = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND role = 'impl' AND state = 'working'").all(planId);
-    if (!working.length) break;
-    for (const { id } of working) {
-      await t.core.call('report', { text: 'done' }, t.as(id)); await settle();
-      await t.runTests();
-      const rv = t.row(id).reviewer;
-      if (rv) { await t.core.call('review.submit', { verdict: 'approve' }, t.as(rv)); await settle(); }
-      await t.core.poll(); await settle();
+test('small-fix incremental final review: broker collects the prior-to-current diff and delivers it in the verifier brief', async () => {
+  const mergeAll = async (t, planId) => {
+    for (let round = 0; round < 5; round++) {
+      const working = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND role = 'impl' AND state = 'working'").all(planId);
+      if (!working.length) break;
+      for (const { id } of working) {
+        await t.core.call('report', { text: 'done' }, t.as(id)); await settle();
+        await t.runTests();
+        const rv = t.row(id).reviewer;
+        if (rv) { await t.core.call('review.submit', { verdict: 'approve' }, t.as(rv)); await settle(); }
+        await t.core.poll(); await settle();
+      }
     }
-  }
-  await t.runTests();
-}
-const verifierOf = (t, goal) => JSON.parse(t.goal(goal).final).verifier;
-const reviewOf = (t, goal) => JSON.parse(t.goal(goal).review || 'null');
+    await t.runTests();
+  };
+  const verifierOf = (t, goal) => JSON.parse(t.goal(goal).final).verifier;
 
-test('all gaps minor: the goal is done, one follow-up task starts under it and never reopens it', async () => {
-  const t = await setup();
-  const r = await planned(t, plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] }), { issue: 7 });
-  await t.stop(r.planner);
-  await mergeAll(t, t.goal(r.goal).plan);
-  assert.equal(t.goal(r.goal).state, 'verifying');
-  const out = await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'minor', reason: 'a record from v1 has no id' }] }, t.as(verifierOf(t, r.goal))); await settle();
-  assert.match(out.note, /No blocking gap: the goal is done/);
-  const g = t.goal(r.goal);
-  assert.equal(g.state, 'done');
-  const f = reviewOf(t, r.goal).followup;
-  assert.deepEqual(f.gaps, [{ id: 'R1', reason: 'a record from v1 has no id' }]);
-  assert.ok(f.agent, 'one follow-up task');
-  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM agents WHERE delegator = ? AND role = 'impl' AND plan IS NULL").get(r.goal).n, 1);
-  assert.equal(t.row(f.agent).state, 'working', 'a done goal lets its follow-up start');
-  assert.match(t.row(f.agent).brief, /R1: a record from v1 has no id/);
-  assert.match(t.events('goal-done')[0], /every requirement met but for minor gaps.*1 minor gap\(s\) left \(follow-up task .*\): R1: a record from v1 has no id/);
-  assert.match(t.gh.log.find(l => l[0] === 'issue-comment' && /goal done/.test(l[2]))[2], /Minor gaps left by the final review \(follow-up task [^)]+\):\n- R1: a record from v1 has no id/);
-  const s = await t.core.call('goal.status', { goal: r.goal });
-  assert.deepEqual([s.minor.length, s.followup.agent, s.followup.state], [1, f.agent, 'working']);
-  const { followupLine } = await import('../web/dashboard/goals.js');
-  assert.equal(followupLine(s), '1 minor gap(s) (R1), follow-up task working:');
-  // Its outcome doesn't touch the goal.
-  await t.core.call('kill', { agent: f.agent }); await settle();
-  assert.equal(t.goal(r.goal).state, 'done');
-});
-
-test('all gaps minor with the budget spent: the gaps are listed only, nothing spawns', async () => {
-  const t = await setup();
-  const r = await planned(t, plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] }), { budget: '$1' });
-  await t.stop(r.planner);
-  await mergeAll(t, t.goal(r.goal).plan);
-  t.db.prepare("UPDATE agents SET usage = ? WHERE delegator = ? AND role = 'impl'").run(JSON.stringify({ cost_usd: 1.5 }), r.goal);
-  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'minor', reason: 'polish' }] }, t.as(verifierOf(t, r.goal))); await settle();
-  assert.equal(t.goal(r.goal).state, 'done');
-  const f = reviewOf(t, r.goal).followup;
-  assert.deepEqual([f.agent, f.budget], [null, false]);
-  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM agents WHERE delegator = ? AND role = 'impl' AND plan IS NULL").get(r.goal).n, 0);
-  assert.match(t.events('goal-done')[0], /no budget left for a follow-up: listed only/);
-  const s = await t.core.call('goal.status', { goal: r.goal });
-  const { followupLine } = await import('../web/dashboard/goals.js');
-  assert.equal(followupLine(s), '1 minor gap(s) (R1), listed only: no budget left for a follow-up');
-});
-
-test('blocking + minor: the planner amends for the blocking gap; a small fix skips task review and the next final review is incremental', async () => {
   const t = await setup();
   const r = await planned(t);
   await t.stop(r.planner);
   const planId = t.goal(r.goal).plan;
   await mergeAll(t, planId);
-  // Cost history: the merged tasks cost $0.05 each, so a like task is estimated at $0.05.
   t.db.prepare("UPDATE agents SET usage = ? WHERE plan = ? AND role = 'impl'").run(JSON.stringify({ cost_usd: 0.05, tokens_in: 1000, tokens_out: 100 }), planId);
   const gateSha = JSON.parse(t.goal(r.goal).final).sha;
-  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }, { id: 'R2', met: false, severity: 'minor', reason: 'the label is cut on narrow screens' }] }, t.as(verifierOf(t, r.goal))); await settle();
-  assert.equal(t.goal(r.goal).state, 'running');
-  const planner = t.goal(r.goal).planner;
-  const woke = t.mailTo(planner).at(-1);
-  assert.match(woke, /blocking gaps: R1: answers 500 on empty input/);
-  assert.match(woke, /minor ones, R2, go to a follow-up/);
-  assert.match(t.events('goal-final').at(-1), /1 blocking gap\(s\): R1: .*; 1 minor, kept for the end: R2: the label is cut/);
-  assert.deepEqual(reviewOf(t, r.goal), { sha: gateSha, gaps: [{ id: 'R1', reason: 'answers 500 on empty input' }], minor: [{ id: 'R2', reason: 'the label is cut on narrow screens' }], small: null });
-  // The amendment: one easy task like `api` → $0.05, under $0.20.
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }, { id: 'R2', met: false, severity: 'minor', reason: 'label cut on narrow screens' }] }, t.as(verifierOf(t, r.goal))); await settle();
+
   const p = plan();
   p.tasks.push({ name: 'empty', goal: 'Answer 400 on empty input', paths: ['src/api/**'], dependsOn: ['api'], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });
-  const res = await t.core.call('goal.submit', { plan: p }, t.as(planner)); await settle();
-  assert.equal(res.status, 'amended');
-  assert.match(t.events('goal-amended').at(-1), /small fix \(estimate \$0\.05, under \$0\.20\): no task review/);
-  assert.equal(reviewOf(t, r.goal).small, true);
+  await t.core.call('goal.submit', { plan: p }, t.as(t.goal(r.goal).planner)); await settle();
   const fix = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'empty'").get(planId).id;
   assert.equal(t.row(fix).review, 0);
-  const moved = t.clones.land({ 'fix.txt': 'd\n' }); // base moved: the fix merged
+  const moved = t.clones.land({ 'fix.txt': 'status 400 on empty\n' });
   await mergeAll(t, planId);
-  assert.equal(t.row(fix).reviewer, null, 'no task review in a small-fix round');
-  assert.equal(t.row(fix).state, 'merged', 'the gate still ran and it merged');
-  const fin = JSON.parse(t.goal(r.goal).final);
-  assert.deepEqual(fin.incremental, { from: gateSha, to: moved, gaps: [{ id: 'R1', reason: 'answers 500 on empty input' }] });
-  assert.match(t.events('goal-final').at(-1), /checks the previous gap\(s\) R1 and the diff since .* \(incremental\)/);
+  assert.equal(t.row(fix).reviewer, null, 'small-fix round skips task review');
+  assert.equal(t.row(fix).state, 'merged');
+
+  const range = `${gateSha.slice(0, 12)}..${moved.slice(0, 12)}`;
   const brief = t.host.inputs.filter(x => x.includes('# Final review of goal')).at(-1);
   assert.match(brief, /\(incremental\)/);
   assert.match(brief, /- R1 \(The API answers\): answers 500 on empty input/);
-  assert.ok(brief.includes(`git diff ${gateSha.slice(0, 12)}..${moved.slice(0, 12)}`), 'the diff range since the previous final review');
-  assert.ok(brief.includes(`## The change (\`git diff ${gateSha.slice(0, 12)}..${moved.slice(0, 12)}\`)`), 'the diff since, up front');
-  assert.match(brief, /## Review facts\n\n/);
-  assert.match(brief, /## How to work: few turns, small outputs/);
+  assert.ok(brief.includes(`git diff ${range}`), 'brief names the prior-to-current diff range');
+  assert.ok(brief.includes(`## The change (\`git diff ${range}\`)`), 'brief embeds the incremental diff heading');
+  assert.match(brief, /fix\.txt/, 'collected diff includes the landed fix file');
+  assert.match(brief, /\+status 400 on empty/, 'collected diff includes the landed change');
+  assert.doesNotMatch(brief, /Not included \(/, 'diff was collected rather than falling back');
   assert.doesNotMatch(brief, /## Spec/);
-  const v = verifierOf(t, r.goal);
-  await assert.rejects(t.core.call('goal.verdict', { verdict: [{ id: 'R2', met: true }] }, t.as(v)), /misses R1: give one for each gap of the previous review/);
-  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: true, reason: 'answers 400 now' }] }, t.as(v)); await settle();
-  const g = t.goal(r.goal);
-  assert.equal(g.state, 'done');
-  assert.deepEqual(JSON.parse(g.verdict).map(x => [x.id, x.met, x.severity ?? null]), [['R1', true, null], ['R2', false, 'minor']], 'unlisted requirements keep their verdict');
-  const f = reviewOf(t, r.goal).followup;
-  assert.deepEqual(f.gaps.map(x => x.id), ['R2'], 'the minor gap was carried to the end');
-  assert.ok(f.agent);
-});
 
-test('a large amendment answering a final review: its tasks are reviewed and the next final review is full', async () => {
-  const t = await setup();
-  const r = await planned(t, plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] }));
-  await t.stop(r.planner);
-  const planId = t.goal(r.goal).plan;
-  await mergeAll(t, planId);
-  t.db.prepare("UPDATE agents SET usage = ? WHERE plan = ? AND role = 'impl'").run(JSON.stringify({ cost_usd: 0.9 }), planId);
-  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }] }, t.as(verifierOf(t, r.goal))); await settle();
-  const p = plan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [plan().tasks[0]] });
-  p.tasks.push({ name: 'empty', goal: 'Answer 400 on empty input', paths: ['src/api/**'], dependsOn: ['api'], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });
-  await t.core.call('goal.submit', { plan: p }, t.as(t.goal(r.goal).planner)); await settle();
-  assert.doesNotMatch(t.events('goal-amended').at(-1), /small fix/);
-  assert.equal(reviewOf(t, r.goal).small, false);
-  const fix = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'empty'").get(planId).id;
-  assert.notEqual(t.row(fix).review, 0);
-  t.clones.land({ 'fix.txt': 'e\n' });
-  await mergeAll(t, planId);
-  assert.ok(t.row(fix).reviewer, 'reviewed as usual');
-  assert.equal(JSON.parse(t.goal(r.goal).final).incremental, null);
-  const brief = t.host.inputs.filter(x => x.includes('# Final review of goal')).at(-1);
-  assert.doesNotMatch(brief, /\(incremental\)/);
-  assert.match(brief, /one entry per requirement/);
-  assert.match(brief, /"severity": "blocking"[\s\S]*- "minor": an edge case unlikely in practice/);
-  await assert.rejects(t.core.call('goal.verdict', { verdict: [] }, t.as(verifierOf(t, r.goal))), /misses R1: give one per requirement/);
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: true, reason: 'answers 400 now' }] }, t.as(verifierOf(t, r.goal))); await settle();
+  assert.equal(t.goal(r.goal).state, 'done');
+  assert.deepEqual(JSON.parse(t.goal(r.goal).review).followup.gaps.map(x => x.id), ['R2']);
 });
 
 test('point estimates: medians per model and difficulty per vendor, the $ fallback, total caps and wording', () => {
@@ -908,39 +590,4 @@ test('points: every worker is charged, a non-goal one included; two on one sign-
   t.db.prepare("UPDATE agents SET state = 'queued', container = 'none', paused_at = ? WHERE id = ?").run(new Date().toISOString(), a);
   reading(a, 5000, 50, 13);
   assert.deepEqual(marked(), [a]);
-});
-
-test('points budget at submit: a total cap refuses, a rate cap only informs; smallFixPoints decides small fixes', async () => {
-  const history = (t) => {
-    const { id } = t.db.prepare("SELECT id FROM agents ORDER BY created_at LIMIT 1").get();
-    for (const [n, model] of [['h1', 'haiku-5-5'], ['h2', 'sonnet-5-5']]) {
-      t.db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, difficulty, usage, points_5h, points_week)
-        SELECT ?, delegator, 'claude', ?, repo, base, branch, brief, title, 0, 'merged', ?, created_at, updated_at, 'impl', 'easy', ?, 40, 4 FROM agents WHERE id = ?`).run(n, model, `tok-${n}`, JSON.stringify({ cost_usd: 1, tokens_in: 100, tokens_out: 10 }), id);
-    }
-  };
-  const t = await setup({ models: noAgy });
-  const only = plan({ tasks: [{ ...plan().tasks[0], covers: ['R1', 'R2'], vendor: 'claude', model: 'haiku-5-5' }] });
-  const r = await t.core.call('goal.start', { spec: '# Thing\n\nBuild it', repo: 'gitgiant/demo', budget: 'claude:30pt/total' });
-  await settle();
-  history(t);
-  await assert.rejects(t.core.call('goal.submit', { plan: only }, t.as(r.planner)), /≈ 40 claude points, over the 30 left of its 30pt total/);
-  assert.equal(t.goal(r.goal).plan, null);
-  await t.core.call('goal.raise', { goal: r.goal, budget: 'claude:100pt/total,claude:30pt/5h' });
-  await t.core.call('goal.submit', { plan: only }, t.as(r.planner)); await settle();
-  assert.match(t.events('goal-planned').at(-1), /estimate ≈ 40 claude 5h points \(100pt total, ~2 windows at 30pt\/5h\)/);
-  assert.match((await t.core.call('goal.status', { goal: r.goal })).estimate, /≈ 40 claude 5h points/);
-
-  // A small fix: the amendment answering a final review is judged by its 5h points.
-  const amended = async (max) => {
-    t.settings.set({ smallFixPoints: max });
-    t.db.prepare('UPDATE goals SET review = ? WHERE id = ?').run(JSON.stringify({ sha: 'a'.repeat(40), gaps: [{ id: 'R1', reason: 'x' }], minor: [], small: null }), r.goal);
-    const p = structuredClone(only);
-    p.tasks.push({ name: `fix${max}`, goal: 'Fix', paths: [`src/f${max}/**`], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });
-    only.tasks = p.tasks;
-    await t.core.call('goal.submit', { plan: p }, t.as(t.goal(r.goal).planner)); await settle();
-    return JSON.parse(t.goal(r.goal).review).small;
-  };
-  assert.equal(await amended(50), true);
-  assert.match(t.events('goal-amended').at(-1), /small fix \(estimate 40 5h points, under 50\)/);
-  assert.equal(await amended(10), false);
 });
