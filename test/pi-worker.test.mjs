@@ -1,12 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, prepare } from '../src/vendors.mjs';
-import { GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, guardContent, guardText, hookRaw, parseHookOutput, usagePayload, wrap } from '../src/pi/worker.mjs';
-import { hauptlingExtension } from '../src/pi/hauptling.mjs';
+import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, piMcpConfig, prepare } from '../src/vendors.mjs';
+import {
+  BRIEF_GUARD_MAX, GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, READ_MANY_MAX, READ_MANY_SCHEMA,
+  SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, formatReadMany, guardContent, guardMaxFor, guardText,
+  hookRaw, isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap,
+} from '../src/pi/worker.mjs';
+import { detectCodegraph, hauptlingExtension, readFileRange } from '../src/pi/hauptling.mjs';
 import contextGuard from '../src/pi/context-guard.mjs';
+import {
+  BRIEF_CONTEXT_MAX_CHARS, BRIEF_CONTEXT_MAX_LINES, RELEVANT_HEADING, boundLines, extractBriefTerms, isExploreMiss,
+  localRelevantContext, relevantCharBudget,
+} from '../src/pi/brief-context.mjs';
+import { SERVER as CODEGRAPH_SERVER } from '../src/codegraph.mjs';
 import { DEFAULT_WORKER_CTX, localVendor, withLocalVendor, workerLocalEnv } from '../src/local.mjs';
 import { SESSION_ROOTS, restoreSession, saveSession, sessionFiles } from '../src/sessions.mjs';
 import { VENDOR_DIRS } from '../src/docker.mjs';
@@ -21,9 +31,9 @@ const ENV = {
   HAUPTLING_LOCAL: JSON.stringify({ endpoint: 'desktop', models: [{ id: 'Qwen3.6-35B-A3B', ctx: 65536, reasoning: true }, { id: 'gemma4-12b', ctx: 49152, reasoning: false }] }),
 };
 
-test('piFiles: the broker proxy as the only provider, real context, early compaction, extensions, skill and rules', () => {
-  const f = piFiles(ENV);
-  assert.deepEqual(Object.keys(f).sort(), ['APPEND_SYSTEM.md', 'models.json', 'settings.json']);
+test('piFiles: the broker proxy as the only provider, real context, early compaction, extensions, skill, mcp and rules', () => {
+  const f = piFiles(ENV, undefined, { mcp: { mcpServers: { codegraph: CODEGRAPH_SERVER } } });
+  assert.deepEqual(Object.keys(f).sort(), ['APPEND_SYSTEM.md', 'mcp.json', 'models.json', 'settings.json']);
   const m = JSON.parse(f['models.json']);
   assert.deepEqual(Object.keys(m.providers), [PI_PROVIDER]);
   const p = m.providers[PI_PROVIDER];
@@ -42,7 +52,7 @@ test('piFiles: the broker proxy as the only provider, real context, early compac
   assert.equal(s.defaultProvider, PI_PROVIDER);
   assert.equal(s.defaultModel, 'Qwen3.6-35B-A3B');
   assert.equal(s.defaultProjectTrust, 'never');
-  assert.deepEqual(s.defaultTools, ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']);
+  assert.deepEqual(s.defaultTools, ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'read_many', 'mcp__*']);
   // Early: compaction starts with 40% of the context still free (pi's own default is 16k tokens).
   assert.equal(s.compaction.modelOverrides[`${PI_PROVIDER}/Qwen3.6-35B-A3B`].reserveTokens, Math.round(65536 * 0.4));
   assert.ok(s.httpIdleTimeoutMs >= 600e3, 'outlasts a wait in the broker queue');
@@ -50,7 +60,13 @@ test('piFiles: the broker proxy as the only provider, real context, early compac
   assert.match(s.extensions[1], /hauptling\.mjs$/);
   for (const e of s.extensions) assert.ok(existsSync(e), e);
   assert.match(readFileSync(join(s.skills[0], 'SKILL.md'), 'utf8'), /^---\nname: hauptling-worker\ndescription: .+\n---/);
+  const mcp = JSON.parse(f['mcp.json']);
+  assert.equal(mcp.autoEnableCodemode, false);
+  assert.deepEqual(mcp.mcpServers.codegraph, { exposure: 'direct', ...CODEGRAPH_SERVER });
   assert.match(f['APPEND_SYSTEM.md'], /hauptling report/);
+  assert.match(f['APPEND_SYSTEM.md'], /codegraph_explore.*definitions.*callers/i);
+  assert.match(f['APPEND_SYSTEM.md'], /Example exploration/i);
+  assert.match(f['APPEND_SYSTEM.md'], /read_many/);
   assert.ok(f['APPEND_SYSTEM.md'].length < 1500, 'lean: a small model reads it on every request');
 });
 
@@ -60,22 +76,30 @@ test('piFiles refuses a worker without its endpoint or broker', () => {
   assert.throws(() => piFiles({ HAUPTLING_LOCAL: ENV.HAUPTLING_LOCAL }), /HAUPTLING_BROKER/);
 });
 
-test('prepare local writes the agent dir; launch argv and sessions sit in the slot', () => {
+test('prepare local writes the agent dir and mcp.json; launch argv and sessions sit in the slot', () => {
   const home = mkdtempSync(join(tmpdir(), 'hl-pi-'));
-  prepare('local', '/work', home, { env: ENV });
+  const mcpPath = join(home, 'managed-mcp.json');
+  writeFileSync(mcpPath, JSON.stringify({ mcpServers: { codegraph: CODEGRAPH_SERVER, old: { type: 'sse', url: 'http://x' } } }));
+  prepare('local', '/work', home, { env: ENV, mcpPath });
   const dir = join(home, '.pi', 'agent');
   assert.equal(JSON.parse(readFileSync(join(dir, 'models.json'), 'utf8')).providers[PI_PROVIDER].models.length, 2);
-  assert.ok(existsSync(join(dir, 'settings.json')) && existsSync(join(dir, 'APPEND_SYSTEM.md')));
+  assert.ok(existsSync(join(dir, 'settings.json')) && existsSync(join(dir, 'APPEND_SYSTEM.md')) && existsSync(join(dir, 'mcp.json')));
+  const mcp = JSON.parse(readFileSync(join(dir, 'mcp.json'), 'utf8'));
+  assert.deepEqual(Object.keys(mcp.mcpServers), ['codegraph'], 'sse entries skipped, codegraph kept');
+  assert.equal(mcp.mcpServers.codegraph.exposure, 'direct');
+  assert.deepEqual(piMcpConfig(null), { autoEnableCodemode: false, mcpServers: {} });
   const other = mkdtempSync(join(tmpdir(), 'hl-pi-'));
-  prepare('local', '/work', home, { env: { ...ENV, PI_CODING_AGENT_DIR: other } });
+  prepare('local', '/work', home, { env: { ...ENV, PI_CODING_AGENT_DIR: other }, mcpPath: join(home, 'missing.json') });
   assert.ok(existsSync(join(other, 'models.json')));
+  assert.deepEqual(JSON.parse(readFileSync(join(other, 'mcp.json'), 'utf8')).mcpServers, {});
 
   const argv = launchArgv({ vendors: { local: { launch: PI_LAUNCH } } }, 'local', { id: 'Qwen3.6-35B-A3B' }, 'Read your brief');
   assert.deepEqual(argv.slice(0, 5), ['pi', '--provider', PI_PROVIDER, '--model', 'Qwen3.6-35B-A3B']);
   assert.equal(argv.at(-1), 'Read your brief');
   assert.equal(argv[argv.indexOf('--session-dir') + 1], PI_SESSIONS);
   assert.ok(argv.includes('--no-approve'), 'no project-trust prompt; the repo\'s .pi config stays out');
-  assert.equal(argv[argv.indexOf('--tools') + 1], 'read,bash,edit,write,grep,find,ls');
+  assert.equal(argv.includes('--no-mcp'), false, 'MCP enabled so ~/.pi/agent/mcp.json loads');
+  assert.equal(argv[argv.indexOf('--tools') + 1], 'read,bash,edit,write,grep,find,ls,read_many,mcp__*');
   assert.ok(PI_SESSIONS.startsWith(`/home/worker/.vendor/${VENDOR_DIRS.local[0]}/`), 'sessions live in the mounted slot dir');
   assert.deepEqual(VENDOR_DIRS.local, ['pi'], 'a pi worker mounts no other vendor\'s credentials');
 });
@@ -116,7 +140,7 @@ test('context guard: head and tail of a long result, with what was cut; short on
 
 /** A stand-in for pi's ExtensionAPI and context. */
 function fakePi() {
-  const handlers = {}, sent = [];
+  const handlers = {}, sent = [], tools = {};
   const entries = [
     { type: 'message', message: { role: 'user', content: 'go' } },
     { type: 'message', message: { role: 'assistant', usage: { input: 800, output: 40, cacheRead: 200, cacheWrite: 0 } } },
@@ -129,9 +153,13 @@ function fakePi() {
     sessionManager: { getSessionId: () => 'sess-1', getSessionFile: () => '/s/x_sess-1.jsonl', getEntries: () => entries },
     getContextUsage: () => ({ tokens: 2000, contextWindow: 65536, percent: 3.05 }),
   };
-  const pi = { on: (e, h) => { (handlers[e] ||= []).push(h); }, sendUserMessage: (m) => sent.push(m) };
+  const pi = {
+    on: (e, h) => { (handlers[e] ||= []).push(h); },
+    registerTool: (def) => { tools[def.name] = def; },
+    sendUserMessage: (m) => sent.push(m),
+  };
   const fire = async (e, ev = {}) => { let r; for (const h of handlers[e] || []) { const x = await h(ev, ctx); if (x !== undefined) { r = x; if (x.content) ev = { ...ev, content: x.content }; } } return r; };
-  return { pi, fire, sent, status, handlers };
+  return { pi, ctx, fire, sent, status, handlers, tools };
 }
 
 test('the pi extension maps events to hooks: mail at the prompt and after tools, blocks, Stop mail starts a run', async () => {
@@ -241,4 +269,546 @@ test('local is a worker vendor, not a paid one: identities, no keys', () => {
   assert.equal(isFamily('local'), false);
   assert.ok(isIdentity('local_qwen3.6-35b-a3b_abcde'));
   assert.equal(getKey('local'), null);
+});
+
+test('context guard budget: brief.md gets BRIEF_GUARD_MAX, read_many/codegraph get READ_MANY_MAX, other tools keep GUARD_MAX', async () => {
+  assert.equal(guardMaxFor('bash'), GUARD_MAX);
+  assert.equal(guardMaxFor('read'), GUARD_MAX);
+  assert.equal(guardMaxFor('read', { path: 'src/a.mjs' }, '/work'), GUARD_MAX);
+  assert.equal(guardMaxFor('read', { path: 'sub/.hauptling/brief.md' }, '/work'), GUARD_MAX);
+  assert.equal(guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work'), BRIEF_GUARD_MAX);
+  assert.equal(guardMaxFor('read', { path: '@./.hauptling/brief.md' }, '/work'), BRIEF_GUARD_MAX);
+  assert.equal(guardMaxFor('read', { path: '/work/.hauptling/brief.md' }, '/work'), BRIEF_GUARD_MAX);
+  assert.equal(guardMaxFor('read_many'), READ_MANY_MAX);
+  assert.equal(guardMaxFor('mcp__codegraph__codegraph_explore'), READ_MANY_MAX);
+  const { pi, fire } = fakePi();
+  contextGuard(pi);
+  const mid = 'a'.repeat(GUARD_MAX + 500);
+  assert.match((await fire('tool_result', { toolName: 'bash', content: [{ type: 'text', text: mid }] })).content[0].text, /chars cut/);
+  assert.equal(await fire('tool_result', { toolName: 'read_many', content: [{ type: 'text', text: mid }] }), undefined);
+  assert.equal(await fire('tool_result', { toolName: 'mcp__codegraph__codegraph_explore', content: [{ type: 'text', text: mid }] }), undefined);
+
+  // Realistic first-read path: a brief with a 20k+ char CodeGraph lookup bounded by localRelevantContext
+  // plus end-of-brief requirements passes through contextGuard intact.
+  const hugeExplore = [
+    '**Exploration: src/pi/worker.mjs normalizeRange**',
+    '**`src/pi/worker.mjs`**',
+    '```javascript',
+    ...Array.from({ length: 260 }, (_, i) => `${i + 1}\texport const line_${i + 1} = "${'x'.repeat(70)}";`),
+    '```',
+  ].join('\n');
+  assert.ok(hugeExplore.length > 20000);
+  const relevant = await localRelevantContext('Update `normalizeRange` in src/pi/worker.mjs.', async () => hugeExplore);
+  assert.ok(relevant.length <= BRIEF_CONTEXT_MAX_CHARS, `relevant (${relevant.length}) <= ${BRIEF_CONTEXT_MAX_CHARS}`);
+  assert.ok(relevant.split('\n').length <= BRIEF_CONTEXT_MAX_LINES);
+  const briefDoc = `# Task\nUpdate normalizeRange.\n\nRequirement at end: MUST keep zero imports.\n\n## Likely relevant\n\n${relevant}\n\n---\nHauptling worker notes: commit on branch.`;
+  assert.ok(briefDoc.length > GUARD_MAX && briefDoc.length <= BRIEF_GUARD_MAX);
+  const guardedBrief = await fire('tool_result', {
+    toolName: 'read',
+    input: { path: '.hauptling/brief.md' },
+    content: [{ type: 'text', text: briefDoc }],
+  });
+  assert.equal(guardedBrief, undefined, 'first read of .hauptling/brief.md passes through contextGuard uncut');
+});
+
+test('re-read de-duplication: repeat path+range returns unchanged notice; edit/write, stat change and compaction invalidate', async () => {
+  const { pi, fire } = fakePi();
+  const sigs = { '/work/src/a.mjs': '100:50', '/work/src/b.mjs': '100:50' };
+  let mail = null;
+  const run = async (args) => (args[2] === 'PostToolUse' && mail ? JSON.stringify({ context: mail }) : '');
+  hauptlingExtension(pi, { run, stat: (f) => sigs[f] ?? null });
+
+  assert.equal(normalizePath('@./src/../src/a.mjs', '/work'), '/work/src/a.mjs');
+
+  // Turn 1: initial read of src/a.mjs lines 1-20 passes through unchanged.
+  await fire('turn_start');
+  const first = await fire('tool_result', { toolName: 'read', input: { path: 'src/a.mjs', offset: 1, limit: 20 }, content: [{ type: 'text', text: 'content A' }] });
+  assert.equal(first, undefined);
+
+  // Turn 2: repeat of same path+range (via normalized ./src/a.mjs) returns unchanged notice.
+  await fire('turn_start');
+  const dup = await fire('tool_result', { toolName: 'read', input: { path: './src/a.mjs', offset: 1, limit: 20 }, content: [{ type: 'text', text: 'content A' }] });
+  assert.equal(dup.content[0].text, './src/a.mjs:1-20: unchanged since your read at turn 1.');
+
+  // Different range on same file is NOT deduped.
+  const otherRange = await fire('tool_result', { toolName: 'read', input: { path: 'src/a.mjs', offset: 21, limit: 20 }, content: [{ type: 'text', text: 'lines 21-40' }] });
+  assert.equal(otherRange, undefined);
+
+  // Errored read is neither cached nor deduped.
+  const errRead = await fire('tool_result', { toolName: 'read', isError: true, input: { path: 'src/missing.mjs' }, content: [{ type: 'text', text: 'ENOENT' }] });
+  assert.equal(errRead, undefined);
+  const okAfterErr = await fire('tool_result', { toolName: 'read', input: { path: 'src/missing.mjs' }, content: [{ type: 'text', text: 'now exists' }] });
+  assert.equal(okAfterErr, undefined);
+
+  // Mail appended even on a deduped read.
+  mail = 'Mail: check edge case';
+  const dupWithMail = await fire('tool_result', { toolName: 'read', input: { path: '@src/a.mjs', offset: 1, limit: 20 }, content: [{ type: 'text', text: 'content A' }] });
+  assert.match(dupWithMail.content[0].text, /unchanged since your read at turn 1/);
+  assert.equal(dupWithMail.content[1].text, `\n${wrap('Mail: check edge case')}`);
+  mail = null;
+
+  // Read src/b.mjs too, then edit src/a.mjs: only src/a.mjs is invalidated.
+  await fire('tool_result', { toolName: 'read', input: { path: 'src/b.mjs' }, content: [{ type: 'text', text: 'B' }] });
+  await fire('tool_result', { toolName: 'edit', input: { path: 'src/a.mjs' }, content: [{ type: 'text', text: 'edited' }] });
+  await fire('turn_start');
+  assert.equal(await fire('tool_result', { toolName: 'read', input: { path: 'src/a.mjs', offset: 1, limit: 20 }, content: [{ type: 'text', text: 'edited A' }] }), undefined);
+  assert.match((await fire('tool_result', { toolName: 'read', input: { path: 'src/b.mjs' }, content: [{ type: 'text', text: 'B' }] })).content[0].text, /unchanged since your read at turn 2/);
+
+  // Write invalidates too.
+  await fire('tool_result', { toolName: 'write', input: { path: 'src/b.mjs' }, content: [{ type: 'text', text: 'written' }] });
+  assert.equal(await fire('tool_result', { toolName: 'read', input: { path: 'src/b.mjs' }, content: [{ type: 'text', text: 'B2' }] }), undefined);
+
+  // On-disk stat change (e.g. bash modified file) invalidates automatically.
+  sigs['/work/src/b.mjs'] = '200:60';
+  assert.equal(await fire('tool_result', { toolName: 'read', input: { path: 'src/b.mjs' }, content: [{ type: 'text', text: 'B3' }] }), undefined);
+
+  // Compaction clears the read tracker.
+  await fire('session_compact');
+  assert.equal(await fire('tool_result', { toolName: 'read', input: { path: 'src/b.mjs' }, content: [{ type: 'text', text: 'B3' }] }), undefined);
+});
+
+test('read_many tool: batches ranges with line numbers, dedupes with read, handles errors and enforces maxChars bound', async () => {
+  const files = {
+    '/work/src/a.mjs': 'alpha1\nalpha2\nalpha3\nalpha4\n',
+    '/work/src/b.mjs': 'beta1\nbeta2\n',
+    '/work/src/big.mjs': Array.from({ length: 200 }, (_, i) => `big-line-${i + 1}: ${'x'.repeat(40)}`).join('\n') + '\n',
+  };
+  const readFile = (p) => { if (!(p in files)) throw new Error(`ENOENT: ${p}`); return files[p]; };
+  const { pi, ctx, fire, tools } = fakePi();
+  hauptlingExtension(pi, { run: async () => '', readFile, stat: () => '1:1', readManyMax: 600 });
+  assert.ok(tools.read_many, 'read_many custom tool registered');
+  assert.deepEqual(tools.read_many.parameters, READ_MANY_SCHEMA);
+
+  await fire('turn_start'); // turn 1
+  const r1 = await tools.read_many.execute('id1', {
+    reads: [{ path: 'src/a.mjs', offset: 2, limit: 2 }, { path: 'src/nope.mjs' }, { path: 'src/b.mjs' }],
+  }, undefined, undefined, ctx);
+  const t1 = r1.content[0].text;
+  assert.match(t1, /=== src\/a\.mjs:2-3 ===\n2\talpha2\n3\talpha3/);
+  assert.match(t1, /=== src\/nope\.mjs ===\n\[error: ENOENT/);
+  assert.match(t1, /=== src\/b\.mjs ===\n1\tbeta1\n2\tbeta2/);
+
+  // Cross-tool dedupe: turn 2 built-in `read` on src/b.mjs sees turn 1's read_many.
+  await fire('turn_start'); // turn 2
+  const dupRead = await fire('tool_result', { toolName: 'read', input: { path: 'src/b.mjs' }, content: [{ type: 'text', text: 'beta1\nbeta2\n' }] });
+  assert.equal(dupRead.content[0].text, 'src/b.mjs: unchanged since your read at turn 1.');
+
+  // Repeat inside read_many also dedupes.
+  const r2 = await tools.read_many.execute('id2', { reads: [{ path: 'src/a.mjs', offset: 2, limit: 2 }] }, undefined, undefined, ctx);
+  assert.match(r2.content[0].text, /unchanged since your read at turn 1/);
+
+  // Hard output bound + fair sharing: a huge first file never exceeds maxChars and never starves the second file.
+  const bounded = await formatReadMany([{ path: 'src/big.mjs' }, { path: 'src/b.mjs' }], { cwd: '/work', maxChars: 600, readFile });
+  assert.ok(bounded.length <= 600, `bounded (${bounded.length}) <= 600`);
+  assert.match(bounded, /=== src\/big\.mjs ===/);
+  assert.match(bounded, /truncated at line/);
+  assert.match(bounded, /=== src\/b\.mjs ===\n1\tbeta1/, 'second file still gets its fair share');
+
+  // Exhausted budget omits trailing entries cleanly within maxChars.
+  const many = Array.from({ length: 15 }, (_, i) => ({ path: 'src/big.mjs', offset: i + 1, limit: 5 }));
+  const tight = await formatReadMany(many, { cwd: '/work', maxChars: 350, readFile });
+  assert.ok(tight.length <= 350, `tight (${tight.length}) <= 350`);
+  assert.equal(createReadTracker().check('/x', '1:*'), null);
+});
+
+test('read_many truncation & stat regressions: truncated ranges are never cached; deleted files surface ENOENT', async () => {
+  const longLine = 'L'.repeat(5500);
+  const files = {
+    '/work/src/wide.mjs': `${longLine}\nsecond\n`,
+    '/work/src/short.mjs': 'short\n',
+  };
+  const readFile = (p) => { if (!(p in files)) throw new Error(`ENOENT: ${p}`); return files[p]; };
+  const { pi, ctx, fire, tools } = fakePi();
+  contextGuard(pi);
+  hauptlingExtension(pi, { run: async () => '', readFile, stat: (p) => (p in files ? `1:${files[p].length}` : null), readManyMax: READ_MANY_MAX });
+
+  await fire('turn_start'); // turn 1: two-file batch gives wide.mjs ~4000 chars, so its 5500-char line 1 truncates.
+  const batch = await tools.read_many.execute('id1', {
+    reads: [{ path: 'src/wide.mjs', offset: 1, limit: 1 }, { path: 'src/short.mjs' }],
+  }, undefined, undefined, ctx);
+  assert.match(batch.content[0].text, /=== src\/wide\.mjs:1-1 ===\n\[… truncated at line 1/);
+  assert.match(batch.content[0].text, /=== src\/short\.mjs ===\n1\tshort/);
+
+  // Built-in read after truncated read_many is NOT suppressed as unchanged.
+  await fire('turn_start'); // turn 2
+  const builtinAfterTrunc = await fire('tool_result', {
+    toolName: 'read', input: { path: 'src/wide.mjs', offset: 1, limit: 1 }, content: [{ type: 'text', text: longLine }],
+  });
+  assert.doesNotMatch(builtinAfterTrunc.content[0].text, /unchanged since your read/, 'truncated read_many did not suppress built-in read');
+  assert.match(builtinAfterTrunc.content[0].text, /chars cut/, 'built-in read itself hit context guard');
+
+  // Retrying that exact range alone in read_many fits the 8000-char budget and returns the full line (not "unchanged").
+  await fire('turn_start'); // turn 3
+  const retry = await tools.read_many.execute('id2', {
+    reads: [{ path: 'src/wide.mjs', offset: 1, limit: 1 }],
+  }, undefined, undefined, ctx);
+  assert.doesNotMatch(retry.content[0].text, /unchanged since your read/);
+  assert.ok(retry.content[0].text.includes(longLine), 'retry delivers full 5500-char line');
+
+  // Now that the full range reached the model, repeating it DOES dedupe.
+  await fire('turn_start'); // turn 4
+  const afterFull = await tools.read_many.execute('id3', {
+    reads: [{ path: 'src/wide.mjs', offset: 1, limit: 1 }],
+  }, undefined, undefined, ctx);
+  assert.match(afterFull.content[0].text, /unchanged since your read at turn 3/);
+
+  // Failed stat never counts as a cache hit: deleting a previously read file via bash surfaces ENOENT.
+  const tracker = createReadTracker();
+  tracker.record('/work/x.mjs', '1:*', 1, 'sig1');
+  assert.equal(tracker.check('/work/x.mjs', '1:*', null), null, 'null stat cannot hit cache');
+  tracker.record('/work/y.mjs', '1:*', 1, null);
+  assert.equal(tracker.check('/work/y.mjs', '1:*', null), null, 'null stat is never cached');
+
+  const dir = mkdtempSync(join(tmpdir(), 'hl-del-'));
+  const f = join(dir, 'ephemeral.mjs');
+  writeFileSync(f, 'export const a = 1;\n');
+  const { pi: pi2, ctx: ctx2, fire: fire2, tools: tools2 } = fakePi();
+  ctx2.cwd = dir;
+  hauptlingExtension(pi2, { run: async () => '' });
+  await fire2('turn_start');
+  const firstReal = await tools2.read_many.execute('r1', { reads: [{ path: 'ephemeral.mjs' }] }, undefined, undefined, ctx2);
+  assert.match(firstReal.content[0].text, /1\texport const a = 1;/);
+  unlinkSync(f);
+  await fire2('turn_start');
+  const afterDel = await tools2.read_many.execute('r2', { reads: [{ path: 'ephemeral.mjs' }] }, undefined, undefined, ctx2);
+  assert.doesNotMatch(afterDel.content[0].text, /unchanged since your read/);
+  assert.match(afterDel.content[0].text, /\[error: ENOENT/);
+});
+
+test('read_many async streaming: bounded on large files, rejects FIFO/dir without blocking, honors AbortSignal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-stream-'));
+  const bigPath = join(dir, 'big.txt');
+  const line = `${'x'.repeat(1023)}\n`;
+  writeFileSync(bigPath, `first-line-ok\n${line.repeat(2500)}`); // ~2.5 MiB
+
+  // Streaming ranged read reads offset 1, limit 1 without loading the entire file.
+  const one = await readFileRange(bigPath, { start: 1, limit: 1, maxChars: 4000, chunkBytes: 4096 });
+  assert.deepEqual(one.lines, ['first-line-ok']);
+  assert.equal(one.hasMore, false);
+  assert.equal(one.totalLines, null, 'stopped early without scanning to EOF');
+
+  // Scan ceiling protects against huge offsets into multi-MB files.
+  const limited = await readFileRange(bigPath, { start: 2000, limit: 1, maxChars: 4000, maxScanBytes: 16384, chunkBytes: 4096 });
+  assert.equal(limited.scanLimited, true);
+  assert.deepEqual(limited.lines, []);
+
+  // Real FIFO and directory are rejected immediately without blocking the event loop.
+  const fifoPath = join(dir, 'pipe.fifo');
+  execFileSync('mkfifo', [fifoPath]);
+  const subDir = join(dir, 'subdir');
+  mkdirSync(subDir);
+  const { pi, ctx, tools } = fakePi();
+  ctx.cwd = dir;
+  hauptlingExtension(pi, { run: async () => '' });
+  const nonReg = await tools.read_many.execute('nr1', {
+    reads: [{ path: 'pipe.fifo' }, { path: 'subdir' }, { path: 'big.txt', offset: 1, limit: 1 }],
+  }, undefined, undefined, ctx);
+  assert.match(nonReg.content[0].text, /=== pipe\.fifo ===\n\[error: not a regular file \(FIFO\)\]/);
+  assert.match(nonReg.content[0].text, /=== subdir ===\n\[error: not a regular file \(directory\)\]/);
+  assert.match(nonReg.content[0].text, /=== big\.txt:1-1 ===\n1\tfirst-line-ok/);
+
+  // AbortSignal cancellation: pre-aborted signal rejects execute immediately.
+  const ac = new AbortController();
+  ac.abort(new Error('cancelled by user'));
+  await assert.rejects(
+    tools.read_many.execute('ab1', { reads: [{ path: 'big.txt', offset: 1, limit: 1 }] }, ac.signal, undefined, ctx),
+    /cancelled by user/,
+  );
+
+  // Mid-read AbortSignal cancellation stops an ongoing multi-item batch.
+  const ac2 = new AbortController();
+  let calls = 0;
+  await assert.rejects(
+    formatReadMany([{ path: 'a.mjs' }, { path: 'b.mjs' }], {
+      cwd: dir,
+      signal: ac2.signal,
+      readRange: async () => {
+        calls += 1;
+        ac2.abort();
+        return { lines: ['ok'], hasMore: false, totalLines: 1, sig: '1:1' };
+      },
+    }),
+    (err) => err?.name === 'AbortError',
+  );
+  assert.equal(calls, 1, 'second file never read after abort');
+});
+
+test('serial single-read nudge: injects after 4 consecutive single read-only turns, respects codegraph availability, and resets', async () => {
+  const { pi, fire } = fakePi();
+  hauptlingExtension(pi, { run: async () => '', hasCodegraph: true });
+  const stepTurn = async (calls) => {
+    await fire('turn_start');
+    for (const c of calls) await fire('tool_call', c);
+    return fire('turn_end', { entries: [] });
+  };
+
+  assert.equal(SERIAL_READ_NUDGE, 4);
+  // 3 single read-only turns -> no nudge yet.
+  assert.equal(await stepTurn([{ toolName: 'read', input: { path: 'a.mjs' } }]), undefined);
+  assert.equal(await stepTurn([{ toolName: 'grep', input: { pattern: 'foo' } }]), undefined);
+  assert.equal(await stepTurn([{ toolName: 'find', input: { pattern: '*.mjs' } }]), undefined);
+  // 4th consecutive single read-only turn -> nudge injected via turn_end custom_message!
+  const nudged = await stepTurn([{ toolName: 'ls', input: {} }]);
+  assert.equal(nudged.entries.length, 1);
+  assert.equal(nudged.entries[0].type, 'custom_message');
+  assert.equal(nudged.entries[0].customType, 'hauptling');
+  assert.match(nudged.entries[0].content, /<hauptling>[\s\S]*4 consecutive turns[\s\S]*read_many[\s\S]*codegraph_explore[\s\S]*<\/hauptling>/);
+
+  // When codegraph is disabled (mcp.json omits codegraph), APPEND_SYSTEM.md and the nudge omit codegraph_explore.
+  const noCgFiles = piFiles(ENV, undefined, { mcp: { mcpServers: {} } });
+  assert.doesNotMatch(noCgFiles['APPEND_SYSTEM.md'], /codegraph_explore/);
+  assert.match(noCgFiles['APPEND_SYSTEM.md'], /grep.*find/i);
+  const rawAppend = readFileSync(join(process.cwd(), 'src', 'pi', 'APPEND_SYSTEM.md'), 'utf8');
+  assert.match(rawAppend, /when.*codegraph_explore.*available.*otherwise.*grep/is);
+
+  const agentDir = mkdtempSync(join(tmpdir(), 'hl-nocg-'));
+  writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ autoEnableCodemode: false, mcpServers: {} }));
+  assert.equal(detectCodegraph({ PI_CODING_AGENT_DIR: agentDir }), false);
+  const { pi: piNoCg, fire: fireNoCg } = fakePi();
+  hauptlingExtension(piNoCg, { run: async () => '', hasCodegraph: detectCodegraph({ PI_CODING_AGENT_DIR: agentDir }) });
+  let noCgNudge;
+  for (let i = 0; i < 4; i++) {
+    await fireNoCg('turn_start');
+    await fireNoCg('tool_call', { toolName: 'read', input: { path: `f${i}.mjs` } });
+    noCgNudge = await fireNoCg('turn_end', { entries: [] });
+  }
+  assert.doesNotMatch(noCgNudge.entries[0].content, /codegraph_explore/);
+  assert.match(noCgNudge.entries[0].content, /grep\/find/);
+
+  writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ autoEnableCodemode: false, mcpServers: { codegraph: CODEGRAPH_SERVER } }));
+  assert.equal(detectCodegraph({ PI_CODING_AGENT_DIR: agentDir }), true);
+
+  // Resets after nudging, on 2+ calls in one turn, on multi-file read_many, and on edit/bash.
+  const st = createSerialReadTracker();
+  assert.equal(st.onTurnEnd([{ toolName: 'read' }]), null);
+  assert.equal(st.onTurnEnd([{ toolName: 'read_many', input: { reads: [{ path: 'a' }] } }]), null); // 1-item read_many counts
+  assert.equal(st.streak, 2);
+  assert.equal(st.onTurnEnd([{ toolName: 'read_many', input: { reads: [{ path: 'a' }, { path: 'b' }] } }]), null); // 2+ resets
+  assert.equal(st.streak, 0);
+  assert.equal(st.onTurnEnd([{ toolName: 'read' }]), null);
+  assert.equal(st.onTurnEnd([{ toolName: 'read' }, { toolName: 'grep' }]), null); // parallel calls reset
+  assert.equal(st.streak, 0);
+  assert.equal(st.onTurnEnd([{ toolName: 'read' }]), null);
+  assert.equal(st.onTurnEnd([{ toolName: 'edit' }]), null); // edit resets
+  assert.equal(st.streak, 0);
+});
+
+test('brief context: extracts paths/symbols, bounds lines+chars closing fences, rejects all-term misses and keeps partial-match notes', async () => {
+  const brief = [
+    '# Fix `piFiles` and `localBrief`',
+    'Touch `src/pi/worker.mjs`, src/vendors.mjs, and `test/pi-worker.test.mjs`.',
+    'Ignore https://example.com/foo/bar.mjs and .hauptling/brief.md and `hauptling report --status partial`.',
+    'Also check `PI_LAUNCH` and guardContent.',
+  ].join('\n');
+  const terms = extractBriefTerms(brief);
+  assert.deepEqual(terms.paths, ['src/pi/worker.mjs', 'src/vendors.mjs', 'test/pi-worker.test.mjs']);
+  assert.ok(terms.symbols.includes('piFiles') && terms.symbols.includes('localBrief') && terms.symbols.includes('PI_LAUNCH') && terms.symbols.includes('guardContent'));
+  assert.ok(!terms.paths.some(p => p.includes('example.com') || p.includes('.hauptling')));
+
+  // Fallback to title words when brief names no files or code symbols.
+  assert.equal(extractBriefTerms('# Fix login timeout\nMake it faster.').query, 'Fix login timeout');
+
+  // boundLines strictly caps <= maxLines and <= maxChars, closing open code fences.
+  const huge = ['**`src/a.mjs`**', '```javascript', ...Array.from({ length: 500 }, (_, i) => `${i + 1}\tline ${i + 1}`), '```'].join('\n');
+  const capped = boundLines(huge, BRIEF_CONTEXT_MAX_LINES);
+  const cappedLines = capped.split('\n');
+  assert.ok(cappedLines.length <= BRIEF_CONTEXT_MAX_LINES, `lines (${cappedLines.length}) <= ${BRIEF_CONTEXT_MAX_LINES}`);
+  assert.equal(cappedLines.filter(l => l.startsWith('```')).length % 2, 0, 'fences balanced');
+  assert.match(cappedLines.at(-1), /truncated at 400 lines/);
+
+  const wide = ['**`src/w.mjs`**', '```javascript', ...Array.from({ length: 200 }, (_, i) => `${i + 1}\t${'z'.repeat(120)}`), '```'].join('\n');
+  const charCapped = boundLines(wide, BRIEF_CONTEXT_MAX_LINES, 3000);
+  assert.ok(charCapped.length <= 3000, `chars (${charCapped.length}) <= 3000`);
+  assert.equal(charCapped.split('\n').filter(l => l.startsWith('```')).length % 2, 0, 'fences balanced on char cap');
+  assert.match(charCapped.split('\n').at(-1), /truncated at 3000 chars/);
+
+  // Real CodeGraph all-term miss: unknown symbol returns Exploration + "Not in the index" + unrelated files -> treated as miss ('').
+  const realAllMiss = [
+    '**Exploration: UnindexedNovelThing**',
+    '',
+    'Found 101 symbols across 4 files.',
+    '',
+    '> **Not in the index:** `UnindexedNovelThing`. No indexed symbol, file, signature or comment uses this name, so the code below matches the query\'s other words, not it. If it is defined in this project, the file defining it is not indexed: `codegraph status` shows what is.',
+    '',
+    '**Blast radius — what depends on these (update/verify before editing)**',
+    '- `isWsl` (src/platform/linux.mjs:7) — 2 callers',
+    '',
+    '**Source Code**',
+    '> The code below is the **verbatim, current on-disk source** of these files.',
+    '**`web/dashboard/app.js`**',
+    '```javascript\n1\tconst unrelated = 1;\n```',
+  ].join('\n');
+  assert.equal(isExploreMiss(realAllMiss, ['UnindexedNovelThing']), true);
+  assert.equal(await localRelevantContext('Implement `UnindexedNovelThing`.', async () => realAllMiss), '');
+
+  // Real CodeGraph partial match: preserves concise Not-in-the-index warning while stripping verbatim boilerplate.
+  const calls = [];
+  const partialHit = await localRelevantContext('Update `piFiles` and `UnindexedNovelThing`.', async (argv) => {
+    calls.push(argv);
+    return [
+      '**Exploration: piFiles UnindexedNovelThing**',
+      '',
+      'Found 84 symbols across 4 files.',
+      '',
+      '> **Not in the index:** `UnindexedNovelThing`. No indexed symbol, file, signature or comment uses this name, so the code below matches the query\'s other words, not it.',
+      '',
+      '> The code below is the **verbatim, current on-disk source** of these files.',
+      '**`src/vendors.mjs`**',
+      '```js\n1\texport function piFiles() {}\n```',
+    ].join('\n');
+  });
+  assert.equal(calls[0][1], 'explore');
+  assert.match(partialHit, /Not in the index:\*\* `UnindexedNovelThing`/, 'preserves partial-match warning');
+  assert.doesNotMatch(partialHit, /verbatim, current on-disk source/, 'strips verbose boilerplate');
+  assert.match(partialHit, /export function piFiles/);
+
+  // Real CodeGraph output shape for combined all-term miss -> paths-only explore -> codegraph node fallback.
+  const missCalls = [];
+  const fallback = await localRelevantContext('Edit src/pi/worker.mjs for `UnindexedNovelThing`.', async (argv) => {
+    missCalls.push(argv);
+    if (argv[1] === 'explore' && argv[2].includes('UnindexedNovelThing')) {
+      return [
+        '**Exploration: src/pi/worker.mjs UnindexedNovelThing**',
+        'Found 101 symbols across 4 files. No indexed file uniquely matches `src/pi/worker.mjs`.',
+        '> **Not in the index:** `UnindexedNovelThing`. No indexed symbol, file, signature or comment uses this name.',
+        '**`web/dashboard/app.js`**\n```js\n1\tconst unrelated = 1;\n```',
+      ].join('\n');
+    }
+    if (argv[1] === 'explore') {
+      return 'No relevant code found for "src/pi/worker.mjs" (no indexed file uniquely matches `src/pi/worker.mjs`)';
+    }
+    return '**src/pi/worker.mjs**\n1\texport const PI_LAUNCH = [];';
+  });
+  assert.deepEqual(missCalls.map(c => c[1]), ['explore', 'explore', 'node']);
+  assert.match(fallback, /PI_LAUNCH/);
+
+  // When codegraph node also reports "No indexed file matches ...", returns ''.
+  const allMissing = await localRelevantContext('Edit src/no/such/file.mjs for `UnindexedNovelThing`.', async (argv) => {
+    if (argv[1] === 'explore' && argv[2].includes('UnindexedNovelThing')) {
+      return [
+        '**Exploration: src/no/such/file.mjs UnindexedNovelThing**',
+        'Found 101 symbols across 4 files. No indexed file uniquely matches `src/no/such/file.mjs`.',
+        '> **Not in the index:** `UnindexedNovelThing`. No indexed symbol.',
+      ].join('\n');
+    }
+    if (argv[1] === 'explore') return 'No relevant code found for "src/no/such/file.mjs"';
+    return 'No indexed file matches "src/no/such/file.mjs". Codegraph indexes source files; configs/docs it doesn\'t parse won\'t appear — Read those directly.';
+  });
+  assert.equal(allMissing, '');
+
+  assert.equal(await localRelevantContext('', async () => 'x'), '');
+});
+
+test('pi-native read truncation is never cached and aborted read_many batches discard staged cache entries', async () => {
+  // 1. Pi-native truncation metadata (2,100 blank lines + LAST: pi returns lines 1-2000, ~2,061 chars < GUARD_MAX,
+  //    with details.truncation.truncated = true). Must NOT be recorded, so subsequent read_many/read are not suppressed.
+  const blankPlusLast = `${'\n'.repeat(2100)}LAST\n`;
+  const piTruncatedOutput = `${'\n'.repeat(1999)}\n\n[Showing lines 1-2000 of 2101. Use offset=2001 to continue.]`;
+  assert.ok(piTruncatedOutput.length < GUARD_MAX, 'passes contextGuard untouched');
+  assert.equal(isTruncatedRead([{ type: 'text', text: piTruncatedOutput }], { truncation: { truncated: true, truncatedBy: 'lines', totalLines: 2101, outputLines: 2000, firstLineExceedsLimit: false } }), true);
+  assert.equal(isTruncatedRead([{ type: 'text', text: '[Line 1 exceeds 50KB]' }], { truncation: { truncated: true, firstLineExceedsLimit: true } }), true);
+  assert.equal(isTruncatedRead([{ type: 'text', text: 'full content' }], { truncation: { truncated: false, firstLineExceedsLimit: false } }), false);
+
+  const files = {
+    '/work/src/blanks.txt': blankPlusLast,
+    '/work/src/first.mjs': 'export const first = 1;\n',
+    '/work/src/second.mjs': 'export const second = 2;\n',
+  };
+  const { pi, ctx, fire, tools } = fakePi();
+  contextGuard(pi);
+  hauptlingExtension(pi, {
+    run: async () => '',
+    readFile: (p) => files[p],
+    stat: (p) => (p in files ? `1:${files[p].length}` : null),
+  });
+
+  await fire('turn_start'); // turn 1
+  const nativeTrunc = await fire('tool_result', {
+    toolName: 'read',
+    input: { path: 'src/blanks.txt' },
+    content: [{ type: 'text', text: piTruncatedOutput }],
+    details: { truncation: { truncated: true, truncatedBy: 'lines', totalLines: 2101, outputLines: 2000, firstLineExceedsLimit: false } },
+  });
+  assert.equal(nativeTrunc, undefined, 'passes through contextGuard and hauptling without error');
+
+  // Retrying the same range via read_many (or built-in read) must NOT return "unchanged since your read at turn 1".
+  await fire('turn_start'); // turn 2
+  const retryMany = await tools.read_many.execute('rm1', { reads: [{ path: 'src/blanks.txt' }] }, undefined, undefined, ctx);
+  assert.doesNotMatch(retryMany.content[0].text, /unchanged since your read/, 'pi-native truncation did not suppress read_many');
+  const retryRead = await fire('tool_result', {
+    toolName: 'read',
+    input: { path: 'src/blanks.txt' },
+    content: [{ type: 'text', text: piTruncatedOutput }],
+    details: { truncation: { truncated: true, truncatedBy: 'lines', totalLines: 2101, outputLines: 2000, firstLineExceedsLimit: false } },
+  });
+  assert.equal(retryRead, undefined, 'pi-native truncation did not suppress subsequent built-in read');
+
+  // firstLineExceedsLimit also never caches.
+  await fire('tool_result', {
+    toolName: 'read',
+    input: { path: 'src/first.mjs', offset: 1, limit: 1 },
+    content: [{ type: 'text', text: '[Line 1 exceeds 50KB]' }],
+    details: { truncation: { truncated: true, firstLineExceedsLimit: true } },
+  });
+  const afterFirstLine = await tools.read_many.execute('rm2', { reads: [{ path: 'src/first.mjs', offset: 1, limit: 1 }] }, undefined, undefined, ctx);
+  assert.doesNotMatch(afterFirstLine.content[0].text, /unchanged since your read/);
+  assert.match(afterFirstLine.content[0].text, /1\texport const first = 1;/);
+
+  // 2. Aborting read_many while reading the second of two files must discard the staged record for the first file.
+  const ac = new AbortController();
+  let readCount = 0;
+  const { pi: pi2, ctx: ctx2, fire: fire2, tools: tools2 } = fakePi();
+  hauptlingExtension(pi2, {
+    run: async () => '',
+    stat: (p) => (p in files ? `1:${files[p].length}` : null),
+    readRange: async (p, { signal }) => {
+      readCount += 1;
+      if (p.endsWith('second.mjs')) {
+        ac.abort();
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return { lines: files[p].trimEnd().split('\n'), hasMore: false, totalLines: 1, sig: `1:${files[p].length}` };
+    },
+  });
+
+  await fire2('turn_start'); // turn 1: first.mjs finishes, second.mjs aborts -> batch rejects without returning either file.
+  await assert.rejects(
+    tools2.read_many.execute('ab-batch', { reads: [{ path: 'src/first.mjs' }, { path: 'src/second.mjs' }] }, ac.signal, undefined, ctx2),
+    (err) => err?.name === 'AbortError',
+  );
+  assert.equal(readCount, 2);
+
+  // Turn 2: retrying first.mjs alone must return its actual content, NOT "unchanged since your read at turn 1".
+  await fire2('turn_start'); // turn 2
+  const afterAbort = await tools2.read_many.execute('retry-first', { reads: [{ path: 'src/first.mjs' }] }, undefined, undefined, ctx2);
+  assert.doesNotMatch(afterAbort.content[0].text, /unchanged since your read/, 'aborted batch did not cache first item');
+  assert.match(afterAbort.content[0].text, /1\texport const first = 1;/);
+
+  // Turn 3: now that turn 2 delivered first.mjs, repeating it DOES dedupe at turn 2.
+  await fire2('turn_start'); // turn 3
+  const afterSuccess = await tools2.read_many.execute('dedupe-first', { reads: [{ path: 'src/first.mjs' }] }, undefined, undefined, ctx2);
+  assert.match(afterSuccess.content[0].text, /unchanged since your read at turn 2/);
+});
+
+test('relevantCharBudget: budgets snippets against assembled brief length and omits when room is exhausted', async () => {
+  assert.equal(relevantCharBudget('short brief'), BRIEF_CONTEXT_MAX_CHARS);
+  const longBase = 'a'.repeat(15600);
+  const budget = relevantCharBudget(longBase);
+  assert.equal(budget, BRIEF_GUARD_MAX - longBase.length - RELEVANT_HEADING.length);
+  assert.ok(longBase.length + RELEVANT_HEADING.length + budget === BRIEF_GUARD_MAX);
+
+  // Near-full brief leaves < 256 chars: returns 0 and skips codegraph invocation entirely.
+  const almostFull = 'a'.repeat(BRIEF_GUARD_MAX - 100);
+  assert.equal(relevantCharBudget(almostFull), 0);
+  let called = 0;
+  const skipped = await localRelevantContext('Edit src/pi/worker.mjs', async () => { called += 1; return 'hit'; }, { baseBrief: almostFull });
+  assert.equal(skipped, '');
+  assert.equal(called, 0, 'skips codegraph when assembled brief has no room for snippets');
 });

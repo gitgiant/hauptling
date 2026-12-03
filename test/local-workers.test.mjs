@@ -11,6 +11,7 @@ import { staticSettings } from '../src/settings.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels, setVendorEnabled } from '../src/models.mjs';
+import { BRIEF_GUARD_MAX, guardContent, guardMaxFor, guardText } from '../src/pi/worker.mjs';
 import { git, settle, tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
@@ -344,4 +345,199 @@ test('a goal task with difficulty easy runs locally; escalated, it stays the goa
   assert.equal(t.row(to).state, 'working');
   assert.equal(JSON.parse(t.goal(r.goal).retries || '{}').api, undefined, 'not a lost task: no retry spent');
   assert.equal(t.mailTo(r.planner).length, woken, 'the planner hears nothing');
+});
+
+test('local worker spawn: beforeLaunch computes codegraph "Likely relevant" context (<= 400 lines) and appends it to brief.md', async () => {
+  const db = openDb(':memory:');
+  const briefs = [];
+  const execs = [];
+  let beforeLaunchFn = null;
+  const host = {
+    slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    workRoot: '/hl/work',
+    async run(_user, argv, opts) {
+      if (opts?.input && argv.some(x => String(x).endsWith('brief.md'))) briefs.push(opts.input);
+      return { stdout: '' };
+    },
+    async workerExec(id, argv) {
+      execs.push([id, argv]);
+      const lines = Array.from({ length: 450 }, (_, i) => `${i + 1}\tconst line${i + 1} = true;`).join('\n');
+      return { stdout: `**\`src/pi/worker.mjs\`**\n\`\`\`js\n${lines}\n\`\`\`` };
+    },
+    async startWorker({ beforeLaunch }) { beforeLaunchFn = beforeLaunch; if (beforeLaunch) await beforeLaunch(); },
+    async tmuxType() {},
+    async stopWorker() {},
+    async pauseWorker() {},
+    async unpauseWorker() {},
+    async restartWorker() { return true; },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+  };
+  const ep = { models: [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const local = createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) });
+  await local.refresh();
+  const models = () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings: staticSettings({ flakyRerun: false }), clone: clones.clone, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 4 });
+  const a = await core.call('spawn', { delegator: d, brief: '# Fix `piFiles`\nUpdate `src/pi/worker.mjs`.', mode: 'rule', difficulty: 'easy' });
+  assert.equal(a.vendor, 'local');
+  await settle();
+  assert.equal(typeof beforeLaunchFn, 'function', 'local spawn supplies beforeLaunch for codegraph context');
+  assert.equal(execs.length, 1);
+  assert.equal(execs[0][1][0], 'codegraph');
+  assert.equal(execs[0][1][1], 'explore');
+  const finalBrief = briefs.at(-1);
+  assert.match(finalBrief, /## Likely relevant/);
+  assert.match(finalBrief, /mcp__codegraph__codegraph_explore/);
+  const section = finalBrief.split('## Likely relevant\n\n')[1].split('\n\n---\n')[0];
+  assert.ok(section.split('\n').length <= 400, `Likely relevant bounded to <= 400 lines (got ${section.split('\n').length})`);
+  assert.match(section, /truncated at 400 lines/);
+  assert.equal(
+    guardContent([{ type: 'text', text: finalBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')),
+    null,
+    'final brief with Likely relevant passes context guard uncut on first read',
+  );
+});
+
+test('local worker spawn: long task brief keeps its ending requirement intact on first read after adding snippets', async () => {
+  const db = openDb(':memory:');
+  const briefs = [];
+  let execCalls = 0;
+  const host = {
+    slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    workRoot: '/hl/work',
+    async run(_user, argv, opts) {
+      if (opts?.input && argv.some(x => String(x).endsWith('brief.md'))) briefs.push(opts.input);
+      return { stdout: '' };
+    },
+    async workerExec() {
+      execCalls += 1;
+      const lines = Array.from({ length: 260 }, (_, i) => `${i + 1}\texport const snippet_${i + 1} = "${'x'.repeat(70)}";`).join('\n');
+      return { stdout: `**\`src/pi/worker.mjs\`**\n\`\`\`js\n${lines}\n\`\`\`` };
+    },
+    async startWorker({ beforeLaunch }) { if (beforeLaunch) await beforeLaunch(); },
+    async tmuxType() {},
+    async stopWorker() {},
+    async pauseWorker() {},
+    async unpauseWorker() {},
+    async restartWorker() { return true; },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+  };
+  const ep = { models: [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const local = createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) });
+  await local.refresh();
+  const models = () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings: staticSettings({ flakyRerun: false }), clone: clones.clone, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 4 });
+
+  // 15,000-character task brief ending with a critical requirement: alone it fits BRIEF_GUARD_MAX,
+  // and adding 20,000+ chars of CodeGraph output must budget snippets so the assembled brief stays <= BRIEF_GUARD_MAX.
+  const endReq = 'CRITICAL_END_REQUIREMENT: preserve backward compatibility for localBrief.';
+  const longTask = `# Update \`normalizeRange\` in \`src/pi/worker.mjs\`\n${'Background detail. '.repeat(785)}\n\n${endReq}`;
+  assert.ok(longTask.length >= 15000 && longTask.length < 16000, `longTask length (${longTask.length}) ~15k`);
+
+  const a = await core.call('spawn', { delegator: d, brief: longTask, mode: 'rule', difficulty: 'easy' });
+  assert.equal(a.vendor, 'local');
+  await settle();
+
+  assert.equal(execCalls, 1);
+  const finalBrief = briefs.at(-1);
+  assert.ok(finalBrief.length <= BRIEF_GUARD_MAX, `assembled brief (${finalBrief.length}) <= ${BRIEF_GUARD_MAX}`);
+  assert.match(finalBrief, /## Likely relevant/, 'still includes budgeted relevant snippets');
+  assert.equal(
+    guardContent([{ type: 'text', text: finalBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')),
+    null,
+    'assembled brief passes contextGuard uncut on first read',
+  );
+  const seenByModel = guardText(finalBrief, guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work'));
+  assert.ok(seenByModel.includes(endReq), 'requirement at the end of a 15k-char task survives first read');
+
+  // Near-full task brief (~22,800 chars + worker notes ~23,800 chars): snippets are omitted so the task stays uncut.
+  await core.call('kill', { agent: a.id });
+  await settle();
+  briefs.length = 0;
+  execCalls = 0;
+  const veryLongReq = 'VERY_LONG_END_REQUIREMENT: never cut this.';
+  const veryLongTask = `# Fix \`src/pi/worker.mjs\`\n${'Detail. '.repeat(2850)}\n${veryLongReq}`;
+  const b = await core.call('spawn', { delegator: d, brief: veryLongTask, mode: 'rule', difficulty: 'easy' });
+  assert.equal(b.vendor, 'local');
+  await settle();
+  assert.equal(execCalls, 0, 'skips codegraph when base brief leaves no snippet budget');
+  const fullBrief = briefs.at(-1);
+  assert.ok(fullBrief.length <= BRIEF_GUARD_MAX, `near-full brief (${fullBrief.length}) <= ${BRIEF_GUARD_MAX}`);
+  assert.doesNotMatch(fullBrief, /## Likely relevant/);
+  assert.equal(guardContent([{ type: 'text', text: fullBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')), null);
+  assert.ok(guardText(fullBrief, guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')).includes(veryLongReq));
+});
+
+test('local worker fresh fix wake: skips beforeLaunch so fix-round context in brief.md is preserved', async () => {
+  const db = openDb(':memory:');
+  const briefs = [];
+  let execCalls = 0;
+  let lastBeforeLaunch = null;
+  const host = {
+    slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    workRoot: '/hl/work',
+    async run(_user, argv, opts) {
+      if (argv[0] === 'cat') throw new Error('no file');
+      if (opts?.input && argv.some(x => String(x).endsWith('brief.md'))) briefs.push(opts.input);
+      return { stdout: '' };
+    },
+    async workerExec() {
+      execCalls += 1;
+      return { stdout: '**`src/pi/worker.mjs`**\n```js\n1\texport const x = 1;\n```' };
+    },
+    async startWorker({ beforeLaunch }) { lastBeforeLaunch = beforeLaunch; if (beforeLaunch) await beforeLaunch(); },
+    async tmuxType() {},
+    async stopWorker() {},
+    async parkWorker() {},
+    async pauseWorker() {},
+    async unpauseWorker() {},
+    async restartWorker() { return true; },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+    async dropSession() {},
+    async restoreSession() { return []; },
+  };
+  const ep = { models: [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const local = createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) });
+  await local.refresh();
+  const models = () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings: staticSettings({ flakyRerun: false, fixContextK: 100 }), clone: clones.clone, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 0 });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 4 });
+  const a = await core.call('spawn', { delegator: d, brief: '# Fix `src/pi/worker.mjs`', mode: 'rule', difficulty: 'easy' });
+  await settle();
+  assert.equal(execCalls, 1, 'initial spawn runs codegraph beforeLaunch');
+
+  // Report and park the local worker, then wake it fresh with a fix round (no saved session -> fresh fixBrief).
+  clones.started(a.id);
+  clones.commit(a.id);
+  const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(a.id).token, 'ADMIN');
+  await core.call('report', { text: 'done', decisions: '- Preserved existing API' }, who);
+  await settle();
+  await core.call('hook', { vendor: 'local', event: 'Stop' }, who);
+  await settle();
+  assert.equal(A.shown(db.prepare('SELECT * FROM agents WHERE id = ?').get(a.id)), 'parked');
+
+  execCalls = 0;
+  briefs.length = 0;
+  await core.call('reply', { agent: a.id, text: 'fix the edge case' });
+  await settle();
+
+  assert.equal(lastBeforeLaunch, undefined, 'fresh fix wake skips local beforeLaunch');
+  assert.equal(execCalls, 0, 'fresh fix wake does not re-run codegraph over fixBrief');
+  const wakeBrief = briefs.at(-1);
+  assert.match(wakeBrief, /## Fix round context/);
+  assert.match(wakeBrief, /Preserved existing API/);
+  assert.match(wakeBrief, /fix the edge case/);
 });

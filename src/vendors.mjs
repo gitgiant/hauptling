@@ -27,14 +27,30 @@ export const HOOK_EVENTS = {
 
 /** Early compaction: pi compacts once less than this share of a model's context is free (its default: 16k tokens). */
 export const PI_COMPACT_FREE = 0.4;
+/** Path where docker.mjs mounts the worker's allowlisted MCP servers (CodeGraph + hauptling.json "mcp"). */
+export const PI_MANAGED_MCP = '/etc/claude-code/managed-mcp.json';
+
+/**
+ * Converts Hauptling's managed-mcp.json (`{ mcpServers }`) to pi's `~/.pi/agent/mcp.json`:
+ * direct tool exposure (no codemode) and skips legacy `sse` entries (pi rejects SSE).
+ */
+export function piMcpConfig(mcp) {
+  const mcpServers = {};
+  for (const [name, def] of Object.entries(mcp?.mcpServers || {})) {
+    if (!def || typeof def !== 'object' || def.type === 'sse') continue;
+    mcpServers[name] = { exposure: 'direct', ...def };
+  }
+  return { autoEnableCodemode: false, mcpServers };
+}
 
 /**
  * A pi worker's agent dir (~/.pi/agent, container-local), from env HAUPTLING_LOCAL ({endpoint, models: [{id, ctx,
  * reasoning}]}, set by the broker) and HAUPTLING_BROKER: the broker proxy as its only provider (the worker token as
- * the key, read from the environment at request time), early compaction, the Hauptling extensions, skill and rules.
+ * the key, read from the environment at request time), early compaction, the Hauptling extensions, skill, MCP servers
+ * and rules.
  * @returns {Record<string, string>} agent-dir-relative path → content
  */
-export function piFiles(env = process.env, root = ROOT) {
+export function piFiles(env = process.env, root = ROOT, { mcp = null } = {}) {
   let local;
   try { local = JSON.parse(env.HAUPTLING_LOCAL || ''); } catch { throw new Error('HAUPTLING_LOCAL is missing or not JSON: a local worker needs its endpoint and models'); }
   if (!local?.endpoint || !Array.isArray(local.models) || !local.models.length) throw new Error('HAUPTLING_LOCAL names no endpoint or models');
@@ -52,6 +68,13 @@ export function piFiles(env = process.env, root = ROOT) {
   const compaction = Object.fromEntries(models.map(m => [`${PI_PROVIDER}/${m.id}`, {
     reserveTokens: Math.max(16384, Math.round(m.contextWindow * PI_COMPACT_FREE)), keepRecentTokens: Math.min(20000, Math.round(m.contextWindow * 0.15)),
   }]));
+  const mcpCfg = piMcpConfig(mcp);
+  let appendSystem = readFileSync(join(root, 'src', 'pi', 'APPEND_SYSTEM.md'), 'utf8');
+  if (!mcpCfg.mcpServers.codegraph) {
+    appendSystem = appendSystem
+      .replace(/^- When `mcp__codegraph__codegraph_explore`[^\n]*\n/m, '- Use `grep` or `find` to locate definitions and callers before reading whole files.\n')
+      .replace(/`mcp__codegraph__codegraph_explore` \(when available\) or one `grep`/g, 'one `grep` or `find`');
+  }
   return {
     'models.json': json({
       providers: {
@@ -80,7 +103,8 @@ export function piFiles(env = process.env, root = ROOT) {
       extensions: [join(root, 'src', 'pi', 'context-guard.mjs'), join(root, 'src', 'pi', 'hauptling.mjs')],
       skills: [join(root, 'skills', 'hauptling-worker')],
     }),
-    'APPEND_SYSTEM.md': readFileSync(join(root, 'src', 'pi', 'APPEND_SYSTEM.md'), 'utf8'),
+    'mcp.json': json(mcpCfg),
+    'APPEND_SYSTEM.md': appendSystem,
   };
 }
 
@@ -112,7 +136,7 @@ export function writeManagedFiles() {
   for (const [p, c] of Object.entries(managedFiles())) { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, c); }
 }
 
-export function prepare(vendor, dir, home = homedir(), { env = process.env, run = spawnSync } = {}) {
+export function prepare(vendor, dir, home = homedir(), { env = process.env, run = spawnSync, mcpPath = PI_MANAGED_MCP } = {}) {
   if (vendor === 'claude') {
     // Containers set CLAUDE_CONFIG_DIR (the slot's credentials dir); .claude.json then lives inside it.
     const configDir = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
@@ -181,7 +205,8 @@ export function prepare(vendor, dir, home = homedir(), { env = process.env, run 
   } else if (vendor === 'local') {
     // pi: its whole config is written fresh (nothing of the slot's but its session dir is mounted).
     const agentDir = env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent');
-    for (const [rel, content] of Object.entries(piFiles(env))) { mkdirSync(dirname(join(agentDir, rel)), { recursive: true }); writeFileSync(join(agentDir, rel), content); }
+    const mcp = mcpPath && existsSync(mcpPath) ? readJson(mcpPath) : null;
+    for (const [rel, content] of Object.entries(piFiles(env, ROOT, { mcp }))) { mkdirSync(dirname(join(agentDir, rel)), { recursive: true }); writeFileSync(join(agentDir, rel), content); }
   } else throw new Error(`Unknown vendor ${vendor}`);
 }
 
