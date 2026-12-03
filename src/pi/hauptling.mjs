@@ -7,8 +7,9 @@ import { open as fsOpen, stat as fsStat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { askUser, submitReport } from '../worker-actions.mjs';
 import {
-  HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, createReadTracker, createSerialReadTracker,
+  ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, createReadTracker, createSerialReadTracker,
   formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput,
   unchangedMessage, usagePayload, wrap,
 } from './worker.mjs';
@@ -213,7 +214,7 @@ export function hauptlingExtension(pi, {
     const event = HOOK_EVENT[piEvent];
     return parseHookOutput(await run(['hook', 'local', event], JSON.stringify(raw(event, ctx, tool))));
   };
-  const report = async (ctx, force = false) => {
+  const reportUsage = async (ctx, force = false) => {
     if (!force && now() - lastUsage < USAGE_EVERY_MS) return;
     lastUsage = now();
     let payload;
@@ -225,6 +226,24 @@ export function hauptlingExtension(pi, {
   };
 
   if (typeof pi.registerTool === 'function') {
+    pi.registerTool({
+      name: 'report',
+      label: 'Report',
+      description: 'Report your work to Hauptling. Done submits it for merging, partial opens a PR, and question asks the delegator.',
+      parameters: REPORT_SCHEMA,
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return { content: [{ type: 'text', text: await submitReport(params, ctx?.cwd) }], details: undefined };
+      },
+    });
+    pi.registerTool({
+      name: 'ask',
+      label: 'Ask',
+      description: 'Ask the user a question with choices. End your turn after it is sent.',
+      parameters: ASK_SCHEMA,
+      async execute(_toolCallId, params) {
+        return { content: [{ type: 'text', text: await askUser(params) }], details: undefined };
+      },
+    });
     pi.registerTool({
       name: 'read_many',
       label: 'Read Many',
@@ -246,7 +265,7 @@ export function hauptlingExtension(pi, {
   pi.on('session_start', async (_e, ctx) => {
     const r = await hook('session_start', ctx);
     if (r?.context) pending.push(r.context);
-    report(ctx, true);
+    reportUsage(ctx, true);
   });
   pi.on('session_compact', () => { reads.clear(); });
   pi.on('turn_start', () => {
@@ -288,7 +307,7 @@ export function hauptlingExtension(pi, {
     return deduped ? { content: deduped } : undefined;
   });
   pi.on('turn_end', (e, ctx) => {
-    report(ctx);
+    reportUsage(ctx);
     const calls = turnCalls.length ? turnCalls : (e?.toolResults || []).map(r => ({ toolName: r?.toolName }));
     turnCalls = [];
     const nudge = serialReads.onTurnEnd(calls);
@@ -301,7 +320,7 @@ export function hauptlingExtension(pi, {
     };
   });
   pi.on('agent_settled', async (_e, ctx) => {
-    await report(ctx, true);
+    await reportUsage(ctx, true);
     const r = await hook('agent_settled', ctx);
     // Mail that arrived as the run ended: a new run with it (pi starts it once every settled handler is done).
     if (r?.block) pi.sendUserMessage(wrap(r.block));

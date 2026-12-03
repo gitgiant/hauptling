@@ -6,7 +6,7 @@
 - Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
-- Browser, layout: Dashboard layout, Host info (+ debug), Header tidy-up, Start progress, favicon.
+- Browser, layout: Dashboard layout, Host info (+ debug), Start progress, favicon.
 - Browser, controls: Queue priority, Update from the dashboard, Unstick, gate/automerge, host gate chip, Usage refresh, Sign in/out, Disabling a vendor.
 - Browser, other: Several hosts part 3, Delegators on the dashboard, Typing feels instant, Web terminal size, Scrollback, Parking screen.
 - Real TUIs/Docker: Parking, Paused workers give way, Starts never stay stuck, Standing checks, No stuck agents, lifecycle controls.

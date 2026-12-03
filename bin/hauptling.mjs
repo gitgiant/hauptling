@@ -575,15 +575,8 @@ async function main() {
         summary = f.summary ?? summary;
         if (decisions == null && typeof f.decisions === 'string') decisions = f.decisions;
       }
-      if (decisions == null && existsSync('.hauptling/decisions.md')) {
-        try { decisions = readFileSync('.hauptling/decisions.md', 'utf8'); } catch {}
-      }
-      if (!summary && body.status === 'question') summary = body.questions[0] || '';
-      const r = await call('report', { text: summary, ...body, ...(decisions != null ? { decisions } : {}) });
-      if (r.note) return out(r.note);
-      if (r.status === 'partial') return out(`Reported as partial. Pushed ${r.branch} at ${r.sha.slice(0, 8)}; a PR is opened but nothing merges. Your delegator replies with what to do next.`);
-      const warn = r.warning ? `\n${r.warning}` : '';
-      return out((r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. Stay available for follow-up messages.` : 'Reported (no commits ahead of base, nothing pushed).') + warn);
+      const { submitReport } = await import('../src/worker-actions.mjs');
+      return out(await submitReport({ summary, ...body, decisions }));
     }
     case 'review': {
       const [sub, agent] = args._;
@@ -654,8 +647,8 @@ async function main() {
       return out(flow.HELP);
     }
     case 'ask': {
-      if (!args.choice?.length) throw new Error('Give at least one --choice (the user can still answer freely via Other…)');
-      return out((await call('ask', { question: text(), choices: args.choice })).note);
+      const { askUser } = await import('../src/worker-actions.mjs');
+      return out(await askUser({ question: text(), choices: args.choice }));
     }
     case 'test': {
       const [sub, id, file] = args._;

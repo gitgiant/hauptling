@@ -1271,3 +1271,6 @@ Decided by the user, 2026-12-03, from today's eight local workers (items numbere
 - Decided while building: map and review tests wait for the specific start, gate job or completion they rely on, with a bounded timeout. The shared fixed-delay fixture stays available to other suites.
 - The turn-budget fixture dates synthetic turns against the recorded review-round boundary. The busy-broker fixture forces the first health probe to fail after the stall so success proves the client retried.
 - Watchdog tests take the simulated poll time from the recorded step or last-seen timestamp, so minute counts are exact under load and clock adjustments.
+
+- **Decided while building, (2):** pi and the CLI share the report and ask handlers, the broker client, and the result text. The broker validates report fields and text limits. Pi accepts `questions` for a question report and reads `.hauptling/decisions.md` from the worker checkout like the CLI.
+- **Unverified live, (2):** after rebuilding the worker image, check that a local pi session exposes `report` and `ask` and receives an answer after asking.
