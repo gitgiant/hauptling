@@ -8,7 +8,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { settle, tempClones, waitFor } from './clone-fixture.mjs';
 import { readScreen, SCREENS, QUIET_BUDGETS } from '../src/screens.mjs';
 import { HOOK_EVENTS, canInject } from '../src/vendors.mjs';
 
@@ -177,17 +177,20 @@ test('quota parks the implementer until its pool resets, then resumes from the k
   assert.equal(core.usageSummary().vendors.find(v => v.vendor === 'agy').pools.find(p => p.pool === '3p').inReserve, false);
 });
 
-test('quota re-queues a clean pinned implementer on another vendor with its existing checkout', async () => {
+test('quota re-queues a clean pinned implementer on another vendor with its existing checkout', async (t) => {
+  // The limit screen says "resets 4pm (UTC)": read against a late-afternoon clock the reset is minutes away and the balancer waits
+  // instead of re-queuing. Pin the clock well before the reset so the test does not depend on the time of day.
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-03T08:00:00Z'));
   const { core, row, id, db, host, quiet, clones } = await setup({ vendor: 'claude', work: () => false });
   const before = row();
   const head = clones.head(before);
   host.screen = fixture('claude-limit');
   quiet(3);
   await core.watch();
-  await settle();
-  const alias = db.prepare('SELECT new FROM aliases WHERE old = ?').get(id);
+  // Wait for the re-queue itself: a fixed settle is too short on a loaded host.
+  const alias = await waitFor(() => db.prepare('SELECT new FROM aliases WHERE old = ?').get(id), 'the re-queued alias');
   assert.ok(alias);
-  const moved = db.prepare('SELECT * FROM agents WHERE id = ?').get(alias.new);
+  const moved = await waitFor(() => db.prepare("SELECT * FROM agents WHERE id = ? AND state = 'working'").get(alias.new), 'the moved agent to start');
   assert.notEqual(moved.vendor, before.vendor);
   assert.equal(moved.state, 'working');
   assert.equal(moved.branch, before.branch);
