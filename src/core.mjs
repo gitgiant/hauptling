@@ -246,7 +246,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
   const later = (what, fn) => Promise.resolve().then(fn).catch(e => log(`${what}: ${e.message}`));
   const changing = new Set();
-  const advancingReports = new Set();
+  const advancingReports = new Map();
   /** Workers currently compacting before fix-round delivery: id → { sentAt, stoppedAt, sessionStartedAt }. */
   const compacting = new Map();
   /** Workers with a detached over-threshold fix wake in flight (compacting or restarting fresh). */
@@ -3672,10 +3672,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     targets: mergeTargets({ clone, repoClone, github, slug: (a) => githubSlug(a.repo) }),
   });
 
-  async function advanceReport(id, trigger) {
-    advancingReports.add(id);
-    try { return await landing.advance(id, trigger); }
-    finally { advancingReports.delete(id); }
+  function advanceReport(id, trigger) {
+    const pending = landing.advance(id, trigger);
+    advancingReports.set(id, pending);
+    const clear = () => {
+      if (advancingReports.get(id) === pending) advancingReports.delete(id);
+    };
+    pending.then(clear, clear);
+    return pending;
   }
 
   function gateRecoveryHeld(a) {
