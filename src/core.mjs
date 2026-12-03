@@ -2587,10 +2587,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const base = a.base || def;
     // Saved as soon as it is known: a start cut short after this still leaves a row report and recovery can use.
     if (base !== a.base && agentRow(a.id)?.base !== base) update(a.id, { base });
+    // Recheck queued dependency heads before using any of them as a checkout ref.
+    if (!restart && a.stack && !a.stack_base) return checkoutStack({ ...a, base });
     const from = restart && await clone.pushed(a) ? a.branch : a.start_from || base;
     await clone.checkout(a, from, { fetch: false });
-    // A plan task released onto unmerged dependencies: their heads (PRD "Software Factory" part 2).
-    if (!restart && a.stack && !a.stack_base) return checkoutStack({ ...a, base });
     return { ...a, base };
   }
 
@@ -2678,11 +2678,26 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     agents.fail(a.id, { report: String(why).slice(0, 600), step_error: stepError, idle: 0 });
     cancelAgentTests(a.id, 'failed');
     emit(a.delegator, a.id, 'failed', text, now(), data);
+    emitPlanSpawnFailure(a, why);
     if (a.role === 'rebaser') {
       const impl = agentRow(a.depends_on);
       if (impl && A.reported(impl)) wakeImplAfterRebaser(impl, a.id, `Rebaser ${a.id} failed to start (${why})`).catch(e => log(`rebaser fallback ${impl.id}: ${e.message}`));
     }
     startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
+  }
+  function emitPlanSpawnFailure(a, error) {
+    if (!A.spawning(a) || a.unpark || !a.plan || !a.task) return;
+    if (a.role === 'tests') {
+      const impl = taskAgent(a.plan, a.task);
+      if (A.waiting(impl) && impl.depends_on === a.id) {
+        const report = `Test writer ${a.id} failed to start: ${shortError(error)}`;
+        agents.fail(impl.id, { report, step_error: report, idle: 0 });
+        setStatus(impl.id, report.slice(0, STATUS_MAX));
+      }
+    }
+    emit(a.delegator, a.id, 'plan-step-failed',
+      `${a.id} (plan ${a.plan}, task ${a.task}): ${shortError(error)}. Retry with \`hauptling plan retry ${a.plan} ${a.task}\`.`,
+      now(), { plan: a.plan, task: a.task, error: String(error).slice(0, 400) });
   }
   /** A start that ran on after its agent was failed (watchdog) or killed: the container it made goes, and a killed one's clone. */
   async function abandon(a) {
@@ -2804,6 +2819,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       cancelAgentTests(a.id, 'failed');
       if (a.slot) await host.stopWorker(a.slot, a.id).catch(e => log(`stop ${a.id}: ${e.message}`));
       emit(a.delegator, a.id, 'failed', `${a.id} failed: ${why}. \`hauptling restart ${a.id}\` continues it (clone and branch kept), or spawn it again.`, now(), { cause: 'start-stuck', step: a.step || 'starting' });
+      emitPlanSpawnFailure(a, why);
       await startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
     }
   }
@@ -4496,15 +4512,45 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * are merged in), recorded as `stack` and `stack_base`. Merge conflict: it waits for them to land instead.
    */
   async function checkoutStack(a) {
-    const heads = Object.entries(JSON.parse(a.stack));
+    const saved = Object.entries(JSON.parse(a.stack));
+    const heads = [];
+    const missing = [];
+    for (const [name, branch] of saved) {
+      const present = await clone.pushed({ ...a, branch });
+      const dep = taskAgent(a.plan, name);
+      if (A.merged(dep)) continue;
+      if (present) heads.push([name, branch]);
+      else missing.push({ name, branch, dep: dep?.branch === branch ? dep : null });
+    }
+    const fromBase = heads.length !== saved.length;
+    if (fromBase) await clone.fetch(a, a.base);
+    const baseRef = `origin/${a.base}`;
+    const slug = githubSlug(a.repo);
+    for (const { name, branch, dep } of missing) {
+      if (dep?.sha && await clone.contains(a, dep.sha, baseRef)) continue;
+      if (dep?.pr_number && slug) {
+        // GitHub can delete a squash-merged branch before the broker sees the PR's new state.
+        const pr = await github.prView(slug, dep.pr_number).catch(() => null);
+        if (pr?.state === 'MERGED' && pr.mergeCommit?.oid && await clone.contains(a, pr.mergeCommit.oid, baseRef)) continue;
+      }
+      throw new Error(`Dependency ${name}'s branch ${branch} is missing and its commit${dep?.sha ? ` ${dep.sha.slice(0, 12)}` : ''} could not be found on ${a.base}`);
+    }
+    const from = fromBase ? null : (heads[0]?.[1] ?? null);
+    await clone.checkout(a, from ?? a.base, { fetch: false });
+    if (!heads.length) {
+      const fields = { start_from: null, stack: null, stack_base: null };
+      update(a.id, fields);
+      return { ...a, ...fields };
+    }
     let shas, base;
-    try { ({ shas, start: base } = await clone.stack(a, heads)); }
+    try { ({ shas, start: base } = await clone.stack(a, heads, { fromBase })); }
     catch (e) {
       if (!e.conflict) throw e;
       throw Object.assign(new Error(`${heads.map(([n]) => n).join(' and ')} don't merge cleanly (${e.conflict}: ${shortError(e.message)}); it starts once they land on ${a.base}`), { stackWait: true });
     }
-    update(a.id, { stack: JSON.stringify(shas), stack_base: base });
-    return { ...a, stack: JSON.stringify(shas), stack_base: base };
+    const fields = { start_from: from, stack: JSON.stringify(shas), stack_base: base };
+    update(a.id, fields);
+    return { ...a, ...fields };
   }
   /** Its dependency heads conflicted: back to waiting, to start from base once they have all merged. */
   function stackWait(a, e) {
@@ -4526,7 +4572,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!deps.length) return scope;
     const lines = deps.map(n => {
       const d = taskAgent(a.plan, n);
-      const where = A.merged(d) ? `merged into ${a.base}` : stack[n] ? `its head ${/^[0-9a-f]{40}$/.test(stack[n]) ? stack[n].slice(0, 8) : stack[n]} is in your branch` : 'in your branch through another task';
+      const where = A.merged(d) ? `merged into ${a.base}` : stack[n] ? `its head ${/^[0-9a-f]{40}$/.test(stack[n]) ? stack[n].slice(0, 8) : stack[n]} is in your branch` : 'included in your starting branch';
       const map = planTasks(p).find(t => t.name === n)?.map;
       const files = map ? `\n  A map task: its digest is ${MAP_FILES}/${n}/digest.txt${map.script ? ` (its ledger: ${MAP_FILES}/${n}/ledger.jsonl)` : ''}.` : '';
       return `- ${n} (${d?.id || 'no agent'}, ${where}): ${d?.report || '(no report yet)'}${files}`;
