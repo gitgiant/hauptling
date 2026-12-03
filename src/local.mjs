@@ -635,8 +635,23 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const out = [];
     for (const ep of eps) {
       await check(ep);
-      const r = await call('test', { endpoint: ep.name, messages: [{ role: 'user', content: 'Reply with the single word OK.' }], maxTokens: 8, timeoutMs: 120e3 });
-      out.push({ endpoint: ep.name, ...r });
+      // Find a job the endpoint actually serves (preferring decision for decision models, then other real jobs).
+      const jobsWithModels = [];
+      for (const job of JOBS) {
+        const st = stateOf(ep.name);
+        if (st.up && st.models.some(m => jobAllows(ep, job, m.id) && (m.loaded || ep.models[m.id]?.load))) {
+          jobsWithModels.push(job);
+        }
+      }
+      // decision first (cheap), then the rest.
+      const jobs = ['decision', ...JOBS.filter(j => j !== 'decision')];
+      const job = jobsWithModels.find(j => jobs.includes(j)) ?? null;
+      if (!job) {
+        out.push({ endpoint: ep.name, fallback: 'no model', detail: 'no job with a usable model' });
+        continue;
+      }
+      const r = await call(job, { endpoint: ep.name, messages: [{ role: 'user', content: 'Reply with the single word OK.' }], maxTokens: 8, timeoutMs: 120e3 });
+      out.push({ endpoint: ep.name, testJob: job, ...r });
     }
     return out;
   }
@@ -683,4 +698,4 @@ export function listText(r) {
 /** `hauptling local test` as text. */
 export const testText = (rows) => rows.map(r => (r.fallback
   ? `${r.endpoint}: no answer (${r.fallback}${r.detail ? `: ${r.detail}` : ''})`
-  : `${r.endpoint}: ${r.model} answered "${r.text.slice(0, 40)}" in ${r.ms} ms (${r.tokens} tokens)`)).join('\n');
+  : `${r.endpoint}: ${r.model} (${r.testJob}) answered "${r.text.slice(0, 40)}" in ${r.ms} ms (${r.tokens} tokens)`)).join('\n');

@@ -158,7 +158,7 @@ test('pause: queued and new calls take the fallback at once; job off likewise', 
   local.setJob('triage', true);
   assert.equal((await local.call('triage', { messages: msg('x') })).text, 'OK');
   assert.throws(() => local.setJob('nap', false), /Unknown job/);
-  assert.match(testText(await local.test()), /desk: qwen answered "OK" in \d+ ms/);
+  assert.match(testText(await local.test()), /desk: qwen \(\w+\) answered "OK" in \d+ ms/);
 });
 
 test('proxy: worker token required; JSON and streams pass through; usage per agent; paused → 503', async (t) => {
@@ -208,4 +208,43 @@ test('config: checkEndpoint and the override file', () => {
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).local.endpoints, [{ name: 'desktop', url: 'http://desktop:9932', api: 'openai' }]);
   setLocalEndpoint('desktop', null, file);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).local.endpoints, []);
+});
+
+/** A fake llama.cpp server advertising a single decision model (kev-9b). */
+async function fakeDecisionOnly(delayMs = 0) {
+  const seen = [];
+  const s = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const url = new URL(req.url, 'http://x');
+    const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (url.pathname === '/v1/models') return json(200, { data: [{ id: 'kev-9b', status: { value: 'loaded', args: ['--ctx-size', '0'] } }] });
+    if (url.pathname === '/props') return json(200, { default_generation_settings: { n_ctx: 32768 } });
+    if (url.pathname === '/v1/chat/completions') {
+      const body = JSON.parse(raw);
+      seen.push({ body });
+      await wait(Number(body.messages?.[0]?.delay ?? delayMs));
+      return json(200, { model: body.model, choices: [{ message: { content: 'OK' } }, { finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 1 } });
+    }
+    json(404, { error: 'nope' });
+  });
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
+}
+
+test('test: an endpoint with only decision job finds and uses it, reports the job', async (t) => {
+  const f = await fakeDecisionOnly();
+  t.after(f.close);
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh();
+  // The endpoint only serves 'decision'; test() must find it instead of failing.
+  const r = await local.test();
+  assert.equal(r[0].endpoint, 'desk');
+  assert.equal(r[0].testJob, 'decision');
+  assert.equal(r[0].model, 'kev-9b');
+  assert.equal(r[0].text, 'OK');
+  assert.ok(r[0].ms >= 0);
+  // Verify testText includes the job.
+  const txt = testText(r);
+  assert.match(txt, /kev-9b \(decision\)/);
 });
