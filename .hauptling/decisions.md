@@ -2,4 +2,4 @@
 - Followups and questions over 300 chars are still refused ("say less"); the brief covers report text only.
 - Root cause of the push-failure followup bug: `clone.lsRemote` was never on the clone API, so the check threw and was swallowed. Added `clone.remoteSha(a, branch)`.
 - Tests: core `report:` (question-path warning; push-failed followup dropped now that the branch is pushed in the fixture).
-- Pre-existing failure, not touched: test/structured-report.test.mjs "pi worker tools submit literal text…" fails on main too.
+- The pi worker test asserted the old 301-char refusal in test/structured-report.test.mjs; removed it, since over-long reports are now trimmed and warned (core test covers that). It was the gate's one failure.
