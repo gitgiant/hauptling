@@ -8,12 +8,13 @@ import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, piMcpConfig, pr
 import {
   BRIEF_GUARD_MAX, GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, READ_MANY_MAX, READ_MANY_SCHEMA,
   SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, formatReadMany, guardContent, guardMaxFor, guardText,
-  hookRaw, normalizePath, parseHookOutput, usagePayload, wrap,
+  hookRaw, isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap,
 } from '../src/pi/worker.mjs';
 import { detectCodegraph, hauptlingExtension, readFileRange } from '../src/pi/hauptling.mjs';
 import contextGuard from '../src/pi/context-guard.mjs';
 import {
-  BRIEF_CONTEXT_MAX_CHARS, BRIEF_CONTEXT_MAX_LINES, boundLines, extractBriefTerms, isExploreMiss, localRelevantContext,
+  BRIEF_CONTEXT_MAX_CHARS, BRIEF_CONTEXT_MAX_LINES, RELEVANT_HEADING, boundLines, extractBriefTerms, isExploreMiss,
+  localRelevantContext, relevantCharBudget,
 } from '../src/pi/brief-context.mjs';
 import { SERVER as CODEGRAPH_SERVER } from '../src/codegraph.mjs';
 import { DEFAULT_WORKER_CTX, localVendor, withLocalVendor, workerLocalEnv } from '../src/local.mjs';
@@ -696,4 +697,118 @@ test('brief context: extracts paths/symbols, bounds lines+chars closing fences, 
   assert.equal(allMissing, '');
 
   assert.equal(await localRelevantContext('', async () => 'x'), '');
+});
+
+test('pi-native read truncation is never cached and aborted read_many batches discard staged cache entries', async () => {
+  // 1. Pi-native truncation metadata (2,100 blank lines + LAST: pi returns lines 1-2000, ~2,061 chars < GUARD_MAX,
+  //    with details.truncation.truncated = true). Must NOT be recorded, so subsequent read_many/read are not suppressed.
+  const blankPlusLast = `${'\n'.repeat(2100)}LAST\n`;
+  const piTruncatedOutput = `${'\n'.repeat(1999)}\n\n[Showing lines 1-2000 of 2101. Use offset=2001 to continue.]`;
+  assert.ok(piTruncatedOutput.length < GUARD_MAX, 'passes contextGuard untouched');
+  assert.equal(isTruncatedRead([{ type: 'text', text: piTruncatedOutput }], { truncation: { truncated: true, truncatedBy: 'lines', totalLines: 2101, outputLines: 2000, firstLineExceedsLimit: false } }), true);
+  assert.equal(isTruncatedRead([{ type: 'text', text: '[Line 1 exceeds 50KB]' }], { truncation: { truncated: true, firstLineExceedsLimit: true } }), true);
+  assert.equal(isTruncatedRead([{ type: 'text', text: 'full content' }], { truncation: { truncated: false, firstLineExceedsLimit: false } }), false);
+
+  const files = {
+    '/work/src/blanks.txt': blankPlusLast,
+    '/work/src/first.mjs': 'export const first = 1;\n',
+    '/work/src/second.mjs': 'export const second = 2;\n',
+  };
+  const { pi, ctx, fire, tools } = fakePi();
+  contextGuard(pi);
+  hauptlingExtension(pi, {
+    run: async () => '',
+    readFile: (p) => files[p],
+    stat: (p) => (p in files ? `1:${files[p].length}` : null),
+  });
+
+  await fire('turn_start'); // turn 1
+  const nativeTrunc = await fire('tool_result', {
+    toolName: 'read',
+    input: { path: 'src/blanks.txt' },
+    content: [{ type: 'text', text: piTruncatedOutput }],
+    details: { truncation: { truncated: true, truncatedBy: 'lines', totalLines: 2101, outputLines: 2000, firstLineExceedsLimit: false } },
+  });
+  assert.equal(nativeTrunc, undefined, 'passes through contextGuard and hauptling without error');
+
+  // Retrying the same range via read_many (or built-in read) must NOT return "unchanged since your read at turn 1".
+  await fire('turn_start'); // turn 2
+  const retryMany = await tools.read_many.execute('rm1', { reads: [{ path: 'src/blanks.txt' }] }, undefined, undefined, ctx);
+  assert.doesNotMatch(retryMany.content[0].text, /unchanged since your read/, 'pi-native truncation did not suppress read_many');
+  const retryRead = await fire('tool_result', {
+    toolName: 'read',
+    input: { path: 'src/blanks.txt' },
+    content: [{ type: 'text', text: piTruncatedOutput }],
+    details: { truncation: { truncated: true, truncatedBy: 'lines', totalLines: 2101, outputLines: 2000, firstLineExceedsLimit: false } },
+  });
+  assert.equal(retryRead, undefined, 'pi-native truncation did not suppress subsequent built-in read');
+
+  // firstLineExceedsLimit also never caches.
+  await fire('tool_result', {
+    toolName: 'read',
+    input: { path: 'src/first.mjs', offset: 1, limit: 1 },
+    content: [{ type: 'text', text: '[Line 1 exceeds 50KB]' }],
+    details: { truncation: { truncated: true, firstLineExceedsLimit: true } },
+  });
+  const afterFirstLine = await tools.read_many.execute('rm2', { reads: [{ path: 'src/first.mjs', offset: 1, limit: 1 }] }, undefined, undefined, ctx);
+  assert.doesNotMatch(afterFirstLine.content[0].text, /unchanged since your read/);
+  assert.match(afterFirstLine.content[0].text, /1\texport const first = 1;/);
+
+  // 2. Aborting read_many while reading the second of two files must discard the staged record for the first file.
+  const ac = new AbortController();
+  let readCount = 0;
+  const { pi: pi2, ctx: ctx2, fire: fire2, tools: tools2 } = fakePi();
+  hauptlingExtension(pi2, {
+    run: async () => '',
+    stat: (p) => (p in files ? `1:${files[p].length}` : null),
+    readRange: async (p, { signal }) => {
+      readCount += 1;
+      if (p.endsWith('second.mjs')) {
+        ac.abort();
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return { lines: files[p].trimEnd().split('\n'), hasMore: false, totalLines: 1, sig: `1:${files[p].length}` };
+    },
+  });
+
+  await fire2('turn_start'); // turn 1: first.mjs finishes, second.mjs aborts -> batch rejects without returning either file.
+  await assert.rejects(
+    tools2.read_many.execute('ab-batch', { reads: [{ path: 'src/first.mjs' }, { path: 'src/second.mjs' }] }, ac.signal, undefined, ctx2),
+    (err) => err?.name === 'AbortError',
+  );
+  assert.equal(readCount, 2);
+
+  // Turn 2: retrying first.mjs alone must return its actual content, NOT "unchanged since your read at turn 1".
+  await fire2('turn_start'); // turn 2
+  const afterAbort = await tools2.read_many.execute('retry-first', { reads: [{ path: 'src/first.mjs' }] }, undefined, undefined, ctx2);
+  assert.doesNotMatch(afterAbort.content[0].text, /unchanged since your read/, 'aborted batch did not cache first item');
+  assert.match(afterAbort.content[0].text, /1\texport const first = 1;/);
+
+  // Turn 3: now that turn 2 delivered first.mjs, repeating it DOES dedupe at turn 2.
+  await fire2('turn_start'); // turn 3
+  const afterSuccess = await tools2.read_many.execute('dedupe-first', { reads: [{ path: 'src/first.mjs' }] }, undefined, undefined, ctx2);
+  assert.match(afterSuccess.content[0].text, /unchanged since your read at turn 2/);
+});
+
+test('relevantCharBudget: budgets snippets against assembled brief length and omits when room is exhausted', async () => {
+  assert.equal(relevantCharBudget('short brief'), BRIEF_CONTEXT_MAX_CHARS);
+  const longBase = 'a'.repeat(15600);
+  const budget = relevantCharBudget(longBase);
+  assert.equal(budget, BRIEF_GUARD_MAX - longBase.length - RELEVANT_HEADING.length);
+  assert.ok(longBase.length + RELEVANT_HEADING.length + budget === BRIEF_GUARD_MAX);
+
+  // Near-full brief leaves < 256 chars: returns 0 and skips codegraph invocation entirely.
+  const almostFull = 'a'.repeat(BRIEF_GUARD_MAX - 100);
+  assert.equal(relevantCharBudget(almostFull), 0);
+  let called = 0;
+  const skipped = await localRelevantContext('Edit src/pi/worker.mjs', async () => { called += 1; return 'hit'; }, { baseBrief: almostFull });
+  assert.equal(skipped, '');
+  assert.equal(called, 0, 'skips codegraph when assembled brief has no room for snippets');
 });

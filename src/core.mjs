@@ -2267,20 +2267,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const impl = a.role === 'review' && !a.session_id ? agentRow(a.depends_on) : null;
     const preface = restart && !(impl && previousReview(impl)) ? preamble : null;
     const head = (text) => (preface ? `${preface}\n\n${text}` : text);
+    const baseBrief = head(brief);
     // Kept out of git (and so out of commitFor's `add -A`): the brief, and pnpm's store, which pnpm puts in /work
     // because the clone is a different mount from the worker's home.
     const exclude = `printf '%s\\n' ${CLONE_EXCLUDES.join(' ')} >> "$1/.git/info/exclude"`;
     await host.run(a.slot, ['sh', '-c', `mkdir -p "$(dirname "$0")" && cat > "$0"${newClone ? ` && ${exclude}` : ''}`, briefPath, a.dir],
-      { input: fixText ?? head(brief) });
+      { input: fixText ?? baseBrief });
     // The facts run in the new container before the CLI starts (`beforeLaunch`), then the brief is written again with them.
     const beforeLaunch = ctx && !ctx.facts ? async () => {
       step(a.id, 'computing review facts');
       const facts = await factsWithin(a);
       const again = briefText({ ...a, codegraph: cg, ctx: { ...ctx, facts, factsLate: !facts } });
       await host.run(a.slot, ['sh', '-c', 'cat > "$0"', briefPath], { input: head(again) });
-    } : a.vendor === 'local' && cg && host.workerExec && !['plan', 'verify', 'score', 'review', 'tests'].includes(a.role) ? async () => {
+    } : !fixText && a.vendor === 'local' && cg && host.workerExec && !['plan', 'verify', 'score', 'review', 'tests'].includes(a.role) ? async () => {
       step(a.id, 'finding relevant code');
-      const relevant = await localRelevantContext(a.brief, (argv, timeout) => host.workerExec(a.id, argv, { timeout }).then(x => x.stdout, () => ''));
+      const relevant = await localRelevantContext(a.brief, (argv, timeout) => host.workerExec(a.id, argv, { timeout }).then(x => x.stdout, () => ''), { baseBrief });
       if (!relevant) return;
       const again = briefText({ ...a, codegraph: cg, relevant });
       await host.run(a.slot, ['sh', '-c', 'cat > "$0"', briefPath], { input: head(again) });

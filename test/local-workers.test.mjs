@@ -11,7 +11,7 @@ import { staticSettings } from '../src/settings.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels, setVendorEnabled } from '../src/models.mjs';
-import { guardContent, guardMaxFor } from '../src/pi/worker.mjs';
+import { BRIEF_GUARD_MAX, guardContent, guardMaxFor, guardText } from '../src/pi/worker.mjs';
 import { git, settle, tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
@@ -400,4 +400,79 @@ test('local worker spawn: beforeLaunch computes codegraph "Likely relevant" cont
     null,
     'final brief with Likely relevant passes context guard uncut on first read',
   );
+});
+
+test('local worker spawn: long task brief keeps its ending requirement intact on first read after adding snippets', async () => {
+  const db = openDb(':memory:');
+  const briefs = [];
+  let execCalls = 0;
+  const host = {
+    slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    workRoot: '/hl/work',
+    async run(_user, argv, opts) {
+      if (opts?.input && argv.some(x => String(x).endsWith('brief.md'))) briefs.push(opts.input);
+      return { stdout: '' };
+    },
+    async workerExec() {
+      execCalls += 1;
+      const lines = Array.from({ length: 260 }, (_, i) => `${i + 1}\texport const snippet_${i + 1} = "${'x'.repeat(70)}";`).join('\n');
+      return { stdout: `**\`src/pi/worker.mjs\`**\n\`\`\`js\n${lines}\n\`\`\`` };
+    },
+    async startWorker({ beforeLaunch }) { if (beforeLaunch) await beforeLaunch(); },
+    async tmuxType() {},
+    async stopWorker() {},
+    async pauseWorker() {},
+    async unpauseWorker() {},
+    async restartWorker() { return true; },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+  };
+  const ep = { models: [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const local = createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) });
+  await local.refresh();
+  const models = () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings: staticSettings({ flakyRerun: false }), clone: clones.clone, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 4 });
+
+  // 15,000-character task brief ending with a critical requirement: alone it fits BRIEF_GUARD_MAX,
+  // and adding 20,000+ chars of CodeGraph output must budget snippets so the assembled brief stays <= BRIEF_GUARD_MAX.
+  const endReq = 'CRITICAL_END_REQUIREMENT: preserve backward compatibility for localBrief.';
+  const longTask = `# Update \`normalizeRange\` in \`src/pi/worker.mjs\`\n${'Background detail. '.repeat(785)}\n\n${endReq}`;
+  assert.ok(longTask.length >= 15000 && longTask.length < 16000, `longTask length (${longTask.length}) ~15k`);
+
+  const a = await core.call('spawn', { delegator: d, brief: longTask, mode: 'rule', difficulty: 'easy' });
+  assert.equal(a.vendor, 'local');
+  await settle();
+
+  assert.equal(execCalls, 1);
+  const finalBrief = briefs.at(-1);
+  assert.ok(finalBrief.length <= BRIEF_GUARD_MAX, `assembled brief (${finalBrief.length}) <= ${BRIEF_GUARD_MAX}`);
+  assert.match(finalBrief, /## Likely relevant/, 'still includes budgeted relevant snippets');
+  assert.equal(
+    guardContent([{ type: 'text', text: finalBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')),
+    null,
+    'assembled brief passes contextGuard uncut on first read',
+  );
+  const seenByModel = guardText(finalBrief, guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work'));
+  assert.ok(seenByModel.includes(endReq), 'requirement at the end of a 15k-char task survives first read');
+
+  // Near-full task brief (~22,800 chars + worker notes ~23,800 chars): snippets are omitted so the task stays uncut.
+  await core.call('kill', { agent: a.id });
+  await settle();
+  briefs.length = 0;
+  execCalls = 0;
+  const veryLongReq = 'VERY_LONG_END_REQUIREMENT: never cut this.';
+  const veryLongTask = `# Fix \`src/pi/worker.mjs\`\n${'Detail. '.repeat(2850)}\n${veryLongReq}`;
+  const b = await core.call('spawn', { delegator: d, brief: veryLongTask, mode: 'rule', difficulty: 'easy' });
+  assert.equal(b.vendor, 'local');
+  await settle();
+  assert.equal(execCalls, 0, 'skips codegraph when base brief leaves no snippet budget');
+  const fullBrief = briefs.at(-1);
+  assert.ok(fullBrief.length <= BRIEF_GUARD_MAX, `near-full brief (${fullBrief.length}) <= ${BRIEF_GUARD_MAX}`);
+  assert.doesNotMatch(fullBrief, /## Likely relevant/);
+  assert.equal(guardContent([{ type: 'text', text: fullBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')), null);
+  assert.ok(guardText(fullBrief, guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')).includes(veryLongReq));
 });

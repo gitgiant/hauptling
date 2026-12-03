@@ -4,13 +4,31 @@
  * container before pi starts, and bounds the returned snippets to <= 400 lines total.
  */
 
+import { BRIEF_GUARD_MAX } from './worker.mjs';
+
 /** Maximum lines added to a local worker's brief under "Likely relevant". */
 export const BRIEF_CONTEXT_MAX_LINES = 400;
 /**
- * Maximum characters added under "Likely relevant" so the full `.hauptling/brief.md`
- * (task brief + relevant snippets + worker notes) fits within `BRIEF_GUARD_MAX` on first read.
+ * Maximum characters added under "Likely relevant" when the task brief is short; also budgeted against
+ * the assembled `.hauptling/brief.md` so adding snippets never pushes the brief past `BRIEF_GUARD_MAX`.
  */
 export const BRIEF_CONTEXT_MAX_CHARS = 16000;
+/** Heading inserted before "Likely relevant" snippets in a local worker's brief. */
+export const RELEVANT_HEADING = '\n\n## Likely relevant\n\n';
+/** Minimum snippet character budget worth appending; below this we omit snippets rather than emitting a stub. */
+export const BRIEF_CONTEXT_MIN_CHARS = 256;
+
+/**
+ * Computes the character budget available for "Likely relevant" snippets given the already-assembled
+ * base `.hauptling/brief.md`, so adding snippets never pushes the brief past `guardMax` (and never
+ * exceeds `maxChars`). Returns 0 when the base brief leaves too little room.
+ */
+export function relevantCharBudget(baseBrief, { guardMax = BRIEF_GUARD_MAX, maxChars = BRIEF_CONTEXT_MAX_CHARS, minChars = BRIEF_CONTEXT_MIN_CHARS } = {}) {
+  const baseLen = String(baseBrief || '').length;
+  const avail = Math.min(maxChars, guardMax - baseLen - RELEVANT_HEADING.length);
+  const floor = Math.min(minChars, maxChars);
+  return avail > 0 && avail >= floor ? avail : 0;
+}
 
 const STOP_WORDS = new Set([
   'npm', 'git', 'node', 'test', 'tests', 'run', 'true', 'false', 'null', 'undefined',
@@ -126,7 +144,7 @@ export function cleanExploreOutput(text) {
  */
 export function boundLines(text, maxLines = BRIEF_CONTEXT_MAX_LINES, maxChars = BRIEF_CONTEXT_MAX_CHARS) {
   const clean = String(text || '').replace(/\r\n/g, '\n').trim();
-  if (!clean) return '';
+  if (!clean || maxLines <= 0 || maxChars <= 0) return '';
   const lines = clean.split('\n');
   if (lines.length <= maxLines && clean.length <= maxChars) return clean;
   if (maxLines <= 1) return lines.slice(0, Math.max(0, maxLines)).join('\n').slice(0, maxChars);
@@ -180,7 +198,16 @@ export function isExploreMiss(out, terms = []) {
  * falling back to paths-only explore and per-file `codegraph node` when the combined query misses.
  * Returns bounded markdown (<= `maxLines` lines and <= `maxChars` chars), or '' when nothing relevant is found.
  */
-export async function localRelevantContext(brief, runCmd, { maxLines = BRIEF_CONTEXT_MAX_LINES, maxChars = BRIEF_CONTEXT_MAX_CHARS, maxFiles = 4, timeoutMs = 30e3 } = {}) {
+export async function localRelevantContext(brief, runCmd, {
+  maxLines = BRIEF_CONTEXT_MAX_LINES,
+  maxChars = BRIEF_CONTEXT_MAX_CHARS,
+  baseBrief = undefined,
+  guardMax = BRIEF_GUARD_MAX,
+  maxFiles = 4,
+  timeoutMs = 30e3,
+} = {}) {
+  const effectiveMaxChars = relevantCharBudget(baseBrief ?? brief, { guardMax, maxChars });
+  if (effectiveMaxChars <= 0 || maxLines <= 0) return '';
   const { paths, symbols, query } = extractBriefTerms(brief);
   if (!query) return '';
   const allTerms = paths.length || symbols.length ? [...paths, ...symbols] : query.split(/\s+/).filter(Boolean);
@@ -200,5 +227,5 @@ export async function localRelevantContext(brief, runCmd, { maxLines = BRIEF_CON
     activeTerms = [];
   }
   if (isExploreMiss(out, activeTerms)) return '';
-  return boundLines(cleanExploreOutput(out), maxLines, maxChars);
+  return boundLines(cleanExploreOutput(out), maxLines, effectiveMaxChars);
 }

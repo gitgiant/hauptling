@@ -79,6 +79,13 @@ export function isGuardedContent(content) {
   return Array.isArray(content) && content.some(c => c?.type === 'text' && GUARD_CUT_RE.test(String(c.text ?? '')));
 }
 
+/** True when a built-in `read` tool result was truncated by the context guard or by pi's native read truncation. */
+export function isTruncatedRead(content, details = null) {
+  if (isGuardedContent(content)) return true;
+  const t = details?.truncation;
+  return Boolean(t && (t.truncated || t.firstLineExceedsLimit));
+}
+
 /** Head and tail of a long text with what was cut in between. Returns the text itself when it fits. */
 export function guardText(text, max = GUARD_MAX) {
   const s = String(text ?? '');
@@ -207,6 +214,7 @@ export async function formatReadMany(reads, { cwd = '/', maxChars = READ_MANY_MA
   throwIfAborted(signal);
   if (!Array.isArray(reads) || !reads.length) return 'read_many requires a non-empty reads array.';
   const sections = [];
+  const staged = [];
   let used = 0;
   for (let i = 0; i < reads.length; i++) {
     throwIfAborted(signal);
@@ -301,11 +309,16 @@ export async function formatReadMany(reads, { cwd = '/', maxChars = READ_MANY_MA
     used += sep + sec.length;
     const effectiveSig = res?.sig ?? sig;
     if (truncatedAt == null && !scanLimited && rawSec.length <= itemBudget && effectiveSig != null) {
-      tracker?.record(file, key, turn, effectiveSig);
+      staged.push({ file, key, turn, sig: effectiveSig });
     }
   }
+  throwIfAborted(signal);
   const joined = sections.join('\n\n');
-  return joined.length <= maxChars ? joined : joined.slice(0, maxChars);
+  if (joined.length <= maxChars) {
+    for (const r of staged) tracker?.record(r.file, r.key, r.turn, r.sig);
+    return joined;
+  }
+  return joined.slice(0, maxChars);
 }
 
 /** Text Hauptling injects (mail, test results), marked so the model and the transcript parser tell it apart. */

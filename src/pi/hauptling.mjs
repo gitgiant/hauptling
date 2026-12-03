@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
   HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, createReadTracker, createSerialReadTracker,
-  formatReadMany, hookRaw, isGuardedContent, normalizePath, normalizeRange, parseHookOutput,
+  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput,
   unchangedMessage, usagePayload, wrap,
 } from './worker.mjs';
 
@@ -279,7 +279,7 @@ export function hauptlingExtension(pi, {
         const sig = await stat(file);
         const prev = reads.check(file, key, sig);
         if (prev) deduped = [{ type: 'text', text: unchangedMessage(e.input.path, label, prev.turn) }];
-        else if (sig != null && !isGuardedContent(e?.content)) reads.record(file, key, Math.max(1, turn), sig);
+        else if (sig != null && !isTruncatedRead(e?.content, e?.details)) reads.record(file, key, Math.max(1, turn), sig);
       }
     }
     const r = await hook('tool_result', ctx, name);
