@@ -56,13 +56,23 @@ test('parseJunit: falls back to the only available frame when no test file', () 
   assert.equal(r.failures[0].loc, '');
 });
 
-test('parseJunit: normalises multiple file:// paths', () => {
+test('parseJunit: picks first test file among multiple frames', () => {
   const xml = `<testsuite><testcase classname="foo" name="bar"><failure>at file:///work/src/utils.mjs:10
+   at file:///work/test/foo.test.mjs:5
    at file:///work/src/main.mjs:20</failure></testcase></testsuite>`;
   const r = parseJunit(xml);
   assert.equal(r.failed, 1);
-  // Prefer the second frame (deeper in the call stack = more likely the test-adjacent one)
-  assert.equal(r.failures[0].loc, 'src/main.mjs:20');
+  // Picks the first test file frame
+  assert.equal(r.failures[0].loc, 'test/foo.test.mjs:5');
+});
+
+test('parseJunit: skips JS identifiers like TestContext from "at TestContext.<anonymous>"', () => {
+  const xml = `<testsuite><testcase classname="foo" name="bar"><failure>TestContext.<anonymous> (file:///work/test/x.test.mjs:227:10)
+    at Object.<anonymous> (file:///work/test/x.test.mjs:240:3)</failure></testcase></testsuite>`;
+  const r = parseJunit(xml);
+  assert.equal(r.failed, 1);
+  // Skips TestContext (no valid path), picks the first real test file
+  assert.equal(r.failures[0].loc, 'test/x.test.mjs:227:10');
 });
 
 test('parseJunit: handles empty/missing failure', () => {

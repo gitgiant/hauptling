@@ -19,24 +19,54 @@ const normaliseLoc = (raw) => {
   return s;
 };
 
-/** Find the best loc match from a failure text.
- *  Prefer frames that look like test file paths over node:internal frames. */
-const bestLoc = (text) => {
-  const rawMatches = [];
-  // Match both "at file://..." and "at /..." and bare "word:line" patterns
-  const re = /at\s+(?:file:\/\/)?(\S+?(?::\d+(?::\d+)?))|((\S+?\.\w+:\d+(?::\d+)?))/g;
+/** Check if a path looks like a test file (*.test.*, *.spec.* or under test/). */
+const isTestFile = (p) => /\.test\./.test(p) || /\.spec\./.test(p) || /^test\//.test(p);
+
+/** Check if a raw match is a valid file path (not a bare JS identifier). */
+const isValidPath = (p) => p && (p.includes('/') || p.includes('\\') || /\.\w+:\d+/.test(p));
+
+/** Collect all raw loc candidates from a failure text, in order. */
+const collectLocs = (text) => {
+  const results = [];
+  // Match "at path:line" and "at file://path:line" patterns
+  const atRe = /at\s+(file:\/\/)?([\S]*?)(?::(\d+)(?::(\d+))?)/g;
   let m;
-  while ((m = re.exec(text)) !== null) {
-    rawMatches.push(m[1] || m[2] || m[3] || '');
+  while ((m = atRe.exec(text)) !== null) {
+    const raw = m[2] || '';
+    if (isValidPath(raw)) {
+      const loc = normaliseLoc(raw);
+      const line = m[3];
+      const col = m[4];
+      results.push(line ? `${loc}:${line}${col ? `:${col}` : ''}` : loc);
+    }
   }
-  if (!rawMatches.length) return '';
-  // Prefer frames that are not node:internal
-  const isInternal = (s) => s.startsWith('node:internal/') || s.includes('node:internal/');
-  const candidates = rawMatches.filter((s) => !isInternal(s));
-  const pick = candidates.length ? candidates : rawMatches;
-  // Pick the last (deepest in call stack = closest to the actual failure)
-  let best = pick[pick.length - 1];
-  return normaliseLoc(best);
+  // If no "at"-prefixed matches, also try bare paths like (file:///work/...:line) or (path:line)
+  if (!results.length) {
+    const bareRe = /\(?(file:\/\/|\/)?([\S]*?)(?::(\d+)(?::(\d+))?)\)/g;
+    while ((m = bareRe.exec(text)) !== null) {
+      const raw = (m[1] ? m[1] : '') + (m[2] || '');
+      if (raw && isValidPath(raw)) {
+        const loc = normaliseLoc(raw);
+        const line = m[3];
+        const col = m[4];
+        results.push(line ? `${loc}:${line}${col ? `:${col}` : ''}` : loc);
+      }
+    }
+  }
+  return results;
+};
+
+/** Find the best loc match from a failure text.
+ *  Prefer the FIRST test file frame over node:internal and other frames. */
+const bestLoc = (text) => {
+  const allLocs = collectLocs(text);
+  if (!allLocs.length) return '';
+  // Prefer the first test file
+  const testFile = allLocs.find(isTestFile);
+  if (testFile) return testFile;
+  // Fall back to the first valid loc (filtering node:internal first)
+  const nonInternal = allLocs.filter((s) => !s.startsWith('node:internal/'));
+  return nonInternal.length ? nonInternal[0] : allLocs[0];
 };
 
 export function parseJunit(xml) {
