@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
@@ -25,7 +25,7 @@ function fakeHost() {
     async tmuxType(user, session, text) { typed.push([session, text]); },
     async stopWorker(user, session) { calls.push(['kill', session]); },
     async tmuxAlive() { return true; },
-    async tmuxCapture() { return ''; },
+    async tmuxCapture(user, id) { return state[id] || ''; },
     attachArgv: () => [],
     async hostGit() { return 'main'; },
   };
@@ -191,6 +191,25 @@ test('a killed reviewer is replaced; killing the implementer closes its reviewer
   assert.equal(row(id).review_state, 'reviewing');
   await core.call('kill', { agent: id }); await settle();
   assert.equal(row(second).state, 'closed');
+});
+
+test('a quota-blocked reviewer is replaced on another vendor even when pinned', async () => {
+  const { core, row, as, claim, pass, spawnImpl, host, db } = await setup();
+  const id = await spawnImpl({ review: true, reviewVendor: 'agy', reviewModel: 'claude-opus-5-5-medium' });
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const first = row(id).reviewer;
+  assert.equal(row(first).vendor, 'agy');
+  assert.equal(row(first).state, 'working');
+  host.state[first] = readFileSync(new URL('./fixtures/screens/agy-third-party-limit.txt', import.meta.url), 'utf8');
+  await core.watch(Date.now() + 3 * 60e3);
+  await settle();
+  const next = row(row(id).reviewer);
+  assert.equal(row(first).state, 'killed');
+  assert.equal(row(id).review_state, 'reviewing');
+  assert.notEqual(next.vendor, 'agy');
+  assert.equal(next.state, 'working');
+  assert.equal(db.prepare("SELECT count(*) n FROM events WHERE agent = ? AND kind = 'stuck'").get(first).n, 0);
 });
 
 test('same vendor when no other is enabled: a different model at the same or a higher tier, said in the event', async () => {

@@ -1,7 +1,7 @@
 // No stuck agents, part 2 (PRD): heartbeat, screen checks, launch record, unstick, the idle nudge.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
@@ -38,14 +38,19 @@ function fakeHost() {
   };
 }
 
-async function setup({ vendor = 'claude' } = {}) {
+async function setup({ vendor = 'claude', model, rules = false, onlyVendor = false, work } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const toasts = [];
-  const clones = tempClones();
-  const core = createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
-  await core.call('delegator.start', { repo: 'x/y', rules: false }); // the watcher's own verdicts, not the rules engine's actions
-  const { id } = await core.call('spawn', { brief: 'task', vendor, mode: 'cheapest' });
+  const clones = tempClones({ work });
+  const models = loadModels(join(tmpdir(), 'none.json'));
+  if (onlyVendor) {
+    for (const [name, spec] of Object.entries(models.vendors)) if (name !== vendor) spec.enabled = false;
+    if (model) models.vendors[vendor].models = models.vendors[vendor].models.filter(m => m.id === model);
+  }
+  const core = createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => models, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  await core.call('delegator.start', { repo: 'x/y', rules });
+  const { id } = await core.call('spawn', { brief: 'task', vendor, model, mode: 'cheapest', allowTier: true });
   await settle();
   const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const who = core.authenticate(row().token, 'ADMIN');
@@ -90,6 +95,123 @@ test('screen table: every fixture names its prompt per vendor; a busy screen nam
   // The older generic words stay a permission fallback (agy's own prompt wording is only partly known).
   assert.equal(readScreen('agy', 'Requesting permission for:\n  git push\nRun this command?').prompt, 'permission');
   for (const v of Object.keys(SCREENS)) for (const k of ['permission', 'trust', 'login', 'limit', 'resize', 'background']) assert.ok(Array.isArray(SCREENS[v][k]), `${v}.${k}`);
+});
+
+test('quota notices take precedence over permission text and parse the reset in each CLI', () => {
+  const at = Date.parse('2026-12-03T14:00:00Z');
+  for (const [vendor, name, reset] of [
+    ['claude', 'claude-limit', '2026-12-03T16:00:00.000Z'],
+    ['codex', 'codex-limit', '2026-12-03T16:05:00.000Z'],
+    ['agy', 'agy-third-party-limit', '2026-12-05T12:51:21.000Z'],
+    ['agy', 'agy-gemini-limit', '2026-12-03T16:04:09.000Z'],
+  ]) {
+    const screen = `${fixture(`${vendor}-permission`)}\n${fixture(name)}`;
+    const view = readScreen(vendor, screen, at);
+    assert.equal(view.prompt, 'limit', name);
+    assert.equal(view.resetsAt, reset, name);
+  }
+});
+
+test('quota parks the implementer until its pool resets, then resumes from the kept clone', async (t) => {
+  const { core, row, id, db, host, quiet } = await setup({ vendor: 'agy', model: 'claude-opus-5-5-medium', onlyVendor: true });
+  const before = row();
+  const at = Date.now();
+  host.screen = fixture('agy-third-party-limit');
+  quiet(3);
+  await core.watch(at);
+  const reset = new Date(at + (46 * 3600 + 51 * 60 + 21) * 1000).toISOString();
+  assert.equal(row().state, 'queued');
+  assert.ok(core.freeSlots(before.vendor).includes(before.slot));
+  assert.equal(row().dir, before.dir);
+  assert.equal(row().branch, before.branch);
+  assert.match(row().unpark, new RegExp(reset));
+  assert.ok(host.calls.includes(`stop ${id}`));
+  const pools = core.usageSummary().vendors.find(v => v.vendor === 'agy').pools;
+  assert.equal(pools.find(p => p.pool === '3p').exhausted, true);
+  assert.equal(pools.find(p => p.pool === '').inReserve, false);
+  assert.equal(pools.find(p => p.pool === '3p').worst.resets_at, reset);
+  assert.match(db.prepare("SELECT text FROM events WHERE kind = 'parked' AND agent = ?").get(id).text, new RegExp(reset));
+  assert.equal(db.prepare("SELECT count(*) n FROM events WHERE kind = 'stuck'").get().n, 0);
+  t.mock.method(Date, 'now', () => Date.parse(reset) + 1);
+  host.screen = fixture('claude-working');
+  await core.startQueued(before.delegator);
+  await settle();
+  assert.equal(row().state, 'working');
+  assert.equal(row().dir, before.dir);
+  assert.equal(core.usageSummary().vendors.find(v => v.vendor === 'agy').pools.find(p => p.pool === '3p').inReserve, false);
+});
+
+test('quota re-queues a clean pinned implementer on another vendor with its existing checkout', async () => {
+  const { core, row, id, db, host, quiet, clones } = await setup({ vendor: 'claude', work: () => false });
+  const before = row();
+  const head = clones.head(before);
+  host.screen = fixture('claude-limit');
+  quiet(3);
+  await core.watch();
+  await settle();
+  const alias = db.prepare('SELECT new FROM aliases WHERE old = ?').get(id);
+  assert.ok(alias);
+  const moved = db.prepare('SELECT * FROM agents WHERE id = ?').get(alias.new);
+  assert.notEqual(moved.vendor, before.vendor);
+  assert.equal(moved.state, 'working');
+  assert.equal(moved.branch, before.branch);
+  assert.equal(moved.dir, before.dir);
+  assert.equal(clones.head(moved), head);
+  assert.ok(host.calls.includes(`start ${moved.id}`));
+});
+
+test('quota keeps an implementer with edits or commits on its original vendor until reset', async () => {
+  for (const commit of [false, true]) {
+    const { core, row, id, db, host, quiet, clones } = await setup({ work: () => false });
+    const before = row();
+    const path = join(clones.path(before), 'unfinished.txt');
+    if (commit) clones.commit(before, { 'unfinished.txt': 'committed work' });
+    else writeFileSync(path, 'uncommitted work');
+    const head = clones.head(before);
+    host.screen = fixture('claude-limit');
+    quiet(3);
+    await core.watch();
+    assert.equal(row().state, 'queued');
+    assert.equal(row().vendor, before.vendor);
+    assert.equal(row().dir, before.dir);
+    assert.equal(clones.head(row()), head);
+    assert.equal(readFileSync(path, 'utf8'), commit ? 'committed work' : 'uncommitted work');
+    assert.equal(db.prepare('SELECT new FROM aliases WHERE old = ?').get(id), undefined);
+  }
+});
+
+test('an unanswered prompt wakes the delegator once after rules ran unstick', async () => {
+  const { db, core, host, row, quiet } = await setup({ rules: true });
+  host.screen = fixture('claude-permission');
+  quiet(3);
+  await core.watch();
+  await core.watch();
+  await core.reconcile();
+  const events = () => db.prepare("SELECT text, quiet FROM events WHERE kind = 'stuck' ORDER BY id").all();
+  assert.deepEqual(events().map(e => e.quiet), [1]);
+  await settle();
+  await core.watch();
+  await core.reconcile();
+  await core.reconcile();
+  assert.deepEqual(events().map(e => e.quiet), [1, 0]);
+  assert.match(events()[1].text, /rules: unstick did not clear it/);
+  assert.match(JSON.parse(row().stuck)[0].text, /rules: unstick did not clear it/);
+});
+
+test('a prompt cleared after unstick does not wake the delegator on the next check', async () => {
+  const { db, core, host, row, quiet } = await setup({ rules: true });
+  host.screen = fixture('claude-permission');
+  quiet(3);
+  await core.watch();
+  await core.watch();
+  await core.reconcile();
+  await settle();
+  host.screen = fixture('claude-working');
+  await core.watch();
+  await core.reconcile();
+  assert.equal(row().state, 'working');
+  assert.equal(row().stuck, null);
+  assert.deepEqual(db.prepare("SELECT quiet FROM events WHERE kind = 'stuck'").all().map(e => e.quiet), [1]);
 });
 
 test('hooks: Claude sends PreToolUse as a heartbeat; it carries no mail', () => {
@@ -158,7 +280,7 @@ test('no activity: unchanged screen past the stall budget → blocked + [stuck];
 });
 
 test('screen checks: a known prompt on an unchanged, quiet screen → blocked: <what> and [stuck] naming it, never answered', async () => {
-  for (const [vendor, name, what] of [['claude', 'claude-trust', 'trust-this-folder dialog'], ['claude', 'claude-login', 'login prompt'], ['claude', 'claude-limit', 'usage-limit notice'], ['claude', 'claude-resize', 'terminal too small'], ['codex', 'codex-permission', 'permission prompt'], ['agy', 'agy-trust', 'trust-this-folder dialog']]) {
+  for (const [vendor, name, what] of [['claude', 'claude-trust', 'trust-this-folder dialog'], ['claude', 'claude-login', 'login prompt'], ['claude', 'claude-resize', 'terminal too small'], ['codex', 'codex-permission', 'permission prompt'], ['agy', 'agy-trust', 'trust-this-folder dialog']]) {
     const { host, core, row, quiet, events } = await setup({ vendor });
     host.screen = fixture(name);
     quiet(3);

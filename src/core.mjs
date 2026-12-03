@@ -61,6 +61,7 @@ const ROTATE_PREAMBLE = `You were restarted fresh to keep your context small. Fi
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
 const UNPAUSE_PREAMBLE = 'You were paused mid-task, and your container was removed to free its slot; you are unpaused now. Check your working tree for unfinished work (an interrupted command or edit) and continue. If you were waiting for an answer to a question, keep waiting: end your turn.';
 const UNPARK_PROMPT = 'You were parked after your report and are back because new mail arrived for you (it comes with this message). Continue from the current state of the branch and working tree.';
+const QUOTA_PARK = 'usage limit: ';
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
@@ -324,17 +325,17 @@ export function createCore({ db, host, github, notify = () => false, models: bas
       if (!a) return;
       // A start that failed before its clone has nothing to restart: a fresh agent instead.
       if (r.action === 'restart') return A.failed(a) && !a.dir && r.rule === 'start' ? respawn(a) : restart({ agent });
-      if (r.action === 'unstick') {
-        const u = await unstick({ agent });
-        if (u.did.length === 1 && u.did[0] === 'nothing wrong') throw new Error(`unstick found nothing to repair (${u.found.join('; ') || a.state})`);
-        return u;
-      }
+      if (r.action === 'unstick') return unstick({ agent });
       if (r.action === 'merge') return merge({ agent, auto: true });
       if (r.action === 'respawn') return respawn(a);
       if (r.action === 'followup') return spawnFollowup(a, r.rule);
       // keep-going: nothing to do; the caller acted on the returned rule.
     };
-    const go = () => act().catch(e => {
+    const go = () => act().then(() => {
+      if (kind === 'stuck' && data.cause && !A.ended(agentRow(agent))) {
+        kvSet(db, `stuck-rule:${agent}`, JSON.stringify({ cause: data.cause, action: r.action }));
+      }
+    }).catch(e => {
       log(`rule ${r.rule} ${agent}: ${e.message}`);
       emit(delegator, agent, kind, `${text.slice(0, 400)} (rules: ${DONE_WORDS[r.action]} failed: ${shortError(e.message)})`, now(), { ...data, rule: undefined, noRule: true, ruleFailed: r.rule });
     });
@@ -1226,7 +1227,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           return { ...a, remote: place.name };
         }
         const slot = slotsFor(a)[0];
-        const dir = `${host.workRoot}/${a.id}`;
+        const dir = a.unpark && a.dir ? a.dir : `${host.workRoot}/${a.id}`;
         const billing = billingFor(a.vendor, a.model);
         agents.spawn(a.id, { slot, dir, billing, auto: null, step: null, step_at: now(), step_error: null });
         return { ...a, ...agentRow(a.id), auto: a.auto };
@@ -1270,7 +1271,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const roomy = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model))));
   const autoOpts = (a) => { if (!a?.auto) return null; try { return JSON.parse(a.auto); } catch { return null; } };
   /** True for unpinned and non-forced pinned spawns (both are held by reserve / re-scored at start); false for forced or unparking. */
-  const headroomGated = (a) => Boolean(a.auto) && !a.unpark;
+  const headroomGated = (a) => Boolean(a.auto) && (!a.unpark || autoOpts(a)?.quota);
   /** True only for unpinned spawns (not explicit pins or forced spawns). */
   const isUnpinned = (a) => headroomGated(a) && !autoOpts(a)?.pinned;
   /** Safe effort computation when moving a task to another vendor (e.g. claude --effort high → agy which has no effortArgs). */
@@ -1455,6 +1456,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     log(`${why}: ${a.id} moves from ${a.vendor} to ${vendor} ${model}`);
     if (vendor !== a.vendor || model !== a.model) {
       Object.assign(moved, rename(moved));
+      if (autoOpts(a)?.quota) {
+        if (a.session_id) kvSet(db, `quota-session:${moved.id}`, a.id);
+        update(moved.id, { session_id: null, usage_start: null });
+      }
       emit(a.delegator, moved.id, 'renamed', `${a.id} → ${moved.id} (${why}, now ${vendor} ${model})`);
     }
     return { a: moved, place };
@@ -1510,8 +1515,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function parkPaused(id, by, why = null) {
     const a = agentRow(id);
     if (!a || !A.frozen(a) || !a.slot || a.host !== 'hub') return false;
-    let saved = [];
-    if (a.session_id) saved = await Promise.resolve(host.saveSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, sessionId: a.session_id })).catch(e => { log(`park ${id}: saving the session failed: ${e.message}`); return []; }) || [];
+    const saved = await saveParkedSession(a);
     await host.stopWorker(a.slot, a.id, { paused: true });
     const cur = agentRow(id);
     if (!A.paused(cur)) return false;
@@ -1553,7 +1557,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function rename(a) {
     const old = a.id;
     const id = `${a.vendor}_${sanitizeModel(a.model)}_${hex(3).slice(0, 5)}`;
-    const branch = a.branch === `hl/${old}` ? `hl/${id}` : a.branch;
+    const branch = !a.unpark && a.branch === `hl/${old}` ? `hl/${id}` : a.branch;
     db.prepare('UPDATE agents SET id = ?, branch = ?, updated_at = ? WHERE id = ?').run(id, branch, now(), old);
     db.prepare('UPDATE identities SET identity = ?, family = ?, model = ? WHERE identity = ?').run(id, a.vendor, sanitizeModel(a.model), old);
     for (const [table, column] of [['agents', 'depends_on'], ['agents', 'reviewer'], ['reviews', 'agent'], ['reviews', 'reviewer'], ['status', 'identity'], ['mail', 'recipient'], ['mail', 'sender'], ['events', 'agent'], ['asks', 'agent'], ['tests', 'agent'], ['tests', 'requester'], ['aliases', 'new']]) {
@@ -2131,7 +2135,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   async function workerOptions(a, { restart = false, newClone = !restart, unpark = null, fresh = false } = {}) {
-    const preamble = fresh ? ROTATE_PREAMBLE : unpark ? (unpark.paused ? UNPAUSE_PREAMBLE : UNPARK_PREAMBLE) : RESTART_PREAMBLE;
+    const preamble = unpark?.quota ? `Your worker was parked after a usage-limit notice (${unpark.quota}). Check the working tree for unfinished work and continue the task.`
+      : fresh ? ROTATE_PREAMBLE : unpark ? (unpark.paused ? UNPAUSE_PREAMBLE : UNPARK_PREAMBLE) : RESTART_PREAMBLE;
     const cfg = models();
     const entry = findModel(cfg, a.vendor, a.model);
     // Inside the clone (auto modes don't read outside the workspace), excluded from git.
@@ -2170,7 +2175,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const args = argv.filter(arg => arg !== prompt);
     let resumeArgv;
     if (restart && a.session_id && !fresh) {
-      const again = unpark?.paused ? UNPAUSE_PREAMBLE : unpark?.mail ? UNPARK_PROMPT : RESUME_PROMPT;
+      const again = unpark?.quota ? preamble : unpark?.paused ? UNPAUSE_PREAMBLE : unpark?.mail ? UNPARK_PROMPT : RESUME_PROMPT;
       if (a.vendor === 'claude') resumeArgv = [...args, '--resume', a.session_id, again];
       if (a.vendor === 'codex') resumeArgv = [args[0], 'resume', ...args.slice(1), a.session_id, again];
       if (a.vendor === 'local') resumeArgv = [...args, '--session', a.session_id, again];
@@ -2441,6 +2446,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       await clone.remove(a).catch(() => {});
     }
     keepTranscript(agentRow(a.id) || a); // before a parked agent's saved session is dropped
+    await dropOldQuotaSession(a.id);
     await Promise.resolve(host.dropSession?.(a.id)).catch(e => log(`drop session ${a.id}: ${e.message}`));
     kvCleanAgent(db, a.id);
     screens.delete(a.id);
@@ -2452,7 +2458,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const r = agentRow(row.reviewer);
       if (r && !A.ended(r)) await cleanup(r, 'closed').catch(e => log(`close reviewer ${r.id}: ${e.message}`));
     }
-    if (row?.role === 'review') reviewerGone(row);
+    if (row?.role === 'review') reviewerGone(row, options?.quotaVendor);
     await startQueued(a.delegator);
   }
 
@@ -2462,6 +2468,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const read = (fn) => Promise.resolve().then(() => host[fn]?.(a.slot, a.id)).catch(() => null);
     const [hist, visible] = await Promise.all([read('tmuxHistory'), read('tmuxScreen')]);
     return typeof visible !== 'string' ? null : `${hist ? `${hist.replace(/\n*$/, '')}\n` : ''}${visible}`;
+  }
+  async function saveParkedSession(a) {
+    if (!a.session_id) return [];
+    try { return await host.saveSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, sessionId: a.session_id }) || []; }
+    catch (e) { log(`park ${a.id}: saving the session failed: ${e.message}`); return []; }
+  }
+  async function dropOldQuotaSession(id) {
+    const old = kvGet(db, `quota-session:${id}`);
+    if (!old) return;
+    try { await host.dropSession?.(old); kvDel(db, `quota-session:${id}`); }
+    catch (e) { log(`drop session ${old}: ${e.message}`); }
   }
   /**
    * A reported (`done`), idle worker gives up its container: last screen and vendor session saved, container removed,
@@ -2475,8 +2492,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     try {
       update(id, { idle: 0 }); // wake() types only into idle TUIs: mail arriving now waits for the unpark
       const screen = await grabScreen(a);
-      let saved = [];
-      if (a.session_id) saved = await Promise.resolve(host.saveSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, sessionId: a.session_id })).catch(e => { log(`park ${id}: saving the session failed: ${e.message}`); return []; }) || [];
+      const saved = await saveParkedSession(a);
       if (!A.reportedRunning(agentRow(id))) { // reworked meanwhile: it keeps its container
         update(id, { idle: a.idle });
         await wake(id).catch(e => log(`wake ${id}: ${e.message}`));
@@ -2513,6 +2529,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   /** Starts an unparked agent on its new slot: the kept clone, its saved session copied in and resumed (else a fresh launch). */
   async function unparkLaunch(a) {
+    await dropOldQuotaSession(a.id);
     let newClone = false;
     const there = await clone.presence(a);
     if (there === 'other') throw new Error(`${a.dir} is not a git work tree`);
@@ -2525,7 +2542,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // A goal's planner reads the latest base each time it is woken (PRD "Software Factory" part 4).
     if (a.role === 'plan' && !newClone) await clone.checkout(a, a.base).catch(e => log(`unpark ${a.id}: moving to the latest base failed: ${e.message}`));
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
-    const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: a.unpark === A.UNPAUSED } });
+    const quota = a.unpark?.startsWith(QUOTA_PARK) ? a.unpark.slice(QUOTA_PARK.length) : null;
+    const options = await workerOptions(a, { restart: true, newClone, unpark: { mail: Boolean(mail.unread(db, a.id)), paused: a.unpark === A.UNPAUSED, quota } });
     if (!restored.length) options.resumeArgv = undefined; // nothing to resume: a fresh launch with the parked preamble
     if (await ended(a.id)) return;
     const why = agentRow(a.id).unpark || 'needed again';
@@ -4303,7 +4321,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * Reviews the implementer's reported head: its reviewer (spawned on the first round, kept for later ones) is given
    * the round. A review already running on this head is left alone.
    */
-  async function requestReview(a) {
+  async function requestReview(a, quotaVendor = null) {
     a = agentRow(a.id);
     if (['reviewing', 'stuck'].includes(a.review_state) && a.review_sha === a.sha) return;
     const round = (a.review_round || 0) + 1;
@@ -4312,7 +4330,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     let r = a.reviewer ? agentRow(a.reviewer) : null;
     if (r && A.settled(r)) r = null;
     if (!r) {
-      r = spawnReviewer(a);
+      r = spawnReviewer(a, quotaVendor);
       kvSet(db, `review-turns:${r.id}`, JSON.stringify({ round, since: null })); // a new reviewer: its whole session counts
       emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: reviewer ${r.id} (${r.vendor} ${r.model}${effortNote(r.model, r.effort)})${r.note ? `; ${r.note}` : ''}`);
       later(`review ${a.id}`, () => startQueued(a.delegator));
@@ -4497,13 +4515,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * The reviewer's vendor and model: the implementer's tier, at least 2; scored by headroom excluding the implementer's
    * vendor, else the implementer's vendor with a different model at that tier or higher. `review_with` overrides.
    */
-  function reviewerChoice(cfg, a) {
+  function reviewerChoice(cfg, a, quotaVendor) {
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];
     const tier = Math.max(2, own.find(m => m.id === a.model)?.tier ?? 0);
     const hard = tier >= 3;
     const fitting = (v) => reviewModels(cfg.vendors[v]?.models || [], tier);
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
+    const rank = (exclude) => rankVendors(balanceOpts({
+      cfg, tier, hard, exclude, review: true, allowTier: true, exactTier: false,
+      tieOrder: vendorsAfter(cfg, a.vendor),
+    })).chosen;
+    if (quotaVendor) {
+      const other = rank([quotaVendor, a.vendor]) || rank([quotaVendor]);
+      if (other) return { vendor: other.vendor, entry: findModel(cfg, other.vendor, other.model) };
+    }
     if (want.vendor || want.model) {
       const vendor = want.vendor || impliedVendor(cfg, want.model);
       if (!vendor) throw new Error(`No vendor has model ${want.model}`);
@@ -4511,28 +4537,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (!entry) throw new Error(`No models for ${vendor}`);
       return { vendor, entry };
     }
-    const res = rankVendors(balanceOpts({
-      cfg,
-      tier,
-      hard,
-      exclude: [a.vendor],
-      review: true,
-      allowTier: true,
-      exactTier: false,
-      tieOrder: vendorsAfter(cfg, a.vendor).filter(v => v !== a.vendor),
-    }));
-    if (res.chosen) {
-      return { vendor: res.chosen.vendor, entry: findModel(cfg, res.chosen.vendor, res.chosen.model), scores: res.scoresText };
-    }
+    const other = rank([a.vendor]);
+    if (other) return { vendor: other.vendor, entry: findModel(cfg, other.vendor, other.model) };
     const others = own.filter(m => m.id !== a.model);
     const entry = reviewModels(others, tier)[0] || own.find(m => m.id === a.model);
     return { vendor: a.vendor, entry, note: 'same vendor: no other has headroom' };
   }
 
   /** A reviewer row for the implementer, queued ahead of its delegator's new tasks (behind unparking agents), on the hub. */
-  function spawnReviewer(a) {
+  function spawnReviewer(a, quotaVendor) {
     const cfg = models();
-    const { vendor, entry, note } = reviewerChoice(cfg, a);
+    const { vendor, entry, note } = reviewerChoice(cfg, a, quotaVendor);
     // A successor taking over after a verdict is a follow-up round too.
     const { model, effort } = roundEffort(cfg, a, { vendor, model: entry.id, effort: effortFor(cfg, vendor, entry) });
     const id = `${vendor}_${sanitizeModel(model)}_${hex(3).slice(0, 5)}`;
@@ -4632,12 +4647,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /** A reviewer ended (killed, failed) while its implementer waits on it: a new reviewer takes the round. */
-  function reviewerGone(r) {
+  function reviewerGone(r, quotaVendor) {
     const a = agentRow(r.depends_on);
     if (!a || a.reviewer !== r.id || A.ended(a)) return;
     update(a.id, { reviewer: null, ...(a.review_state === 'reviewing' ? { review_state: null } : {}) });
     if (a.review_state === 'reviewing' && awaitingMerge(a) && !heldMerge(a.id)) {
-      later(`review ${a.id}`, () => { const cur = agentRow(a.id); return reviewOf(cur) && !approved(cur) ? requestReview(cur) : null; });
+      later(`review ${a.id}`, () => { const cur = agentRow(a.id); return reviewOf(cur) && !approved(cur) ? requestReview(cur, quotaVendor) : null; });
     }
   }
 
@@ -5371,7 +5386,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const a = mustAgent(agent);
     const found = [];
     const did = [];
-    const result = () => ({ agent: a.id, state: agentRow(a.id).state, found, did: did.length ? did : ['nothing wrong'] });
+    const result = () => ({ agent: a.id, state: mustAgent(a.id).state, found, did: did.length ? did : ['nothing wrong'] });
     if (A.starting(a)) {
       if (launching.has(a.id)) {
         found.push(`starting: ${a.step || 'no step yet'} for ${Math.round((Date.now() - Date.parse(a.step_at || a.updated_at)) / 1000)} s, in this broker`);
@@ -5401,7 +5416,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       did.push(`relaunched on its clone and branch: now ${agentRow(a.id).state}`);
       return result();
     }
-    const view = readScreen(a.vendor, await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '');
+    const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
+    if (!screen && watched(a)?.cause === 'prompt on screen') {
+      found.push('could not read the screen');
+      return result();
+    }
+    const view = readScreen(a.vendor, screen);
+    if (view.prompt === 'limit' && a.billing !== 'api') {
+      found.push(await quotaStop(a, view, Date.now()));
+      did.push(['review', 'verify'].includes(a.role) ? 'stopped the reviewer and requested a replacement' : 'parked for the balancer');
+      return result();
+    }
     if (view.prompt) {
       found.push(`${view.what} on screen`);
       did.push(`still blocked on ${view.what}: \`hauptling attach ${a.id}\` to answer it`);
@@ -5532,6 +5557,53 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!A.blocked(a)) return null;
     try { return JSON.parse(kvGet(db, `watch:${a.id}`) || 'null'); } catch { return null; }
   }
+  /** A quota notice is authoritative for its whole plan pool until the reset, independent of status-line readings. */
+  async function quotaStop(a, view, at) {
+    const pool = poolOf(a.vendor, a.model);
+    const window = pool ? `${pool}-quota` : 'quota';
+    const previous = over(a.vendor, a.model, 100).map(r => Date.parse(r.resets_at)).filter(t => t > at);
+    const reset = view.resetsAt || (previous.length ? new Date(Math.max(...previous)).toISOString() : null);
+    const retry = reset || new Date(at + 15 * 60e3).toISOString();
+    const when = reset ? `resets ${reset}` : `reset time unknown, retry after ${retry}`;
+    const why = `${poolLabel(a.vendor, pool)} quota reached (${when})`;
+    const stopped = await lifecycle(a.id, async () => {
+      db.prepare(`INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, 100, ?, ?)
+        ON CONFLICT (slot, vendor, window) DO UPDATE SET used_pct = 100, resets_at = excluded.resets_at, at = excluded.at`)
+        .run(a.slot, a.vendor, window, retry, new Date(at).toISOString());
+      if (a.role === 'review' || a.role === 'verify') {
+        await cleanup(a, 'killed', { quotaVendor: a.vendor });
+        if (a.role === 'verify') await goalEngine.respawn(a, { quotaVendor: a.vendor });
+        emit(a.delegator, a.id, 'parked', `${a.id} stopped: ${why}; another reviewer takes the round.`);
+        return true;
+      }
+      const screen = await grabScreen(a);
+      await saveParkedSession(a);
+      if (!A.midTask(agentRow(a.id))) return false;
+      await host.stopWorker(a.slot, a.id);
+      const cur = agentRow(a.id);
+      if (A.ended(cur)) return false;
+      if (screen) kvSet(db, `screen:${a.id}`, screen);
+      kvDel(db, `stall:${a.id}`);
+      kvDel(db, `watch:${a.id}`);
+      if (A.reportedRunning(cur)) {
+        agents.park(a.id, { idle: 0 });
+        setStatus(a.id, `parked: ${a.title}`.slice(0, STATUS_MAX));
+        if (mail.unread(db, a.id)) unpark(agentRow(a.id), 'mail arrived');
+      } else {
+        const tier = models().vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier;
+        // The container is stopped, so no edits can race the check. An unreadable checkout stays with its model.
+        const canMove = a.role === 'impl' && await Promise.all([clone.ahead(a), clone.dirty(a, { untracked: true })])
+          .then(([ahead, dirty]) => ahead === 0 && !dirty, () => false);
+        const auto = canMove ? JSON.stringify({ quota: true, tier, allowTier: true, effort: a.effort }) : null;
+        agents.queue(a.id, { idle: 0, unpark: `${QUOTA_PARK}${why}`, auto });
+        setStatus(a.id, `queued: ${why}`.slice(0, STATUS_MAX));
+      }
+      emit(a.delegator, a.id, 'parked', `${a.id} parked: ${why}.`, now(), { cause: 'usage-limit', pool, resets_at: reset, retry_at: retry });
+      return true;
+    });
+    if (stopped) await startAll();
+    return why;
+  }
   /**
    * Every minute: a worker whose TUI exited is marked `exited` (no CLI at all: `failed`); each running worker's screen
    * is read once (PRD "No stuck agents, part 2"): a known prompt, a stall (no heartbeat, screen unchanged), a long
@@ -5587,9 +5659,20 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           // A worker that lost its sign-in makes no hook calls: only quiet ones are looked at.
           if (signedOut(a.vendor, screen)) { await signinLost(a); continue; }
         }
-        if (!A.working(a)) continue;
-        const view = readScreen(a.vendor, screen);
+        const view = readScreen(a.vendor, screen, at);
         const quiet = at - lastActive(a);
+        if (view.prompt === 'limit' && quiet >= QUIET_BUDGETS.prompt * 60e3 && a.billing !== 'api') {
+          await quotaStop(a, view, at);
+          continue;
+        }
+        if (!A.working(a)) {
+          if (screen && !view.prompt && watched(a)?.cause === 'prompt on screen' && kvGet(db, `stuck-rule:${a.id}`)) {
+            kvDel(db, `watch:${a.id}`);
+            kvDel(db, `stall:${a.id}`);
+            refreshAgent(a, 'work');
+          }
+          continue;
+        }
         const min = (ms) => Math.max(0, Math.floor(ms / 60e3));
         const look = `\`hauptling unstick ${a.id}\` checks and repairs it; \`hauptling attach ${a.id}\` to look`;
         const once = () => { if (kvGet(db, `stall:${a.id}`) === a.seen_at) return false; kvSet(db, `stall:${a.id}`, a.seen_at); return true; };
@@ -5713,8 +5796,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const { key } of db.prepare("SELECT key FROM kv WHERE key LIKE 'rotate-worker:%'").all()) await rotateWorker(key.slice('rotate-worker:'.length)).catch(e => log(`context rotation: ${e.message}`));
     for (const { key } of db.prepare("SELECT key FROM kv WHERE key LIKE 'review-fresh:%'").all()) await startFreshRound(key.slice('review-fresh:'.length)).catch(e => log(`review round: ${e.message}`));
     // The reconciler also starts every queue (PRD "Standing checks").
-    await reconcile().catch(e => log(`reconcile: ${e.message}`));
     await watch();
+    await reconcile().catch(e => log(`reconcile: ${e.message}`));
     try { reportMergeLabels(); } catch (e) { log(`report check labels: ${e.message}`); }
     await tests.watch().catch(e => log(`test watchdog: ${e.message}`));
     tests.sync();

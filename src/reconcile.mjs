@@ -210,10 +210,13 @@ export function createReconciler(ctx) {
 
   /** Records this pass's open causes: new ones past their budget send `[stuck]` once; gone ones clear. */
   function settle(open, rows, at, out) {
-    const ids = new Set([...open.keys(), ...db.prepare("SELECT substr(key, 7) id FROM kv WHERE key LIKE 'stuck:%'").all().map(r => r.id)]);
+    const ids = new Set([...open.keys(), ...db.prepare("SELECT substr(key, instr(key, ':') + 1) id FROM kv WHERE key LIKE 'stuck:%' OR key LIKE 'stuck-rule:%'").all().map(r => r.id)]);
     const byId = new Map(rows.map(a => [a.id, a]));
     for (const id of ids) {
       const key = `stuck:${id}`;
+      const ruleKey = `stuck-rule:${id}`;
+      const action = busy(id) ? null : JSON.parse(kvGet(db, ruleKey) || 'null');
+      if (action) kvDel(db, ruleKey);
       let prev = {};
       try { prev = JSON.parse(kvGet(db, key) || '{}'); } catch {}
       const next = {};
@@ -221,7 +224,12 @@ export function createReconciler(ctx) {
         let e = prev[cause];
         if (!e || (Number.isFinite(f.since) && e.since !== f.since)) e = { since: Number.isFinite(f.since) ? f.since : at };
         const minutes = f.minutes ?? STATE_BUDGETS[cause];
-        if (!e.text && at - e.since >= minutes * 60e3) {
+        if (action?.cause === cause) {
+          const a = byId.get(id);
+          e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo} (rules: ${action.action} did not clear it)`;
+          emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since), noRule: true, wake: true });
+          out.stuck.push({ id, cause });
+        } else if (!e.text && at - e.since >= minutes * 60e3) {
           const a = byId.get(id) || agentRow(id);
           e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo}`;
           // `once`: told once per `since`, even when the cause cleared meanwhile (a pause) and came back.
