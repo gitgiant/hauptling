@@ -16,6 +16,7 @@ import { mapBlock } from './maps.js';
 import { planPanel, endedPlans } from './plans.js';
 import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, countLabel, trendsView, triageView } from './improve.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
+import { shortId, modelEffort, branchLabel, billingLabel, costLine, kfmt, money as fmtMoney } from './facts.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
 
@@ -586,9 +587,25 @@ function markCurrent(b) {
 function hostChip(a) {
   return state.board?.hosts ? h('span', { class: 'chip host', title: a.host_state ? `host ${a.host_state}` : `runs on ${a.host}`, text: a.host }) : null;
 }
+function copyIdButton(id) {
+  return h('button', {
+    type: 'button',
+    class: 'copy-id',
+    title: `Copy full id: ${id}`,
+    'aria-label': `Copy full id ${id}`,
+    onclick: () => {
+      if (!navigator.clipboard?.writeText) return toast('Copy failed: no clipboard access', true);
+      navigator.clipboard.writeText(id).then(() => toast('Copied id'), () => toast('Copy failed', true));
+    },
+  }, 'Copy id');
+}
 function card(a) {
+  const me = modelEffort(a), br = branchLabel(a), bill = billingLabel(a);
   const meta = [
-    h('span', { class: 'aid', title: `${a.vendor} · ${a.model} · ${a.branch}` }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })),
+    h('span', { class: 'aid', title: a.id }, vbadge(a.vendor), h('span', { class: 'mono', text: shortId(a.id) })),
+    me ? h('span', { text: me }) : null,
+    bill ? h('span', { class: 'chip', title: 'Billed via API key', text: bill }) : null,
+    br ? h('span', { class: 'mono', text: br }) : null,
     hostChip(a),
     a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', onclick: (e) => e.stopPropagation(), text: `PR #${a.pr_number}` }) : null,
     a.gate ? h('span', { text: `gate: ${a.gate}` }) : null,
@@ -701,14 +718,16 @@ function testRunning(t) {
     p.line ? h('div', { class: 'mono tline', title: p.line, text: p.line }) : null);
 }
 
-const kfmt = (n) => (n == null ? '?' : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
-const money = (usd, estimated) => (usd == null ? '$?' : `${estimated ? '~' : ''}$${usd.toFixed(2)}`);
+const money = (usd, estimated) => fmtMoney(usd, estimated) ?? '$?';
 function usageChips(u) {
   if (!u) return null;
+  const cost = fmtMoney(u.cost_usd, u.cost_estimated);
+  const hasTok = u.tokens_in != null || u.tokens_out != null;
+  if (u.context_pct == null && !cost && !hasTok) return null;
   return h('span', { class: 'usagechips', title: `${kfmt(u.tokens_in)} in / ${kfmt(u.tokens_out)} out tokens${u.cost_estimated ? ' · cost estimated' : ''}` },
     u.context_pct != null ? h('span', { text: `ctx ${Math.round(u.context_pct)}%` }) : null,
-    h('span', { text: money(u.cost_usd, u.cost_estimated) }),
-    h('span', { text: `${kfmt(u.tokens_in)}/${kfmt(u.tokens_out)} tok` }));
+    cost ? h('span', { text: cost }) : null,
+    hasTok ? h('span', { text: `${kfmt(u.tokens_in)}/${kfmt(u.tokens_out)} tok` }) : null);
 }
 
 /** Board groups (delegator · repo) collapsed to status dots, remembered per browser. */
@@ -896,23 +915,28 @@ function renderDetailHead(a, el) {
   const passed = a.test?.purpose === 'gate' && a.test?.status === 'pass';
   // Local repos always merge by hand; GitHub PRs only when the delegator turned auto-merge off.
   const canMerge = a.is.reported && (isLocal(a) || (dg && !dg.automerge)) && (passed || a.gate === 'ci' || (dg && !dg.gate));
-  put(head, 
+  const me = modelEffort(a), br = branchLabel(a), bill = billingLabel(a), cost = costLine(a);
+  put(head,
     h('h2', { text: a.headline || a.title }),
     a.headline ? h('p', { class: 'prompt', title: 'Prompt (spawn title)', text: a.title }) : null,
     wheel(h, a), startFailure(h, a), stuckLines(h, a),
     h('div', { class: 'meta' },
-      h('span', { class: 'aid' }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })), hostChip(a), h('span', { text: a.host_state ? `host ${a.host_state}` : a.shown }), h('span', { text: `${a.vendor} · ${a.model}${a.billing ? ` · ${a.billing === 'api' ? 'API' : 'plan'}` : ''}` }),
-      h('span', { class: 'mono', text: `${a.branch} → ${a.base}` }), h('span', { class: 'mono', text: a.repo }),
+      h('span', { class: 'aid', title: a.id }, vbadge(a.vendor), h('span', { class: 'mono', text: shortId(a.id) })),
+      copyIdButton(a.id),
+      hostChip(a),
+      h('span', { text: a.host_state ? `host ${a.host_state}` : a.shown }),
+      me ? h('span', { text: me }) : null,
+      bill ? h('span', { title: 'Billed via API key', text: bill }) : null,
+      br ? h('span', { class: 'mono', text: br }) : null,
       a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', text: `PR #${a.pr_number}` }) : null,
-      h('span', { text: `started ${clock(a.created_at)} (${ago(a.created_at)})` }),
-      a.usage ? h('span', { text: `${a.usage.context_pct != null ? `context ${Math.round(a.usage.context_pct)}% · ` : ''}${money(a.usage.cost_usd, a.usage.cost_estimated)} · ${kfmt(a.usage.tokens_in)} in / ${kfmt(a.usage.tokens_out)} out` }) : null),
+      a.created_at ? h('span', { title: `started ${clock(a.created_at)}`, text: ago(a.created_at) }) : null),
+    cost ? h('div', { class: 'resets costline', title: 'Context, cost, tokens, usage-window points and test rounds', text: cost }) : null,
     a.ask ? h('div', { class: 'ask' }, h('p', { text: a.ask.question }),
       h('div', { class: 'choices' }, a.ask.choices.map((c, i) => h('button', { class: 'primary', onclick: () => act('answer', { ask: a.ask.id, choice: i }, `Answered: ${c}`) }, c)))) : null,
     a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null,
     mapBlock(h, a.map, { select }),
     a.test?.state === 'running' ? testRunning(a.test) : null,
     a.host_test?.state === 'running' ? testRunning(a.host_test) : null,
-    a.spend ? h('div', { class: 'resets', title: 'Tokens, cost, usage-window points this task used, test rounds', text: `Spent: ${a.spend}` }) : null,
     a.ended ? null : reply,
     a.ended ? null : h('div', { class: 'actions' },
       canMerge ? h('button', { class: 'primary', onclick: () => act('merge', { agent: a.id }, `${a.id} merged into ${a.base}`) }, `Merge into ${a.base}`) : null,
@@ -1466,9 +1490,18 @@ async function loadHistory() {
       const el = card({ ...a, ended: true });
       el.onclick = async () => {
         const det = $('#history-detail');
+        const me = modelEffort(a), br = branchLabel(a), bill = billingLabel(a);
         put(det, h('div', { class: 'dhead' }, h('h2', { text: a.headline || a.title }), h('p', { class: 'prompt', text: a.title }),
-          h('div', { class: 'meta' }, h('span', { class: 'aid' }, vbadge(a.vendor), h('span', { class: 'mono', text: a.id })), h('span', { text: a.shown }), h('span', { text: a.model }), h('span', { class: 'mono', text: a.repo }),
-            a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', text: `PR #${a.pr_number}` }) : null, h('span', { text: `ended ${clock(a.updated_at)}` })),
+          h('div', { class: 'meta' },
+            h('span', { class: 'aid', title: a.id }, vbadge(a.vendor), h('span', { class: 'mono', text: shortId(a.id) })),
+            copyIdButton(a.id),
+            h('span', { text: a.shown }),
+            me ? h('span', { text: me }) : null,
+            bill ? h('span', { title: 'Billed via API key', text: bill }) : null,
+            br ? h('span', { class: 'mono', text: br }) : null,
+            h('span', { class: 'mono', text: a.repo }),
+            a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', text: `PR #${a.pr_number}` }) : null,
+            h('span', { text: `ended ${clock(a.updated_at)}` })),
           a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null));
         try { det.append(...timelineView(await api.get(`/dash/agent/${encodeURIComponent(a.id)}/events`)).filter(Boolean)); } catch (e) { det.append(h('p', { class: 'empty', text: e.message })); }
       };
