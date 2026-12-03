@@ -111,7 +111,7 @@ export const SCHEMA = {
   hard: { default: DEFAULT_HARD, check: hardList, doc: 'Vendors allowed for hard tasks / tier 3 (default [claude, codex, gemini]; Opus on agy counts as claude)' },
   headroomPct: { default: null, check: optional(number(0, 100, { above: true })), doc: 'Deprecated alias for reserve (100 − headroomPct for every vendor)' },
   contextPct: { default: 60, check: number(0, 100, { above: true }), doc: 'A `delegator run` delegator rotates at this % of its context' },
-  localTurns: { default: 80, check: integer(1), doc: 'A local (pi) worker is escalated past this many turns' },
+  localTurns: { default: 80, check: integer(1), doc: 'A local (pi) worker is escalated past this many turns per round' },
   reviewTurns: { default: 15, check: integer(1), doc: 'A reviewer is mailed for its verdict after this many turns of a round' },
   reviewContextK: { default: 100, check: number(0, Infinity, { above: true }), doc: '…and once its context passes this many thousand tokens' },
   fixContextK: { default: 100, check: number(0, Infinity, { above: true }), doc: 'A reported worker woken above this many thousand tokens compacts first' },

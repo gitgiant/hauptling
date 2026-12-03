@@ -116,7 +116,7 @@ export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind ===
 /** Quiet events are delivered after this long at the latest. */
 export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
-/** A local (pi) worker is escalated past `localTurns` (settings) turns (PRD "Local models" phase 2), or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
+/** A local (pi) worker is escalated past `localTurns` (settings) turns in a round, or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
 const LOCAL_GATE_ROUNDS = 3;
 const LOCAL_LOST = 2;
 /** ...or once its endpoint was down or paused this long; past the proxy's queue wait it is parked meanwhile. */
@@ -1014,9 +1014,20 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return lp ? { free: true, model: lp.model, endpoint: lp.endpoint } : null;
   }
   const localTurns = () => cfg().localTurns;
-  /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating}. */
+  /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating, round: {sessionId, turns, at}}. */
   const localState = (id) => { try { return JSON.parse(kvGet(db, `local-worker:${id}`) || '{}') || {}; } catch { return {}; } };
   const setLocalState = (id, patch) => kvSet(db, `local-worker:${id}`, JSON.stringify({ ...localState(id), ...patch }));
+  function localTranscript(a) {
+    if (!a.session_id || !host.transcriptSources) return null;
+    const sources = host.transcriptSources({ slot: a.slot, vendor: a.vendor, id: a.id });
+    return improve.liveTranscriptFile({ sources, vendor: a.vendor, sessionId: a.session_id });
+  }
+  function markLocalRound(a) {
+    if (a.vendor !== 'local' || a.role !== 'impl' || a.host !== 'hub') return;
+    const at = now();
+    const file = localTranscript(a);
+    setLocalState(a.id, { round: { sessionId: a.session_id, turns: file ? improve.turnCount(file) : null, at } });
+  }
   /** A local implementer's event that escalates it: why, else null. Counts its exits and failed gate rounds. */
   function localTrigger(a, kind, text, data) {
     if (satellite || a?.vendor !== 'local' || a.role !== 'impl' || a.host !== 'hub' || a.escalated || localState(a.id).escalating) return null;
@@ -1104,7 +1115,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /**
    * Every minute (hub): a local worker whose endpoint is down or paused waits (its requests queue in the proxy) up to
    * the proxy's wait, is parked after it and escalated after LOCAL_DOWN_MS; parked ones resume once it is back. A local
-   * worker past `localTurns` turns is escalated. kv `local:unavail:<endpoint>` = since when it is away.
+   * worker past `localTurns` turns this round is escalated. kv `local:unavail:<endpoint>` = since when it is away.
    */
   async function localWatch(at = Date.now()) {
     if (!local || satellite) return;
@@ -1132,10 +1143,16 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     if (!host.transcriptSources) return;
     const budget = localTurns();
-    for (const a of running.filter(x => !A.paused(x) && x.session_id)) {
-      const file = improve.liveTranscriptFile({ sources: host.transcriptSources({ slot: a.slot, vendor: a.vendor, id: a.id }), vendor: a.vendor, sessionId: a.session_id });
-      const turns = file ? improve.turnCount(file) : null;
-      if (turns != null && turns > budget) await escalate(a.id, `passed ${budget} turns (${turns})`).catch(err => log(`escalate ${a.id}: ${err.message}`));
+    for (const { id } of running.filter(x => !A.paused(x))) {
+      const a = agentRow(id);
+      if (!A.midTask(a) || !a.session_id) continue;
+      const file = localTranscript(a);
+      if (!file) continue;
+      const { round } = localState(id);
+      const mark = round?.sessionId === a.session_id ? round : null;
+      const turns = improve.turnCount(file, { since: mark?.turns == null ? mark?.at : null });
+      const roundTurns = turns == null ? null : turns - (mark?.turns ?? 0);
+      if (roundTurns != null && roundTurns > budget) await escalate(id, `passed ${budget} turns this round (${roundTurns})`).catch(err => log(`escalate ${id}: ${err.message}`));
     }
   }
 
@@ -2783,6 +2800,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const options = await workerOptions(a);
     const usageStart = JSON.stringify(windowSnapshot(db, a.vendor, a.model));
     update(a.id, { usage_start: usageStart });
+    if (a.vendor === 'local' && a.role === 'impl') setLocalState(a.id, { round: { sessionId: null, turns: 0 } });
     await host.startWorker(options);
     if (!(await stillStarting(a))) return;
     agents.work(a.id, { ...STARTED, base: a.base, idle: 0, usage_start: usageStart });
@@ -3486,6 +3504,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const outside = ahead ? await outsidePaths(cur).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
     const guarded = ahead && a.role === 'impl' ? await checkProtected({ ...cur, sha }).catch(e => { log(`protect ${a.id}: ${e.message}`); return null; }) : null;
     if (!guarded) update(a.id, { protected: null });
+    markLocalRound(agentRow(a.id));
     agents.report(a.id, { report: body, sha, idle: 0, gate: !ahead ? 'none' : partial ? 'partial' : null, report_status: fields.status, followups: fields.followups.length ? JSON.stringify(fields.followups) : null, questions: null });
     setStatus(a.id, `${partial ? 'partial' : 'done'}: ${a.title}`.slice(0, STATUS_MAX));
     const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}: ${body}`, `  spent: ${reportSpend(agentRow(a.id))}`];
@@ -3513,6 +3532,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function reportQuestion(a, body, fields) {
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
+    markLocalRound(a);
     agents.block(a.id, { idle: 0, report_status: 'question', questions: JSON.stringify(fields.questions) });
     kvSet(db, `question:${a.id}`, now()); // unanswered since (until a reply or its next report)
     setStatus(a.id, `question: ${fields.questions[0]}`.slice(0, STATUS_MAX));
