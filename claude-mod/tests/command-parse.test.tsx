@@ -128,4 +128,8 @@ test('status: a row per agent, an open question under its agent', () => {
     '    asks: Which palette?  1) Pink  2) Teal',
   ])
   expect(statusText(delegator(), [], new Map())).toContain('No agents.')
+  // One line per host sits under the heading, before the agents (PRD "Where it shows").
+  const hostsOut = statusText(delegator(), agents, shortNames(agents), ['hub · – · CPU 1%', 'desktop · local · CPU 2%']).split('\n')
+  expect(hostsOut.slice(1, 3)).toEqual(['hub · – · CPU 1%', 'desktop · local · CPU 2%'])
+  expect(statusText(delegator(), [], new Map(), ['desktop · paused'])).toBe('d_111111 · acme/app · gate on · automerge on\ndesktop · paused\nNo agents.')
 })

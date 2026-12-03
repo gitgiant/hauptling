@@ -5,7 +5,7 @@ import { atom, read } from 'claude-code'
 import type { EngineInterface, On, SessionStartInput } from 'claude-code'
 
 import type { Agent, Board } from '../types'
-import { delegatorsHere, endedText, isEnded, listed, shortNames } from './board'
+import { delegatorsHere, endedText, hostLines, isEnded, listed, shortNames } from './board'
 import { act, board as fetchBoard, move } from './client'
 import type { ActionCall } from './client'
 import { ANSWER_MAX, HELP, REPLY_MAX, answerBody, parseCommand, queueMove, resolveAgent, statusText, tooLong } from './command-parse'
@@ -59,7 +59,7 @@ async function answerCommand($: $, c: Command): Promise<string> {
 
   const s = await shown($)
   if (typeof s === 'string') return s
-  if (c.kind === 'status') return statusText(s.delegator, s.agents, s.names)
+  if (c.kind === 'status') return statusText(s.delegator, s.agents, s.names, hostLines(s.board))
   if (c.kind === 'setting') {
     const what = c.setting === 'gate' ? 'Merge gate' : c.setting === 'review' ? 'Review' : 'Auto-merge'
     return run($, 'delegator.set', { delegator: s.delegator.id, [c.setting]: c.on }, `${what} ${c.on ? 'on' : 'off'} for ${s.delegator.id}.`)
