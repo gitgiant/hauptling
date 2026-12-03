@@ -408,3 +408,19 @@ test('a gate job\'s checks travel with it to the runner', async () => {
   assert.deepEqual(s.q.gateRound('a1', 's1').map(x => [x.id, x.report.status]), [[id, 'pass']]);
   assert.equal(s.q.lastGate('a1', 's1').id, id);
 });
+
+test('a gate job whose image build throws is requeued, not reported as a gate failure', async () => {
+  const s = setup({ settings: { testRetries: 2 } });
+  let attempts = 0;
+  s.host.runTestJob = async (job) => {
+    attempts++;
+    if (attempts === 1) throw new Error("ENOTEMPTY: directory not empty, rmdir '/home/x/.hauptling/build/worker/hauptling/src'");
+    return pass(job);
+  };
+  const id = s.own({ purpose: 'gate' });
+  await settle(8);
+  assert.equal(attempts, 2, 'requeued and retried after image build error');
+  assert.equal(s.state(id).attempt, 2);
+  assert.match(s.state(id).retry_note, /ENOTEMPTY/);
+  assert.deepEqual(s.results, [[id, 'pass']], 'only the passing retry reaches the gate result callback');
+});

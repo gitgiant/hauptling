@@ -1291,3 +1291,7 @@ Shared registry sets and arrays in  with repeated append conflicts are listed on
 ## Shared registry formatting (2026-12-03)
 
 Shared registry sets and arrays in `src/` with repeated append conflicts are listed one entry per line with trailing commas, sorted where order is irrelevant. This is formatting only; membership and runtime behavior are unchanged.
+
+## Base image build isolation and gate image-build retries (2026-12-03)
+
+- **Decided while building:** `buildBaseImage` stages its context in a fresh `mkdtemp` directory under `~/.hauptling/build/worker-` and removes it in `finally` on both success and failure (removing the in-process `contextFree` queue). Cross-process deduplication uses an exclusive per-tag lock file `~/.hauptling/build/<tag>.lock` holding the builder's PID (dead PIDs are treated as stale and cleared), rechecking `imageExists` once the lock is held so concurrent builds of the same tag do the work once. In `runTestJob`, errors from `ensureNetwork` / `imageFor` (and uncaught throws from `runTestJob` in `test-queue.mjs`) return a `lost` error report so the existing watchdog retry path (`runnerLost`, `testRetries`) requeues the job instead of sending a false gate failure to the worker.
