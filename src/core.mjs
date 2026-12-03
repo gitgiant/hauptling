@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, reportSpendLine, spendMark, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
-import { detectAgyPlan, formatScores, hardListOf, difficultyTier, modelForVendor, neededTier, rankVendors, reserveFor, scorePool } from './balance.mjs';
+import { detectAgyPlan, difficultyTier, formatResetWait, formatScores, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, resetClock as clock, scorePool } from './balance.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
@@ -787,6 +787,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     vendor ||= model && impliedVendor(cfg, model);
     const where = wantHost ?? drow.host;
     const allowLocal = !where || where === 'hub';
+    const resetSoonMin = allowLocal ? resetSoonMinutes() : 0;
     const localOpt = () => (allowLocal ? localCandidate({ queued: true }) : null);
     let entry, eff, auto, scores = null, moved = null;
     if (explicitVendor) {
@@ -802,6 +803,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const moveTier = difficultyTier(cfg, { difficulty, allowTier: Boolean(allowTier) }) ?? pinEntry.tier;
       const res = rankVendors(balanceOpts({
         cfg,
+        resetSoonMin,
         pin: { vendor, model: pinEntry.id, tier: pinEntry.tier },
         forceVendor: Boolean(forceVendor),
         tier: moveTier,
@@ -830,6 +832,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (wantTier == null) pick(cfg, enabledVendors(cfg)[0], mode, difficulty); // throws suggest-mode / bad-difficulty error
       const res = rankVendors(balanceOpts({
         cfg,
+        resetSoonMin,
         tier: wantTier,
         hard: difficulty === 'hard' || wantTier >= 3,
         mode,
@@ -870,6 +873,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const pinTw = testWriter.model ? findModel(cfg, twVendor, testWriter.model) : pick(cfg, twVendor, 'cheapest');
         const twRes = rankVendors(balanceOpts({
           cfg,
+          resetSoonMin,
           pin: { vendor: twVendor, model: pinTw.id, tier: pinTw.tier },
           forceVendor: Boolean(forceVendor),
           tier: pinTw.tier,
@@ -890,7 +894,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           twAuto = forceVendor || twVendor === 'local' ? null : JSON.stringify({ mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twVendor, pinModel: pinTw.id });
         }
       } else {
-        const twRes = rankVendors(balanceOpts({ cfg, tier: 1, hard: false, mode: 'cheapest', allowTier: true, local: localOpt() }));
+        const twRes = rankVendors(balanceOpts({ cfg, resetSoonMin, tier: 1, hard: false, mode: 'cheapest', allowTier: true, local: localOpt() }));
         twScores = twRes.scoresText || null;
         const twPicked = twRes.chosen || twRes.ranked.find(c => !c.refused) || twRes.ranked[0];
         twVendor = twPicked.vendor;
@@ -928,7 +932,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (typeof enabled !== 'boolean') throw new Error('enabled must be true or false');
     saveVendor(vendor, enabled);
     log(`vendor ${vendor} ${enabled ? 'enabled' : 'disabled'}`);
-    later('start queued after a vendor change', startAll);
+    armUsageReset();
+    later('start queued after a vendor change', () => startAll({ rescore: enabled }));
     return { vendor, enabled };
   }
 
@@ -1154,8 +1159,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return fits.sort((x, y) => x.live - y.live);
   }
   /** Re-runs placement for every delegator with unplaced agents (a satellite came online or freed a slot). */
-  async function startAll() {
-    for (const { id } of db.prepare(`SELECT DISTINCT delegator id FROM agents WHERE ${A.sql.queued()} AND host = 'hub'`).all()) await startQueued(id).catch(e => log(`start ${id}: ${e.message}`));
+  async function startAll(options) {
+    for (const { id } of db.prepare(`SELECT DISTINCT delegator id FROM agents WHERE ${A.sql.queued()} AND host = 'hub'`).all()) await startQueued(id, options).catch(e => log(`start ${id}: ${e.message}`));
   }
 
   // A paused agent without a container counts toward no limit.
@@ -1190,13 +1195,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * else it waits for the reset. On a satellite: a `spawn` command. When only paused workers are in the way,
    * they are parked (`giveWay`).
    */
-  async function startQueued(d) {
+  async function startQueued(d, { rescore = false } = {}) {
     const started = [];
-    if (goalEngine.holds(d)) return started; // a goal killed, done, paused or out of budget (PRD "Software Factory" part 4)
+    if (resetRefreshes || goalEngine.holds(d)) return started; // a goal killed, done, paused or out of budget (PRD "Software Factory" part 4)
     await readPlanSlots();
     endHeadroomStretch();
     const wantsGpu = db.prepare(`SELECT 1 FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' AND gpu = 1`).get(d);
     const hubGpu = wantsGpu ? Boolean(await Promise.resolve(host.gpuAvailable?.()).catch(() => false)) : false;
+    if (resetRefreshes) return started;
+    if (rescore) tx(db, () => rescoreQueue(d));
     for (;;) {
       const next = tx(db, () => {
         const drow = delegatorRow(d);
@@ -1206,13 +1213,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         // Unparking agents first: they were reported work that is needed again (PRD "Parking").
         for (const q of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' ORDER BY ${A.sql.queueOrder()}`).all(d)) {
           if (goalEngine.pointsCapped(q, room)) {
-            const moved = pointsRevendor(q, room, drow, hubGpu);
+            const moved = !rescore || headroomGated(q) ? pointsRevendor(q, room, drow, hubGpu) : null;
             if (moved) { ({ a, place } = moved); break; }
             continue;
           }
           // Re-score queued and released plan tasks at start time (PRD "Balancing by headroom").
           if (headroomGated(q) && !changing.has(q.id)) {
-            const picked = pickAtStart(q, room, drow, hubGpu);
+            const picked = pickAtStart(q, room, drow, hubGpu, rescore);
             if (picked) { ({ a, place } = picked); break; }
             continue;
           }
@@ -1232,7 +1239,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         return { ...a, ...agentRow(a.id), auto: a.auto };
       });
       if (!next) {
-        if (await giveWay(d, hubGpu)) continue;
+        if (await giveWay(d, hubGpu, rescore)) continue;
         announceHeadroom(d);
         return started;
       }
@@ -1271,6 +1278,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   // ---------- headroom & balancing (PRD "Balancing by headroom"; this host's readings only) ----------
   const reserveOf = (vendor) => reserveFor(cfg(), vendor);
+  const resetSoonMinutes = () => cfg().resetSoonMin;
   const capOf = (vendor) => Math.max(0, 100 - reserveOf(vendor));
   const overReserve = (vendor, model) => over(vendor, model, capOf(vendor));
   const headroom = (vendor, model) => !overReserve(vendor, model).length;
@@ -1290,6 +1298,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       cfg: m,
       readings: allReadings(),
       settings: cfg(),
+      resetSoonMin: 0,
       now: Date.now(),
       billing: (v, mod) => billingFor(v, mod),
       refused: (v, mod) => refused(v, mod),
@@ -1306,11 +1315,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       ?? cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier ?? null;
     const hard = o.difficulty === 'hard' || (tier != null && tier >= 3);
     const localOpt = allowLocal ? localCandidate({ queued: false, except }) : null;
+    const where = a.want_host || delegatorRow(a.delegator)?.host;
+    const resetSoonMin = !where || where === 'hub' ? resetSoonMinutes() : 0;
     if (o.pinned) {
       const pv = o.pinVendor || a.vendor;
       const pm = o.pinModel || a.model;
       return rankVendors(balanceOpts({
         cfg,
+        resetSoonMin,
         pin: { vendor: pv, model: pm, tier },
         forceVendor: false,
         tier,
@@ -1330,6 +1342,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       : vendorsAfter(cfg, kvGet(db, 'rr_vendor'));
     return rankVendors(balanceOpts({
       cfg,
+      resetSoonMin,
       tier,
       hard,
       mode: o.mode || 'rule',
@@ -1341,6 +1354,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       tieOrder,
     }));
   }
+  const queuedRank = (a) => headroomGated(a) ? rankForAgent(a, { allowLocal: true, except: a.id }) : null;
   /** The model each vendor would run for queued agent `a`: its own, or what balancing would pick elsewhere. */
   const modelsFor = (a) => (vendor) => {
     if (!a) return null;
@@ -1353,17 +1367,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return modelForVendor(m, vendor, { tier, hard, hardList: hardListOf(cfg()), mode: o.mode, allowTier: Boolean(o.allowTier) })?.id ?? null;
   };
   /** No allowed vendor (that can start at all) has headroom, for `a`'s options if given. */
-  function allFull(a = null) {
-    if (a && headroomGated(a)) return rankForAgent(a).allInReserve;
-    const modelOf = modelsFor(a);
-    const usable = enabledVendors(models()).filter(v => !refused(v, modelOf(v)));
-    return usable.length > 0 && !usable.some(v => roomy(v, modelOf(v)));
+  function allFull() {
+    const usable = enabledVendors(models()).filter(v => !refused(v, null));
+    return usable.length > 0 && !usable.some(v => roomy(v, null));
   }
-  const clock = (ms) => {
-    const t = new Date(ms);
-    const hm = t.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-    return t.toDateString() === new Date().toDateString() ? hm : `${t.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })} ${hm}`;
-  };
   const fullest = (rows) => rows.reduce((m, r) => (r.used_pct > m.used_pct ? r : m));
   /** "claude 91% 5h, codex 84% week; next reset 14:20": each full vendor, and when the first one has headroom again. */
   function headroomSummary(a = null) {
@@ -1381,8 +1388,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!A.queued(a) || a.host !== 'hub') return null;
     const pin = a.want_host || db.prepare('SELECT host FROM delegators WHERE id = ?').get(a.delegator)?.host;
     if (pin && pin !== 'hub') return null;
-    const gated = headroomGated(a);
-    const full = gated && allFull(a);
+    const rank = queuedRank(a);
+    if (rank?.chosen?.resetWait) return formatResetWait(rank.chosen.resetWait);
+    const full = rank?.allInReserve;
     if (aboveCeiling(a.vendor, a.model) && (full || (!isUnpinned(a) && (exhausted(a.vendor, a.model) || !planSignedIn(a.vendor, a.model))))) {
       const m = models();
       return `waiting for plan (${shortModel(a.model)} above API ceiling ${tierName(m, a.vendor, getUpTo(a.vendor))})`;
@@ -1396,7 +1404,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return `warning: ${vendor} is at ${Math.round(r.used_pct)}% of its ${windowPool(r.window) ? windowLabel(r.window) : r.window} window${r.resets_at ? ` (resets ${clock(Date.parse(r.resets_at))})` : ''}; ${exhausted(vendor, model) ? 'the spawn waits for the reset' : forced ? 'starting there anyway (--force-vendor)' : 'starting there anyway, as you chose it'}`;
   }
   /** Candidate agent rows for queued agent `a` in ranked balance order (excluding `a`'s current vendor/model if `otherOnly`). */
-  function* alternatives(a, { room = goalEngine.room(a.delegator), allowLocal = false, otherOnly = true, except = null } = {}) {
+  function* alternatives(a, { room = goalEngine.room(a.delegator), allowLocal = false, otherOnly = true, except = null, bestOnly = false } = {}) {
     const cfg = models();
     const o = autoOpts(a);
     if (!o) return;
@@ -1407,7 +1415,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const apiReady = planReady.length ? [] : res.ranked.filter(c => !c.local && c.billing === 'api' && !c.refused);
     list.push(...planReady, ...apiReady);
     // For a pinned task whose pinned vendor has headroom, only the pinned vendor itself is tried.
-    const candidates = o.pinned && res.chosen && !res.moved ? [res.chosen] : list;
+    const candidates = bestOnly || res.chosen?.resetWait || (o.pinned && res.chosen && !res.moved)
+      ? (res.chosen ? [res.chosen] : [])
+      : list.filter(c => !c.resetWait);
     for (const c of candidates) {
       if (otherOnly && c.vendor === a.vendor && c.model === a.model) continue;
       let entry, effort;
@@ -1421,23 +1431,28 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   /** May this queued agent move to another vendor now? */
   const movableVendor = (a) => !changing.has(a.id) && headroomGated(a) && (stranded(a) || !roomy(a.vendor, a.model));
+  const disabledPin = (a) => autoOpts(a)?.pinned && vendorOff(a.vendor) && headroom(a.vendor, a.model);
   /**
    * Re-scores queued agent `a` at start time (PRD "Balancing by headroom") and picks the highest-ranked vendor
    * that can be placed now. Moves and renames when a different vendor/model wins.
    */
-  function pickAtStart(a, room, drow, hubGpu) {
+  function pickAtStart(a, room, drow, hubGpu, bestOnly) {
     const o = autoOpts(a);
     if (!o) return null;
     const where = a.want_host || drow.host;
     const allowLocal = !where || where === 'hub';
     const off = isUnpinned(a) && vendorOff(a.vendor);
     // Pinned (non-forced) whose pinned vendor is disabled stays on it (matches `vendor disable` rule for explicit spawns).
-    if (o.pinned && vendorOff(a.vendor) && !overReserve(a.vendor, a.model).length) {
+    if (disabledPin(a)) {
       const [place] = placements(a, drow, hubGpu);
       return place ? { a, place } : null;
     }
-    for (const { moved, candidate, res } of alternatives(a, { room, allowLocal, otherOnly: false, except: a.id })) {
+    for (const { moved, candidate, res } of alternatives(a, { room, allowLocal, otherOnly: false, except: a.id, bestOnly: bestOnly && allowLocal })) {
       const same = moved.vendor === a.vendor && moved.model === a.model;
+      if (candidate.resetWait) {
+        if (!same) shift(a, moved, null, formatResetWait(candidate.resetWait));
+        return null;
+      }
       const place = placements(moved, drow, hubGpu).find(p => same || off || p.name === 'hub');
       if (!place) continue;
       if (same) {
@@ -1456,6 +1471,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     return null;
   }
+  /** A reset or billing change can move queued rows even when every worker slot is occupied. */
+  function rescoreQueue(d) {
+    const drow = delegatorRow(d);
+    const room = goalEngine.room(d);
+    const queued = db.prepare(`SELECT * FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' ORDER BY ${A.sql.queueOrder()}`).all(d);
+    for (const a of queued) {
+      const where = a.want_host || drow.host;
+      if (!headroomGated(a) || changing.has(a.id) || (where && where !== 'hub')) continue;
+      if (disabledPin(a)) continue;
+      const [best] = alternatives(a, { room, allowLocal: true, except: a.id, bestOnly: true });
+      if (!best || best.candidate.local) continue;
+      const why = best.candidate.resetWait ? formatResetWait(best.candidate.resetWait) : best.res.moved?.reason || `headroom: ${formatScores(best.res)}`;
+      shift(a, best.moved, null, why);
+    }
+  }
   /** Moves queued agent `a` to `moved`'s vendor and model (renamed when they changed): { a: moved, place }. */
   function shift(a, moved, place, why) {
     const { vendor, model, effort } = moved;
@@ -1470,34 +1500,44 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   // ---------- giving way (PRD "Paused workers give way") ----------
   /** Could queued agent `a` start if the agents in `gone` held nothing? */
-  function fitsWithout(a, drow, hubGpu, gone) {
+  function fitsWithout(a, drow, hubGpu, gone, bestOnly) {
     if (activeOf(a.delegator, gone).length >= drow.max_agents || goalEngine.pointsCapped(a)) return false;
+    const rank = queuedRank(a);
+    if (rank?.chosen?.resetWait) return false;
+    const where = a.want_host || drow.host;
+    if (bestOnly && (!where || where === 'hub') && rank && !disabledPin(a)) {
+      if (changing.has(a.id) || !rank.chosen) return false;
+      const { vendor, model } = rank.chosen;
+      const same = vendor === a.vendor && model === a.model;
+      return placements({ ...a, vendor, model }, drow, hubGpu, gone).some(p => same || stranded(a) || p.name === 'hub');
+    }
     if (placements(a, drow, hubGpu, gone).length) return true;
-    return movableVendor(a) && [...alternatives(a)].some(({ moved }) => placements(moved, drow, hubGpu, gone).some(p => p.name === 'hub'));
+    return movableVendor(a) && [...alternatives(a)].some(({ moved, candidate }) => !candidate.resetWait && placements(moved, drow, hubGpu, gone).some(p => p.name === 'hub'));
   }
   /**
    * A queued agent of `d` held back only by limits that paused workers hold: those paused longest are parked, as
    * few as it takes. True when places were freed here (a satellite's come back with its state).
    */
-  async function giveWay(d, hubGpu) {
+  async function giveWay(d, hubGpu, bestOnly) {
     const chosen = tx(db, () => {
       const frozen = db.prepare(`SELECT * FROM agents WHERE ${A.sql.frozen()} AND slot IS NOT NULL ORDER BY COALESCE(paused_at, updated_at), rowid`).all()
         .filter(c => !changing.has(c.id) && !landing.merging(c.id) && !yielding.has(c.id) && (c.host === 'hub' || hub?.linked(c.host)));
       if (!frozen.length) return null;
       const drow = delegatorRow(d);
       for (const q of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' ORDER BY ${A.sql.queueOrder()}`).all(d)) {
+        const fits = (gone) => fitsWithout(q, drow, hubGpu, gone, bestOnly);
         const gone = new Set(yielding);
-        if (fitsWithout(q, drow, hubGpu, gone)) { if (gone.size) return null; continue; } // a place is on its way
+        if (fits(gone)) { if (gone.size) return null; continue; } // a place is on its way
         const take = [];
         for (const c of frozen) {
           take.push(c);
           gone.add(c.id);
-          if (fitsWithout(q, drow, hubGpu, gone)) break;
+          if (fits(gone)) break;
         }
-        if (!fitsWithout(q, drow, hubGpu, gone)) continue; // waiting for something else
+        if (!fits(gone)) continue; // waiting for something else
         for (let i = take.length - 2; i >= 0; i--) { // drop those that were not in the way
           gone.delete(take[i].id);
-          if (fitsWithout(q, drow, hubGpu, gone)) take.splice(i, 1); else gone.add(take[i].id);
+          if (fits(gone)) take.splice(i, 1); else gone.add(take[i].id);
         }
         for (const c of take) (c.host === 'hub' ? changing : yielding).add(c.id);
         return { take, by: q.id };
@@ -1860,6 +1900,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       toast(a?.id ?? null, { title: `${vendor} usage ${Math.round(l.used_pct)}%`, body: text, choices: [], links: null, dashboard: `${publicUrl}/#usage` });
       log(`usage-high ${text}`);
     }
+    if (limits.length) armUsageReset();
   }
 
   /** Once per budget period, when API spend reaches STOP_AT: new spawns of that vendor go to the plan. */
@@ -2022,6 +2063,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (await host.signingIn?.(slot, vendor)) await host.stopSignin?.(slot, vendor);
       const was = Boolean(await host.signOut(slot, vendor));
       for (const s of new Set([slot, ...group])) db.prepare('DELETE FROM slot_usage WHERE slot = ? AND vendor = ?').run(s, vendor);
+      armUsageReset();
       log(`signed out ${slot} ${vendor}`);
       return { slot, vendor, was_signed_in: was };
     } finally { release(); }
@@ -2103,25 +2145,76 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       }),
       hard: hardListOf(cfg()),
       reserve: cfg().reserve,
+      nextResets: nextUsageResets(nowMs),
+      resetWaits: db.prepare(`SELECT * FROM agents WHERE ${A.sql.queued()} AND host = 'hub' AND auto IS NOT NULL ORDER BY priority, id`).all()
+        .flatMap(a => {
+          const wait = queuedRank(a)?.chosen?.resetWait;
+          return wait ? [{ id: a.id, ...wait }] : [];
+        }),
     };
+  }
+
+  function nextUsageResets(since) {
+    const enabled = new Set(enabledVendors(models()));
+    return allReadings().filter(r => enabled.has(r.vendor) && Date.parse(r.resets_at) > since)
+      .map(({ vendor, window, resets_at }) => ({ vendor, window, resets_at }))
+      .sort((a, b) => Date.parse(a.resets_at) - Date.parse(b.resets_at));
+  }
+
+  let resetTimer;
+  let resetAfter = Date.now();
+  let resetRefreshes = 0;
+  function armUsageReset() {
+    clearTimeout(resetTimer);
+    const nowMs = Date.now();
+    // Retain a due reset when a new reading arrives just before its timer callback.
+    resetAfter = Math.min(resetAfter, nowMs);
+    const resets = nextUsageResets(resetAfter);
+    const next = resets[0];
+    if (!next) { resetAfter = Infinity; return; }
+    const ms = Date.parse(next.resets_at);
+    resetAfter = Math.min(ms - 1, nowMs);
+    resetTimer = setTimeout(() => {
+      const elapsed = Date.now();
+      const vendors = new Set(resets.filter(r => Date.parse(r.resets_at) <= elapsed).map(r => r.vendor));
+      resetAfter = elapsed;
+      armUsageReset();
+      if (!vendors.size) return;
+      resetRefreshes++;
+      later('rebalance after usage reset', async () => {
+        try { await Promise.all([...vendors].map(v => refreshReading(v, REFRESH_TIMEOUT_MS))); }
+        finally { resetRefreshes--; }
+        if (!resetRefreshes) await startAll({ rescore: true });
+      });
+    }, Math.min(2 ** 31 - 1, Math.max(0, ms - nowMs)));
+    resetTimer.unref?.();
   }
 
   let refreshedAt = -Infinity;
   /** vendor → the last refresh's { status, note, at }, for the Usage page. */
   const refreshed = new Map();
   const lastRefresh = (vendor) => refreshed.get(vendor) || null;
+  const refreshing = new Map();
+  /** The Usage page and the reset timer share an in-flight probe for a vendor. */
+  function refreshReading(vendor, timeoutMs) {
+    if (!refreshing.has(vendor)) {
+      const probe = (async () => {
+        let r;
+        try { r = await refreshVendor(vendor, timeoutMs); }
+        catch (e) { r = { vendor, status: 'failed', note: shortError(e.message) }; log(`usage refresh ${vendor}: ${r.note}`); }
+        refreshed.set(vendor, { status: r.status, note: r.note || null, at: now() });
+        return r;
+      })().finally(() => refreshing.delete(vendor));
+      refreshing.set(vendor, probe);
+    }
+    return refreshing.get(vendor);
+  }
   /** Asks every vendor for its current 5h/week usage, in parallel; at most once per `REFRESH_GAP_MS`. */
   async function refreshAllUsage({ timeoutMs = REFRESH_TIMEOUT_MS } = {}) {
     const wait = Math.ceil((refreshedAt + REFRESH_GAP_MS - Date.now()) / 1000);
     if (wait > 0) throw Object.assign(new Error(`Usage was just refreshed; try again in ${wait} s`), { status: 429 });
     refreshedAt = Date.now();
-    const vendors = await Promise.all(['claude', 'codex', 'agy'].map(async (vendor) => {
-      let r;
-      try { r = await refreshVendor(vendor, timeoutMs); }
-      catch (e) { r = { vendor, status: 'failed', note: shortError(e.message) }; log(`usage refresh ${vendor}: ${r.note}`); }
-      refreshed.set(vendor, { status: r.status, note: r.note || null, at: now() });
-      return r;
-    }));
+    const vendors = await Promise.all(['claude', 'codex', 'agy'].map(v => refreshReading(v, timeoutMs)));
     return { vendors };
   }
 
@@ -4755,6 +4848,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * agents' jobs, adopt or requeue running ones).
    */
   async function recover() {
+    resetAfter = Date.now();
+    armUsageReset();
     const starts = await recoverStarts();
     const maps = await recoverMaps();
     const followups = await recoverLeftovers();
@@ -6126,6 +6221,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     },
     'usage.refresh': () => refreshAllUsage(),
     'usage.summary': () => usageSummary(),
+    'key.changed': async () => { await startAll({ rescore: true }); return { ok: true }; },
     // `hauptling login` runs in the user's terminal: it says so, so no refresh touches that sign-in meanwhile.
     'signin.begin': ({ slot, vendor }) => { const release = holdSignin(slot, vendor); kvSet(db, `signin:${signinOf(slot, vendor)}:${vendor}`, now()); release(); return { ok: true }; },
     'signin.out': signOut,

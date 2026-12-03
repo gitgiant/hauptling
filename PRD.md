@@ -1170,6 +1170,10 @@ Decided by the user, 2026-12-02. With every enabled vendor in its reserve, queue
 - **Shown:** a queued task's line and `hauptling usage` name the reset it waits for; `hauptling usage` lists the next resets.
 - Running workers never move.
 
+**Decided while building (2026-12-03):** When several windows keep the winning pool in reserve, the task waits for the last of those resets. A failed or busy refresh still re-scores with the latest readings, treating elapsed windows as reset as before. The timer uses the newest reading per vendor window, as placement does.
+
+**Unverified live:** Run `hauptling image`, then `hauptling broker restart`. With a signed-in vendor in reserve and close to a reset, check that `hauptling usage` and `hauptling status` name the wait and the broker refreshes usage and wakes the queue at the reset. Check that `hauptling key set` re-scores a held queue.
+
 ## Own share on the report line; agy tiers for normal work (2026-12-02)
 
 Decided by the user, 2026-12-02.

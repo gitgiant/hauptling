@@ -249,7 +249,7 @@ test('plan detection: claude, codex JWT claim, agy usage, and slotPlan on disk w
 
 // ---------- Core integration: spawn scores, pin move, re-score at start, reviewer, usage.summary ----------
 
-async function setupCore({ settings: extraSettings = {}, plans = { claude: 'max 5x', codex: 'plus' } } = {}) {
+async function setupCore({ settings: extraSettings = {}, plans = { claude: 'max 5x', codex: 'plus' }, usageProbe, getKey = () => null } = {}) {
   const db = openDb(':memory:');
   const clones = tempClones();
   const host = {
@@ -259,6 +259,8 @@ async function setupCore({ settings: extraSettings = {}, plans = { claude: 'max 
     async tmuxAlive() { return true; }, async tmuxCapture() { return ''; },
     attachArgv: () => [], async hostGit() { return 'main'; },
     slotPlan: (_slots, v) => plans[v] || null,
+    signedIn: async (slots) => slots,
+    usageProbe,
   };
   const gh = {
     gitAuthEnv: async () => ({}), prFind: async () => null, requiredChecks: async () => [],
@@ -266,10 +268,12 @@ async function setupCore({ settings: extraSettings = {}, plans = { claude: 'max 
     prAutoMerge: async () => {}, prMerge: async () => {}, prComment: async () => {},
     prView: async () => ({ state: 'OPEN', headRefOid: 'abc', statusCheckRollup: [] }),
   };
+  const models = loadModels(join(tmpdir(), 'none.json'));
   const core = createCore({
     db, host, clone: clones.clone, github: gh, settings: staticSettings(extraSettings),
-    keys: { ...keyStore, getKey: () => null, getBudget: () => null, getExhausted: () => null },
-    models: () => loadModels(join(tmpdir(), 'none.json')),
+    keys: { ...keyStore, getKey, getBudget: () => null, getUpTo: () => null, getExhausted: () => null },
+    models: () => models,
+    saveVendor: (v, enabled) => { models.vendors[v].enabled = enabled; },
     workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN',
   });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6, review: true });
@@ -364,6 +368,150 @@ test('core: queued spawn and released plan task re-score at start time and renam
   assert.equal(row(secondNow).state, 'working');
   assert.notEqual(secondNow, secondOrig);
   assert.ok(runner);
+});
+
+test('core: a reset refresh moves queued spawns and plan tasks even at the worker limit', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  const probed = [];
+  const { db, core, d, reading, row } = await setupCore({
+    usageProbe: async (_slot, vendor) => {
+      probed.push(vendor);
+      return { rateLimits: { primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: (Date.now() + 2 * H) / 1000 } } };
+    },
+  });
+  db.prepare('UPDATE delegators SET max_agents = 1 WHERE id = ?').run(d);
+  reading('claude', 55, { resets: 4 * H });
+  reading('codex', 90, { resets: H });
+  reading('agy', 65, { resets: 4 * H });
+  await core.recover();
+  const running = await core.call('spawn', { delegator: d, brief: 'existing worker', mode: 'rule', vendor: 'claude' });
+  await settle();
+  const q = await core.call('spawn', { delegator: d, brief: 'queued spawn', mode: 'rule' });
+  const plan = await core.call('plan.submit', {
+    delegator: d, plan: { tasks: [{ name: 'queued', brief: 'queued plan task', difficulty: 'normal', paths: ['a/**'] }] },
+  });
+  const ids = [q.id, plan.tasks[0].id];
+  for (const id of ids) assert.equal(row(id).vendor, 'claude');
+  t.mock.timers.tick(H);
+  await settle();
+  assert.deepEqual(probed, ['codex']);
+  assert.equal(core.lastRefresh('codex').status, 'ok');
+  for (const old of ids) {
+    const { id } = await core.call('agent.resolve', { agent: old });
+    assert.notEqual(id, old);
+    assert.equal(row(id).vendor, 'codex');
+    assert.equal(row(id).state, 'queued');
+  }
+  assert.equal(core.usageSummary().nextResets[0].resets_at, isoAfter(3 * H));
+  assert.equal(row(running.id).state, 'working');
+  assert.equal(row(running.id).vendor, 'claude');
+});
+
+test('core: a winning near reset keeps a task queued, names the window, and wakes it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  const { core, d, reading, row } = await setupCore({
+    usageProbe: async () => JSON.stringify({ bucket: { id: 'gemini-5h', window: '5h', remaining_fraction: 1, reset_time: isoAfter(5 * H) } }),
+  });
+  reading('claude', 60, { resets: 4 * H });
+  reading('codex', 60, { resets: 4 * H });
+  reading('agy', 90, { resets: 15 * 60e3 });
+  await core.recover();
+  const q = await core.call('spawn', { delegator: d, brief: 'wait for Gemini', mode: 'rule' });
+  assert.equal(q.vendor, 'agy');
+  assert.equal(q.state, 'queued');
+  assert.match(q.waiting, /^waits for agy Gemini 5h reset at /);
+  assert.equal(core.headroomNote(row(q.id)), q.waiting);
+  const summary = core.usageSummary();
+  assert.deepEqual(summary.resetWaits, [{ id: q.id, vendor: 'agy', window: '5h', resets_at: isoAfter(15 * 60e3) }]);
+  const usage = formatUsageSummary(summary);
+  assert.ok(usage.includes(`${q.id} ${q.waiting}`));
+  assert.match(usage, /Next resets\n  agy Gemini 5h at /);
+  t.mock.timers.tick(15 * 60e3);
+  await settle();
+  assert.equal(core.lastRefresh('agy').status, 'ok');
+  assert.equal(row(q.id).state, 'working');
+  assert.deepEqual(core.usageSummary().resetWaits, []);
+});
+
+test('core: a reset outside the configured horizon allows another vendor to start', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const { core, d, reading } = await setupCore({ settings: { resetSoonMin: 5 } });
+  reading('claude', 60, { resets: 4 * H });
+  reading('codex', 60, { resets: 4 * H });
+  reading('agy', 90, { resets: 6 * 60e3 });
+  const q = await core.call('spawn', { delegator: d, brief: 'start now', mode: 'rule' });
+  assert.equal(q.vendor, 'claude');
+  assert.notEqual(q.state, 'queued');
+  assert.equal(q.waiting, undefined);
+  await settle();
+});
+
+test('core: a reset preserves a queued forced pin', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  const { db, core, d, reading, row } = await setupCore({
+    usageProbe: async () => ({ rateLimits: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: (Date.now() + H) / 1000 } } }),
+  });
+  const limit = db.prepare('UPDATE delegators SET max_agents = ? WHERE id = ?');
+  limit.run(0, d);
+  reading('claude', 90, { resets: 4 * H });
+  reading('codex', 90, { resets: 10 * 60e3 });
+  await core.recover();
+  const q = await core.call('spawn', { delegator: d, brief: 'keep Claude', mode: 'rule', vendor: 'claude', forceVendor: true });
+  limit.run(6, d);
+  t.mock.timers.tick(10 * 60e3);
+  await settle();
+  assert.equal((await core.call('agent.resolve', { agent: q.id })).id, q.id);
+  assert.equal(row(q.id).vendor, 'claude');
+  assert.equal(row(q.id).state, 'working');
+});
+
+test('core: toggling a vendor re-arms reset wakeups and enabling it re-scores queued work', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  const probed = [];
+  const { db, core, d, reading, row } = await setupCore({
+    usageProbe: async (_slot, vendor) => {
+      probed.push(vendor);
+      return JSON.stringify({ bucket: { id: 'gemini-5h', window: '5h', remaining_fraction: 1, reset_time: isoAfter(5 * H) } });
+    },
+  });
+  db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(d);
+  reading('claude', 55, { resets: 4 * H });
+  reading('codex', 60, { resets: 4 * H });
+  reading('agy', 10, { resets: H });
+  await core.recover();
+  await core.call('vendor.enable', { vendor: 'agy', enabled: false });
+  t.mock.timers.tick(H);
+  await settle();
+  assert.deepEqual(probed, []);
+  const q = await core.call('spawn', { delegator: d, brief: 'rebalance on enable', mode: 'rule' });
+  assert.equal(q.vendor, 'claude');
+  reading('agy', 10, { resets: H });
+  await core.call('vendor.enable', { vendor: 'agy', enabled: true });
+  await settle();
+  const { id } = await core.call('agent.resolve', { agent: q.id });
+  assert.notEqual(id, q.id);
+  assert.equal(row(id).vendor, 'agy');
+  t.mock.timers.tick(H);
+  await settle();
+  assert.deepEqual(probed, ['agy']);
+});
+
+test('core: setting a key re-scores queued tasks using the new billing mode', async () => {
+  let key = null;
+  const { core, d, reading, row } = await setupCore({ getKey: (v) => v === 'codex' ? key : null });
+  reading('claude', 85);
+  reading('codex', 95);
+  reading('agy', 90);
+  const q = await core.call('spawn', { delegator: d, brief: 'wait for API fallback', mode: 'rule' });
+  assert.equal(q.vendor, 'claude');
+  assert.equal(q.state, 'queued');
+  key = 'test-key';
+  await core.call('key.changed');
+  await settle();
+  const { id } = await core.call('agent.resolve', { agent: q.id });
+  assert.equal(row(id).vendor, 'codex');
+  assert.equal(row(id).billing, 'api');
+  assert.equal(row(id).state, 'working');
 });
 
 test('core: reviewer excludes implementer and picks highest-scoring vendor', async () => {

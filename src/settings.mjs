@@ -107,6 +107,7 @@ export const SCHEMA = {
   hostTests: { default: [], check: strings, doc: 'Repos whose host tests this host runs' },
   // agents and goals
   reserve: { default: DEFAULT_RESERVE, check: reserveMap, doc: 'Per-vendor window % reserved for your own use ({ claude: 20, codex: 30, agy: 30 })' },
+  resetSoonMin: { default: 15, check: number(0), doc: 'Minutes before a reserve window resets that queued tasks may wait for it (0 disables)' },
   hard: { default: DEFAULT_HARD, check: hardList, doc: 'Vendors allowed for hard tasks / tier 3 (default [claude, codex, gemini]; Opus on agy counts as claude)' },
   headroomPct: { default: null, check: optional(number(0, 100, { above: true })), doc: 'Deprecated alias for reserve (100 − headroomPct for every vendor)' },
   contextPct: { default: 60, check: number(0, 100, { above: true }), doc: 'A `delegator run` delegator rotates at this % of its context' },
