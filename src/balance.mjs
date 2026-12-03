@@ -1,5 +1,5 @@
 import { bareWindow, noReset, poolOf, THIRD_PARTY, windowLabel, windowPool } from './usage.mjs';
-import { enabledVendors, maxTier } from './models.mjs';
+import { enabledVendors, isDisabled, maxTier } from './models.mjs';
 import { DEFAULT_HARD, DEFAULT_RESERVE } from './settings.mjs';
 
 /**
@@ -61,19 +61,22 @@ export function hardAllowed(hardList, vendor, model) {
  * A window counts as full at cap = 100 - reserve; shareLeft is measured on the usable band [0, cap].
  * pace = shareLeft / timeLeft (>1: under pace, 1: on pace, <1: over pace, 0: in reserve).
  */
-export function scoreWindow(reading, { reserve = 20, now = Date.now() } = {}) {
+export function scoreWindow(reading, { reserve = 20, now = Date.now(), resetSoonMin = 0 } = {}) {
   const res = Math.max(0, Math.min(100, Number(reserve) || 0));
   const cap = Math.max(0, 100 - res);
   const resetMs = reading.resets_at ? Date.parse(reading.resets_at) : NaN;
   const expired = Number.isFinite(resetMs) && resetMs <= now;
-  const used = expired ? 0 : Math.max(0, Math.min(100, Number(reading.used_pct) || 0));
+  const measured = Math.max(0, Math.min(100, Number(reading.used_pct) || 0));
+  const soon = !expired && measured >= cap && resetMs - now <= resetSoonMin * 60e3;
+  const reset = expired || soon;
+  const used = reset ? 0 : measured;
   const len = windowMs(reading.window);
   let timeLeft = 1;
-  if (!expired && Number.isFinite(resetMs) && len > 0) {
+  if (!reset && Number.isFinite(resetMs) && len > 0) {
     timeLeft = Math.min(1, Math.max(MIN_TIME_SHARE, (resetMs - now) / len));
   }
-  const exhausted = !expired && used >= 100;
-  const inReserve = !expired && (cap <= 0 || used >= cap);
+  const exhausted = !reset && used >= 100;
+  const inReserve = !reset && (cap <= 0 || used >= cap);
   const shareLeft = inReserve ? 0 : cap > 0 ? (cap - used) / cap : 0;
   const pace = inReserve ? 0 : shareLeft / timeLeft;
   return {
@@ -81,6 +84,7 @@ export function scoreWindow(reading, { reserve = 20, now = Date.now() } = {}) {
     used_pct: used,
     resets_at: expired ? null : reading.resets_at || null,
     expired,
+    ...(soon ? { waitForReset: true } : {}),
     reserve: res,
     cap,
     shareLeft,
@@ -95,17 +99,20 @@ export function scoreWindow(reading, { reserve = 20, now = Date.now() } = {}) {
  * Scores one vendor quota pool (`''` or `'3p'`): worst window's pace across the pool's readings.
  * Unmeasured pools score 1 (on pace / untouched) and are not in reserve.
  */
-export function scorePool(readings, { vendor, pool = '', reserve = 20, now = Date.now() } = {}) {
+export function scorePool(readings, { vendor, pool = '', reserve = 20, now = Date.now(), resetSoonMin = 0 } = {}) {
   const res = Math.max(0, Math.min(100, Number(reserve) || 0));
   const cap = Math.max(0, 100 - res);
   const matching = (readings || []).filter(r => (!r.vendor || r.vendor === vendor) && windowPool(r.window) === pool);
-  const windows = matching.map(r => scoreWindow(r, { reserve: res, now }));
+  const windows = matching.map(r => scoreWindow(r, { reserve: res, now, resetSoonMin }));
   if (!windows.length) {
     return { vendor, pool, reserve: res, cap, score: 1, inReserve: false, exhausted: false, worst: null, windows: [] };
   }
   const worst = windows.reduce((a, b) => (b.pace < a.pace || (b.pace === a.pace && b.used_pct > a.used_pct) ? b : a));
   const inReserve = windows.some(w => w.inReserve);
   const exhausted = windows.some(w => w.exhausted);
+  const wait = windows.filter(w => w.waitForReset).reduce((latest, w) => (
+    !latest || Date.parse(w.resets_at) > Date.parse(latest.resets_at) ? w : latest
+  ), null);
   return {
     vendor,
     pool,
@@ -114,6 +121,7 @@ export function scorePool(readings, { vendor, pool = '', reserve = 20, now = Dat
     score: inReserve ? 0 : worst.pace,
     inReserve,
     exhausted,
+    ...(wait && !inReserve ? { resetWait: { vendor, window: wait.window, resets_at: wait.resets_at } } : {}),
     worst,
     windows,
   };
@@ -216,9 +224,9 @@ export function formatScores(result) {
 function moveReason(from, to, { forceHint = true } = {}) {
   const why = !from.signedIn
     ? `${from.vendor} has no plan sign-in`
-    : from.worst
-      ? `${from.vendor} ${windowLabel(from.worst.window, from.vendor)} at ${Math.round(from.worst.used_pct)}% (in ${from.reserve}% reserve)`
-      : `${from.vendor} is in its ${from.reserve}% reserve`;
+    : from.resetWait ? `${from.vendor} scores lower after its reset`
+    : from.worst ? `${from.vendor} ${windowLabel(from.worst.window, from.vendor)} at ${Math.round(from.worst.used_pct)}% (in ${from.reserve}% reserve)`
+    : `${from.vendor} is in its ${from.reserve}% reserve`;
   return `moved from ${from.vendor} (${why}) to ${to.vendor} ${to.model}${forceHint ? ` (pass --force-vendor to keep ${from.vendor})` : ''}`;
 }
 
@@ -231,6 +239,7 @@ export function rankVendors({
   readings = [],
   settings = {},
   now = Date.now(),
+  resetSoonMin = settings.resetSoonMin ?? 15,
   tier: wantTier = null,
   hard: wantHard = null,
   mode = 'rule',
@@ -300,7 +309,7 @@ export function rankVendors({
       const bill = billing(vendor, entry.id);
       const isRefused = Boolean(refused(vendor, entry.id));
       const isSigned = bill === 'api' ? true : Boolean(signedIn(vendor, entry.id));
-      const ps = scorePool(readings, { vendor, pool, reserve: reserveFor(settings, vendor), now });
+      const ps = scorePool(readings, { vendor, pool, reserve: reserveFor(settings, vendor), now, resetSoonMin });
       const inReserve = bill === 'api' ? false : ps.inReserve;
       const exhausted = bill === 'api' ? false : ps.exhausted;
       const available = !isRefused && (bill === 'api' || (!inReserve && isSigned));
@@ -318,6 +327,7 @@ export function rankVendors({
         signedIn: isSigned,
         refused: isRefused,
         available,
+        ...(bill === 'plan' && ps.resetWait ? { resetWait: ps.resetWait } : {}),
         worst: ps.worst,
         windows: ps.windows,
       });
@@ -326,7 +336,8 @@ export function rankVendors({
 
   const entryPrice = (c) => (c.entry?.usd_in == null || c.entry?.usd_out == null ? Number.MAX_VALUE : c.entry.usd_in + c.entry.usd_out);
   const byTie = (a, b) => tieRank(a.vendor) - tieRank(b.vendor) || (review ? entryPrice(a) - entryPrice(b) : 0) || (a.pool === '' ? -1 : 1) - (b.pool === '' ? -1 : 1);
-  const planReady = candidates.filter(c => c.billing === 'plan' && c.available).sort((a, b) => (Math.abs(b.score - a.score) > SCORE_EPS ? b.score - a.score : byTie(a, b)));
+  const byScore = (a, b) => Math.abs(b.score - a.score) > SCORE_EPS ? b.score - a.score : byTie(a, b);
+  const planReady = candidates.filter(c => c.billing === 'plan' && c.available).sort(byScore);
   const apiReady = candidates.filter(c => c.billing === 'api' && !c.refused).sort(byTie);
   const blocked = candidates.filter(c => !c.available || (c.billing === 'api' && c.refused))
     .sort((a, b) => (a.worst?.used_pct ?? 101) - (b.worst?.used_pct ?? 101) || byTie(a, b));
@@ -340,7 +351,10 @@ export function rankVendors({
     const pinBill = billing(pin.vendor, pin.model);
     const pinRefused = Boolean(refused(pin.vendor, pin.model));
     const pinSigned = pinBill === 'api' ? true : Boolean(signedIn(pin.vendor, pin.model));
-    const ps = scorePool(readings, { vendor: pin.vendor, pool: pinPool, reserve: reserveFor(settings, pin.vendor), now });
+    const ps = scorePool(readings, {
+      vendor: pin.vendor, pool: pinPool, reserve: reserveFor(settings, pin.vendor), now,
+      resetSoonMin: forceVendor || isDisabled(cfg, pin.vendor) ? 0 : resetSoonMin,
+    });
     const pinInReserve = pinBill === 'api' ? false : ps.inReserve;
     const pinExhausted = pinBill === 'api' ? false : ps.exhausted;
     const pinnedCand = {
@@ -356,13 +370,14 @@ export function rankVendors({
       signedIn: pinSigned,
       refused: pinRefused,
       available: !pinRefused && (pinBill === 'api' || (!pinInReserve && pinSigned)),
+      ...(pinBill === 'plan' && ps.resetWait ? { resetWait: ps.resetWait } : {}),
       worst: ps.worst,
       windows: ps.windows,
       forced: Boolean(forceVendor),
     };
     const withPin = ranked.some(c => c.vendor === pin.vendor && c.pool === pinPool) ? ranked : [pinnedCand, ...ranked];
 
-    if (forceVendor || pinBill === 'api' || !pinInReserve) {
+    if (forceVendor || pinBill === 'api' || (!pinInReserve && !pinnedCand.resetWait)) {
       const reason = forceVendor ? 'forced pin (--force-vendor)' : pinBill === 'api' ? 'pinned API vendor' : 'pinned vendor has headroom';
       const res = { chosen: pinnedCand, ranked: withPin, allInReserve: false, moved: null, reason, tier };
       return { ...res, scoresText: formatScores(res) };
@@ -380,7 +395,14 @@ export function rankVendors({
       return { ...res, scoresText: formatScores(res) };
     }
 
-    const best = planReady[0] || apiReady[0] || null;
+    const projectedPin = pinnedCand.resetWait && pinnedCand.available;
+    const top = planReady[0];
+    const pinWins = projectedPin && (!top || (top.vendor === pin.vendor && top.pool === pinPool) || byScore(pinnedCand, top) <= 0);
+    if (pinWins) {
+      const res = { chosen: pinnedCand, ranked: withPin, allInReserve: false, moved: null, reason: 'pinned vendor scores highest after its reset', tier };
+      return { ...res, scoresText: formatScores(res) };
+    }
+    const best = top || apiReady[0] || null;
     if (best && (best.vendor !== pin.vendor || best.pool !== pinPool)) {
       const reason = moveReason(pinnedCand, best, { forceHint });
       const res = { chosen: best, ranked: withPin, allInReserve: false, moved: { from: pinnedCand, to: best, reason }, reason, tier };
@@ -467,17 +489,24 @@ export function detectAgyPlan(json) {
 
 // ---------- `hauptling usage` formatting ----------
 
-/** Formats a `usage.summary` response (vendors with plan, reserve, pools/windows with pace) for the CLI. */
+export function resetClock(resetsAt, now = Date.now()) {
+  const d = new Date(resetsAt);
+  const hm = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date(now).toDateString() ? hm : `${d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })} ${hm}`;
+}
+
+export function formatResetWait({ vendor, window, resets_at }, now = Date.now()) {
+  return `waits for ${vendor} ${windowLabel(window, vendor)} reset at ${resetClock(resets_at, now)}`;
+}
+
+/** Formats a `usage.summary` response (plan, reserve, pace and resets) for the CLI. */
 export function formatUsageSummary(summary, { now = Date.now() } = {}) {
   const lines = [];
   const resetText = (w) => {
     if (!w.resets_at) return noReset(w.used_pct);
     const ms = Date.parse(w.resets_at);
     if (!Number.isFinite(ms)) return 'reset time unknown';
-    const d = new Date(ms);
-    const hm = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-    const same = d.toDateString() === new Date(now).toDateString();
-    return `resets ${same ? hm : `${d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })} ${hm}`}`;
+    return `resets ${resetClock(ms, now)}`;
   };
   for (const v of summary.vendors || []) {
     const meta = [];
@@ -499,5 +528,13 @@ export function formatUsageSummary(summary, { now = Date.now() } = {}) {
     }
   }
   if (summary.hard?.length) lines.push(`hard tasks: ${summary.hard.join(', ')}`);
+  if (summary.nextResets?.length) {
+    lines.push('', 'Next resets');
+    for (const r of summary.nextResets) lines.push(`  ${r.vendor} ${windowLabel(r.window, r.vendor)} at ${resetClock(r.resets_at, now)}`);
+  }
+  if (summary.resetWaits?.length) {
+    lines.push('', 'Queued tasks');
+    for (const r of summary.resetWaits) lines.push(`  ${r.id} ${formatResetWait(r, now)}`);
+  }
   return lines.join('\n');
 }

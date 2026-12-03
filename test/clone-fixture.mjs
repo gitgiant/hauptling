@@ -15,7 +15,8 @@ import { createClone, localAdapter } from '../src/clone.mjs';
 Object.assign(process.env, { GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@localhost', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@localhost', GIT_CONFIG_NOSYSTEM: '1' });
 
 const roots = [];
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const realTimeout = setTimeout;
+const sleep = (ms) => new Promise(r => realTimeout(r, ms));
 let inflight = 0;
 /**
  * The tests' wait for core's background work: `n` rounds of 25 ms, each also waiting out any git still running in a

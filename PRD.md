@@ -523,6 +523,7 @@ Decision (user): a worker does bulk work in the code-mode pattern. Its model wri
 - **Limits**: concurrency 8; 60 s per item; no retries unless the step is marked idempotent (then 2, with backoff); a deliberate `fail()` or an unsure judgment is never retried; the flow stops when its first 20 items all fail. A script may override up to the maxima (concurrency 32, 600 s, 5 retries), which a repo changes in `hauptling.json` `"flow": {"maxConcurrency", "maxTimeout", "maxRetries"}`.
 - **Visibility**: a worker's token could neither mail itself nor refresh its activity, so workers get two calls. `flow.beat` (every 10 s) writes `last_activity_at`, so the watcher sees neither a stall nor an idle worker, and `agents.flow` (`{id, done, total, failed, at}`). `flow.done` clears it and sends the mail. The board's line for a working agent is "Running a flow: 420/1000 done, 3 not ok" while the last beat is under a minute old. No new tab. A runner that dies sends nothing: the heartbeat stops and the idle nudge follows.
 - **Users**: every worker. The delegator skill's advice for uniform bulk work is one task with a flow; batches of about 10 stay for items that need the worker's own judgment.
+- **Decided while building (2026-12-03):** The detached-runner test waits for the child process to exit before reading status because the runner writes the digest before it saves the final state.
 - **Unverified live:** never run in a worker. Needs `hauptling image` and `hauptling broker restart`. Then, in a real worker of each vendor: the detached runner outlives the CLI's shell call and the end of the turn; the mail wakes the idle CLI and it reads the digest; `http()` passes the egress proxy for an allowed host and fails cleanly for a blocked one; no nudge during a flow longer than 15 min; the board line; pause and kill during a flow.
 
 ## Faster test loop (2026-11-30)
@@ -1170,6 +1171,10 @@ Decided by the user, 2026-12-02. With every enabled vendor in its reserve, queue
 - **Wait for a near reset:** when choosing a vendor, a window in reserve that resets within `resetSoonMin` (config, default 15) is scored as it will be after the reset. If that vendor then wins, the task is queued for it ("waits for agy Gemini 5h reset at 16:53") rather than started on a worse vendor now; the reset timer starts it.
 - **Shown:** a queued task's line and `hauptling usage` name the reset it waits for; `hauptling usage` lists the next resets.
 - Running workers never move.
+
+**Decided while building (2026-12-03):** When several windows keep the winning pool in reserve, the task waits for the last of those resets. A failed or busy refresh still re-scores with the latest readings, treating elapsed windows as reset as before. The timer uses the newest reading per vendor window, as placement does.
+
+**Unverified live:** Run `hauptling image`, then `hauptling broker restart`. With a signed-in vendor in reserve and close to a reset, check that `hauptling usage` and `hauptling status` name the wait and the broker refreshes usage and wakes the queue at the reset. Check that `hauptling key set` re-scores a held queue.
 
 ## Own share on the report line; agy tiers for normal work (2026-12-02)
 

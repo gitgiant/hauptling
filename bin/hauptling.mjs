@@ -852,6 +852,9 @@ async function main() {
         if (tier !== undefined) keys.setUpTo(vendor, tier);
         const stored = args.console ? `${vendor}: this host's Console sign-in${r.workspace ? ` (workspace ${r.workspace})` : ''} is now its API account.` : `${vendor}: API key ${r.hint} stored (~/.hauptling/keys/${vendor}, mode 600).`;
         if (args.budget != null) keys.setBudget(vendor, args.budget, args.resetsOn ?? 1);
+        await call('key.changed', {}, { autoStart: false, graceMs: 2000 }).catch(e => {
+          if (!e.message.startsWith('No broker is running')) console.error(`Queue update: ${e.message}`);
+        });
         if (args.budget != null) return out(`${stored}\n${mode(vendor, r.hint)}. Keep the slots signed in for the fallback.\nKey for every spawn instead: hauptling key budget ${vendor} off`);
         if (keys.getBudget(vendor)) return out(`${stored}\n${mode(vendor, r.hint)}.`);
         if (keys.getUpTo(vendor)) return out(`${stored}\nNew ${vendor} workers${upTo(vendor).replace(' up to', ' on models up to')} use it and are billed per token by the API; models above it use your subscription, so keep the slots signed in. Running workers are unchanged.\nSwitch back: hauptling key rm ${vendor}${await signInWarning()}`);
