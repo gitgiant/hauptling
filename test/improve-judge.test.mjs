@@ -243,6 +243,30 @@ test('condensed transcript: header, measures, brief, entries in order, long outp
   assert.match(judge.condense(null, { agent: 'd_1' }), /\(no transcript\)/);
 });
 
+test('showProposal attaches vendor from agent_metrics; improveBrief includes vendor line', () => {
+  const { db, agent } = store();
+  const a = agent('claude_a_00001', { vendor: 'claude', flagged: 1 });
+  const b = agent('claude_b_00002', { vendor: 'local', flagged: 1 });
+  judge.considerAgent(db, a);
+  judge.considerAgent(db, b);
+  judge.assignBatch(db, 'j0', [a.agent]);
+  const v = judge.validateSubmission({ scores: allScores([a.agent, b.agent], { [`${a.agent} code`]: 0.2, [`${b.agent} code`]: 0.4 }), proposals: [{ agents: [a.agent, b.agent], rubric: 'code', title: 'Bad code', failure_mode: 'f', cause: 'c', suggested: 's', target: 'gitgiant/hauptling', difficulty: 'easy', evidence: [{ agent: a.agent, excerpt: 'x' }, { agent: b.agent, excerpt: 'y' }] }] }, { batch: [a.agent, b.agent] });
+  const id = judge.recordSubmission(db, { id: 'j0', vendor: 'agy', model: 'g' }, v, { newId, at: later(1) }).events[0].proposal;
+  // showProposal attaches vendor from agent_metrics
+  const { evidence } = judge.showProposal(db, id);
+  assert.equal(evidence.length, 2);
+  const vendorMap = Object.fromEntries(evidence.map(e => [e.agent, e.vendor]));
+  assert.equal(vendorMap[a.agent], 'claude', 'agent a has vendor claude');
+  assert.equal(vendorMap[b.agent], 'local', 'agent b has vendor local');
+  // improveBrief includes vendor line with distinct vendors
+  const brief = judge.improveBrief(judge.proposalRow(db, id), evidence, ['local', 'claude']);
+  assert.match(brief, /Affected vendors: local, claude/);
+  assert.match(brief, /Verify and test against each vendor's hook payload and tool names/);
+  // improveBrief without vendors omits the line (backward compat)
+  const briefNoVendors = judge.improveBrief(judge.proposalRow(db, id), evidence, []);
+  assert.doesNotMatch(briefNoVendors, /Affected vendors/);
+});
+
 test('the shipped rubrics: four, each with the labels and insufficient_evidence; the Score brief lists agents and proposals', () => {
   const r = judge.rubricFiles();
   assert.deepEqual(r.map(x => x.name), ['code.md', 'efficiency.md', 'procedure.md', 'tests.md']);

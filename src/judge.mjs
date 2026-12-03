@@ -468,12 +468,19 @@ export const matchable = (db) => db.prepare("SELECT * FROM proposals WHERE state
 /** `improve show <proposal>`: the proposal, its evidence and its fixing worker. */
 export function showProposal(db, id) {
   const p = mustProposal(db, id);
-  return { ...withCounts(db, p), evidence: db.prepare('SELECT agent, rubric, excerpt, judge, at FROM proposal_evidence WHERE proposal = ? ORDER BY id').all(id) };
+  const evidence = db.prepare('SELECT agent, rubric, excerpt, judge, at FROM proposal_evidence WHERE proposal = ? ORDER BY id').all(id);
+  // Attach vendor from each agent's metrics (historical, not current rotation state).
+  for (const e of evidence) {
+    const a = db.prepare('SELECT vendor FROM agent_metrics WHERE agent = ?').get(e.agent);
+    if (a?.vendor) e.vendor = a.vendor;
+  }
+  return { ...withCounts(db, p), evidence };
 }
 
-/** The brief of the `Improve:` worker that carries a proposal out. */
-export function improveBrief(p, evidence) {
+/** The brief of the `Improve:` worker that carries a proposal out. `vendors`: distinct vendor names from evidence agents. */
+export function improveBrief(p, evidence, vendors) {
   const ev = evidence.slice(0, 8).map(e => `- ${e.agent}: ${e.excerpt}`).join('\n');
+  const vendorLine = vendors?.length ? `- Affected vendors: ${vendors.join(', ')}. Verify and test against each vendor's hook payload and tool names.` : '';
   return `# Improve: ${p.title}
 
 Hauptling's self-improvement loop judged agents' transcripts and found this failure ${p.count} time(s) (rubric: ${p.rubric}${p.role ? `, agents in role ${p.role}` : ''}${p.repo ? ` on ${p.repo}` : ''}). Proposal ${p.id}.
@@ -481,7 +488,7 @@ Hauptling's self-improvement loop judged agents' transcripts and found this fail
 - Failure mode: ${p.failure_mode}
 - Cause: ${p.cause}
 - Suggested change: ${p.suggested}
-
+${vendorLine}
 Evidence:
 ${ev}
 

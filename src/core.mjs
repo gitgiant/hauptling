@@ -5095,8 +5095,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const p = judge.approve(db, String(proposal));
     let r;
     try {
-      const ev = judge.showProposal(db, p.id).evidence;
-      r = await spawn({ delegator: improveDelegator(), repo: p.target, brief: judge.improveBrief(p, ev), title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', allowTier: true });
+      const { evidence } = judge.showProposal(db, p.id);
+      const vendors = [...new Set(evidence.map(e => e.vendor)).values()].filter(Boolean);
+      r = await spawn({ delegator: improveDelegator(), repo: p.target, brief: judge.improveBrief(p, evidence, vendors), title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', allowTier: true });
     } catch (e) {
       db.prepare("UPDATE proposals SET state = ?, updated_at = ? WHERE id = ? AND state = 'approved'").run(before, now(), p.id);
       throw e;
