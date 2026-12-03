@@ -24,6 +24,15 @@ function fakeHost() {
 }
 const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async () => ({ url: 'u', number: 1 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }) };
 
+/** Polls a predicate every 2 ms until it holds (a deferred step ran), failing after 5 s. */
+async function waitUntil(fn, what) {
+  const end = Date.now() + 5000;
+  while (!(await fn())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise(r => setTimeout(r, 2));
+  }
+}
+
 async function setup({ now, tailnet } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-dash-'));
   const dbPath = join(dir, 'hauptling.db');
@@ -453,7 +462,7 @@ test('hostinfo: answers under 300 ms cold and warm with slow probes, fills in wh
   statsD.resolve([{ name: 'hl-a', kind: 'worker', id: 'a', state: 'running', cores: 0.5, memMB: 256, limitMB: 2048 }]);
   diskD.resolve([{ type: 'Images', count: 1, active: 1, sizeMB: 500, reclaimMB: 0 }]);
   wslD.resolve({ vmMB: 8192, configuredMB: 10240, winTotalMB: 16384, winFreeMB: 4096 });
-  await new Promise(r => setTimeout(r, 10));
+  await waitUntil(async () => (await s.req('/dash/hostinfo')).json.pending === false, 'slow probes resolved');
 
   const t1 = Date.now();
   const warm = await s.req('/dash/hostinfo');
@@ -511,7 +520,7 @@ test('hostinfo: blocking imageTag is computed off the request path, fills on a l
   assert.equal(calls, 0, 'imageTag not computed on the request path');
 
   // Let the deferred setImmediate run; the tag appears on the next fetch.
-  await new Promise(r => setTimeout(r, 10));
+  await waitUntil(() => calls === 1, 'deferred image tag computed');
   assert.equal(calls, 1);
 
   const t1 = Date.now();
@@ -539,7 +548,7 @@ test('hostinfo: blocking imageTag is computed off the request path, fills on a l
   assert.equal(stale.json.broker.image, 'hauptling-worker:tag1');
   assert.equal(calls, 1, 'refresh deferred off the request path');
 
-  await new Promise(r => setTimeout(r, 10));
+  await waitUntil(() => calls === 2, 'deferred refresh ran');
   assert.equal(calls, 2);
   const refreshed = await s.req('/dash/hostinfo');
   assert.equal(refreshed.json.broker.image, 'hauptling-worker:tag2');

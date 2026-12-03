@@ -499,7 +499,7 @@ test('a reply from the hub to a reported satellite worker holds its merge there;
   await hub.api('reply', { agent: id, text: 'host tests show 1 failure, fix X' });
   await waitFor(async () => (await events()).some(e => e.kind === 'held'), '[held] on the hub');
   release();
-  await new Promise(r => setTimeout(r, 50));
+  await waitFor(() => satRow(id).state === 'done', 'worker done on sat1 after the held gate');
   assert.equal(satRow(id).state, 'done');
   assert.deepEqual(sat.github.log, [['create', `hl/${id}`]], 'no merge for the first report');
   sat.host.runTestJob = pass;

@@ -46,8 +46,8 @@ async function fakeBroker(t, stallMs = 0, mode = 'stall') {
 }
 const noSpawn = () => assert.fail('spawned a second broker');
 
-test('a live broker that answers /health only after 5 s is waited for, not replaced', async (t) => {
-  const child = await fakeBroker(t, 5000);
+test('a live broker that answers /health only after 2.5 s (past the 1.5 s probe) is waited for, not replaced', async (t) => {
+  const child = await fakeBroker(t, 2500);
   assert.equal((await ensureBroker({ graceMs: 60_000, spawn: noSpawn })).pid, child.pid);
 });
 
@@ -72,7 +72,7 @@ test('a live pid that is not a broker does not count', () => {
 });
 
 test('wait survives a broker that drops the connection and stalls for a few seconds', async (t) => {
-  const child = await fakeBroker(t, 4000, 'drop');
+  const child = await fakeBroker(t, 2500, 'drop');
   assert.deepEqual(await call('wait', { timeout: 30 }, { retryMs: 100 }), { events: [child.pid] });
 });
 
