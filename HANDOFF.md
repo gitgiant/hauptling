@@ -1,10 +1,9 @@
 # Handoff — 2026-12-03
 
 ## State
-- Last recorded image `3b30f2bef404` and broker restart at `e0eee70` (2026-12-01). Satellites did not restart.
+- Last recorded image `4b3f7ba13da5` (4.19 GB, chromium + rg/fd) and broker restart at `9e5610d` (2026-12-03). Satellites did not restart.
 - Skill changes wait for `setup --no-host --no-login`. Never run live: Flows v1, test loop 1, Leaner sessions A, C, Factory 1–4.
 - Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
-- CLI papercuts: done — `plan retry` on waiting task replaces agent, `--help` on all commands, difficulty test fixed.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Start progress, favicon.
@@ -13,12 +12,14 @@
 - Real TUIs/Docker: Parking, Paused workers give way, Starts never stay stuck, Standing checks, No stuck agents, lifecycle controls.
 - Real TUIs: vendor autonomy and agy Claude models (no such agy worker run), Slots per vendor, `--effort`, Codex `mcp_servers={}`, API keys.
 - Real jobs: Tests scale with the host, test restart adoption, Watchdog, GPU `pause --now`/VRAM wait, Host tests in the gate.
-- Real setup: Several hosts, Claude CLI mod, Brought back after its report, CodeGraph use (nullpunkt).
+- Real setup: Several hosts, Claude CLI mod (band not shown 2026-12-03 though installed and broker fine; next: `claude --debug`), Brought back after its report, CodeGraph use (nullpunkt).
 - Real events: Token economy stage 3 (`[headroom]`), `spent:` line, `wait --until-event`, Busy is not down, quiet events.
 
 ## Open
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`. Discard main's `.mcp.json`, `.codex/hooks.json` edits, then sync (restarts the game).
 - Unknown: can Codex/agy drop a repo's MCP servers; agy's bare config, `context_pct`, API key vs OAuth.
+
+- Rebaser start can fail: `could not lock config file …/work/<id>/.git/config: No such file`; implementer then idles in gate:tests until mailed.
 
 ## This machine
 - Only `hl-w1` holds sign-ins (Claude: 3; `signins claude 1` shares it). Console key spend includes another key's.
