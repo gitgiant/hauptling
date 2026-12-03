@@ -476,3 +476,68 @@ test('local worker spawn: long task brief keeps its ending requirement intact on
   assert.equal(guardContent([{ type: 'text', text: fullBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')), null);
   assert.ok(guardText(fullBrief, guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')).includes(veryLongReq));
 });
+
+test('local worker fresh fix wake: skips beforeLaunch so fix-round context in brief.md is preserved', async () => {
+  const db = openDb(':memory:');
+  const briefs = [];
+  let execCalls = 0;
+  let lastBeforeLaunch = null;
+  const host = {
+    slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    workRoot: '/hl/work',
+    async run(_user, argv, opts) {
+      if (argv[0] === 'cat') throw new Error('no file');
+      if (opts?.input && argv.some(x => String(x).endsWith('brief.md'))) briefs.push(opts.input);
+      return { stdout: '' };
+    },
+    async workerExec() {
+      execCalls += 1;
+      return { stdout: '**`src/pi/worker.mjs`**\n```js\n1\texport const x = 1;\n```' };
+    },
+    async startWorker({ beforeLaunch }) { lastBeforeLaunch = beforeLaunch; if (beforeLaunch) await beforeLaunch(); },
+    async tmuxType() {},
+    async stopWorker() {},
+    async parkWorker() {},
+    async pauseWorker() {},
+    async unpauseWorker() {},
+    async restartWorker() { return true; },
+    async tmuxAlive() { return true; },
+    async tmuxCapture() { return ''; },
+    async hostGit() { return 'main'; },
+    async dropSession() {},
+    async restoreSession() { return []; },
+  };
+  const ep = { models: [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], down: false };
+  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const local = createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) });
+  await local.refresh();
+  const models = () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg });
+  const clones = tempClones();
+  const core = createCore({ db, host, settings: staticSettings({ flakyRerun: false, fixContextK: 100 }), clone: clones.clone, github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 0 });
+  const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 4 });
+  const a = await core.call('spawn', { delegator: d, brief: '# Fix `src/pi/worker.mjs`', mode: 'rule', difficulty: 'easy' });
+  await settle();
+  assert.equal(execCalls, 1, 'initial spawn runs codegraph beforeLaunch');
+
+  // Report and park the local worker, then wake it fresh with a fix round (no saved session -> fresh fixBrief).
+  clones.started(a.id);
+  clones.commit(a.id);
+  const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(a.id).token, 'ADMIN');
+  await core.call('report', { text: 'done', decisions: '- Preserved existing API' }, who);
+  await settle();
+  await core.call('hook', { vendor: 'local', event: 'Stop' }, who);
+  await settle();
+  assert.equal(A.shown(db.prepare('SELECT * FROM agents WHERE id = ?').get(a.id)), 'parked');
+
+  execCalls = 0;
+  briefs.length = 0;
+  await core.call('reply', { agent: a.id, text: 'fix the edge case' });
+  await settle();
+
+  assert.equal(lastBeforeLaunch, undefined, 'fresh fix wake skips local beforeLaunch');
+  assert.equal(execCalls, 0, 'fresh fix wake does not re-run codegraph over fixBrief');
+  const wakeBrief = briefs.at(-1);
+  assert.match(wakeBrief, /## Fix round context/);
+  assert.match(wakeBrief, /Preserved existing API/);
+  assert.match(wakeBrief, /fix the edge case/);
+});
