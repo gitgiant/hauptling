@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { githubSlug, home, parseArgs, testTiming, timingText, withUserBin } from '../src/util.mjs';
 import { cliArgs, raiseBudget, onOff } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
+import { briefWarning, handoffWarning } from '../src/concise.mjs';
 import { trendsText } from '../src/trends.mjs';
 import { qualityText } from '../src/triage.mjs';
 import { candidatesText } from '../src/candidates.mjs';
@@ -319,21 +320,25 @@ async function main() {
     case 'handoff': {
       const t = args.file ? readFileSync(args.file, 'utf8') : text();
       const r = await call('handoff', { delegator: args.delegator, text: t });
+      const warn = handoffWarning(t);
+      if (warn) out(warn);
       return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
       if (!args.brief) throw new Error('--brief FILE is required');
+      const briefText = readFileSync(args.brief, 'utf8');
+      const briefNote = briefWarning(briefText);
       const r = await call('spawn', {
         delegator: args.delegator, vendor: args.vendor, model: args.model, mode: args.mode, difficulty: args.difficulty,
         repo: args.repo && normalizeRepo(args.repo), base: args.base, title: args.title, allowTier: args.allowTier, effort: args.effort,
         forceVendor: Boolean(args.forceVendor),
         testWriter: args.testWriter || args.testWriterModel ? { vendor: args.testWriterVendor, model: args.testWriterModel } : false,
-        brief: readFileSync(args.brief, 'utf8'), host: args.host, gpu: Boolean(args.gpu),
+        brief: briefText, host: args.host, gpu: Boolean(args.gpu),
         review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel,
       });
       out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}${r.scores ? ` [${r.scores}]` : ''}${r.difficultyBy ? ` — difficulty ${r.difficulty} (decision model)` : ''}`);
       if (r.testWriter) out(`${r.testWriter.id} (${r.testWriter.vendor} ${r.testWriter.model}${bill(r.testWriter)}) ${r.testWriter.state}${r.testWriter.scores ? ` [${r.testWriter.scores}]` : ''} — writes spec tests first`);
-      for (const note of new Set([r.moved, r.testWriter?.moved, r.warning, r.testWriter?.warning, r.waiting, r.testWriter?.waiting].filter(Boolean))) out(note);
+      for (const note of new Set([briefNote, r.moved, r.testWriter?.moved, r.warning, r.testWriter?.warning, r.waiting, r.testWriter?.waiting].filter(Boolean))) out(note);
       return;
     }
     case 'wait': {
