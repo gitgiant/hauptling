@@ -1,6 +1,3 @@
-Decisions and why
-- CSS and splitter behavior share the PRD phone query so touch and width transitions stay aligned.
-- Phones omit the header handle's height and temporarily keep the header visible, so its menu stays reachable.
-- The header shows the vendor with the highest current usage; spend is the fallback when no vendor meters exist.
-- Reuse the current detail popover for Usage navigation, host load, and GPU controls.
-- Preview captures all five PRD viewport sizes in dark and light themes.
+Phone board selection uses a `#agent=` history entry; detail tab changes replace it so Back returns to the list.
+The Back button is sticky inside the detail pane. Desktop keeps the existing split layout.
+Checked focused layout and dashboard tests plus 390×844 phone and 1366×768 desktop previews in both themes.

@@ -363,6 +363,41 @@ $('#history-expand').addEventListener('click', () => { splitters.history.expand(
 /** [stuck] texts on the last board, so each is toasted once (PRD "Standing checks"). */
 const stuckSeen = { primed: false, texts: new Set() };
 const state = { board: null, selected: null, sub: 'terminal', view: 'board', histSelected: null, hello: null, update: null };
+const detailContent = $('#detail-content');
+
+function syncPhoneBoard() {
+  $('#view-board').classList.toggle('phone-detail', phoneLayout.matches && Boolean(state.selected));
+}
+phoneLayout.addEventListener('change', syncPhoneBoard);
+window.addEventListener('popstate', () => {
+  const hash = location.hash.slice(1);
+  if (hash.startsWith('agent=')) {
+    const [id, sub] = decodeURIComponent(hash.slice(6)).split('/');
+    state.view = 'board';
+    state.selected = id;
+    state.sub = ['terminal', 'diff', 'events'].includes(sub) ? sub : 'terminal';
+    showBoardFromHistory();
+  } else if (!hash || ['usage', 'history', 'db', 'improve'].includes(hash)) {
+    state.selected = null;
+    state.view = hash || 'board';
+    show(state.view);
+  }
+});
+function showBoardFromHistory() {
+  for (const v of ['board', 'usage', 'history', 'db', 'improve']) $(`#view-${v}`).hidden = v !== 'board';
+  $('#usagebar').setAttribute('aria-pressed', 'false');
+  syncPhoneBoard();
+  if (!state.board || !state.selected) return;
+  if (isDelegatorSel(state.selected)) selectDelegatorFromHistory(state.selected);
+  else selectFromHistory(state.selected);
+}
+$('#detail-back').addEventListener('click', () => {
+  if (phoneLayout.matches && state.selected) {
+    if (location.hash.startsWith('#agent=')) history.back();
+    else { state.selected = null; history.replaceState({}, '', location.pathname + location.search); syncPhoneBoard(); }
+  }
+  else { state.selected = null; location.hash = ''; syncPhoneBoard(); }
+});
 
 // ---------- views ----------
 $('#home').addEventListener('click', (e) => {
@@ -376,11 +411,13 @@ function show(view) {
   $('#usagebar').setAttribute('aria-pressed', String(view === 'usage'));
   for (const v of ['board', 'usage', 'history', 'db', 'improve']) $(`#view-${v}`).hidden = v !== view;
   if (view !== 'board') closeTerm();
+  syncPhoneBoard();
   if (view === 'history') loadHistory();
   if (view === 'usage') loadUsage();
   if (view === 'db') loadTables();
   if (view === 'improve') { renderImproveWorkers(); loadImprove(); }
-  location.hash = view === 'board' ? (state.selected ? `agent=${state.selected}` : '') : view;
+  const next = view === 'board' ? (state.selected ? `agent=${state.selected}` : '') : view;
+  if (location.hash !== (next ? `#${next}` : '')) history.pushState({}, '', next ? `#${next}` : location.pathname + location.search);
 }
 
 // ---------- live board ----------
@@ -451,13 +488,14 @@ function render() {
   renderSys();
   renderLocalDown(b.localDown);
   renderBoard(b);
+  syncPhoneBoard();
   if (state.view === 'improve') renderImproveWorkers();
   if (isDelegatorSel(state.selected)) renderDelegator();
   else if (state.selected && renamedTo(state.selected)) select(state.selected);
   else if (state.selected) {
     const a = b.agents.find(x => x.id === state.selected);
     if (a) {
-      const detail = $('#detail');
+      const detail = detailContent;
       renderDetailHead(a, detail);
       if (state.sub === 'terminal') {
         // A starting agent shows the wheel where the terminal will be; swap it when the step changes or the start ends.
@@ -1049,14 +1087,33 @@ function select(wanted) {
   const id = renamedTo(wanted) || wanted;
   closeTerm();
   state.selected = id;
-  location.hash = `agent=${id}${state.sub !== 'terminal' ? `/${state.sub}` : ''}`;
+  const nextHash = `agent=${id}${state.sub !== 'terminal' ? `/${state.sub}` : ''}`;
+  if (location.hash !== `#${nextHash}`) history.pushState({ board: true }, '', `#${nextHash}`);
+  syncPhoneBoard();
   const a = state.board?.agents.find(x => x.id === id);
   if (!a) return;
   renderBoard(state.board);
-  const el = $('#detail');
+  const el = detailContent;
   put(el, h('div', { class: 'dhead' }), localStatsLine(a), h('nav', { class: 'subtabs' }), h('div', { class: 'body' }));
   renderDetailHead(a, el);
   renderSub(el, a);
+}
+
+function selectFromHistory(id) {
+  const a = state.board?.agents.find(x => x.id === id);
+  if (!a) return;
+  closeTerm();
+  const el = detailContent;
+  put(el, h('div', { class: 'dhead' }), localStatsLine(a), h('nav', { class: 'subtabs' }), h('div', { class: 'body' }));
+  renderDetailHead(a, el);
+  renderSub(el, a);
+}
+
+function selectDelegatorFromHistory(sel) {
+  closeTerm();
+  state.dlgTerm = null;
+  put(detailContent, h('div', { class: 'dhead' }), h('div', { class: 'body' }));
+  renderDelegator();
 }
 
 async function refreshLocalStats(line) {
@@ -1146,14 +1203,15 @@ function selectDelegator(sel) {
   closeTerm();
   state.selected = sel;
   state.dlgTerm = null;
-  location.hash = `agent=${sel}`;
+  if (location.hash !== `#agent=${sel}`) history.pushState({ board: true }, '', `#agent=${sel}`);
+  syncPhoneBoard();
   renderBoard(state.board);
-  put($('#detail'), h('div', { class: 'dhead' }), h('div', { class: 'body' }));
+  put(detailContent, h('div', { class: 'dhead' }), h('div', { class: 'body' }));
   renderDelegator();
 }
 /** Re-renders the selected delegator on each board update; the terminal only when its session or state changed. */
 function renderDelegator() {
-  const el = $('#detail');
+  const el = detailContent;
   const v = delegatorView(state.board, state.selected);
   if (!v) { closeTerm(); state.dlgTerm = null; put(el, h('p', { class: 'empty', text: 'That delegator is not on the board: it ended, or its session was closed.' })); return; }
   if (!el.querySelector('.dhead')) put(el, h('div', { class: 'dhead' }), h('div', { class: 'body' }));
@@ -1179,7 +1237,7 @@ async function openNewDelegator() {
   state.selected = null; state.dlgTerm = null;
   location.hash = '';
   renderBoard(state.board);
-  const el = $('#detail');
+  const el = detailContent;
   const draw = (opts) => {
     const typed = el.querySelector('input[name=repo]')?.value;
     put(el, ...newDelegatorForm(h, opts, { onSubmit: launchDelegator, onCancel: () => put(el, h('p', { class: 'empty', text: 'Pick an agent.' })) }));
@@ -1191,7 +1249,7 @@ async function openNewDelegator() {
   try { draw(await api.get('/dash/delegators/options')); } catch (e) { toast(e.message, true); }
 }
 async function launchDelegator({ repo, cli }) {
-  const el = $('#detail');
+  const el = detailContent;
   let launch;
   try { ({ launch } = await api.post('/dash/delegators/new', { repo, cli })); } catch (e) { return toast(e.message, true); }
   const box = h('div');
@@ -1215,7 +1273,7 @@ function renderSub(el, a) {
   const tabs = el.querySelector('.subtabs');
   closeTerm();
   const subs = [['terminal', 'Terminal'], ['diff', 'Diff'], ['events', 'Events']];
-  put(tabs, ...subs.map(([k, label]) => h('button', { 'aria-selected': String(state.sub === k), onclick: () => { state.sub = k; location.hash = `agent=${a.id}${k !== 'terminal' ? `/${k}` : ''}`; renderSub(el, a); } }, label)));
+  put(tabs, ...subs.map(([k, label]) => h('button', { 'aria-selected': String(state.sub === k), onclick: () => { state.sub = k; history.replaceState(history.state, '', `#agent=${a.id}${k !== 'terminal' ? `/${k}` : ''}`); renderSub(el, a); } }, label)));
   const body = el.querySelector('.body');
   put(body, h('p', { class: 'empty', text: 'Loading…' }));
   if (state.sub === 'diff') loadDiff(a.id, body);
@@ -1865,7 +1923,7 @@ if (!state.board) renderGpu(); // ⋯ holds theme and report: there before the f
 setInterval(() => {
   if (state.board && state.view === 'board') {
     renderBoard(state.board);
-    refreshLocalStats($('#detail > .local-stats'));
+    refreshLocalStats($('#detail-content > .local-stats'));
   }
 }, 30e3); // elapsed times
 setInterval(() => { tickWheels(document); tickCountdowns(document); tickTaskGraph(document); }, 1000); // seconds in a start step & live reset countdowns

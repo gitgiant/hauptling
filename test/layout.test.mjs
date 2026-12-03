@@ -28,6 +28,18 @@ test('splitKey differs per orientation', () => {
   assert.equal(splitKey('board', true), 'hl-split-board-v');
 });
 
+test('board phone detail is a full-screen route with a back control; desktop split stays intact', () => {
+  const html = readFileSync(new URL('../web/dashboard/index.html', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../web/dashboard/style.css', import.meta.url), 'utf8');
+  const app = readFileSync(new URL('../web/dashboard/app.js', import.meta.url), 'utf8');
+  assert.match(html, /id="detail-back"[^>]*>← Back/);
+  assert.match(css, /#view-board\.phone-detail > #board, #view-board\.phone-detail > \.splitter \{ display: none; \}/);
+  assert.match(css, /#view-board\.phone-detail > #detail \{[^}]*width: 100%[^}]*height: 100%/);
+  assert.match(app, /history\.pushState\(\{ board: true \}, '', `#\$\{nextHash\}`\)/);
+  assert.match(app, /window\.addEventListener\('popstate'/);
+  assert.match(app, /if \(phoneLayout\.matches && state\.selected\) \{/);
+});
+
 test('keyRatio moves the splitter with arrows, Shift, Page and Home/End', () => {
   const k = (key, shift = false, r = 0.5) => keyRatio(key, shift, r, 1000, 100, 100);
   assert.equal(k('ArrowLeft'), 0.48);
