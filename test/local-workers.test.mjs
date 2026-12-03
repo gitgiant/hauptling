@@ -411,7 +411,15 @@ async function reportAndGate({ core, row }, id, text = 'done') {
   const runner = core.authenticate('RUN', 'ADMIN');
   const round = row(id).review_round;
   await core.call('report', { text }, core.authenticate(row(id).token, 'ADMIN'));
-  const job = await waitFor(async () => (await core.call('test.claim', { wait: 0 }, runner)).job, 'report gate');
+  const job = await waitFor(async () => {
+    const j = (await core.call('test.claim', { wait: 0 }, runner)).job;
+    // An earlier merge's full run on main (queued behind nothing yet) is passed off here; the gate is the next job.
+    if (j && j.sha !== row(id).sha) {
+      await core.call('test.report', { id: j.id, report: { sha: j.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
+      return null;
+    }
+    return j;
+  }, 'report gate');
   assert.equal(job.sha, row(id).sha);
   assert.equal(row(id).review_round, round, 'default order runs the gate before the next review round');
   await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);

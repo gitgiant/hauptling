@@ -393,6 +393,7 @@ export function createLanding(ctx) {
       await ctx.cleanup(a, 'merged');
       const mergedText = resolvedBy ? `${r.merged} (conflict resolved by ${resolvedBy})` : r.merged;
       emit(a.delegator, a.id, 'merged', mergedText, now(), { sha: a.sha, base: a.base, ...(resolvedBy ? { resolvedBy } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
+      ctx.mainRun?.(a);
       ctx.emitUnread(a, note);
     }
     return null;

@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { openDb } from '../src/db.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import { createTestQueue } from '../src/test-queue.mjs';
+import { GATE_FULL_ON } from '../src/affected.mjs';
 
 /** Lets the queue's async pumps run (no git, no Docker: a few timer turns). */
 const settle = async (n = 4) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 5)); };
@@ -423,4 +424,21 @@ test('a gate job whose image build throws is requeued, not reported as a gate fa
   assert.equal(s.state(id).attempt, 2);
   assert.match(s.state(id).retry_note, /ENOTEMPTY/);
   assert.deepEqual(s.results, [[id, 'pass']], 'only the passing retry reaches the gate result callback');
+});
+
+test('gate selection travels with a gate job (the import graph, gateFullOn from the settings); a full run on main waits behind the gates', async () => {
+  const s = setup({ settings: { testConcurrency: 1 } });
+  const first = s.req();
+  await settle();
+  const main = s.q.request({ agent: 'a1', requester: 'hauptling', sha: 's1', branch: 'main', purpose: 'main', repo: 'gitgiant/demo' }).id;
+  const gate = s.own({ purpose: 'gate' });
+  await settle();
+  s.run(first).done(); await settle();
+  assert.deepEqual(s.run(gate).job.select, { base: 'main', gateFullOn: GATE_FULL_ON }, 'a gate carries its base and the broad modules');
+  assert.equal(s.state(main).state, 'queued', 'the main run did not jump the gate');
+  s.run(gate).done(); await settle();
+  assert.equal(s.run(main).job.select, undefined, 'a main run is the full suite: no selection');
+  assert.equal(s.run(main).job.sha, 's1');
+  s.run(main).done({ status: 'fail' }); await settle();
+  assert.deepEqual(s.results.filter(([id]) => id === main), [[main, 'fail']]);
 });
