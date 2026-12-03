@@ -9,8 +9,7 @@ import { createServer } from 'node:http';
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, normalize, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const WEB = fileURLToPath(new URL('../web/dashboard/', import.meta.url));
@@ -25,7 +24,7 @@ function agent(i, delegator, repo) {
   const st = STATES[i % STATES.length];
   return {
     id: `claude_opus-5-5_${(0xe9583 + i * 7919).toString(16).slice(0, 5)}`, vendor: ['claude', 'codex', 'agy'][i % 3], model: ['claude-opus-5-5', 'gpt-5.5-codex', 'gemini-3.8-flash'][i % 3],
-    state: st, ended: false, title: TITLES[i % TITLES.length], headline: i % 2 ? `Step ${i}: ${TITLES[(i + 3) % TITLES.length].toLowerCase()}` : null,
+    state: st, ended: false, is: {}, title: TITLES[i % TITLES.length], headline: i % 2 ? `Step ${i}: ${TITLES[(i + 3) % TITLES.length].toLowerCase()}` : null,
     repo, delegator, branch: `hl/agent_${i}`, base: 'main', slot: `hl-w${(i % 3) + 1}`, created_at: ago(5 + i * 17), updated_at: ago(i),
     pr_url: i % 2 ? `https://github.com/example/${repo.split('/').pop()}/pull/${40 + i}` : null, pr_number: 40 + i,
     test: i % 4 === 0 ? { id: `t${i}`, status: i % 8 ? 'pass' : 'fail', passed: 54, failed: i % 8 ? 0 : 2, purpose: 'gate', at: ago(3) } : null,
@@ -231,12 +230,27 @@ server.listen(port, '127.0.0.1', async () => {
       const profile = mkdtempSync(join(win ? shots : tmpdir(), '.profile-'));
       const out = join(shots, `${name}-${w}x${h}.png`);
       try {
-        await promisify(execFile)(browser, ['--headless', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
-          `--screenshot=${winPath(out)}`, base + hash], { timeout: 60e3 });
+        // Linux Chromium in a container can't start its sandbox (it aborts); the page is our own fake data.
+        const sandbox = win ? [] : ['--no-sandbox'];
+        await runShot(browser, ['--headless', ...sandbox, '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
+          `--screenshot=${winPath(out)}`, base + hash]);
         console.log(out);
       } catch (e) { console.error(`${name} ${w}x${h}: ${e.message}`); }
       finally { rmSync(profile, { recursive: true, force: true }); }
     }
   }
   server.close();
+  // Exit now: a browser helper can outlive the browser and keep the event loop (or the server's sockets) open.
+  process.exit(process.exitCode ?? 0);
 });
+
+// Resolves when the browser process itself exits (not when its stdio closes: Edge's helpers can keep a pipe open
+// after the PNG is written). Stdio is ignored, so nothing waits on it; a browser that never exits is killed after 60 s.
+function runShot(browser, args) {
+  return new Promise((ok, fail) => {
+    const child = spawn(browser, args, { stdio: 'ignore' });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60e3);
+    child.on('error', (e) => { clearTimeout(timer); fail(e); });
+    child.on('exit', (code) => { clearTimeout(timer); (code === 0 ? ok() : fail(new Error(`exit ${code}`))); });
+  });
+}

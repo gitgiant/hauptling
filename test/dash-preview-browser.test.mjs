@@ -36,3 +36,17 @@ test('--shots runs the browser named by BROWSER and writes the PNG it is asked f
   assert.ok(existsSync(join(out, 'board-390x844.png')));
   assert.deepEqual(readdirSync(out), ['board-390x844.png']);
 });
+
+test('--shots exits when the browser has exited, even if a helper it started is still running', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dp-helper-'));
+  const fake = join(dir, 'fake-browser');
+  // Writes the PNG, leaves a helper (inheriting stdout) running for 30 s, and exits 0.
+  writeFileSync(fake, '#!/bin/sh\nfor a in "$@"; do case "$a" in --screenshot=*) : > "${a#--screenshot=}";; esac; done\nsleep 30 &\nexit 0\n');
+  chmodSync(fake, 0o755);
+  const started = Date.now();
+  const r = spawnSync(process.execPath, [SCRIPT, '--shots', join(dir, 'out'), '--only', 'board-390x844'],
+    { env: childEnv({ BROWSER: fake }), encoding: 'utf8', timeout: 20e3 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(Date.now() - started < 15e3, 'waited for the helper');
+  assert.ok(existsSync(join(dir, 'out', 'board-390x844.png')));
+});

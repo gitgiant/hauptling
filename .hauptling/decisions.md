@@ -4,3 +4,8 @@
 - `parsePi`: shell result matching `(no output)` [+ "Command exited with code 1"] with isError is not an error. Assumes pi's text format; verify on a real transcript.
 - Error table and causes written from the host's tally in the brief; not re-derived from transcripts.
 - Timeouts and edit mismatches left alone, as the brief says.
+- `--shots` now uses spawn (stdio ignored) and resolves on the browser's exit, not stdio close: Edge helpers can hold a pipe open after the PNG is written. 60 s SIGKILL kept.
+- The script calls process.exit after the shots so a leftover server socket can't hold it.
+- Board blank cause: app.js threw on `a.is.paused` because fake agents had no `is`. Fixed in the fake data (scripts/dash-preview.mjs), not in app.js. The SSE stub sends one snapshot and never reconnects; app.js handles that fine.
+- `--no-sandbox` on Linux only: Chromium aborts without it in this container; Windows Edge unchanged.
+- Tests: test/dash-preview-browser.test.mjs 3/3 pass. The PNGs were read, not diffed.
