@@ -547,3 +547,14 @@ ol.timeline li > span:last-child { white-space: pre-wrap; overflow-wrap: anywher
   border-radius: 4px;
   margin: 0.3rem 0;
 }
+
+/* Endpoints panel (endpoints.js) */
+.ep-list { display: grid; gap: .6rem; }
+.ep { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .6rem; }
+.ep-head { display: flex; flex-wrap: wrap; gap: .4rem .8rem; align-items: center; }
+.ep-name { font-weight: 600; }
+.ep-edit, .ep-add { display: flex; flex-wrap: wrap; gap: .4rem .8rem; align-items: center; margin: .5rem 0; }
+.ep-models { margin-top: .4rem; }
+.ep-tier { width: 3.5rem; }
+.ep-jobs { display: flex; flex-wrap: wrap; gap: .2rem .5rem; }
+.ep-job { white-space: nowrap; font-size: 12px; }

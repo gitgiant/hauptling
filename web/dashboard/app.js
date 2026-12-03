@@ -5,6 +5,7 @@ import { windowLabel, sortWindows, countdown, nextResetAt, waitHeading } from '.
 import { gauges, facts, repoRows, containerRows, dockerDisk, logLines } from './hostinfo.js';
 import { openReport, shouldOpenReport, terminalInputFocused } from './report.js';
 import { keyFor, TOUCH_KEYS } from './termkeys.js';
+import { createEndpoints } from './endpoints.js';
 import { testProgress } from './progress.js';
 import { updateView, afterHello } from './update.js';
 import { movable, canDrop, dropSide, keyMove } from './queue.js';
@@ -1420,6 +1421,7 @@ async function loadUsage() {
     renderSpend(u.spend);
     renderMessages(u.messages);
     renderHosts(u.hosts);
+    renderEndpoints(u.localEndpoints);
   } catch (e) { if (state.view === 'usage') toast(e.message, true); }
   finally { usageTimer = setTimeout(loadUsage, state.view === 'usage' ? 15e3 : 30e3); }
 }
@@ -1440,6 +1442,27 @@ function localVendorCard(v) {
       h('span', { class: 'resets', title: e.worker_ids?.join(', ') || e.worker, text: `${e.workers_used ?? Number(Boolean(e.worker))}/${e.workers ?? 1} worker slots` })))
     : h('p', { class: 'resets', text: 'No local endpoints. Add one: hauptling local add NAME URL' }));
 }
+/** Endpoints panel (endpoints.js): hidden on a satellite, which has no local endpoints of its own. */
+function renderEndpoints(list) {
+  const panel = $('#endpoints-panel');
+  panel.hidden = list == null;
+  if (list != null) endpoints.render($('#endpoints-list'), list);
+}
+/** POST to a local endpoint route (`/dash/local/OP`); resolves true on success, toasts the result. */
+async function localPost(op, body, done) {
+  try { await api.post(`/dash/local/${op}`, body); if (done) toast(done); return true; }
+  catch (e) { toast(`${op}: ${e.message}`, true); return false; }
+}
+const endpoints = createEndpoints(h, {
+  post: localPost,
+  async remove(ep) {
+    if (!window.confirm(`Remove endpoint ${ep.name}? Its key is deleted too.`)) return;
+    await localPost('rm', { name: ep.name }, `Removed ${ep.name}`);
+    loadUsage();
+  },
+  reload: () => loadUsage(),
+});
+endpoints.addForm($('#endpoints-add'));
 /** "up to sonnet (tier 2)" for a vendor whose API key has a ceiling. */
 const upTo = (v) => `up to ${v.up_to.name} (tier ${v.up_to.tier})`;
 /** Vendor card: API key with a monthly budget, used first. */
