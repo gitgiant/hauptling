@@ -79,6 +79,7 @@ const NUDGE_TEXT = 'You went idle without reporting. Run `hauptling report "<wha
 const PLAN_NUDGE_TEXT = 'You went idle without submitting your plan. Run `hauptling goal submit .hauptling/plan.json` (problems come back at once), write .hauptling/notes.md, then end your turn.';
 const VERIFY_NUDGE_TEXT = 'You went idle without a verdict. Write .hauptling/verdict.json and run `hauptling goal verdict --file .hauptling/verdict.json`.';
 const REVIEW_NUDGE_TEXT = 'You went idle without a verdict. Run `hauptling review approve --summary "<why>"` or `hauptling review changes --file <findings.json> --summary "<why>"`.';
+const API_ERROR_TEXT = 'your last model call failed; continue where you left off';
 /** Read-only tools that don't change the working tree. */
 const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
 /** Consecutive single-read turns before a PostToolUse nudge. */
@@ -4713,7 +4714,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const usage = json(cur.usage, null);
       const impl = agentRow(cur.depends_on);
       update(id, { ...(impl ? roundEffort(models(), impl, cur) : {}), session_id: null, ...(usage ? { usage: JSON.stringify({ ...usage, context_pct: null, context_tokens: null }) } : {}) });
-      for (const k of [key, `question:${id}`, `screen:${id}`, `nudged:${id}`, `watch:${id}`]) kvDel(db, k);
+      for (const k of [key, `question:${id}`, `screen:${id}`, `nudged:${id}`, `watch:${id}`, `api-error:${id}`]) kvDel(db, k);
       if (contained && A.frozen(cur)) agents.giveWay(id, { idle: 0 });
       else if (contained && A.reported(cur)) agents.park(id, { idle: 0 });
       const next = agentRow(id);
@@ -5775,6 +5776,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       did.push(['review', 'verify'].includes(a.role) ? 'stopped the reviewer and requested a replacement' : 'parked for the balancer');
       return result();
     }
+    if (view.apiError) {
+      found.push('API error on screen');
+      if (A.blocked(a)) refreshAgent(a, 'work');
+      if (!agentRow(a.id).idle) update(a.id, { idle: 1 });
+      await sendMail('hauptling', a.id, API_ERROR_TEXT);
+      did.push('mailed to continue after the failed model call');
+      kvDel(db, `stall:${a.id}`);
+      kvDel(db, `watch:${a.id}`);
+      kvDel(db, `api-error:${a.id}`);
+      return result();
+    }
     if (view.prompt) {
       found.push(`${view.what} on screen`);
       did.push(`still blocked on ${view.what}: \`hauptling attach ${a.id}\` to answer it`);
@@ -6024,6 +6036,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const min = (ms) => Math.max(0, Math.floor(ms / 60e3));
         const look = `\`hauptling unstick ${a.id}\` checks and repairs it; \`hauptling attach ${a.id}\` to look`;
         const once = () => { if (kvGet(db, `stall:${a.id}`) === a.seen_at) return false; kvSet(db, `stall:${a.id}`, a.seen_at); return true; };
+        if (view.apiError && !shot.changed && quiet >= QUIET_BUDGETS.prompt * 60e3) {
+          if (kvGet(db, `api-error:${a.id}`) !== a.seen_at) {
+            kvSet(db, `api-error:${a.id}`, a.seen_at);
+            if (!a.idle) update(a.id, { idle: 1 });
+            await sendMail('hauptling', a.id, API_ERROR_TEXT);
+            log(`watch ${a.id}: API error on screen; mailed to continue`);
+            continue;
+          }
+        }
         if (view.prompt && !shot.changed && quiet >= QUIET_BUDGETS.prompt * 60e3) {
           // A prompt waits for you: named, never answered for the worker.
           if (once()) {
@@ -6035,7 +6056,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         }
         // No pattern reads this still, quiet screen: the decision model's `screen-state`, once per screen; a calibrated
         // answer is handled as a pattern would be (a prompt blocks it; waiting at its input box makes it idle).
-        if (!view.prompt && !a.idle && !shot.changed && quiet >= QUIET_BUDGETS.prompt * 60e3) {
+        if (!view.prompt && !view.apiError && !a.idle && !shot.changed && quiet >= QUIET_BUDGETS.prompt * 60e3) {
           const s = await screenState(a, screen);
           if (!unchanged()) continue;
           if (s === 'prompt') {

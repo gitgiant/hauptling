@@ -94,7 +94,43 @@ test('screen table: every fixture names its prompt per vendor; a busy screen nam
   assert.equal(readScreen('claude', old).prompt, null);
   // The older generic words stay a permission fallback (agy's own prompt wording is only partly known).
   assert.equal(readScreen('agy', 'Requesting permission for:\n  git push\nRun this command?').prompt, 'permission');
-  for (const v of Object.keys(SCREENS)) for (const k of ['permission', 'trust', 'login', 'limit', 'resize', 'background']) assert.ok(Array.isArray(SCREENS[v][k]), `${v}.${k}`);
+  for (const v of Object.keys(SCREENS)) for (const k of ['permission', 'trust', 'login', 'limit', 'resize', 'background', 'apiError']) assert.ok(Array.isArray(SCREENS[v][k]), `${v}.${k}`);
+});
+
+test('agy API error (e.g. NOT_FOUND 404) is detected as an API error and mailed once per occurrence, not blocked as a prompt', async () => {
+  const screen = fixture('agy-api-error');
+  const view = readScreen('agy', screen);
+  assert.equal(view.prompt, null);
+  assert.equal(view.apiError, true);
+
+  const { host, core, row, quiet, events, who } = await setup({ vendor: 'agy' });
+  host.screen = screen;
+  quiet(3);
+  await core.watch();
+  assert.equal(host.typed.length, 0, 'one capture is not enough');
+  assert.equal(row().state, 'working');
+
+  await core.watch();
+  assert.equal(row().state, 'working', 'not blocked on a prompt');
+  assert.equal(host.typed.length, 1);
+  assert.match(host.typed[0][1], /your last model call failed; continue where you left off/);
+  assert.equal((await events()).filter(e => e.kind === 'stuck').length, 0);
+
+  // Repeated watches for the same occurrence do not mail again.
+  await core.watch();
+  assert.equal(host.typed.length, 1, 'mailed once per occurrence');
+  assert.equal(row().state, 'working');
+
+  // After the worker makes progress (new hook heartbeat), a subsequent API error is mailed once too.
+  await core.call('hook', { vendor: 'agy', event: 'PostToolUse' }, who);
+  host.screen = 'working again';
+  await core.watch();
+  host.screen = screen;
+  quiet(3);
+  await core.watch();
+  await core.watch();
+  assert.equal(host.typed.length, 2, 'mailed once for the new occurrence');
+  assert.equal(row().state, 'working');
 });
 
 test('quota notices take precedence over permission text and parse the reset in each CLI', () => {

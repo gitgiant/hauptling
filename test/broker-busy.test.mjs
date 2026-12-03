@@ -21,14 +21,15 @@ import { createServer } from 'node:http';
 import { writeFileSync } from 'node:fs';
 const block = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const [stallMs, mode] = [Number(process.argv[4]), process.argv[5]];
-let waits = 0;
+let waits = 0, healths = 0;
 const server = createServer((req, res) => {
   if (req.url === '/api/wait' && mode === 'drop' && !waits++) { req.socket.destroy(); setImmediate(block, stallMs); return; }
+  if (req.url === '/health' && mode !== 'drop' && stallMs > 0 && !healths++) block(stallMs);
   res.end(JSON.stringify(req.url === '/health' ? { ok: true } : { ok: true, result: { events: [process.pid] } }));
 });
 server.listen(0, '127.0.0.1', () => {
   writeFileSync(${JSON.stringify(join(home, 'broker.json'))}, JSON.stringify({ port: server.address().port, pid: process.pid, adminToken: 't', startedAt: new Date().toISOString() }));
-  process.send('up', () => { if (mode !== 'drop') block(stallMs); });
+  process.send('up');
 });
 `);
 

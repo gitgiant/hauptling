@@ -259,3 +259,15 @@ test('testTiming: where a job\'s time went; older reports without the split show
   assert.equal(testTiming({ ...t, done_at: null }, {}), null);
   assert.equal(timingText(null), '');
 });
+
+test('now() is monotonic even when Date.now() steps backwards', async (t) => {
+  const { now } = await import('../src/util.mjs');
+  let clock = Math.max(Date.now(), Date.parse(now()));
+  t.mock.method(Date, 'now', () => clock);
+  const first = now();
+  assert.equal(first, new Date(clock).toISOString());
+  clock -= 1500;
+  assert.equal(now(), first, 'wall-clock step-back does not move now() backwards');
+  clock += 1505;
+  assert.equal(now(), new Date(clock).toISOString(), 'advances once the clock moves ahead');
+});
