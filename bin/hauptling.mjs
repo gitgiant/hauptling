@@ -467,8 +467,17 @@ async function main() {
       if (sub === 'pause' || sub === 'unpause') {
         if (sub === 'unpause' && args.unload) throw new Error('local unpause does not accept --unload');
         const r = await call('local.pause', { endpoint: a, paused: sub === 'pause', unload: args.unload });
-        const unloadMsg = args.unload ? ' (models unloaded before pausing)' : '';
-        return out(r.endpoints.length ? `${sub === 'pause' ? 'Paused' : 'Unpaused'}: ${r.endpoints.join(', ')}${sub === 'pause' ? ` (every job takes its fallback)${unloadMsg}` : ''}` : 'No local endpoints.');
+        const ep = Array.isArray(r.endpoint) ? r.endpoint : [r.endpoint];
+        if (!ep.length) return out('No local endpoints.');
+        const parts = [`${sub === 'pause' ? 'Paused' : 'Unpaused'}: ${ep.join(', ')}`];
+        if (sub === 'pause') {
+          parts.push('every job takes its fallback');
+          if (args.unload && r.unloaded != null) {
+            if (r.failed) parts.push(`${r.unloaded} unloaded, ${r.failed} failed`);
+            else if (r.unloaded) parts.push(`${r.unloaded} unloaded`);
+          }
+        }
+        return out(parts.join('; '));
       }
       if (sub === 'set') {
         const hasEpFlags = args.url !== undefined || args.type !== undefined || args.workers !== undefined || args.keyStdin || args.noKey;

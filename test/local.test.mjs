@@ -511,7 +511,11 @@ test('pause --unload: reports failure when unload fails, but still pauses endpoi
   const { local } = setup(f.url);
   await local.refresh();
   // Unload will fail (server returns 500), endpoint should still pause
-  await local.setPaused('desk', true, { unload: true });
+  const r = await local.setPaused('desk', true, { unload: true });
+  // Return value tracks failures
+  assert.deepEqual(r.endpoint, ['desk']);
+  assert.equal(r.unloaded, 0);
+  assert.equal(r.failed, 2);
   // Endpoint is paused even though unload failed
   const listAfter = local.list();
   assert.equal(listAfter.endpoints[0].paused, true);
