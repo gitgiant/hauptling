@@ -7,7 +7,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore, startLimit } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { settle, tempClones, waitFor } from './clone-fixture.mjs';
 
 /**
  * Fake worker host. `containers`: agent id → { cli } (up | none | dead); the clones are real (test/clone-fixture.mjs).
@@ -186,14 +186,15 @@ test('watchdog: a start past its step limit fails with "stuck at …", frees the
   const release = host.hold();
   const { id } = await core.call('spawn', { brief: 'task one', vendor: 'claude', mode: 'cheapest' });
   const { id: next } = await core.call('spawn', { brief: 'task two', vendor: 'claude', mode: 'cheapest' });
-  await settle();
   const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
+  await waitFor(() => row(id).step === 'starting container', 'the first worker to reach the held start step');
   assert.equal(row(next).state, 'queued');
   await assert.rejects(core.call('restart', { agent: id }), /is starting: starting container/);
 
-  await core.watch(Date.now() + (startLimit('starting container') - 1) * 60e3);
+  const stepAt = Date.parse(row(id).step_at);
+  await core.watch(stepAt + (startLimit('starting container') - 1) * 60e3);
   assert.equal(row(id).state, 'spawning');
-  await core.watch(Date.now() + 26 * 60e3);
+  await core.watch(stepAt + 26 * 60e3);
   assert.equal(row(id).state, 'failed');
   assert.equal(row(id).step_error, 'stuck at starting container for 26 min');
   const ev = db.prepare("SELECT text FROM events WHERE agent = ? AND kind = 'failed'").all(id);
@@ -217,16 +218,22 @@ test('watchdog: a worker in working with no CLI at all fails with an event; one 
   await core.call('delegator.start', { repo: 'gitgiant/demo', max: 2 });
   const { id } = await core.call('spawn', { brief: 'task one', vendor: 'claude', mode: 'cheapest' });
   const { id: other } = await core.call('spawn', { brief: 'task two', vendor: 'claude', mode: 'cheapest' });
-  await settle();
   const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
+  await Promise.all([id, other].map(x => waitFor(() => row(x).state === 'working', `${x} to be working`)));
+  const { seen_at } = db.prepare('SELECT seen_at FROM identities WHERE identity = ?').get(id);
+  const seenAt = Date.parse(seen_at);
   db.prepare("UPDATE agents SET idle = 1 WHERE id = ?").run(id);
   host.containers.delete(id);
   host.containers.get(other).cli = 'dead';
-  await core.watch(Date.now() + 3 * 60e3);
+  await core.watch(seenAt + 3 * 60e3);
   assert.equal(row(id).state, 'failed');
-  assert.match(row(id).step_error, /^stuck in working with no claude CLI \(no container\) for 3 min$/);
-  assert.match(db.prepare("SELECT text FROM events WHERE agent = ? AND kind = 'failed'").get(id).text, /stuck in working/);
+  const reason = 'stuck in working with no claude CLI (no container) for 3 min';
+  assert.equal(row(id).step_error, reason);
+  const failures = () => db.prepare("SELECT text FROM events WHERE agent = ? AND kind = 'failed'").all(id);
+  assert.ok(failures()[0].text.includes(reason));
   assert.equal(row(other).state, 'exited');
+  await core.watch(seenAt + 4 * 60e3);
+  assert.equal(failures().length, 1);
 });
 
 test('restart on a stuck spawn re-runs recovery; kill mid-start removes the container and clone', async () => {
