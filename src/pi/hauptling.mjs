@@ -2,15 +2,24 @@
 // pi's events call `hauptling hook local <event>`, usage goes to the broker like a status line, repeat reads of
 // unchanged path+range are de-duplicated, `read_many` batches file/range reads, and serial single-read streaks nudge.
 import { spawn } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
+import { open as fsOpen, stat as fsStat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, createReadTracker, createSerialReadTracker,
-  formatReadMany, hookRaw, normalizePath, normalizeRange, parseHookOutput, unchangedMessage, usagePayload, wrap,
+  formatReadMany, hookRaw, isGuardedContent, normalizePath, normalizeRange, parseHookOutput,
+  unchangedMessage, usagePayload, wrap,
 } from './worker.mjs';
 
 const BIN = process.env.HAUPTLING_BIN || 'hauptling';
 /** Usage is sent at most this often while a run goes on (and always when it settles). */
 const USAGE_EVERY_MS = 30e3;
+/** Default ceiling on bytes scanned to reach `offset` in a single `read_many` item. */
+const DEFAULT_SCAN_BYTES = 2 * 1024 * 1024;
+/** Chunk size for streaming ranged reads in `read_many`. */
+const READ_CHUNK_BYTES = 16384;
 
 /** Runs the Hauptling CLI with `input` on stdin; its stdout, or '' when it fails or takes longer than `timeoutMs`. */
 export function runCli(args, input, timeoutMs = 10e3) {
@@ -28,21 +37,173 @@ export function runCli(args, input, timeoutMs = 10e3) {
   });
 }
 
-function fileSig(file) {
-  try { const st = statSync(file); return `${st.mtimeMs}:${st.size}`; } catch { return null; }
+function abortError(signal) {
+  const r = signal?.reason;
+  if (r instanceof Error) return r;
+  const err = new Error(typeof r === 'string' && r ? r : 'Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function nonRegularKind(st) {
+  if (st.isDirectory()) return 'directory';
+  if (st.isFIFO()) return 'FIFO';
+  if (st.isSocket()) return 'socket';
+  if (st.isCharacterDevice() || st.isBlockDevice()) return 'device';
+  return 'special file';
+}
+
+/** Async file signature (`ino:mtimeMs:size`) for regular files, or null if missing/non-regular/unreadable. */
+export async function fileSig(file) {
+  try {
+    const st = await fsStat(file);
+    if (!st.isFile()) return null;
+    return `${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch { return null; }
 }
 
 /**
- * The extension. `run`, `readFile`, `stat` are injectable for tests.
+ * Bounded asynchronous streaming line-range reader for `read_many`: rejects non-regular files (directories, FIFOs,
+ * sockets, devices) without blocking, honours `AbortSignal` cancellation, skips lines before `start` without string
+ * allocation, and stops reading as soon as `limit` or `maxChars` is satisfied.
+ */
+export async function readFileRange(file, { start = 1, limit = null, maxChars = READ_MANY_MAX, maxScanBytes = DEFAULT_SCAN_BYTES, chunkBytes = READ_CHUNK_BYTES, signal = null } = {}) {
+  if (signal?.aborted) throw abortError(signal);
+  const st = await fsStat(file);
+  if (signal?.aborted) throw abortError(signal);
+  if (!st.isFile()) throw new Error(`not a regular file (${nonRegularKind(st)})`);
+
+  let fh = null;
+  let onAbort = null;
+  try {
+    const flags = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
+    fh = await fsOpen(file, flags);
+    if (signal) {
+      onAbort = () => { const h = fh; fh = null; h?.close().catch(() => {}); };
+      if (signal.aborted) { onAbort(); throw abortError(signal); }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const fst = await fh.stat();
+    if (signal?.aborted) throw abortError(signal);
+    if (!fst.isFile()) throw new Error(`not a regular file (${nonRegularKind(fst)})`);
+    const sig = `${fst.ino}:${fst.mtimeMs}:${fst.size}`;
+    if (fst.size === 0) return { lines: [], hasMore: false, scanLimited: false, totalLines: 0, sig };
+
+    const buf = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(1, fst.size)));
+    const decoder = new StringDecoder('utf8');
+    const lines = [];
+    let lineNo = 1;
+    let scannedBytes = 0;
+    let currentLine = '';
+    let collectedChars = 0;
+    let endedWithNewline = false;
+    let hasMore = false;
+    let scanLimited = false;
+    let eof = false;
+    let done = false;
+
+    while (!done) {
+      if (signal?.aborted) throw abortError(signal);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, scannedBytes);
+      if (signal?.aborted) throw abortError(signal);
+      if (bytesRead === 0) { eof = true; break; }
+      scannedBytes += bytesRead;
+      endedWithNewline = buf[bytesRead - 1] === 0x0a;
+      let pos = 0;
+
+      while (lineNo < start && pos < bytesRead) {
+        const nl = buf.indexOf(0x0a, pos);
+        if (nl === -1 || nl >= bytesRead) { pos = bytesRead; break; }
+        lineNo += 1;
+        pos = nl + 1;
+      }
+      if (lineNo < start) {
+        if (scannedBytes >= maxScanBytes) { scanLimited = true; break; }
+        continue;
+      }
+      if (pos >= bytesRead) continue;
+
+      const chunkStr = decoder.write(buf.subarray(pos, bytesRead));
+      let sIdx = 0;
+      while (sIdx < chunkStr.length) {
+        const nl = chunkStr.indexOf('\n', sIdx);
+        if (nl === -1) {
+          currentLine += chunkStr.slice(sIdx);
+          if (collectedChars + currentLine.length > maxChars + 64) {
+            hasMore = true;
+            done = true;
+          }
+          break;
+        }
+        currentLine += chunkStr.slice(sIdx, nl);
+        if (currentLine.endsWith('\r')) currentLine = currentLine.slice(0, -1);
+        lines.push(currentLine);
+        collectedChars += currentLine.length + String(lineNo).length + 2;
+        currentLine = '';
+        lineNo += 1;
+        sIdx = nl + 1;
+        if (limit != null && lines.length >= limit) { done = true; break; }
+        if (collectedChars > maxChars + 64) {
+          if (sIdx < chunkStr.length || scannedBytes < fst.size) hasMore = true;
+          done = true;
+          break;
+        }
+      }
+    }
+
+    if (eof) {
+      const tail = decoder.end();
+      if (lineNo >= start) {
+        currentLine += tail;
+        if (currentLine.length > 0) {
+          if (currentLine.endsWith('\r')) currentLine = currentLine.slice(0, -1);
+          if (limit == null || lines.length < limit) {
+            if (collectedChars + currentLine.length > maxChars + 64) hasMore = true;
+            else { lines.push(currentLine); lineNo += 1; }
+          }
+        }
+      }
+    }
+
+    const totalLines = eof
+      ? (lineNo >= start ? lineNo - 1 : (endedWithNewline ? lineNo - 1 : lineNo))
+      : null;
+    return { lines, hasMore, scanLimited, scannedLines: lineNo - 1, totalLines, sig };
+  } catch (err) {
+    if (signal?.aborted) throw abortError(signal);
+    throw err;
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    const h = fh;
+    fh = null;
+    if (h) await h.close().catch(() => {});
+  }
+}
+
+/** Checks whether CodeGraph MCP is configured in pi's managed `mcp.json`. */
+export function detectCodegraph(env = process.env, home = homedir()) {
+  try {
+    const dir = env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent');
+    const mcp = JSON.parse(readFileSync(join(dir, 'mcp.json'), 'utf8'));
+    return Boolean(mcp?.mcpServers?.codegraph);
+  } catch { return false; }
+}
+
+/**
+ * The extension. `run`, `readRange`, `readFile`, `stat`, `hasCodegraph` are injectable for tests.
  * @param {object} pi   pi's ExtensionAPI
  */
-export function hauptlingExtension(pi, { run = runCli, now = Date.now, readFile = (p) => readFileSync(p, 'utf8'), stat = fileSig, readManyMax = READ_MANY_MAX } = {}) {
+export function hauptlingExtension(pi, {
+  run = runCli, now = Date.now, readRange = null, readFile = null, stat = fileSig,
+  readManyMax = READ_MANY_MAX, hasCodegraph = detectCodegraph(),
+} = {}) {
+  const effectiveReadRange = readRange ?? (readFile ? null : readFileRange);
   let pending = []; // SessionStart context, given with the first prompt
   let lastUsage = 0;
   let turn = 0;
   let turnCalls = [];
   const reads = createReadTracker();
-  const serialReads = createSerialReadTracker();
+  const serialReads = createSerialReadTracker({ hasCodegraph });
 
   const raw = (event, ctx, tool = null) => hookRaw({
     event, tool, cwd: ctx?.cwd ?? null, model: ctx?.model?.id ?? null,
@@ -72,9 +233,10 @@ export function hauptlingExtension(pi, { run = runCli, now = Date.now, readFile 
       promptGuidelines: ['Use read_many instead of calling read on one file per turn when you know 2+ files or line ranges to inspect.'],
       parameters: READ_MANY_SCHEMA,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const text = formatReadMany(params?.reads, {
-          cwd: ctx?.cwd || '/', maxChars: readManyMax, readFile, stat, tracker: reads, turn: Math.max(1, turn),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const text = await formatReadMany(params?.reads, {
+          cwd: ctx?.cwd || '/', maxChars: readManyMax, readRange: effectiveReadRange, readFile, stat,
+          tracker: reads, turn: Math.max(1, turn), signal,
         });
         return { content: [{ type: 'text', text }], details: undefined };
       },
@@ -106,16 +268,18 @@ export function hauptlingExtension(pi, { run = runCli, now = Date.now, readFile 
     const name = e?.toolName;
     const cwd = ctx?.cwd || '/';
     let deduped = null;
-    if (!e?.isError && e?.input?.path) {
+    if (e?.input?.path) {
       const file = normalizePath(e.input.path, cwd);
-      if (name === 'edit' || name === 'write') {
+      if (e.isError) {
+        if (name === 'read') reads.invalidate(file);
+      } else if (name === 'edit' || name === 'write') {
         reads.invalidate(file);
       } else if (name === 'read') {
         const { key, label } = normalizeRange(e.input.offset, e.input.limit);
-        const sig = stat(file);
+        const sig = await stat(file);
         const prev = reads.check(file, key, sig);
         if (prev) deduped = [{ type: 'text', text: unchangedMessage(e.input.path, label, prev.turn) }];
-        else reads.record(file, key, Math.max(1, turn), sig);
+        else if (sig != null && !isGuardedContent(e?.content)) reads.record(file, key, Math.max(1, turn), sig);
       }
     }
     const r = await hook('tool_result', ctx, name);

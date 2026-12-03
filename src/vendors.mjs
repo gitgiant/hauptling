@@ -68,6 +68,13 @@ export function piFiles(env = process.env, root = ROOT, { mcp = null } = {}) {
   const compaction = Object.fromEntries(models.map(m => [`${PI_PROVIDER}/${m.id}`, {
     reserveTokens: Math.max(16384, Math.round(m.contextWindow * PI_COMPACT_FREE)), keepRecentTokens: Math.min(20000, Math.round(m.contextWindow * 0.15)),
   }]));
+  const mcpCfg = piMcpConfig(mcp);
+  let appendSystem = readFileSync(join(root, 'src', 'pi', 'APPEND_SYSTEM.md'), 'utf8');
+  if (!mcpCfg.mcpServers.codegraph) {
+    appendSystem = appendSystem
+      .replace(/^- When `mcp__codegraph__codegraph_explore`[^\n]*\n/m, '- Use `grep` or `find` to locate definitions and callers before reading whole files.\n')
+      .replace(/`mcp__codegraph__codegraph_explore` \(when available\) or one `grep`/g, 'one `grep` or `find`');
+  }
   return {
     'models.json': json({
       providers: {
@@ -96,8 +103,8 @@ export function piFiles(env = process.env, root = ROOT, { mcp = null } = {}) {
       extensions: [join(root, 'src', 'pi', 'context-guard.mjs'), join(root, 'src', 'pi', 'hauptling.mjs')],
       skills: [join(root, 'skills', 'hauptling-worker')],
     }),
-    'mcp.json': json(piMcpConfig(mcp)),
-    'APPEND_SYSTEM.md': readFileSync(join(root, 'src', 'pi', 'APPEND_SYSTEM.md'), 'utf8'),
+    'mcp.json': json(mcpCfg),
+    'APPEND_SYSTEM.md': appendSystem,
   };
 }
 

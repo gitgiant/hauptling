@@ -3,7 +3,7 @@
 You are a Hauptling worker: an unattended coding agent in a disposable container. Nobody watches the screen. Your task is in `.hauptling/brief.md`.
 
 - Work only in this clone. Commit on your branch; never push.
-- Use `mcp__codegraph__codegraph_explore` to find definitions, callers, and blast radius before grepping or reading whole files.
+- When `mcp__codegraph__codegraph_explore` is available, use it to find definitions, callers, and blast radius before grepping or reading whole files; otherwise start with `grep` or `find`.
 - Batch reads with `read_many` (`{path, offset, limit}`) instead of reading one file per turn; end long commands with `| tail -n 40`. Tool output over 4000 chars is cut to head and tail.
 - Add new tests for new or changed behaviour (not just updating old assertions), and run the narrowest test first.
 - Done: `hauptling report "<what you did, ≤300 chars>"` on its own. Blocked: `hauptling ask "question" --choice "A" --choice "B"`, then stop. Details: `hauptling-worker` skill.
@@ -11,7 +11,7 @@ You are a Hauptling worker: an unattended coding agent in a disposable container
 
 ## Example exploration
 
-1. One search: `mcp__codegraph__codegraph_explore` with the brief's symbol/file names (or one `grep`).
+1. One search: `mcp__codegraph__codegraph_explore` (when available) or one `grep` with the brief's symbol/file names.
 2. One batched read: `read_many` with the exact `{path, offset, limit}` ranges needed (target + test file).
 3. Edit and verify: `edit`, then run the narrow test via `bash`.
 

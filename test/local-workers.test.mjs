@@ -11,6 +11,7 @@ import { staticSettings } from '../src/settings.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels, setVendorEnabled } from '../src/models.mjs';
+import { guardContent, guardMaxFor } from '../src/pi/worker.mjs';
 import { git, settle, tempClones } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
@@ -394,4 +395,9 @@ test('local worker spawn: beforeLaunch computes codegraph "Likely relevant" cont
   const section = finalBrief.split('## Likely relevant\n\n')[1].split('\n\n---\n')[0];
   assert.ok(section.split('\n').length <= 400, `Likely relevant bounded to <= 400 lines (got ${section.split('\n').length})`);
   assert.match(section, /truncated at 400 lines/);
+  assert.equal(
+    guardContent([{ type: 'text', text: finalBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')),
+    null,
+    'final brief with Likely relevant passes context guard uncut on first read',
+  );
 });

@@ -6,6 +6,11 @@
 
 /** Maximum lines added to a local worker's brief under "Likely relevant". */
 export const BRIEF_CONTEXT_MAX_LINES = 400;
+/**
+ * Maximum characters added under "Likely relevant" so the full `.hauptling/brief.md`
+ * (task brief + relevant snippets + worker notes) fits within `BRIEF_GUARD_MAX` on first read.
+ */
+export const BRIEF_CONTEXT_MAX_CHARS = 16000;
 
 const STOP_WORDS = new Set([
   'npm', 'git', 'node', 'test', 'tests', 'run', 'true', 'false', 'null', 'undefined',
@@ -76,58 +81,124 @@ export function extractBriefTerms(brief) {
   return { paths, symbols, query };
 }
 
-/** Strips noisy codegraph advisory blockquotes so local workers get concise source + blast radius. */
+/**
+ * Extracts lowercased terms that CodeGraph explicitly reported as missing from the index or unmatched as files.
+ * @returns {Set<string>}
+ */
+export function parseExploreMisses(out) {
+  const text = String(out || '');
+  const missed = new Set();
+  const notIdx = text.match(/^>\s*\*\*Not in the index:\*\*\s*([^\n]+)/im);
+  if (notIdx) {
+    const head = notIdx[1].split(/\.\s+/)[0];
+    for (const m of head.matchAll(/`([^`]+)`/g)) missed.add(m[1].toLowerCase());
+  }
+  const noFile = text.match(/No indexed files? (?:uniquely )?match(?:es)?\s+([^\n]+)/i);
+  if (noFile) {
+    const head = noFile[1].split(/\.\s+/)[0];
+    for (const m of head.matchAll(/`([^`]+)`|"([^"]+)"/g)) missed.add((m[1] || m[2]).toLowerCase());
+  }
+  return missed;
+}
+
+/**
+ * Strips verbose codegraph boilerplate while preserving partial-match "Not in the index" warnings concisely.
+ */
 export function cleanExploreOutput(text) {
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
-  const kept = lines.filter(l => !/^>\s*\*\*Not in the index:\*\*/i.test(l) && !/^>\s*The code below is the \*\*verbatim/i.test(l));
+  const kept = [];
+  for (const l of lines) {
+    if (/^>\s*The code below is the \*\*verbatim/i.test(l)) continue;
+    const notIdx = l.match(/^>\s*\*\*Not in the index:\*\*\s*([^\n]+)/i);
+    if (notIdx) {
+      const names = notIdx[1].split(/\.\s+/)[0].replace(/\.$/, '').trim();
+      if (names) kept.push(`> **Not in the index:** ${names} (snippets below match the remaining query terms only).`);
+      continue;
+    }
+    kept.push(l);
+  }
   return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /**
- * Truncates markdown output strictly to `maxLines` lines, closing any unclosed fenced code block cleanly.
+ * Truncates markdown output strictly to both `maxLines` lines and `maxChars` characters,
+ * closing any unclosed fenced code block cleanly.
  */
-export function boundLines(text, maxLines = BRIEF_CONTEXT_MAX_LINES) {
+export function boundLines(text, maxLines = BRIEF_CONTEXT_MAX_LINES, maxChars = BRIEF_CONTEXT_MAX_CHARS) {
   const clean = String(text || '').replace(/\r\n/g, '\n').trim();
   if (!clean) return '';
   const lines = clean.split('\n');
-  if (lines.length <= maxLines) return clean;
-  if (maxLines <= 1) return lines.slice(0, Math.max(0, maxLines)).join('\n');
-  const note = `[… truncated at ${maxLines} lines; use mcp__codegraph__codegraph_explore or read_many for more]`;
-  // Reserve 1 line for the note; if cutting leaves an unclosed code fence, reserve 1 more to close it.
-  let take = maxLines - 1;
-  let head = lines.slice(0, take);
-  const fences = (arr) => arr.reduce((n, l) => n + (/^```/.test(l.trim()) ? 1 : 0), 0);
-  if (fences(head) % 2 === 1) {
-    take = Math.max(0, maxLines - 2);
-    head = lines.slice(0, take);
-    if (fences(head) % 2 === 1) head.push('```');
+  if (lines.length <= maxLines && clean.length <= maxChars) return clean;
+  if (maxLines <= 1) return lines.slice(0, Math.max(0, maxLines)).join('\n').slice(0, maxChars);
+  const noteLines = `[… truncated at ${maxLines} lines; use mcp__codegraph__codegraph_explore or read_many for more]`;
+  const noteChars = `[… truncated at ${maxChars} chars; use mcp__codegraph__codegraph_explore or read_many for more]`;
+  const maxNoteLen = Math.max(noteLines.length, noteChars.length);
+  const isFence = (l) => /^```/.test(l.trim());
+  const head = [];
+  let chars = 0;
+  let fenceCount = 0;
+  let hitCharLimit = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const nextFences = fenceCount + (isFence(line) ? 1 : 0);
+    const needClose = nextFences % 2 === 1;
+    const reserveLines = 1 + (needClose ? 1 : 0);
+    const reserveChars = (1 + maxNoteLen) + (needClose ? 4 : 0);
+    const addChars = (head.length ? 1 : 0) + line.length;
+    if (head.length + 1 + reserveLines > maxLines) break;
+    if (chars + addChars + reserveChars > maxChars) { hitCharLimit = true; break; }
+    head.push(line);
+    chars += addChars;
+    fenceCount = nextFences;
   }
-  head.push(note);
+  if (fenceCount % 2 === 1) {
+    head.push('```');
+    chars += (head.length > 1 ? 1 : 0) + 3;
+  }
+  const note = hitCharLimit ? noteChars : noteLines;
+  if (chars + (head.length ? 1 : 0) + note.length <= maxChars) head.push(note);
+  else if (!head.length) return note.slice(0, maxChars);
   return head.join('\n');
 }
 
-const isMiss = (out) => !out || !String(out).trim() || /^No relevant code found/i.test(String(out).trim());
+/**
+ * True when CodeGraph returned no relevant code — including when `explore` reports every queried term as
+ * "Not in the index" / unmatched file and falls back to unrelated ranked files.
+ */
+export function isExploreMiss(out, terms = []) {
+  const s = String(out || '').trim();
+  if (!s) return true;
+  if (/^(?:No relevant code found|No indexed files? match|No symbols? (?:found|match))/i.test(s)) return true;
+  const list = Array.isArray(terms) ? terms.filter(Boolean) : [];
+  if (!list.length) return false;
+  const missed = parseExploreMisses(s);
+  return missed.size > 0 && list.every(t => missed.has(String(t).toLowerCase()));
+}
 
 /**
  * Queries codegraph for a brief's paths/symbols via `runCmd(argv, timeoutMs) => Promise<string>`,
  * falling back to paths-only explore and per-file `codegraph node` when the combined query misses.
- * Returns bounded markdown (<= `maxLines` lines), or '' when nothing relevant is found.
+ * Returns bounded markdown (<= `maxLines` lines and <= `maxChars` chars), or '' when nothing relevant is found.
  */
-export async function localRelevantContext(brief, runCmd, { maxLines = BRIEF_CONTEXT_MAX_LINES, maxFiles = 4, timeoutMs = 30e3 } = {}) {
+export async function localRelevantContext(brief, runCmd, { maxLines = BRIEF_CONTEXT_MAX_LINES, maxChars = BRIEF_CONTEXT_MAX_CHARS, maxFiles = 4, timeoutMs = 30e3 } = {}) {
   const { paths, symbols, query } = extractBriefTerms(brief);
   if (!query) return '';
+  const allTerms = paths.length || symbols.length ? [...paths, ...symbols] : query.split(/\s+/).filter(Boolean);
   let out = await runCmd(['codegraph', 'explore', query, '--max-files', String(maxFiles)], timeoutMs);
-  if (isMiss(out) && paths.length && symbols.length) {
+  let activeTerms = allTerms;
+  if (isExploreMiss(out, activeTerms) && paths.length && symbols.length) {
+    activeTerms = paths;
     out = await runCmd(['codegraph', 'explore', paths.join(' '), '--max-files', String(maxFiles)], timeoutMs);
   }
-  if (isMiss(out) && paths.length) {
+  if (isExploreMiss(out, activeTerms) && paths.length) {
     const parts = [];
     for (const p of paths.slice(0, 3)) {
       const one = await runCmd(['codegraph', 'node', p, '--offset', '1', '--limit', '80'], timeoutMs);
-      if (!isMiss(one)) parts.push(String(one).trim());
+      if (!isExploreMiss(one, [p])) parts.push(String(one).trim());
     }
     out = parts.join('\n\n');
+    activeTerms = [];
   }
-  if (isMiss(out)) return '';
-  return boundLines(cleanExploreOutput(out), maxLines);
+  if (isExploreMiss(out, activeTerms)) return '';
+  return boundLines(cleanExploreOutput(out), maxLines, maxChars);
 }

@@ -3,8 +3,8 @@
 import { guardContent, guardMaxFor } from './worker.mjs';
 
 export default function contextGuard(pi) {
-  pi.on('tool_result', async (event) => {
-    const content = guardContent(event.content, guardMaxFor(event.toolName));
+  pi.on('tool_result', async (event, ctx) => {
+    const content = guardContent(event.content, guardMaxFor(event.toolName, event.input, ctx?.cwd));
     return content ? { content } : undefined;
   });
 }
