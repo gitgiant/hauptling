@@ -5429,6 +5429,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** `hauptling plan retry P TASK`: respawn a lost task, or an exited task of an interactive plan. Dependents follow the task name. */
   async function planRetry(args) {
     const a = taskAgent(mustPlan(args.plan).id, args.task);
+    if (A.waiting(a) || A.queued(a)) {
+      // Kill the current waiting/queued agent so the retry can replace it (with a new model).
+      await agents.kill(a.id, { idle: 0 });
+      return retryLost(args);
+    }
     if (!A.exited(a)) return retryLost(args);
     // Giving up an exited worker drops its clone: first make sure its replacement would be accepted.
     await retryLost(args, true);
