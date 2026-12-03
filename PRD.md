@@ -1162,3 +1162,10 @@ Decided by the user, 2026-12-02. With every enabled vendor in its reserve, queue
 - **Wait for a near reset:** when choosing a vendor, a window in reserve that resets within `resetSoonMin` (config, default 15) is scored as it will be after the reset. If that vendor then wins, the task is queued for it ("waits for agy Gemini 5h reset at 16:53") rather than started on a worse vendor now; the reset timer starts it.
 - **Shown:** a queued task's line and `hauptling usage` name the reset it waits for; `hauptling usage` lists the next resets.
 - Running workers never move.
+
+## Own share on the report line; agy tiers for normal work (2026-12-02)
+
+Decided by the user, 2026-12-02.
+
+- **Report line:** a report's spend line shows this worker's own share of each window since its previous report (`agents.points_5h` / `points_week`, the token-proportional split `chargePoints` already keeps), e.g. "5h +18 · week +4 (own share)", not the account's rise since launch (which counted every worker running at the same time and every earlier round). Tokens and cost on the line are since the previous report too; the dashboard's cost line keeps the totals.
+- **agy model per difficulty:** normal work on agy runs on tier 2 (`gemini-4-neon-medium`) and easy work on tier 1 (`gemini-3.8-flash-medium`); `gemini-4-neon-high` only for hard work. A spawn or plan task with no difficulty counts as normal. One neon-high worker used 30–60 points of agy's Gemini 5 h window over its life, about 8k tokens per point.
