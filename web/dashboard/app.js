@@ -1402,6 +1402,7 @@ async function loadUsage() {
             s.busy ? h('span', { class: 'resets', text: `locked: ${s.busy} running` }) : null))));
     }), u.localVendor ? localVendorCard(u.localVendor) : null));
     renderSpend(u.spend);
+    renderMessages(u.messages);
     renderHosts(u.hosts);
   } catch (e) { if (state.view === 'usage') toast(e.message, true); }
   finally { usageTimer = setTimeout(loadUsage, state.view === 'usage' ? 15e3 : 30e3); }
@@ -1540,6 +1541,14 @@ function spendTable(title, rows) {
       h('tbody', {}, rows.map(r => h('tr', {}, h('td', { class: 'mono', text: r.key }), h('td', { class: 'num', text: r.agents }),
         h('td', { class: 'num', title: r.unknown ? `${r.unknown} agent(s) with unknown cost not included` : '', text: r.unknown === r.agents ? '$?' : `${money(r.cost_usd, r.estimated > 0)}${r.unknown ? ' +?' : ''}` }),
         h('td', { class: 'num', text: kfmt(r.tokens_in) }), h('td', { class: 'num', text: kfmt(r.tokens_out) })))))];
+}
+/** Message sizes card (PRD "Concise agent-to-agent text"): lengths only, no text. */
+function renderMessages(m) {
+  if (!m || !m.kinds.length) { put($('#messages'), h('p', { class: 'empty', text: `No messages in the last ${m?.days ?? 7} days.` })); return; }
+  put($('#messages'),
+    h('ul', { class: 'imp-list' }, ...m.kinds.map(k => h('li', { text: `${k.kind}: median ${k.median}, p90 ${k.p90} characters (${k.n} in ${m.days} days)` }))),
+    m.models.length ? h('p', { class: 'empty', text: 'Top models by median:' }) : null,
+    m.models.length ? h('ul', { class: 'imp-list' }, ...m.models.map(x => h('li', { text: `${x.vendor ? `${x.vendor} ` : ''}${x.model}: median ${x.median} (${x.n})` }))) : null);
 }
 function renderSpend(sp) {
   if (!sp.total) { put($('#spend'), h('p', { class: 'empty', text: 'No usage recorded yet. Workers report it while they run.' })); return; }

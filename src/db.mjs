@@ -1,5 +1,6 @@
 import { migrate as migrateAgents } from './agents.mjs';
 import { migrate as migrateLanding } from './landing.mjs';
+import { MESSAGE_SIZES_SCHEMA } from './message-sizes.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -229,6 +230,7 @@ CREATE TABLE IF NOT EXISTS host_stats (
   PRIMARY KEY (host, res, bucket)
 );
 CREATE INDEX IF NOT EXISTS host_stats_res_bucket ON host_stats (res, bucket);
+${MESSAGE_SIZES_SCHEMA}
 `;
 
 /**

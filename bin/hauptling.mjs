@@ -105,6 +105,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
                                            \`tailscale serve\` URL when one proxies to the broker (--print adds the loopback
                                            link), else 127.0.0.1; --host: link via H instead (a name or URL)
   usage [--json]                           each vendor's plan type, windows, pace and reserve (used for balancing)
+  usage --messages                         median and p90 length of briefs, reports, mail and asks, last 7 days
   usage refresh                            read every vendor's current 5h/week usage now (no model tokens; once per 30 s)
   gpu status | gpu pause [--now] | gpu resume   hold the GPU test queue (--now kills and requeues the running job)
   runner [--gpu] [--once] [--dir D] | runner token   run test jobs on this machine, no container (GPU: set "gpuRunner": "host"
@@ -635,6 +636,11 @@ async function main() {
       return;
     }
     case 'usage': {
+      if (args.messages) {
+        const s = await call('usage.messages');
+        const { formatMessageSizes } = await import('../src/message-sizes.mjs');
+        return out(args.json ? s : formatMessageSizes(s));
+      }
       if (!args._[0]) {
         const s = await call('usage.summary');
         const { formatUsageSummary } = await import('../src/balance.mjs');

@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
+import { recordMessageSize, messageSizeStats } from './message-sizes.mjs';
 import * as A from './agents.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
 import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
@@ -985,10 +986,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
     title ||= (brief.match(/^#+\s*(.+)$/m)?.[1] || brief.trim().split('\n')[0]).slice(0, 72);
     // Both rows work on the implementer's branch: the test writer commits spec tests there first.
-    const insert = ({ waiting, ...row }) => agents.create({
-      ...row, delegator: d, repo, base: base || '', branch: `hl/${id}`, brief, test_writer: Boolean(testWriter), want_host: wantHost,
-      priority: nextPriority(d), plan, task, difficulty: row.role === 'impl' ? difficulty : null,
-    }, { waiting });
+    const insert = ({ waiting, ...row }) => {
+      const made = agents.create({
+        ...row, delegator: d, repo, base: base || '', branch: `hl/${id}`, brief, test_writer: Boolean(testWriter), want_host: wantHost,
+        priority: nextPriority(d), plan, task, difficulty: row.role === 'impl' ? difficulty : null,
+      }, { waiting });
+      sized('brief', brief, { id, vendor, model: entry.id });
+      return made;
+    };
     let tw = null;
     let twEndpoint;
     if (testWriter) {
@@ -1153,6 +1158,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const sources = host.transcriptSources({ slot: a.slot, vendor: a.vendor, id: a.id });
     return improve.liveTranscriptFile({ sources, vendor: a.vendor, sessionId: a.session_id });
   }
+  /** Records a message's length (PRD "Concise agent-to-agent text"): lengths only, never the text. */
+  const sized = (kind, text, a = null) => recordMessageSize(db, { kind, chars: String(text ?? '').length, agent: a?.id ?? null, vendor: a?.vendor ?? null, model: a?.model ?? null });
   function markLocalRound(a) {
     if (a.vendor !== 'local' || a.role !== 'impl' || a.host !== 'hub') return;
     const at = now();
@@ -3510,6 +3517,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     setStatus(id, `working: ${a.title}`.slice(0, STATUS_MAX));
   }
   async function sendMail(from, to, text, { worker = false, hold = true } = {}) {
+    sized('mail', text, agentRow(to) || agentRow(from) || null);
     if (satellite && agentRow(from) && !isFamily(to)) {
       let local = null;
       try { local = mail.resolve(db, to); } catch {}
@@ -3675,6 +3683,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function report(who, { text, status = 'done', followups = [], questions = [], decisions = null }) {
     const a = agentRow(who.agent);
     const body = bounded(text, MAIL_MAX, 'Report');
+    sized('report', body, a);
     const fields = reportFields({ status, followups, questions });
     if (!A.atWork(a)) throw new Error(`Agent is ${A.shown(a)}`);
     if (a.role === 'review') throw new Error('Reviewers give a verdict instead of a report: `hauptling review approve --summary "…"` or `hauptling review changes --file <findings.json> --summary "…"`');
@@ -3690,7 +3699,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!note && a.role === 'impl' && a.dir) {
       note = normalizeDecisions(await host.run(a.slot, ['cat', `${a.dir}/${DECISIONS_NOTE}`]).then(r => r.stdout, () => ''));
     }
-    if (note) kvSet(db, `decisions:${a.id}`, note);
+    if (note) { kvSet(db, `decisions:${a.id}`, note); sized('handoff', note, a); }
     kvDel(db, `fix-wake:${a.id}`);
     // A plan task whose dependencies have all merged moves onto base first (PRD "Software Factory" part 2).
     if (a.role === 'impl' && a.stack_base && !openDeps(a).length) {
@@ -5912,6 +5921,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: a.review_sha, verdict, summary: text };
     db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(rev.agent, rev.reviewer, rev.round, rev.sha, verdict, text, JSON.stringify(list), now());
+    sized('review', JSON.stringify(list), r);
     agents.report(r.id, { report: text || verdict, idle: 0, gate: 'none' });
     setStatus(r.id, `done: reviewed ${a.id} (${verdict === 'approve' ? 'approved' : 'changes requested'})`.slice(0, STATUS_MAX));
     const slug = githubSlug(a.repo);
@@ -5990,6 +6000,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function ask(who, { question, choices = [] }) {
     const a = agentRow(who.agent);
     const q = bounded(question, MAIL_MAX, 'Question');
+    sized('ask', q, a);
     const opts = choices.map(c => bounded(c, 80, 'Choice'));
     kvDel(db, `nudged:${a.id}`); // an ask ends the idle episode (PRD "No stuck agents, part 2")
     kvDel(db, `watch:${a.id}`);
@@ -6018,6 +6029,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       agents.work(a.id, { paused_at: a.paused_at }); // answered while paused: working once unpaused
       setStatus(a.id, `working: ${a.title}`.slice(0, STATUS_MAX));
     }
+    sized('answer', value, a);
     await sendMail('user', a.id, `Answer to "${q.question.slice(0, 120)}": ${value}`.slice(0, MAIL_MAX));
     return { answered: value };
   }
@@ -7351,6 +7363,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   function handoff({ delegator, text }) {
     const d = delegatorId(delegator);
+    sized('handoff', text);
     db.prepare('UPDATE delegators SET handoff = ?, handoff_at = ? WHERE id = ?').run(bounded(text, 8000, 'Handoff'), now(), d);
     return { delegator: d, state: stateSummary(d) };
   }
@@ -7647,6 +7660,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     },
     'usage.refresh': () => refreshAllUsage(),
     'usage.summary': () => usageSummary(),
+    'usage.messages': () => messageSizeStats(db),
     'key.changed': async () => { await startAll({ rescore: true }); return { ok: true }; },
     // `hauptling login` runs in the user's terminal: it says so, so no refresh touches that sign-in meanwhile.
     'signin.begin': ({ slot, vendor }) => { const release = holdSignin(slot, vendor); kvSet(db, `signin:${signinOf(slot, vendor)}:${vendor}`, now()); release(); return { ok: true }; },
