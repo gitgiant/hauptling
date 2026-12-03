@@ -85,13 +85,14 @@ const CHECKS = [
   // The watcher blocked a running worker (core `stuckBlock`): one row per cause, reported with what it saw.
   ...['prompt on screen', 'stalled', 'quiet', 'background work', 'idle without report'].map(cause => [cause, (a, x) => {
     const v = x.watched(a);
-    return v?.cause === cause && { what: v.what, todo: v.todo, since: v.since, minutes: v.minutes };
+    return v?.cause === cause && { what: v.what, todo: v.todo, since: v.since, minutes: v.minutes, park: v.park };
   }]),
   ['unanswered question', (a, x) => {
     const q = x.question(a);
     return q && {
       what: 'waiting on a question', since: q.since, once: true,
       todo: `answer with \`hauptling reply ${a.id} "<answer>"\` (asked: ${q.text.slice(0, 200)})`,
+      park: { kind: q.kind, label: `question: ${q.text || 'waiting on answer'}`.slice(0, 120) },
     };
   }],
   ['queued with nothing in the way', (a, x) => A.queued(a) && !A.unparking(a) && !a.gpu && !x.blocker(a) && !x.starting(a.delegator) && {
@@ -182,12 +183,12 @@ export function createReconciler(ctx) {
       /** The question a worker waits on: its open ask while blocked, else its unanswered report `--status question`. */
       question(a) {
         const ask = A.blocked(a) && askOf.get(a.id);
-        if (ask) return { text: ask.question, since: Date.parse(ask.at) };
-        const at = a.report_status === 'question' && A.midTask(a) && kvGet(db, `question:${a.id}`);
+        if (ask) return { text: ask.question, since: Date.parse(ask.at), kind: 'ask' };
+        const at = a.report_status === 'question' && (A.midTask(a) || A.parkedBlocked(a)) && kvGet(db, `question:${a.id}`);
         if (!at) return null;
         let list = [];
         try { list = JSON.parse(a.questions || '[]'); } catch {}
-        return { text: list.join(' | '), since: Date.parse(at) };
+        return { text: list.join(' | '), since: Date.parse(at), kind: 'question' };
       },
       gateFor(a) {
         const t = a.sha ? ctx.gateOf(a.id, a.sha) : null;
@@ -208,10 +209,11 @@ export function createReconciler(ctx) {
     };
   }
 
-  /** Records this pass's open causes: new ones past their budget send `[stuck]` once; gone ones clear. */
+  /** Records this pass's open causes: new ones past their budget send `[stuck]` once; gone ones clear. Returns uncleared parkable blocks. */
   function settle(open, rows, at, out) {
     const ids = new Set([...open.keys(), ...db.prepare("SELECT substr(key, instr(key, ':') + 1) id FROM kv WHERE key LIKE 'stuck:%' OR key LIKE 'stuck-rule:%'").all().map(r => r.id)]);
     const byId = new Map(rows.map(a => [a.id, a]));
+    const toPark = [];
     for (const id of ids) {
       const key = `stuck:${id}`;
       const ruleKey = `stuck-rule:${id}`;
@@ -220,6 +222,7 @@ export function createReconciler(ctx) {
       let prev = {};
       try { prev = JSON.parse(kvGet(db, key) || '{}'); } catch {}
       const next = {};
+      let park = null;
       for (const [cause, f] of open.get(id) || []) {
         let e = prev[cause];
         if (!e || (Number.isFinite(f.since) && e.since !== f.since)) e = { since: Number.isFinite(f.since) ? f.since : at };
@@ -229,18 +232,24 @@ export function createReconciler(ctx) {
           e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo} (rules: ${action.action} did not clear it)`;
           emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since), noRule: true, wake: true });
           out.stuck.push({ id, cause });
+          if (f.park && A.blockedRunning(a)) park ||= f.park;
         } else if (!e.text && at - e.since >= minutes * 60e3) {
           const a = byId.get(id) || agentRow(id);
           e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo}`;
+          let ruled = null;
           // `once`: told once per `since`, even when the cause cleared meanwhile (a pause) and came back.
           if (!f.once || kvGet(db, `question-told:${id}`) !== String(e.since)) {
-            emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since) });
+            ruled = emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since) });
             out.stuck.push({ id, cause });
           }
           if (f.once) kvSet(db, `question-told:${id}`, String(e.since));
+          if (f.park && !ruled && A.blockedRunning(a)) park ||= f.park;
+        } else if (e.text && f.park && !action && !kvGet(db, ruleKey) && A.blockedRunning(byId.get(id))) {
+          park ||= f.park;
         }
         next[cause] = e;
       }
+      if (park) toPark.push({ id, park });
       for (const cause of Object.keys(prev)) if (!next[cause] && prev[cause].text) line(id, `no longer stuck: ${cause}`);
       const value = Object.keys(next).length ? JSON.stringify(next) : null;
       if (value) kvSet(db, key, value); else kvDel(db, key);
@@ -253,6 +262,7 @@ export function createReconciler(ctx) {
         synced(id);
       }
     }
+    return toPark;
   }
 
   async function reconcile(at = Date.now()) {
@@ -274,7 +284,10 @@ export function createReconciler(ctx) {
         if (f) flag(a.id, cause, f);
       }
     }
-    settle(open, rows, at, out);
+    const toPark = settle(open, rows, at, out);
+    for (const { id, park } of toPark) {
+      await ctx.parkBlocked?.(id, park).catch(e => log(`reconcile ${id}: park blocked: ${e.message}`));
+    }
     return out;
   }
 

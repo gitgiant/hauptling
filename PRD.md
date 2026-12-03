@@ -1219,6 +1219,7 @@ Decided by the user, 2026-12-02. A worker blocked mid-task keeps its container, 
 - **Back when answered:** an answer, reply or mail to it, a sign-in, or the window's reset (reset-aware balancing) unparks it with its session, ahead of new tasks; a reset may move it to another vendor only if it hadn't started editing (no commits, clean tree), otherwise it waits for its own vendor.
 - **Shown:** it joins Needs you when the block is the user's (login, trust, question to the user, permission); a delegator's unanswered question follows the 20-minute escalation.
 - Not parked: stalled, quiet or background-work causes (the worker may still be busy), and paused workers (they already give way).
+- **Decided while building:** a parked blocked worker uses the existing `state = 'blocked', container = 'none'` split (`A.parkedBlocked`, included in `A.parked` and excluded from `A.midTask`/`A.atWork`/`A.active`), so vendor slot, `maxWorkers` and `max_agents` are freed with no new state string. `parked-block:<agent>` kv keeps the block kind/label and login credential stamp; `watch:<agent>` and `stuck` stay open until unparked so Needs you and `stuck.list` keep showing it.
 
 ## Cheap rebases (2026-12-02)
 
