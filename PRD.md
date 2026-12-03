@@ -1438,6 +1438,8 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
 - **Decision failures:** find why local decision calls fail (246/387 ok over the last 24 h on 2026-12-03), using `decision_calls`, and fix or route around the main cause. Decision inputs are logged (bounded, opt-out) so benchmarks can replay them.
 - **dash-preview shots:** `node scripts/dash-preview.mjs --shots` shows the fake data on every view before the screenshot fires. Today the board came out blank, showing only "Pick an agent".
 - **Report hygiene:** a report over the 300-character limit is trimmed with a warning to the worker, not rejected. A follow-up that says a push failed is checked against the remote branch, and if the branch is there it is dropped with a note.
+- **Usage drift check:** a test parses `bin/hauptling.mjs`'s USAGE text. Each command the dispatcher handles has a usage line. Each flag a usage line names is one the command parses, and the reverse: every flag a command parses appears in its usage line. A mismatch fails with the command and flag named.
+- **Event and hint wording:** every `hauptling …` command that an event, error, hint or note text tells you to run names a real command and flags that exist. Commands such as `restart AGENT` and `plan retry` say what they take: for example, `spawn --brief` takes a file path, and `--difficulty` takes easy|normal|hard. A test collects those strings from `src/` and `bin/` and checks them against USAGE.
 
 ## Test audit and a leaner gate (user, 2026-12-03)
 
