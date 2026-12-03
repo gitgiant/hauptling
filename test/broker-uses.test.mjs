@@ -408,19 +408,34 @@ test('the catalogue has the broker questions; failure classes are rules.mjs\'s p
 
 const hunk = (file, body) => `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1,1 +1,1 @@\n${body}\n`;
 
-test('untestedSrcFiles: flags src/ code with only assertion edits, passes when a new test case is added', () => {
+test('untestedSrcFiles: flags src/ code with no test changes, passes on new tests or modified test bodies', () => {
   const srcEdit = hunk('src/core.mjs', '+const READ_TOOLS = new Set(["read"]);\n+if (event === "PostToolUse") nudge();');
-  const assertOnly = hunk('test/pi-worker.test.mjs', '-  assert.deepEqual(got, { tool: null });\n+  assert.deepEqual(got, { tool: undefined });');
-  assert.deepEqual(bd.untestedSrcFiles(srcEdit + assertOnly, ['src/core.mjs', 'test/pi-worker.test.mjs']), ['src/core.mjs']);
+  // No test file changed at all → flagged.
+  assert.deepEqual(bd.untestedSrcFiles(srcEdit, ['src/core.mjs', 'test/core.test.mjs']), ['src/core.mjs']);
 
+  // Modified assertion or added line inside an existing test body → passes.
+  const assertEdit = hunk('test/pi-worker.test.mjs', '-  assert.deepEqual(got, { tool: null });\n+  assert.deepEqual(got, { tool: undefined });');
+  assert.deepEqual(bd.untestedSrcFiles(srcEdit + assertEdit, ['src/core.mjs', 'test/pi-worker.test.mjs']), []);
+  const singleLineBodyEdit = hunk('test/core.test.mjs', "-test('a', () => {});\n+test('a', () => { assert.equal(a, 2); });");
+  assert.deepEqual(bd.untestedSrcFiles(srcEdit + singleLineBodyEdit, ['src/core.mjs', 'test/core.test.mjs']), []);
+
+  // Adding a new test case → passes.
   const newTest = hunk('test/core.test.mjs', "+test('serial reads nudge after 4 turns', () => {\n+  assert.ok(true);\n+});");
   assert.deepEqual(bd.untestedSrcFiles(srcEdit + newTest, ['src/core.mjs', 'test/core.test.mjs']), []);
 
-  // Renaming an existing test or adding skipped/todo stubs does not count as a new test.
+  // Pure renames, skipped/todo stubs, comment-only or import-only edits in test files do not satisfy the check.
   const renameTest = hunk('test/core.test.mjs', "-test('old name', () => {\n+test('new name', () => {");
   assert.deepEqual(bd.untestedSrcFiles(srcEdit + renameTest), ['src/core.mjs']);
+  const singleLineRename = hunk('test/core.test.mjs', "-test('old', () => { assert.ok(1); });\n+test('new', () => { assert.ok(1); });");
+  assert.deepEqual(bd.untestedSrcFiles(srcEdit + singleLineRename), ['src/core.mjs']);
   const skipped = hunk('test/core.test.mjs', "+test.skip('later', () => {});\n+test.todo('also later');");
   assert.deepEqual(bd.untestedSrcFiles(srcEdit + skipped), ['src/core.mjs']);
+  const skippedBlock = hunk('test/core.test.mjs', "+test.skip('later', () => {\n+  assert.ok(true);\n+});");
+  assert.deepEqual(bd.untestedSrcFiles(srcEdit + skippedBlock), ['src/core.mjs']);
+  const testCommentOnly = hunk('test/core.test.mjs', '-test(\'a\', () => {});\n+test(\'a\', () => { /* tweaked */ });\n+// note');
+  assert.deepEqual(bd.untestedSrcFiles(srcEdit + testCommentOnly), ['src/core.mjs']);
+  const testImportOnly = hunk('test/core.test.mjs', "+import { nudge } from '../src/core.mjs';");
+  assert.deepEqual(bd.untestedSrcFiles(srcEdit + testImportOnly), ['src/core.mjs']);
 
   // Comment-only, deletion-only, non-code under src/, co-located tests, and repos without tests pass.
   const commentsOnly = hunk('src/core.mjs', '+// just a note\n+/* block */\n+ * jsdoc\n-const dead = 1;');
@@ -442,23 +457,23 @@ test('no-new-tests report check: warns on report and holds auto-merge without a 
   const who = s.core.authenticate(row().token, 'ADMIN');
   const mails = () => s.db.prepare("SELECT text FROM mail WHERE recipient = ? AND sender = 'hauptling' ORDER BY id").all(id).map(m => m.text);
 
-  // Edit src/ and only tweak an existing assertion in test/ (zero added test cases).
+  // Edit src/ with no test changes (comment-only tweak in test/ does not count).
   s.clones.commit(id, { 'src/app.mjs': 'export const a = 1;\nexport const b = 2;\n', 'test/app.test.mjs': "test('a', () => { /* tweaked */ });\n" });
   const r1 = await s.core.call('report', { text: 'added b' }, who);
   await settle();
-  assert.match(r1.warning, /src\/app\.mjs.*no new test cases/);
+  assert.match(r1.warning, /src\/app\.mjs.*no test changes/);
   assert.deepEqual(s.merged, [], 'auto-merge held');
   const rep = s.events().find(e => e.kind === 'report');
-  assert.match(rep.text, /warning: changed src\/app\.mjs with no new test cases/);
+  assert.match(rep.text, /warning: changed src\/app\.mjs with no test changes/);
   assert.deepEqual(rep.data.untestedSrc, ['src/app.mjs']);
   let held = s.events().filter(e => e.kind === 'held');
   assert.equal(held.length, 1);
   assert.equal(held[0].quiet, 1);
   assert.equal(held[0].data.check, 'no-new-tests');
   assert.equal(mails().length, 1);
-  assert.match(mails()[0], /src\/app\.mjs.*no new test cases/);
+  assert.match(mails()[0], /src\/app\.mjs.*no test changes/);
 
-  // Re-reporting without adding a test holds again and wakes the delegator, with no second mail.
+  // Re-reporting without adding or updating a test holds again and wakes the delegator, with no second mail.
   await s.core.call('report', { text: 'added b (still no test)' }, who);
   await settle();
   held = s.events().filter(e => e.kind === 'held');
@@ -471,6 +486,27 @@ test('no-new-tests report check: warns on report and holds auto-merge without a 
   const r2 = await s.core.call('report', { text: 'added test for b' }, who);
   await settle();
   assert.equal(r2.warning, undefined);
+  assert.deepEqual(s.merged, [5]);
+});
+
+test('no-new-tests report check: modifying an existing test body does not warn or hold', async () => {
+  const s = await setup({ local: false, spawn: false });
+  s.clones.land({
+    'src/app.mjs': 'export const a = 1;\n',
+    'test/app.test.mjs': "test('a', () => {\n  assert.equal(a, 1);\n});\n",
+  });
+  const { id } = await s.core.call('spawn', { brief: 'update a', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const who = s.core.authenticate(s.db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
+
+  s.clones.commit(id, {
+    'src/app.mjs': 'export const a = 2;\n',
+    'test/app.test.mjs': "test('a', () => {\n  assert.equal(a, 2);\n});\n",
+  });
+  const r = await s.core.call('report', { text: 'updated a and its test' }, who);
+  await settle();
+  assert.equal(r.warning, undefined);
+  assert.equal(s.events().filter(e => e.kind === 'held').length, 0);
   assert.deepEqual(s.merged, [5]);
 });
 

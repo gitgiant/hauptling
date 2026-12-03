@@ -471,9 +471,9 @@ export function createCore({ db, host, github, notify = () => false, models: bas
 
   /**
    * Report checks before an automatic merge (PRD "Decision models", ip_db3752): first the deterministic check for
-   * new `src/` code with zero net added test cases, then the calibrated `noul` checks on the report and diff stat.
-   * Cached per head and report text (kv `report-check:<id>` = {sig, sha, fired}; a new report clears it).
-   * `hauptling merge` skips it. → true when held.
+   * new `src/` code with no test changes (new test cases or modified test bodies), then the calibrated `noul` checks
+   * on the report and diff stat. Cached per head and report text (kv `report-check:<id>` = {sig, sha, fired}; a new
+   * report clears it). `hauptling merge` skips it. → true when held.
    */
   async function holdReport(a, { sig, fired, words, mailText, data = {} }) {
     kvSet(db, `report-check:${a.id}`, JSON.stringify({ sig, sha: a.sha, fired }));
@@ -499,8 +499,8 @@ export function createCore({ db, host, github, notify = () => false, models: bas
       return holdReport(a, {
         sig,
         fired: 'no-new-tests',
-        words: `changed ${files} with no new test cases`,
-        mailText: `Not merged: ${shortFiles} changed with no new test cases. Add a behaviour test for the new logic, run it, commit, and report again (or report again if existing tests already cover it).`,
+        words: `changed ${files} with no test changes`,
+        mailText: `Not merged: ${shortFiles} changed with no test changes. Add or update a behaviour test for the change, run it, commit, and report again (or report again if existing tests already cover it).`,
         data: { check: 'no-new-tests', files: meta.untestedSrc },
       });
     }
@@ -3200,7 +3200,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);
     if (guarded) lines.push(`  needs your OK to merge: ${protectWhy(guarded)}`);
-    if (untestedSrc.length) lines.push(`  warning: changed ${formatFiles(untestedSrc)} with no new test cases`);
+    if (untestedSrc.length) lines.push(`  warning: changed ${formatFiles(untestedSrc)} with no test changes`);
     emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}), ...(untestedSrc.length ? { untestedSrc: untestedSrc.slice(0, 50) } : {}) });
     if (ahead && a.pr_number && note && github.prEdit) {
       const slug = githubSlug(a.repo);
@@ -3209,7 +3209,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else if (ahead) landing.advance(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
-    const warning = untestedSrc.length ? `Warning: changed ${formatFiles(untestedSrc)} with no new test cases. Auto-merge will hold until you add a behaviour test and report again.` : null;
+    const warning = untestedSrc.length ? `Warning: changed ${formatFiles(untestedSrc)} with no test changes. Auto-merge will hold until you add or update a behaviour test and report again.` : null;
     return { sha, pushed: Boolean(ahead), branch: a.branch, committed, status: fields.status, ...(fixNote ? { fix: fixNote } : {}), ...(warning ? { warning } : {}) };
   }
 
