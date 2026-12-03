@@ -268,7 +268,7 @@ async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], 
     const results = parts.map(({ res, argv, jx }) => {
       const path = cfg.junit ? cfg.junit.replaceAll('{junit}', jx) : null;
       const resolved = path && !isAbsolute(path) ? join(dir, path) : path;
-      if (resolved && existsSync(resolved)) return { ...parseJunit(readFileSync(resolved, 'utf8')), code: res.code, junit: true };
+      if (resolved && existsSync(resolved)) return { ...parseJunit(readFileSync(resolved, 'utf8'), { log: res.out }), code: res.code, junit: true };
       return { passed: 0, failed: res.code === 0 ? 0 : 1, skipped: 0, code: res.code, junit: false, failures: res.code === 0 ? [] : [{ test_id: argv.join(' '), loc: '', message: `exit code ${res.code}`, excerpt: res.out.trim().split('\n').slice(-20).join('\n') }] };
     });
     const m = mergeShards(results);
@@ -284,7 +284,7 @@ async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], 
   const junitPath = cfg.junit ? cfg.junit.replaceAll('{junit}', junit) : null;
   const resolved = junitPath && !isAbsolute(junitPath) ? join(dir, junitPath) : junitPath;
   if (resolved && existsSync(resolved)) {
-    const j = parseJunit(readFileSync(resolved, 'utf8'));
+    const j = parseJunit(readFileSync(resolved, 'utf8'), { log: r.out });
     const status = r.code === 0 && j.failed === 0 ? 'pass' : j.failed ? 'fail' : 'error';
     return finish({ ...base, ...j, status, duration_s, notes: status === 'error' ? `exit ${r.code} with no failing tests in JUnit` : `${cfg.source}: ${argv.join(' ')}`.slice(0, 300) });
   }

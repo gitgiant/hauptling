@@ -39,7 +39,7 @@ function auto(dir) {
     const script = pkg.scripts?.test || '';
     if (deps.vitest) return { deps: 'node', install, test: [...exec, 'vitest', 'run', '--reporter=junit', '--outputFile={junit}', '{selector}'], junit: '{junit}' };
     if (/node\s+--test/.test(script)) {
-      return { deps: 'node', install, test: ['node', '--test', '--test-reporter=junit', '--test-reporter-destination={junit}', '{selector}'], junit: '{junit}' };
+      return { deps: 'node', install, test: ['node', '--test', '--test-reporter=junit', '--test-reporter-destination={junit}', '--test-reporter=spec', '--test-reporter-destination=stdout', '{selector}'], junit: '{junit}' };
     }
     if (deps.jest) return { deps: 'node', install, test: [...exec, 'jest', '--ci', '{selector}'] };
     return { deps: 'node', install, test: [pm, 'test'] };

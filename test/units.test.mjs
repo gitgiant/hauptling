@@ -69,7 +69,7 @@ test('detect + fill + junit', () => {
   writeFileSync(join(dir, 'package-lock.json'), '{}');
   const cfg = detect(dir);
   assert.deepEqual(cfg.install, ['npm', 'ci', '--no-audit', '--no-fund']);
-  assert.deepEqual(fill(cfg.test, { selector: '', junit: '/j.xml' }), ['node', '--test', '--test-reporter=junit', '--test-reporter-destination=/j.xml']);
+  assert.deepEqual(fill(cfg.test, { selector: '', junit: '/j.xml' }), ['node', '--test', '--test-reporter=junit', '--test-reporter-destination=/j.xml', '--test-reporter=spec', '--test-reporter-destination=stdout']);
   assert.deepEqual(fill(cfg.test, { selector: 'a.test.mjs b.test.mjs', junit: '/j' }).slice(-2), ['a.test.mjs', 'b.test.mjs']);
   writeFileSync(join(dir, 'hauptling.json'), JSON.stringify({ test: ['make', 'check'] }));
   assert.deepEqual(detect(dir).test, ['make', 'check']);
