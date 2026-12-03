@@ -242,7 +242,7 @@ export function createEmitter() {
   return run;
 }
 
-export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, hostStats = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random }) {
   const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
   const later = (what, fn) => Promise.resolve().then(fn).catch(e => log(`${what}: ${e.message}`));
   const changing = new Set();
@@ -7274,6 +7274,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'hub.token': () => mustHub().issueToken(),
     'satellite.list': () => mustHub().list(),
     'satellite.revoke': (a) => mustHub().revoke(a),
+    'host.stats': ({ host: h = null, res = '5s', limit = null } = {}) => {
+      if (!hostStats) return h ? { host: String(h).toLowerCase(), res, latest: null, history: [] } : { res, hosts: {} };
+      return hostStats.query({ host: h, res, limit });
+    },
   };
   const mustHub = () => { if (!hub) throw new Error('This broker has no hub'); return hub; };
   const onSatellite = (id) => {
@@ -7314,7 +7318,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return hub?.authenticate(tok, hostHeader) || null;
   }
 
-  hub?.bind({ receive, onState: placeSoon, onResult: commandDone });
+  hub?.bind({ receive, onState: placeSoon, onResult: commandDone, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
   if (satellite) tests.sync();
 
   return { call, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };

@@ -198,6 +198,37 @@ CREATE TABLE IF NOT EXISTS decision_thresholds (
   question TEXT NOT NULL, version INTEGER NOT NULL, model TEXT NOT NULL, threshold REAL, precision REAL, support INTEGER,
   labelled INTEGER NOT NULL, target REAL NOT NULL, at TEXT NOT NULL, PRIMARY KEY (question, version, model)
 );
+-- Host stats history (PRD "Host stats and satellite roles"): 1-min (24 h) and 5-min (7 d) aggregates per host.
+-- 5 s samples for the last 1 h live in memory; older rows are pruned by src/hoststats.mjs.
+CREATE TABLE IF NOT EXISTS host_stats (
+  host TEXT NOT NULL,
+  res TEXT NOT NULL,
+  bucket INTEGER NOT NULL,
+  count INTEGER NOT NULL DEFAULT 1,
+  cpu REAL,
+  mem REAL,
+  swap_pct REAL,
+  cpu_temp_c REAL,
+  gpu_util REAL,
+  vram_pct REAL,
+  gpu_temp_c REAL,
+  gpu_power_w REAL,
+  gpu_power_limit_w REAL,
+  gpu_clock_mhz REAL,
+  gpu_mem_clock_mhz REAL,
+  gpu_throttle TEXT,
+  disk_docker_free_gb REAL,
+  disk_models_free_gb REAL,
+  llm_slots_busy REAL,
+  llm_slots_total REAL,
+  llm_prompt_tps REAL,
+  llm_gen_tps REAL,
+  ts_rtt_ms REAL,
+  ts_mode TEXT,
+  extra TEXT,
+  PRIMARY KEY (host, res, bucket)
+);
+CREATE INDEX IF NOT EXISTS host_stats_res_bucket ON host_stats (res, bucket);
 `;
 
 /**
