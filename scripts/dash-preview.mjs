@@ -9,8 +9,7 @@ import { createServer } from 'node:http';
 import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, normalize, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const WEB = fileURLToPath(new URL('../web/dashboard/', import.meta.url));
@@ -231,12 +230,25 @@ server.listen(port, '127.0.0.1', async () => {
       const profile = mkdtempSync(join(win ? shots : tmpdir(), '.profile-'));
       const out = join(shots, `${name}-${w}x${h}.png`);
       try {
-        await promisify(execFile)(browser, ['--headless', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
-          `--screenshot=${winPath(out)}`, base + hash], { timeout: 60e3 });
+        await runShot(browser, ['--headless', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
+          `--screenshot=${winPath(out)}`, base + hash]);
         console.log(out);
       } catch (e) { console.error(`${name} ${w}x${h}: ${e.message}`); }
       finally { rmSync(profile, { recursive: true, force: true }); }
     }
   }
   server.close();
+  // Exit now: a browser helper can outlive the browser and keep the event loop (or the server's sockets) open.
+  process.exit(process.exitCode ?? 0);
 });
+
+// Resolves when the browser process itself exits (not when its stdio closes: Edge's helpers can keep a pipe open
+// after the PNG is written). Stdio is ignored, so nothing waits on it; a browser that never exits is killed after 60 s.
+function runShot(browser, args) {
+  return new Promise((ok, fail) => {
+    const child = spawn(browser, args, { stdio: 'ignore' });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60e3);
+    child.on('error', (e) => { clearTimeout(timer); fail(e); });
+    child.on('exit', (code) => { clearTimeout(timer); (code === 0 ? ok() : fail(new Error(`exit ${code}`))); });
+  });
+}

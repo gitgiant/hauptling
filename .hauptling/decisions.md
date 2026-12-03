@@ -4,3 +4,8 @@
 - `parsePi`: shell result matching `(no output)` [+ "Command exited with code 1"] with isError is not an error. Assumes pi's text format; verify on a real transcript.
 - Error table and causes written from the host's tally in the brief; not re-derived from transcripts.
 - Timeouts and edit mismatches left alone, as the brief says.
+- `--shots` now uses spawn (stdio ignored) and resolves on the browser's exit, not stdio close: Edge helpers can hold a pipe open after the PNG is written. 60 s SIGKILL kept.
+- The script calls process.exit after the shots so a leftover server socket can't hold it.
+- Board fake data NOT changed: root cause of "Pick an agent" unknown; no Chromium here to reproduce.
+- Test added to test/dash-preview-browser.test.mjs (helper left running must not stall --shots). Browser tests pass (3/3).
+- Not verified: real shots in a worker; the board fix is still open.
