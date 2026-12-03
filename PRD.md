@@ -1478,6 +1478,13 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
 - **Usage drift check:** a test parses `bin/hauptling.mjs`'s USAGE text. Each command the dispatcher handles has a usage line. Each flag a usage line names is one the command parses, and the reverse: every flag a command parses appears in its usage line. A mismatch fails with the command and flag named.
 - **Event and hint wording:** every `hauptling …` command that an event, error, hint or note text tells you to run names a real command and flags that exist. Commands such as `restart AGENT` and `plan retry` say what they take: for example, `spawn --brief` takes a file path, and `--difficulty` takes easy|normal|hard. A test collects those strings from `src/` and `bin/` and checks them against USAGE.
 
+## Evening fixes, 2026-12-03 (user: queue on local)
+
+- **Mod test:** `claude-mod/tests/board.test.tsx` "the band carries one line per host" uses an undefined `agents`; fix the test so `claude plugin test claude-mod` passes again.
+- **decisions.md stays out of git:** `.hauptling/decisions.md` is a per-task note for the PR body, but workers commit it, so nearly every PR conflicts on it. It is ignored by git (the report's auto-commit never adds it) and removed from main; the report still reads it from the worker's checkout.
+- **dash-preview fake data:** `--shots` board shows "MAX undefined" and "No live session"; the fake data fills what those views read.
+- **Old worker images pruned:** `hauptling image` removes `hauptling-worker:<hash>` tags beyond the newest 3 that no container (running or stopped) uses; `latest` and the current tag always stay. One line says how many it removed.
+
 ## Local workers after the 2026-12-03 overnight run (user, 2026-12-03)
 
 Overnight, 22 local tasks: 7 merged alone, 9 escalated at the 80-turn cap (mostly "easy"), 4 killed after 2–5 review rounds, 2 rebases handed off. One worker at a time on desktop; about 1 in 10 tool calls failed.
