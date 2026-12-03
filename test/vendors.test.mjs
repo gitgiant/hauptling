@@ -43,6 +43,54 @@ test('usage windows: agy shows its two pools, own pool first and 5h before week'
     { prefix: 'Waits for codex 5h reset · ', resets_at: new Date(base + 96 * 60e3).toISOString() });
 });
 
+test('usage windows: quota windows are hidden from display', async () => {
+  const { sortWindows, nextResetAt } = await import('../web/dashboard/windows.js');
+  // Quota windows are filtered out of sortWindows
+  assert.deepEqual(
+    sortWindows([{ window: '5h', used_pct: 50 }, { window: '5h-quota', used_pct: 100 }, { window: 'week', used_pct: 30 }]),
+    [{ window: '5h', used_pct: 50 }, { window: 'week', used_pct: 30 }]
+  );
+  assert.deepEqual(
+    sortWindows([{ window: '3p-5h', used_pct: 60 }, { window: '3p-quota', used_pct: 100 }, { window: '3p-week', used_pct: 40 }]),
+    [{ window: '3p-5h', used_pct: 60 }, { window: '3p-week', used_pct: 40 }]
+  );
+  assert.deepEqual(
+    sortWindows([{ window: 'week-quota', used_pct: 100 }]),
+    []
+  );
+  // nextResetAt ignores quota windows
+  const base = Date.UTC(2026, 11, 3, 12, 0, 0);
+  assert.equal(nextResetAt([
+    { window: '5h-quota', resets_at: new Date(base + 30 * 60e3).toISOString() },
+    { window: '5h', resets_at: new Date(base + 40 * 60e3).toISOString() },
+  ], base), new Date(base + 40 * 60e3).toISOString());
+  assert.equal(nextResetAt([
+    { window: '5h', resets_at: new Date(base - 1000).toISOString() },
+    { window: 'week-quota', resets_at: new Date(base + 60 * 60e3).toISOString() },
+  ], base), null);
+  // Pure quota: nothing shows
+  assert.equal(nextResetAt([
+    { window: 'quota', resets_at: new Date(base + 60 * 60e3).toISOString() },
+  ], base), null);
+});
+
+test('usage windows: statusText hides quota windows', async () => {
+  const { statusText } = await import('../src/usage.mjs');
+  assert.equal(
+    statusText({ model: 'claude', limits: [{ window: '5h', used_pct: 50 }, { window: '5h-quota', used_pct: 100 }, { window: 'week', used_pct: 20 }] }),
+    'hauptling · 5h 50% · week 20%'
+  );
+  assert.equal(
+    statusText({ model: 'gemini-4-neon-medium', limits: [{ window: '5h', used_pct: 75 }, { window: 'week', used_pct: 10 }] }),
+    'hauptling · 5h 75% · week 10%'
+  );
+  // Only quota windows: shows "not started" since no real windows
+  assert.equal(
+    statusText({ model: 'claude', limits: [{ window: '5h-quota', used_pct: 100 }] }),
+    'hauptling · usage pending'
+  );
+});
+
 test('host info: gauges, facts and per-repo cost rows', async () => {
   const { gauges, facts, repoRows, secs } = await import('../web/dashboard/hostinfo.js');
   const info = { name: 'box', platform: 'linux 6.1', ips: ['10.0.0.5'], uptime_s: 4000, cores: 12, load: [1.5, 2, 3], cpu: 42,
