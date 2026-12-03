@@ -1,7 +1,7 @@
 import { parseArgs } from './util.mjs';
 
 const REPEAT = ['choice', 'artifacts', 'followup', 'open', 'question'];
-const BOOL = ['approve-plan', 'approve-amendments', 'test-writer', 'allow-tier', 'until-event', 'all', 'gpu', 'force', 'force-vendor', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules'];
+const BOOL = ['approve-plan', 'approve-amendments', 'test-writer', 'allow-tier', 'until-event', 'all', 'gpu', 'force', 'force-vendor', 'no-host', 'no-login', 'no-mod', 'now', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules', 'help'];
 /** Commands where `--host` is a bare switch (`test request --host`, `usage VENDOR --host`); elsewhere it names a host. */
 const BARE_HOST = ['test', 'usage'];
 
