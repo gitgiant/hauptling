@@ -25,7 +25,13 @@ export const WORKER_VENDORS = [...VENDORS, 'local'];
 
 export const hex = (bytes) => randomBytes(bytes).toString('hex');
 export const token = () => randomBytes(24).toString('base64url');
-export const now = () => new Date().toISOString();
+let lastNow = 0;
+/** Monotonic ISO timestamp: never earlier than the previous return in this process (guards against WSL2 wall-clock step-backs). */
+export const now = () => {
+  const t = Date.now();
+  if (t > lastNow) lastNow = t;
+  return new Date(lastNow).toISOString();
+};
 
 export function bounded(text, max = MAIL_MAX, what = 'Text') {
   text = String(text ?? '').trim();

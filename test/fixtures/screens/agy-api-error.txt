@@ -1,0 +1,4 @@
+⚠ NOT_FOUND (code 404): Requested entity was not found.
+
+> 
+  Auto-approve  gemini-4-neon-medium

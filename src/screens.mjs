@@ -33,6 +33,7 @@ export const SCREENS = {
     resize: [/This terminal is too (?:short|narrow|small)\b/],
     // The footer pill: "1 shell", "2 shells", "1 monitor", "1 background agent".
     background: [/\b\d+ (?:shells?|monitors?|background agents?)\b/],
+    apiError: [],
   },
   codex: {
     permission: [/Would you like to run the following command\?/, /Would you like to make the following edits\?/, /Would you like to grant these permissions\?/],
@@ -42,6 +43,7 @@ export const SCREENS = {
     resize: [],
     // "2 background terminals running · /ps to view · /stop to close"
     background: [/\b\d+ background terminals? running\b/],
+    apiError: [],
   },
   agy: {
     permission: [/Yes, grant permission for /],
@@ -50,6 +52,7 @@ export const SCREENS = {
     limit: [/\b(?:(?:third[- ]party|gemini)\s+)?quota\s+(?:reached|exceeded)\b/i],
     resize: [],
     background: [],
+    apiError: [/^[\s│┃]*⚠\s+[A-Z][A-Z0-9_]*\s+\(code\s+\d{3}\):/m],
   },
 };
 
@@ -59,16 +62,17 @@ export function bottom(screen, n = BOTTOM_LINES) {
 }
 
 /**
- * What the bottom of a screen shows: `{ prompt: kind|null, what: name|null, background: bool, resetsAt: ISO|null }`.
- * Kinds are checked in PROMPT_NAMES order; the generic permission words count only when no vendor pattern matched.
+ * What the bottom of a screen shows: `{ prompt: kind|null, what: name|null, apiError: bool, background: bool, resetsAt: ISO|null }`.
+ * Kinds are checked in PROMPT_NAMES order; the generic permission words count only when no vendor pattern or API error matched.
  */
 export function readScreen(vendor, screen, at = Date.now()) {
   const tail = bottom(screen);
   const table = SCREENS[vendor] || {};
   let prompt = Object.keys(PROMPT_NAMES).find(k => (table[k] || []).some(re => re.test(tail))) || null;
-  if (!prompt && GENERIC_PERMISSION.test(tail)) prompt = 'permission';
+  const apiError = !prompt && (table.apiError || []).some(re => re.test(tail));
+  if (!prompt && !apiError && GENERIC_PERMISSION.test(tail)) prompt = 'permission';
   const background = (table.background || []).some(re => re.test(tail));
-  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, background, resetsAt: prompt === 'limit' ? quotaReset(vendor, tail, at) : null };
+  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, apiError, background, resetsAt: prompt === 'limit' ? quotaReset(vendor, tail, at) : null };
 }
 
 /** The reset shown in a quota notice. Worker containers use UTC when the notice gives only a clock time. */
