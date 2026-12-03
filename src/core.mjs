@@ -3864,6 +3864,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'verify') throw new Error('The final reviewer gives a verdict instead of a report: `hauptling goal verdict --file .hauptling/verdict.json`');
     if (a.role === 'score') throw new Error('A Score worker submits scores instead of a report: `hauptling improve submit .hauptling/scores.json`');
     if (fields.status === 'question') return reportQuestion(a, body, fields);
+    labelBrief(a.id, 'yes');
     if (a.role === 'rebaser') return reportRebaser(a, body, fields);
     const committed = await commitFor(a, a.title);
     const fixNote = a.role === 'impl' ? await autoFix(a) : null;
@@ -6252,11 +6253,38 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return id;
   }
 
-  async function ask(who, { question, choices = [] }) {
+  /**
+   * PRD "Decision models for agent-to-agent traffic", item 3: a worker's question first goes to brief-answers-question.
+   * Calibrated and sure yes → true (the question is not sent; the worker is told to reread its brief). Advisory → asked
+   * in the background, logged only. The call is kept (kv `brief-call:<agent>`) for the label (labelBrief).
+   */
+  async function briefCovers(a, question) {
+    const state = bd.briefState(a.brief, question);
+    if (!state || satellite || typeof local?.decide !== 'function') return false;
+    kvDel(db, `brief-call:${a.id}`);
+    const run = () => brokerDecide({ state, questions: { covers: bd.BRIEF_ANSWERS }, subject: a.id, agent: a.id, timeoutMs: bd.TIMEOUT_MS.brief })
+      .then(res => { const r = res?.covers; if (r?.id) kvSet(db, `brief-call:${a.id}`, String(r.id)); return r; });
+    if (!bd.calibrated(db, bd.BRIEF_ANSWERS)) { later(`brief answers ${a.id}`, run); return false; }
+    const r = await run();
+    return bd.acts(r) && r.answer === 'yes';
+  }
+  /** Labels the worker's pending brief-answers call and clears it: a `--still` re-ask is no, a report with no re-ask is yes. */
+  function labelBrief(agent, truth) {
+    const call = kvGet(db, `brief-call:${agent}`);
+    if (!call) return;
+    kvDel(db, `brief-call:${agent}`);
+    label(Number(call), truth);
+  }
+
+  async function ask(who, { question, choices = [], still = false }) {
     const a = agentRow(who.agent);
     const q = bounded(question, MAIL_MAX, 'Question');
     sized('ask', q, a);
     const opts = choices.map(c => bounded(c, 80, 'Choice'));
+    if (still) labelBrief(a.id, 'no');
+    else if (await briefCovers(a, q)) {
+      return { ask: null, note: 'Not sent to the user: your brief covers this. Reread it; if it still does not answer, ask again with --still. End your turn.' };
+    }
     kvDel(db, `nudged:${a.id}`); // an ask ends the idle episode (PRD "No stuck agents, part 2")
     kvDel(db, `watch:${a.id}`);
     agents.block(a.id);

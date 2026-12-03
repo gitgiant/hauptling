@@ -1,0 +1,7 @@
+{
+  "id": "brief-answers-question",
+  "type": "noul",
+  "version": 1,
+  "instructions": "The state is a worker's task brief and a question the worker asks its delegator or the user. Does the brief already answer the question?",
+  "criteria": "Yes when the brief states the answer the question asks for, so the worker only needs to reread it. No when the question is about something the brief leaves open, conflicts with it, or is a choice only the user can make."
+}

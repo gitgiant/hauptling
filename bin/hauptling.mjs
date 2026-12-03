@@ -771,7 +771,7 @@ async function main() {
     }
     case 'ask': {
       const { askUser } = await import('../src/worker-actions.mjs');
-      return out(await askUser({ question: text(), choices: args.choice }));
+      return out(await askUser({ question: text(), choices: args.choice, still: Boolean(args.still) }));
     }
     case 'test': {
       const [sub, id, file] = args._;

@@ -16,7 +16,7 @@ export async function submitReport({ summary, status = 'done', followups = [], q
 }
 
 /** Ask the user and return the broker's next steps for the worker. */
-export async function askUser({ question, choices }) {
+export async function askUser({ question, choices, still = false }) {
   if (!choices?.length) throw new Error('Give at least one --choice (the user can still answer freely via Other…)');
-  return (await call('ask', { question, choices })).note;
+  return (await call('ask', { question, choices, still })).note;
 }
