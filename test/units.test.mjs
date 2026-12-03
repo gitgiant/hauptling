@@ -298,6 +298,11 @@ test('cliArgs accepts --help as a switch (not a flag needing a value)', () => {
   assert.deepEqual(cliArgs('local', ['--help']), { _: [], help: true });
   assert.deepEqual(cliArgs('satellite', ['--help']), { _: [], help: true });
   assert.deepEqual(cliArgs('spawn', ['--brief', 'b.md', '--help']), { _: [], help: true, brief: 'b.md' });
+  // Other commands also treat --help as a bool
+  assert.deepEqual(cliArgs('plan', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('kill', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('status', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('wait', ['--help']), { _: [], help: true });
 });
 
 test('local command parseArgs accepts --help', () => {

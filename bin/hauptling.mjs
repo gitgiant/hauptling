@@ -314,6 +314,7 @@ async function main() {
       return out(`Delegator ${r.id} started${r.host ? ` on ${r.host}` : ''}. Pass --delegator ${r.id} on every spawn, wait, status, handoff and resume.`);
     }
     case 'resume': {
+      if (args.help) return out('resume [--repo R] [--cli claude|codex|agy] [--delegator ID]');
       const names = args.repo ? repoNames(args.repo) : null;
       const r = await call('resume', { delegator: args.delegator, cli: args.cli, repo: names, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
       const d = r.delegator;
@@ -332,6 +333,7 @@ async function main() {
       return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
+      if (args.help) return out('spawn --brief FILE [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier N] [--effort N] [--gpu] [--test-writer [VENDOR]] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
       if (!args.brief) throw new Error('--brief FILE is required');
       const briefText = readFileSync(args.brief, 'utf8');
       const briefNote = briefWarning(briefText);
@@ -351,6 +353,7 @@ async function main() {
       return;
     }
     case 'wait': {
+      if (args.help) return out('wait [--delegator ID] [--timeout S] [--until-event] [--json]');
       // --until-event: for delegators whose CLI runs it in the background and wakes on exit (Claude Code); no empty turns.
       let r;
       do r = await call('wait', { delegator: args.delegator, timeout: Math.min(Number(args.timeout || 270), 280), untilEvent: Boolean(args.untilEvent) });
@@ -360,10 +363,12 @@ async function main() {
       return out(r.events.length ? r.events.map(e => `[${e.kind}] ${e.text}`).join('\n') : 'No events yet (timed out). Run `hauptling wait` again.');
     }
     case 'allow': {
+      if (args.help) return out('allow AGENT');
       const r = await call('allow', { agent: await target(args._[0]) });
       return out(`${r.allowed}: allowed at ${String(r.sha).slice(0, 8)}; its merge goes on.`);
     }
     case 'improve': {
+      if (args.help) return out('improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json] | improve approve|reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill | improve candidates [--since D] [--question Q]');
       const sub = args._[0] || 'stats';
       if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured, turn measures filled for ${r.filled}.`); }
       if (sub === 'show') {
@@ -406,6 +411,7 @@ async function main() {
       return out(args.json ? { ...r, trends: t } : [improveStatsText(r), qualityText(r.triage), trendsText(t)].filter(Boolean).join('\n'));
     }
     case 'flaky': {
+      if (args.help) return out('flaky list [--repo R] | flaky clear [--repo R] [--test T]');
       const sub = args._[0] || 'list';
       if (sub === 'clear') { const r = await call('flaky.clear', { repo: args.repo, test: args.test }); return out(`Cleared ${r.cleared} flaky test record(s).`); }
       if (sub !== 'list') throw new Error('flaky list [--repo R] | flaky clear [--repo R] [--test T]');
@@ -413,6 +419,7 @@ async function main() {
       return out(rows.length ? rows.map(r => `${r.known ? 'known flaky' : '           '}  ${String(r.recent).padStart(2)} in 14 d (${r.hits} total)  ${r.repo}  ${r.test}  last ${r.last}`).join('\n') : 'No flaky tests recorded.');
     }
     case 'status': {
+      if (args.help) return out('status [--all] [AGENT] [--delegator ID]');
       const one = args._[0] && await target(args._[0]);
       const agents = (await call('agents', { delegator: args.delegator, all: args.all || Boolean(one) })).filter(a => !one || a.id === one);
       const satellites = await call('satellite.list').catch(() => []);
@@ -570,12 +577,14 @@ async function main() {
       throw new Error('local add NAME URL [--type T] [--workers N] [--key-stdin] | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key] | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list | local stats [--since D] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
     }
     case 'vendor': {
+      if (args.help) return out('vendor enable|disable <claude|codex|agy|local>');
       const [what, vendor] = args._;
       if (!['enable', 'disable'].includes(what) || !vendor) throw new Error('vendor enable|disable <claude|codex|agy|local>');
       await call('vendor.enable', { vendor, enabled: what === 'enable' });
       return out(what === 'enable' ? `${vendor} enabled: new workers may use it` : `${vendor} disabled: new workers skip it. Back on: hauptling vendor enable ${vendor}`);
     }
     case 'attach': {
+      if (args.help) return out('attach AGENT');
       const agent = await target(args._[0]);
       const r = await call('attach', { agent });
       if (r.remote) {
@@ -590,23 +599,35 @@ async function main() {
       spawnSync(argv[0], argv.slice(1), { stdio: 'inherit' });
       return;
     }
-    case 'reply': { const [agent, ...t] = args._; return out(await call('reply', { agent: await target(agent), text: t.join(' ') })); }
-    case 'pause': case 'unpause': case 'restart': case 'kill': case 'merge': return out(await call(cmd, { agent: await target(args._[0]) }));
+    case 'reply': {
+      if (args.help) return out('reply AGENT <text>');
+      const [agent, ...t] = args._;
+      return out(await call('reply', { agent: await target(agent), text: t.join(' ') }));
+    }
+    case 'pause': case 'unpause': case 'restart': case 'kill': case 'merge': {
+      if (args.help) return out(`${cmd} AGENT`);
+      return out(await call(cmd, { agent: await target(args._[0]) }));
+    }
     case 'start-now': {
+      if (args.help) return out('start-now AGENT');
+      const r = await call('start.now', { agent: await target(args._[0]) });
       const r = await call('start.now', { agent: await target(args._[0]) });
       return out(args.json ? r : `${r.id}: ${r.started ? `starting on ${r.vendor} ${r.model}` : `queued to start now on ${r.vendor} ${r.model}`}`);
     }
     case 'wait-reset': {
+      if (args.help) return out('wait-reset AGENT');
       const r = await call('wait.reset', { agent: await target(args._[0]) });
       const { formatResetWait } = await import('../src/balance.mjs');
       return out(args.json ? r : `${r.id}: ${formatResetWait(r.wait)}`);
     }
     case 'unstick': {
+      if (args.help) return out('unstick AGENT');
       const r = await call('unstick', { agent: await target(args._[0]) });
       return out([`${r.agent}: ${r.state}`, ...r.found.map(f => `  found: ${f}`), ...r.did.map(d => `  ${d}`)].join('\n'));
     }
 
     case 'queue': {
+      if (args.help) return out('queue [--delegator ID] | queue move AGENT [--before OTHER] [--after OTHER] [--top] [--bottom]');
       let r;
       if (args._[0] === 'move') {
         const other = async (x) => (x ? target(x) : undefined);
@@ -718,6 +739,7 @@ async function main() {
     }
     case 'review': {
       const [sub, agent] = args._;
+      if (args.help) return out('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show [AGENT] | review facts');
       if (sub === 'show') return out((await call('review.show', { agent: agent && await target(agent) })).text);
       if (sub === 'facts') return out((await call('review.facts', {})).text);
       if (sub === 'approve') return out((await call('review.submit', { verdict: 'approve', summary: args.summary || '' })).note);
@@ -727,9 +749,10 @@ async function main() {
         try { findings = JSON.parse(readFileSync(args.file, 'utf8')); } catch (e) { throw new Error(`${args.file}: not readable JSON (${e.message})`); }
         return out((await call('review.submit', { verdict: 'changes', summary: args.summary || '', findings })).note);
       }
-      throw new Error('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show [AGENT]');
+      throw new Error('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show [AGENT] | review facts');
     }
     case 'plan': {
+      if (args.help) return out('plan submit PLAN.json | show [PLAN] | retry PLAN TASK [--model M] | map-script PLAN TASK FILE | detach PLAN TASK | cancel PLAN [--all]');
       // Plans and stacking (PRD "Software Factory", part 2).
       const [sub, plan, task] = args._;
       if (sub === 'submit') {
@@ -749,6 +772,7 @@ async function main() {
         return out([`Plan ${r.plan}${r.title ? ` (${r.title})` : ''}: ${r.state}`, ...r.tasks.flatMap(t => [`  ${t.task.padEnd(16)} ${(t.agent || '-').padEnd(30)} ${(t.state || '-').padEnd(8)}${t.dependsOn.length ? ` after ${t.dependsOn.join(', ')}` : ''}${t.status ? `  · ${t.status}` : ''}${t.pr ? `  ${t.pr}` : ''}`, ...mapLines(t.map)])].join('\n'));
       }
       if (sub === 'retry') {
+        if (args.help) return out('plan retry PLAN TASK [--vendor V] [--model M] [--brief FILE]');
         if (!plan || !task) throw new Error('plan retry PLAN TASK [--vendor V] [--model M] [--brief FILE]');
         const r = await call('plan.retry', { plan, task, vendor: args.vendor, model: args.model, brief: args.brief ? readFileSync(args.brief, 'utf8') : undefined });
         return out(`${task}: ${r.id} (${r.state})${r.replaces ? `, replaces ${r.replaces}` : ''}`);
@@ -771,6 +795,7 @@ async function main() {
     }
     case 'goal': return goalCmd(call, args);
     case 'flow': {
+      if (args.help) return out('flow run SCRIPT [--fresh] [--id ID] [--sample N] [--items FILE] | flow status ID | flow exec ID SCRIPT [--sample N] [--items FILE]');
       const flow = await import('../src/flow.mjs');
       const [sub, a, b] = args._;
       if (sub === 'run') return out(flow.startFlow({ script: a, id: args.id, fresh: Boolean(args.fresh), bin: process.argv[1] }));
@@ -789,6 +814,7 @@ async function main() {
       return out(await askUser({ question: text(), choices: args.choice, still: Boolean(args.still) }));
     }
     case 'test': {
+      if (args.help) return out('test request [--sha S] [--selector X] [--gpu|--host] [--timeout S] [--repo R] [--artifacts A,…) | test wait|get|report [--timeout S] ID FILE | test scale | test times');
       const [sub, id, file] = args._;
       if (sub === 'scale') {
         const s = await call('test.scale');
@@ -839,6 +865,7 @@ async function main() {
       return out(list.length ? `Host tests ("host" in hauptling.json) run on this host for:\n${list.map(r => `  ${r}`).join('\n')}` : 'Host tests run for no repo. Allow one: hauptling host-tests allow <repo>');
     }
     case 'gpu': {
+      if (args.help) return out('gpu pause [--now] | gpu resume | gpu status');
       const sub = args._[0];
       if (sub === 'pause') { const r = await call('gpu.pause', { now: Boolean(args.now) }); return out(r.requeued ? `GPU queue paused; killed and requeued ${r.requeued.join(', ') || 'nothing'}` : `GPU queue paused${r.running.length ? `; ${r.running.join(', ')} still running (finishes first; --now kills and requeues it)` : ''}`); }
       if (sub === 'resume') { await call('gpu.resume'); return out('GPU queue resumed'); }
@@ -855,6 +882,7 @@ async function main() {
 
     // ----- mailbox -----
     case 'mail': {
+      if (args.help) return out('mail send|check|status|peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]');
       const [sub, a, b, ...m] = args._;
       const sent = (r) => out(r.length ? `Sent to ${r.join(', ')}` : 'No other recipient (you were the only match).');
       if (sub === 'send') return sent(await call('mail.send', { from: a, to: b, text: m.join(' ') }));
