@@ -31,6 +31,12 @@
     <div class="panelhead"><h2>Accounts</h2><button id="usage-refresh" type="button" title="Read each vendor's current 5h and week usage now (no model tokens; once per 30 s)"><span class="spinner" aria-hidden="true"></span>Refresh</button></div>
     <div id="vendors"></div>
   </section>
+  <section id="endpoints-panel" class="panel" hidden>
+    <h2>Endpoints</h2>
+    <p class="empty">Local model servers for local workers and the cheap jobs. A key is stored on this machine and only ever shown as "key set".</p>
+    <div id="endpoints-list" class="ep-list"></div>
+    <details class="ep-add-box"><summary>Add an endpoint</summary><div id="endpoints-add"></div></details>
+  </section>
   <section id="hosts-panel" class="panel" hidden>
     <details open>
       <summary><h2>Hosts</h2></summary>

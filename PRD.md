@@ -1368,6 +1368,14 @@ Grilled with the user. Goal: run more work on local hardware across several host
 - **Unverified live:** `local` preference: tier ≤ 1 tasks queue while the endpoint is busy and start when it frees; `[local-down]` and the dashboard banner appear when every endpoint is down; after 15 min tasks overflow to paid as `cheap`, and return to local when an endpoint is back.
 - **Unverified live:** `local add`/`set`/`model`/`rm` against a running broker and real llama.cpp endpoint with `--key-stdin`, verifying `secrets.json` mode 600, `local list` showing `key set`, and live broker refresh without restart; real Ollama, LM Studio (v1/v0), and generic OpenAI endpoints for discovery, on-demand load/unload, and pi worker chat through `/local/<endpoint>/v1`.
 
+- **Dashboard Endpoints panel (build step 5):** `web/dashboard/endpoints.js` in the Usage view, under Accounts.
+  - Lists each endpoint with type, URL, up/down/paused, slots used/total and key state, and its discovered models with context, loaded state, tier, load and job toggles.
+  - Add, edit and remove endpoints, and set or replace a key (password field). The browser never receives a key, only `key set`.
+  - Routes `POST /dash/local/add|set|rm|model` (`src/dash-local.mjs`) run the CLI's checks and writes, so a refusal matches `hauptling local`.
+  - Decided while building: the list is not re-rendered while an edit form is open or a field in it has focus, so a poll never discards typing. The add form is rendered once.
+  - Decided while building: the panel is hidden on a satellite (the snapshot sends `localEndpoints: null` there). Pause and unpause stay in the CLI.
+- **Unverified live:** the Endpoints panel in headless Edge (no browser on this WSL host; not yet screenshotted), and add/edit/remove and key entry against a running broker and real endpoint.
+
 ## Host stats and satellite roles (2026-12-03)
 
 Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (WSL), plus `desktop` and `old`, which also serve llama.cpp. They join as satellites (`hub token`, `satellite join`).

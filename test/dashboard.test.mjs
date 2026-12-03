@@ -48,6 +48,17 @@ async function setup({ now, tailnet } = {}) {
   return { db, core, dash, host, id, tok, req, done: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
+test('dashboard: local endpoint writes go to the local admin; a satellite-less broker without local refuses them', async () => {
+  const s = await setup();
+  const r = await s.req('/dash/local/add', { method: 'POST', headers: { 'x-hauptling': '1' }, body: { name: 'd', url: 'http://d:1', key: 'sk-fake-route-key' } });
+  assert.equal(r.handled, true);
+  assert.notEqual(r.code, 200);
+  assert.match(r.json.error, /served by the hub/);
+  assert.equal(JSON.stringify(r.json).includes('sk-fake-route-key'), false);
+  assert.equal((await s.req('/dash/local/add', { method: 'POST', body: { name: 'd', url: 'http://d:1' } })).code, 403, 'needs the X-Hauptling header');
+  s.done();
+});
+
 test('dashboard auth: token → cookie, no cookie → 401, docker0 → 403, other paths untouched', async () => {
   const s = await setup();
   assert.equal((await s.req('/api/agents')).handled, false);

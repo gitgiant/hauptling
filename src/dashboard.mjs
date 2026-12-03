@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { kvGet, kvSet } from './db.mjs';
 import * as A from './agents.mjs';
 import { localTaskLine } from './local-stats.mjs';
+import { createLocalAdmin } from './dash-local.mjs';
 import { readOnlyQuery } from './dbquery.mjs';
 import { views as testViews } from './test-queue.mjs';
 import * as judge from './judge.mjs';
@@ -242,6 +243,7 @@ export function joinLine(headers, tok) {
  */
 export function createDashboard({ db, dbPath, core, host, hub = null, local = null, hostStats = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn, publicUrl = core?.publicUrl || 'http://127.0.0.1:47800', tailnet = null }) {
   const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
+  const localAdmin = createLocalAdmin({ local, log });
   const satellites = () => db.prepare('SELECT name, online, lost_at, paused FROM hosts ORDER BY name').all();
   const offline = (e) => /is offline/.test(e.message);
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
@@ -704,7 +706,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     // Vendor `local` (pi workers, PRD "Local models" phase 2): its own card, not a paid vendor (no sign-ins or windows).
     const chips = local?.chips() || [];
     const localVendor = chips.length || core.vendorOff('local') ? { vendor: 'local', enabled: !core.vendorOff('local'), endpoints: chips } : null;
-    return { vendors, local: chips, decisions: local?.decisionChips?.() || [], localVendor, spend: spend(), messages: messageSizeStats(db), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
+    return { vendors, local: chips, decisions: local?.decisionChips?.() || [], localVendor, localEndpoints: local ? local.list().endpoints : null, spend: spend(), messages: messageSizeStats(db), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
   }
 
   /** The Hosts panel: each satellite's link state, sign-ins, free slots, GPU and live workers against its cap. */
@@ -939,6 +941,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
           run?.(); // after the response: it ends with this broker restarting
           return true;
         }
+        if (p.startsWith('/dash/local/')) { json(res, 200, await localAdmin.run(p.slice('/dash/local/'.length), body)); return true; }
         if (p === '/dash/vendor') { const r = await core.call('vendor.enable', { vendor: body.vendor, enabled: body.enabled }); tick(); json(res, 200, r); return true; }
         if (p === '/dash/signins') { json(res, 200, await core.call('signin.count', { vendor: body.vendor, n: body.n })); return true; }
         if (p === '/dash/signout') { json(res, 200, await core.call('signin.out', { slot: body.slot, vendor: body.vendor })); return true; }
