@@ -90,6 +90,10 @@ const SRC_CODE_RE = /^src\/.*\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|cs|php|swift|
 const COMMENT_RE = /^(?:\/\/|\/\*|\*\/|\*(?:\s|$))/;
 /** A test-case declaration line (skip/todo excluded so stubs don't satisfy the check). */
 const TEST_CASE_RE = /^\s*(?:(?:await\s+t\.)?test(?:\.(?:concurrent|each))?\s*\(|(?:it|specify)(?:\.(?:concurrent|each))?\s*\(|(?:async\s+)?def\s+test_\w+\s*\(|func\s+Test\w+\s*\(|#\[(?:tokio::)?test\b)/;
+/** Skipped or todo test stubs that should not count as test coverage. */
+const SKIPPED_TEST_RE = /^\s*(?:(?:await\s+t\.)?(?:test|it|specify|describe)\.(?:skip|todo)\s*\(|x(?:test|it|describe)\s*\()/;
+/** Import/punctuation-only lines inside a test file that are not test body assertions/logic. */
+const TEST_NON_BODY_RE = /^(?:import\b|from\s+\S+\s+import\b|[{}()[\];,]+$)/;
 
 /** Whether `files` (repo tracked paths) includes at least one test file. */
 export const hasTestFiles = (files) => Array.isArray(files) && files.some(f => TEST_FILE_RE.test(f));
@@ -101,10 +105,19 @@ const isCodeLine = (file, body) => {
   return true;
 };
 
+/** Extract non-empty inline body code from a single-line test declaration (empty for multi-line headers or empty/comment bodies). */
+function inlineTestBody(line) {
+  const clean = line.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/, '');
+  const arrow = clean.indexOf('=>');
+  const rest = arrow >= 0 ? clean.slice(arrow + 2) : (clean.match(/\bdef\s+test_\w+\s*\([^)]*\)\s*:(.*)$/)?.[1] ?? clean.match(/\bfunc\s+Test\w+\s*\([^)]*\)\s*\{(.*)$/)?.[1] ?? '');
+  const body = rest.replace(/[{}()[\];,]/g, '').trim();
+  return body && body !== 'pass' && body !== '...' ? body : '';
+}
+
 /**
  * Deterministic report check (ip_db3752): returns the `src/` code files that add runtime code lines when the diff
- * adds zero net new test cases (updating existing assertions or renaming existing tests doesn't count). Pass
- * `repoFiles` (tracked files) to skip repos that have no test suite at all.
+ * has neither net new test cases nor added/modified test-body code in a test file (pure renames, comments, imports,
+ * and skipped/todo stubs don't count). Pass `repoFiles` (tracked files) to skip repos that have no test suite at all.
  * @param {string} diff
  * @param {string[]|null} [repoFiles]
  * @returns {string[]}
@@ -113,23 +126,56 @@ export function untestedSrcFiles(diff, repoFiles = null) {
   if (repoFiles && !hasTestFiles(repoFiles)) return [];
   const srcFiles = [];
   let netTests = 0;
+  let changedTestBody = false;
   for (const f of parseDiff(diff)) {
     const isTest = TEST_FILE_RE.test(f.file);
     const isSrc = !isTest && SRC_CODE_RE.test(f.file);
     const inlineRust = isSrc && f.file.endsWith('.rs');
     let addedCode = false;
+    const removedBodies = new Set();
+    const addedBodies = [];
     for (const h of f.hunks) {
+      let skipDepth = 0;
       for (const line of h.slice(1)) {
         if (line.startsWith('+')) {
           const body = line.slice(1);
-          if ((isTest || inlineRust) && TEST_CASE_RE.test(body)) netTests++;
-          else if (isSrc && isCodeLine(f.file, body)) addedCode = true;
+          if (isTest) {
+            if (skipDepth > 0) {
+              skipDepth += (body.match(/\{/g)?.length ?? 0) - (body.match(/\}/g)?.length ?? 0);
+              if (skipDepth < 0) skipDepth = 0;
+              continue;
+            }
+            if (SKIPPED_TEST_RE.test(body)) {
+              const delta = (body.match(/\{/g)?.length ?? 0) - (body.match(/\}/g)?.length ?? 0);
+              if (delta > 0) skipDepth = delta;
+              continue;
+            }
+            if (TEST_CASE_RE.test(body)) {
+              netTests++;
+              const inline = inlineTestBody(body);
+              if (inline) addedBodies.push(inline);
+            } else if (isCodeLine(f.file, body) && !TEST_NON_BODY_RE.test(body.trim())) {
+              changedTestBody = true;
+            }
+          } else if (inlineRust && TEST_CASE_RE.test(body)) {
+            netTests++;
+          } else if (isSrc && isCodeLine(f.file, body)) {
+            addedCode = true;
+          }
         } else if (line.startsWith('-')) {
-          if ((isTest || inlineRust) && TEST_CASE_RE.test(line.slice(1))) netTests--;
+          const body = line.slice(1);
+          if ((isTest || inlineRust) && TEST_CASE_RE.test(body)) {
+            netTests--;
+            if (isTest) {
+              const inline = inlineTestBody(body);
+              if (inline) removedBodies.add(inline);
+            }
+          }
         }
       }
     }
+    if (addedBodies.some(b => !removedBodies.has(b))) changedTestBody = true;
     if (addedCode) srcFiles.push(f.file);
   }
-  return netTests > 0 ? [] : srcFiles;
+  return netTests > 0 || changedTestBody ? [] : srcFiles;
 }
