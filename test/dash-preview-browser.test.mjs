@@ -14,6 +14,12 @@ const childEnv = (extra) => {
   return { ...env, ...extra };
 };
 
+test('--shots covers the agreed viewport sizes in both themes', async () => {
+  const source = await import('node:fs/promises').then(fs => fs.readFile(SCRIPT, 'utf8'));
+  for (const size of ['[360, 780]', '[390, 844]', '[768, 1024]', '[1366, 768]', '[1920, 1080]']) assert.ok(source.includes(size), size);
+  assert.match(source, /const themes = \['dark', 'light'\]/);
+});
+
 test('--shots without a browser on PATH exits 1 with one clear message', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dp-none-'));
   const r = spawnSync(process.execPath, [SCRIPT, '--shots', join(dir, 'out'), '--only', 'board-390x844'],
@@ -34,7 +40,8 @@ test('--shots runs the browser named by BROWSER and writes the PNG it is asked f
     { env: childEnv({ BROWSER: fake }), encoding: 'utf8', timeout: 60e3 });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(existsSync(join(out, 'board-390x844.png')));
-  assert.deepEqual(readdirSync(out), ['board-390x844.png']);
+  assert.ok(existsSync(join(out, 'light-board-390x844.png')));
+  assert.deepEqual(readdirSync(out), ['board-390x844.png', 'light-board-390x844.png']);
 });
 
 test('--shots exits when the browser has exited, even if a helper it started is still running', () => {

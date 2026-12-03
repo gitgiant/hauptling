@@ -151,6 +151,7 @@ const FAKE = { board, host, usage, tables, screen,
   history: agents.map(a => ({ ...a, state: 'merged', report: 'Merged after review.' })),
   table: { offset: 0, total: 3, columns: ['id', 'state', 'repo', 'title'], rows: agents.slice(0, 3).map(a => [a.id, a.state, a.repo, a.title]) } };
 const STUB = `<script>
+if (new URLSearchParams(location.search).get('theme') === 'light') localStorage.setItem('hl-theme', 'light');
 const FAKE = ${JSON.stringify(FAKE).replace(/</g, '\\u003c')};
 window.EventSource = class {
   constructor(url) {
@@ -221,22 +222,25 @@ server.listen(port, '127.0.0.1', async () => {
   const win = browser.endsWith('.exe'); // Windows Edge from WSL: paths must be Windows paths
   const winPath = (f) => (win ? execFileSync('wslpath', ['-w', f]).toString().trim() : f);
   mkdirSync(shots, { recursive: true });
-  const sizes = [[390, 844], [768, 1024], [1366, 768], [1920, 1080], [3440, 1440]];
+  const sizes = [[360, 780], [390, 844], [768, 1024], [1366, 768], [1920, 1080]];
+  const themes = ['dark', 'light'];
   const views = { board: `#agent=${agents[1].id}`, history: '#history', db: '#db', usage: '#usage' };
   const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
   for (const [w, h] of sizes) {
     for (const [name, hash] of Object.entries(views)) {
       if (only && only !== `${name}-${w}x${h}`) continue;
-      const profile = mkdtempSync(join(win ? shots : tmpdir(), '.profile-'));
-      const out = join(shots, `${name}-${w}x${h}.png`);
-      try {
-        // Linux Chromium in a container can't start its sandbox (it aborts); the page is our own fake data.
-        const sandbox = win ? [] : ['--no-sandbox'];
-        await runShot(browser, ['--headless', ...sandbox, '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
-          `--screenshot=${winPath(out)}`, base + hash]);
-        console.log(out);
-      } catch (e) { console.error(`${name} ${w}x${h}: ${e.message}`); }
-      finally { rmSync(profile, { recursive: true, force: true }); }
+      for (const theme of themes) {
+        const profile = mkdtempSync(join(win ? shots : tmpdir(), '.profile-'));
+        const out = join(shots, `${theme === 'dark' ? '' : 'light-'}${name}-${w}x${h}.png`);
+        try {
+          // Linux Chromium in a container can't start its sandbox (it aborts); the page is our own fake data.
+          const sandbox = win ? [] : ['--no-sandbox'];
+          await runShot(browser, ['--headless', ...sandbox, '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
+            `--screenshot=${winPath(out)}`, base + `?theme=${theme}` + hash]);
+          console.log(out);
+        } catch (e) { console.error(`${theme} ${name} ${w}x${h}: ${e.message}`); }
+        finally { rmSync(profile, { recursive: true, force: true }); }
+      }
     }
   }
   server.close();

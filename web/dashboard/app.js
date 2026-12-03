@@ -180,26 +180,29 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- header handle: a horizontal splitter along its bottom edge; drag, click or keys hide and show it ----------
 const handle = $('#top-handle');
-let topFull = top.offsetHeight + HANDLE_PX;
+const phoneLayout = matchMedia(STACKED_QUERY);
+let topFull = top.offsetHeight + (phoneLayout.matches ? 0 : HANDLE_PX);
 let topCollapsed = localStorage.getItem('hl-top') === 'collapsed';
 let topDragging = false;
 /** --header-h is the header's visible height plus the handle; the layout (body padding, split view heights, handle position) follows it. */
 const setHeaderH = (px) => document.documentElement.style.setProperty('--header-h', `${Math.round(px)}px`);
 function applyTop() {
-  top.classList.toggle('collapsed', topCollapsed);
-  top.inert = topCollapsed;
-  handle.setAttribute('aria-valuenow', topCollapsed ? '0' : '100');
-  handle.setAttribute('aria-valuetext', topCollapsed ? 'header hidden' : 'header shown');
-  handle.setAttribute('aria-label', topCollapsed ? 'Show the header' : 'Hide the header');
-  handle.title = `${topCollapsed ? 'Show' : 'Hide'} the header: click, drag ${topCollapsed ? 'down' : 'up'}, or Enter`;
-  setHeaderH(topCollapsed ? HANDLE_PX : topFull);
+  const collapsed = topCollapsed && !phoneLayout.matches;
+  top.classList.toggle('collapsed', collapsed);
+  top.inert = collapsed;
+  handle.setAttribute('aria-valuenow', collapsed ? '0' : '100');
+  handle.setAttribute('aria-valuetext', collapsed ? 'header hidden' : 'header shown');
+  handle.setAttribute('aria-label', collapsed ? 'Show the header' : 'Hide the header');
+  handle.title = `${collapsed ? 'Show' : 'Hide'} the header: click, drag ${collapsed ? 'down' : 'up'}, or Enter`;
+  setHeaderH(collapsed ? HANDLE_PX : topFull);
 }
 function setCollapsed(c) {
   topCollapsed = c;
   localStorage.setItem('hl-top', c ? 'collapsed' : 'open');
   applyTop();
 }
-new ResizeObserver(() => { topFull = top.offsetHeight + HANDLE_PX; if (!topDragging) applyTop(); }).observe(top);
+new ResizeObserver(() => { topFull = top.offsetHeight + (phoneLayout.matches ? 0 : HANDLE_PX); if (!topDragging) applyTop(); }).observe(top);
+phoneLayout.addEventListener('change', () => { topFull = top.offsetHeight + (phoneLayout.matches ? 0 : HANDLE_PX); if (!topDragging) applyTop(); });
 applyTop();
 
 let dragged = false; // the click that ends a drag must not also toggle
@@ -260,7 +263,7 @@ top.addEventListener('pointerdown', dragHeader);
 handle.addEventListener('pointerdown', dragHeader);
 
 // ---------- splitters between the panes of each split view ----------
-const stacked = matchMedia(STACKED_QUERY);
+const stacked = phoneLayout;
 /** Defaults and minimum px of [first, second] pane, side by side and stacked; `strip`: collapses to a strip. */
 const SPLITS = {
   board: { def: [0.4, 0.45], min: [[180, 320], [96, 140]], strip: true },
@@ -697,13 +700,15 @@ function moreMenu(open, title, ...status) {
     return b;
   };
   const label = 'Views, tests and GPU, theme and report';
+  const usageLink = link('usage', 'Usage');
+  usageLink.className = 'phone-view';
   const news = state.board?.update;
   const waiting = waitingCount(state.board);
   const note = [news ? `${news.behind} new commit${news.behind === 1 ? '' : 's'} on main` : null, waiting ? `${waiting} Improve worker${waiting === 1 ? ' needs' : 's need'} you` : null].filter(Boolean).join(', ') || null;
   return [h('button', { class: `more-btn${note ? ' has-update' : ''}`, type: 'button', title: note ? `${title}\n${note}` : title, 'aria-label': note ? `${label} (${note})` : label, 'aria-expanded': String(open) }, '⋯'),
     h('div', { class: 'pop', role: 'group', 'aria-label': label },
-      h('div', { class: 'views' }, link('board', 'Board'), link('history', 'History'), link('db', 'Database'), link('improve', waiting ? `Improve (${waiting})` : 'Improve')),
-      h('div', { class: 'status' }, status),
+      h('div', { class: 'views' }, link('board', 'Board'), usageLink, link('history', 'History'), link('db', 'Database'), link('improve', waiting ? `Improve (${waiting})` : 'Improve')),
+      h('div', { class: 'status' }, h('button', { class: 'phone-host-link', type: 'button', onclick: openHostMenu }, 'Host load and GPU details'), status),
       h('div', { class: 'actions' }, themeButton, reportButton),
       updateBox)];
 }
@@ -1572,7 +1577,8 @@ function renderUsageBar(u) {
     }) : ['no usage reported yet'];
     if (v.waiting > 0) tipParts.push(`waiting: ${v.waiting}`);
     if (u0) tipParts.push(`unused ${u0.pts} · ${countdown(u0.resets_at)}`);
-    return h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)}${v.key ? ' (API key)' : ''}: ${tipParts.join(' · ')}` },
+    const worst = Math.max(0, ...ls.map(l => l.used_pct));
+    return h('span', { class: `uchip phone-candidate ${level(worst)}${off(v)}`, 'data-usage': String(worst), title: `${v.vendor}${disabled(v)}${v.key ? ' (API key)' : ''}: ${tipParts.join(' · ')}` },
       h('span', { class: 'vname', text: v.vendor }),
       ls.length ? minis(ls)
         : h('span', { class: 'vnone', text: '–' }),
@@ -1607,6 +1613,10 @@ function renderUsageBar(u) {
   }
   const t = u.spend.total;
   chips.push(h('span', { class: 'uchip spend', title: t ? `Spend, last 30 days: ${t.agents} agents · ${kfmt(t.tokens_in)} in / ${kfmt(t.tokens_out)} out tokens` : 'No spend recorded yet', text: t ? money(t.cost_usd, t.estimated > 0) : '$0' }));
+  const candidates = chips.filter(c => c.classList?.contains('phone-candidate'));
+  candidates.sort((a, b) => Number(b.dataset.usage) - Number(a.dataset.usage));
+  (candidates[0] || chips.find(c => c.classList?.contains('spend')))?.classList.add('phone-worst');
+  for (const chip of candidates) chip.classList.remove('phone-candidate');
   put($('#usagebar'), ...chips);
 }
 /** Usage page, only with satellites: each host's link, sign-ins, free slots, GPU and workers; revoke and "Add host". */
