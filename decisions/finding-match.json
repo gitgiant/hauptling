@@ -1,0 +1,10 @@
+{
+  "id": "finding-match",
+  "type": "choice",
+  "version": 1,
+  "instructions": "The state is one finding from a reviewer's new round. The options are the findings of the previous round, named f1, f2, … (each described by its file, line and text), plus new. Is it the same problem as one of the previous round's findings, still not fixed? Pick that one; otherwise pick new.",
+  "criteria": {
+    "f1": "A finding of the previous round, named by its number (the options list them).",
+    "new": "A new problem: not one of the previous round's findings."
+  }
+}
