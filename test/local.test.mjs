@@ -403,3 +403,101 @@ test('test: bypasses job-on check (decision off in config still works)', async (
   assert.equal(r[0].testJob, 'decision');
   assert.deepEqual(r[0].decision, { answer: 'yes', p: 0.95 });
 });
+
+/** A fake llama.cpp router that tracks loaded/unloaded state and supports /models/unload. */
+async function fakeLlamaUnload({ delayMs = 0 } = {}) {
+  const models = { qwen: { loaded: true, ctx: 65536 }, gemma: { loaded: true, ctx: 8192 }, llama: { loaded: false, ctx: 4096 } };
+  const seen = [];
+  const s = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const url = new URL(req.url, 'http://x');
+    const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (url.pathname === '/v1/models') return json(200, { data: Object.entries(models).map(([id, m]) => ({ id, status: { value: m.loaded ? 'loaded' : 'unloaded', args: [`--ctx-size`, String(m.ctx)] } })) });
+    if (url.pathname === '/props') return json(200, { default_generation_settings: { n_ctx: models[url.searchParams.get('model')]?.ctx ?? 0 } });
+    if (url.pathname === '/models/unload') {
+      const body = JSON.parse(raw);
+      const modelId = body.model;
+      const target = models[modelId];
+      if (target) { target.loaded = false; seen.push({ action: 'unload', id: modelId }); }
+      return json(200, { success: true });
+    }
+    if (url.pathname === '/v1/chat/completions') {
+      const body = JSON.parse(raw);
+      seen.push({ action: 'chat', model: body.model });
+      return json(200, { model: body.model, choices: [{ message: { content: 'OK' } }], usage: { prompt_tokens: 2, completion_tokens: 1 } });
+    }
+    json(404, { error: 'nope' });
+  });
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${s.address().port}`, models, seen, close: () => { s.closeAllConnections(); s.close(); } };
+}
+
+test('pause --unload: unloads all loaded models before pausing', async (t) => {
+  const f = await fakeLlamaUnload();
+  t.after(f.close);
+  const { local } = setup(f.url);
+  await local.refresh();
+  // Initially both qwen and gemma are loaded
+  const listBefore = local.list();
+  assert.deepEqual(listBefore.endpoints[0].models.filter(m => m.loaded).map(m => m.id).sort(), ['gemma', 'qwen']);
+  // Pause with unload
+  await local.setPaused('desk', true, { unload: true });
+  // Both models should now be unloaded
+  const listAfter = local.list();
+  assert.equal(listAfter.endpoints[0].models.filter(m => m.loaded).length, 0);
+  // Endpoint should be paused
+  assert.equal(listAfter.endpoints[0].paused, true);
+  // Unload requests were sent
+  assert.equal(f.seen.length, 2);
+  assert.equal(f.seen[0].action, 'unload');
+  assert.equal(f.seen[0].id, 'qwen');
+  assert.equal(f.seen[1].action, 'unload');
+  assert.equal(f.seen[1].id, 'gemma');
+});
+
+test('pause --unload: re-checks endpoint after unloading so list is not stale', async (t) => {
+  const f = await fakeLlamaUnload();
+  t.after(f.close);
+  const { local, cfg } = setup(f.url);
+  await local.refresh();
+  // Pause with unload
+  await local.setPaused('desk', true, { unload: true });
+  // list should show unloaded models and paused state
+  const r = local.list();
+  assert.equal(r.endpoints[0].paused, true);
+  assert.equal(r.endpoints[0].models.filter(m => m.loaded).length, 0);
+  // Now unpause without unload - models should stay unloaded
+  await local.setPaused('desk', false);
+  const r2 = local.list();
+  assert.equal(r2.endpoints[0].paused, false);
+  assert.equal(r2.endpoints[0].models.filter(m => m.loaded).length, 0);
+});
+
+test('pause --unload: paused endpoint does not auto-load load:true models', async (t) => {
+  const f = await fakeLlamaUnload();
+  t.after(f.close);
+  const { local, cfg } = setup(f.url);
+  await local.refresh();
+  // Configure llama as load: true but it's unloaded
+  cfg.local.endpoints[0].models = { ...cfg.local.endpoints[0].models, llama: { load: true } };
+  // Pause with unload
+  await local.setPaused('desk', true, { unload: true });
+  // Try to choose a model - paused endpoint should refuse
+  const pick = await local.choose('triage');
+  assert.equal(pick.fallback, 'paused');
+  // llama should NOT have been auto-loaded despite load: true
+  assert.equal(f.models.llama.loaded, false);
+});
+
+test('pause without --unload: does not unload loaded models', async (t) => {
+  const f = await fakeLlamaUnload();
+  t.after(f.close);
+  const { local } = setup(f.url);
+  await local.refresh();
+  const loadedBefore = local.list().endpoints[0].models.filter(m => m.loaded).map(m => m.id).sort();
+  await local.setPaused('desk', true, { unload: false });
+  const loadedAfter = local.list().endpoints[0].models.filter(m => m.loaded).map(m => m.id).sort();
+  assert.deepEqual(loadedBefore, loadedAfter); // models remain loaded
+  assert.equal(f.seen.length, 0); // no unload requests
+});

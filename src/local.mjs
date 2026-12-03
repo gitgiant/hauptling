@@ -603,14 +603,34 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     up.end(body);
   }
 
-  /** Pauses (or unpauses) one endpoint or all: every job takes its fallback at once, queued ones too. */
-  function setPaused(name, on) {
+  /** Pauses (or unpauses) one endpoint or all: every job takes its fallback at once, queued ones too.
+   * When `unload` is true and pausing, unloads every loaded model first so the endpoint doesn't keep them.
+   * Always re-checks the endpoint afterward so `local list` isn't stale. */
+  async function setPaused(name, on, { unload: doUnload = false } = {}) {
     const names = name ? [name] : endpoints().map(e => e.name);
     if (name && !find(name)) throw new Error(`No local endpoint "${name}"`);
     for (const n of names) {
-      if (on) { kvSet(db, `local:paused:${n}`, '1'); for (const w of [...stateOf(n).waiters]) w.refuse('paused'); } else kvDel(db, `local:paused:${n}`);
+      if (on) {
+        kvSet(db, `local:paused:${n}`, '1');
+        for (const w of [...stateOf(n).waiters]) w.refuse('paused');
+        // Unload every loaded model on this endpoint.
+        if (doUnload) {
+          const ep = find(n);
+          const st = stateOf(n);
+          const loadedModels = st.models.filter(m => m.loaded);
+          await Promise.all(loadedModels.map(m => unload(n, m.id, { timeoutMs: checkTimeoutMs })));
+          await check(ep);
+        }
+      } else {
+        kvDel(db, `local:paused:${n}`);
+      }
     }
     log(`local: ${on ? 'paused' : 'unpaused'} ${names.join(', ') || '(no endpoints)'}`);
+    // Re-check the endpoint so `local list` isn't stale.
+    for (const n of names) {
+      const ep = find(n);
+      if (ep) await check(ep);
+    }
     return names;
   }
 
@@ -767,7 +787,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       case 'local.list': return { ...list(), usage: usage() };
       case 'local.refresh': return refresh(args.endpoint);
       case 'local.test': return test(args.endpoint);
-      case 'local.pause': return { endpoints: setPaused(args.endpoint, args.paused !== false) };
+      case 'local.pause': return { endpoints: await setPaused(args.endpoint, args.paused !== false, { unload: args.unload }) };
       case 'local.set': return setJob(args.job, args.on !== false);
       case 'local.decisions': return decisions.summary(db, questions());
       case 'local.decisionOutcomes': return decisionOutcomes(new Date(now() - 86400e3).toISOString());

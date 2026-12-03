@@ -204,7 +204,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = cmd === 'decide' ? { _: [] } : cmd === 'local' ? parseArgs(rest, { bool: ['key-stdin', 'no-key', 'json'] }) : cliArgs(cmd, rest); // decide's flags are ordered: it parses its own
+  const args = cmd === 'decide' ? { _: [] } : cmd === 'local' ? parseArgs(rest, { bool: ['key-stdin', 'no-key', 'json', 'unload'] }) : cliArgs(cmd, rest); // decide's flags are ordered: it parses its own
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -465,8 +465,10 @@ async function main() {
       if (sub === 'list' || !sub) return out(L.listText(await call('local.list')));
       if (sub === 'test') return out(L.testText(await call('local.test', { endpoint: a })));
       if (sub === 'pause' || sub === 'unpause') {
-        const r = await call('local.pause', { endpoint: a, paused: sub === 'pause' });
-        return out(r.endpoints.length ? `${sub === 'pause' ? 'Paused' : 'Unpaused'}: ${r.endpoints.join(', ')}${sub === 'pause' ? ' (every job takes its fallback)' : ''}` : 'No local endpoints.');
+        if (sub === 'unpause' && args.unload) throw new Error('local unpause does not accept --unload');
+        const r = await call('local.pause', { endpoint: a, paused: sub === 'pause', unload: args.unload });
+        const unloadMsg = args.unload ? ' (models unloaded before pausing)' : '';
+        return out(r.endpoints.length ? `${sub === 'pause' ? 'Paused' : 'Unpaused'}: ${r.endpoints.join(', ')}${sub === 'pause' ? ` (every job takes its fallback)${unloadMsg}` : ''}` : 'No local endpoints.');
       }
       if (sub === 'set') {
         const hasEpFlags = args.url !== undefined || args.type !== undefined || args.workers !== undefined || args.keyStdin || args.noKey;
