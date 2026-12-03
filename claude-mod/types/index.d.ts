@@ -78,8 +78,6 @@ export type Board = {
   tests?: unknown
   gpu?: unknown
   blocked?: number
-  /** The hub's headline stats (PRD "Where it shows"); absent until the hub has a sample. */
-  hub_stats?: HostStats | null
   /** The joined satellites, when there are any. */
   hosts?: HostRow[]
 }

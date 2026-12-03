@@ -197,6 +197,8 @@ export type BandModel = {
   more: number
   /** Agents merged in the last 30 minutes (`✓ N`, the band's last Button; none when 0). */
   merged: number
+  /** One line per host (`hostLines`): the hub first; empty until a satellite has joined. */
+  hosts: string[]
 }
 
 /** Default loopback dashboard origin when the board does not report `dashboard_url`. */
@@ -283,6 +285,7 @@ export function bandModel(board: Board | null, here: Here, opts: { now: number; 
   return {
     href: dashboardHref(board?.dashboard_url, opts.fallbackUrl),
     tabs: tabs.length > 1 ? tabs : [], tab: d.id, mode, cells: cells.slice(0, shown), more: cells.length - shown, merged,
+    hosts: hostLines(board),
   }
 }
 
@@ -303,7 +306,7 @@ export function hostLine(h: HostRow): string {
 /** The hub and every joined satellite, one line each; nothing until a satellite has joined (a single host needs no list). */
 export function hostLines(board: Board | null): string[] {
   if (!board?.hosts?.length) return []
-  return [hostLine({ name: 'hub', stats: board.hub_stats ?? null }), ...board.hosts.map(hostLine)]
+  return board.hosts.map(hostLine)
 }
 
 export function hash(s: string): string {

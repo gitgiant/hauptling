@@ -38,7 +38,7 @@ export function registerBand(on: On): void {
     const isLit = m.cells.some(c => c.circle.blink) ? await read($, blinkState) : true
     const { Box, Button, Link, Text } = $.ui.resolve(e)
 
-    return (
+    const row = (
       <Box flexDirection="row" columnGap={2}>
         <Link href={m.href} label={DASHBOARD_LABEL}>
           <Text bold>{BRAND_TEXT}</Text>
@@ -67,6 +67,13 @@ export function registerBand(on: On): void {
             <Text dimColor>{countText(m.merged)}</Text>
           </Button>
         )}
+      </Box>
+    )
+    if (!m.hosts.length) return row
+    return (
+      <Box flexDirection="column">
+        {m.hosts.map(line => <Text key={line} dimColor>{line}</Text>)}
+        {row}
       </Box>
     )
   })

@@ -98,7 +98,7 @@ test('GET /dash/host-stats: each host gets its headline summary, and the reply c
     publicUrl: 'http://127.0.0.1:47800',
     async call(op, args) {
       seen.push([op, args]);
-      if (op === 'satellite.list') return [{ name: 'desktop', role: 'off' }];
+      if (op === 'host.roles') return [{ name: 'hub', role: 'agents' }, { name: 'desktop', role: 'off' }];
       if (op === 'host.stats') {
         if (args.host) return { host: args.host, res: args.res, latest: sample, history: [sample] };
         return { res: args.res, hosts: { hub: { latest: sample, history: [sample] }, desktop: { latest: null, history: [] } } };
@@ -119,7 +119,7 @@ test('GET /dash/host-stats: each host gets its headline summary, and the reply c
     assert.equal(all.code, 200);
     assert.equal(all.json.hosts.hub.summary.gpu, 88);
     assert.equal(all.json.hosts.desktop.summary, null);
-    assert.deepEqual(all.json.roles, { desktop: 'off' });
+    assert.deepEqual(all.json.roles, { hub: 'agents', desktop: 'off' });
     assert.deepEqual(seen.find(([op]) => op === 'host.stats')[1], { host: null, res: '5s', limit: 60 });
 
     const one = await get('/dash/host-stats?host=hub&res=1m&limit=1440');

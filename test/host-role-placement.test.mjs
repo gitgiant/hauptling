@@ -72,18 +72,22 @@ const claudeAgent = { id: 'claude_opus-5-5_placeme', vendor: 'claude', model: 'o
 /** Names of the hosts placements() would take this agent on, after the role of `sat1` is set. */
 const landsOn = (h, a = claudeAgent) => h.core.placements(a, { host: null }, false).map(p => p.name);
 
-test('role local: a satellite serving a busy local endpoint takes no Docker agents; agents takes them', async (t) => {
+test('role: an in-flight decision call on a satellite endpoint does not make it local; agents pin still takes agents', async (t) => {
   const h = await startHub(t, [{ name: 'desktop', url: 'http://sat1:9931', busy: true, models: [{ id: 'q', loaded: true }] }]);
   await joinOnlineSat(h, 'sat1');
-  assert.ok(landsOn(h).includes('sat1'), 'before any role is observed the satellite takes agents');
-
-  // The satellite's endpoint is busy on the hub: observed role is local (satellite stats never report it)
   await h.api('satellite.role', { host: 'sat1', role: 'auto' });
-  assert.equal((await h.api('satellite.list')).result.find(r => r.name === 'sat1').role, 'local');
-  assert.ok(!landsOn(h).includes('sat1'), 'local satellite is skipped by placement');
-
+  assert.equal((await h.api('satellite.list')).result.find(r => r.name === 'sat1').role, 'agents');
+  assert.ok(landsOn(h).includes('sat1'), 'a decision call is not a worker: the satellite still takes agents');
   await h.api('satellite.role', { host: 'sat1', role: 'agents' });
   assert.ok(landsOn(h).includes('sat1'), 'agents pin takes agents');
+});
+
+test('host.roles: every host role, the hub included', async (t) => {
+  const h = await startHub(t);
+  await joinOnlineSat(h, 'sat1');
+  const roles = (await h.api('host.roles')).result;
+  assert.deepEqual(roles.map(r => r.name).sort(), ['hub', 'sat1']);
+  assert.ok(roles.every(r => typeof r.role === 'string'), 'the hub has a role too, not a dash');
 });
 
 test('role mixed: local work with agents still running takes no new agents on that host', async (t) => {
@@ -94,11 +98,10 @@ test('role mixed: local work with agents still running takes no new agents on th
   assert.ok(!landsOn(h).includes('sat1'));
 });
 
-test('hub role local: the hub takes no Docker agents', async (t) => {
+test('an in-flight decision call on a hub endpoint leaves the hub taking Docker agents', async (t) => {
   const h = await startHub(t, [{ name: 'hub-llm', url: 'http://127.0.0.1:9931', busy: true, models: [{ id: 'q', loaded: true }] }]);
   await joinOnlineSat(h, 'sat1');
   await h.api('satellite.role', { host: 'sat1', role: 'agents' });
-  assert.equal(h.core.placements({ ...claudeAgent }, { host: null }, false).some(p => p.name === 'hub'), false, 'hub busy: no Docker agent on hub');
-  assert.deepEqual(landsOn(h), ['sat1'], 'the agents satellite takes it');
+  assert.equal(h.core.placements({ ...claudeAgent }, { host: null }, false).some(p => p.name === 'hub'), true, 'no worker holds it: the hub takes agents');
 });
 
