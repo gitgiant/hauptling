@@ -6,8 +6,9 @@ import { PI_LAUNCH } from './pi/worker.mjs';
 import * as decisions from './decisions.mjs';
 import { getSecret } from './secrets.mjs';
 import { ENDPOINT_TYPES, checkEndpointType, checkWorkersCount } from './models.mjs';
+import { adapterFor } from './local-adapters.mjs';
 
-export { ENDPOINT_TYPES, checkEndpointType };
+export { ENDPOINT_TYPES, checkEndpointType, adapterFor };
 
 /**
  * Local model endpoints (PRD "Local models"): llama.cpp servers or routers on the tailnet, OpenAI-compatible.
@@ -156,51 +157,21 @@ export function knownEndpointContext(ep, discoveredEp = null) {
 }
 
 /**
- * Best-effort probe of a llama.cpp endpoint's largest known context (for `local add/set --workers` when the broker
- * hasn't checked it yet). Returns null when unreachable or for non-llama.cpp types (adapters come in a later step).
+ * Best-effort probe of an endpoint's largest known context (for `local add/set --workers` when the broker hasn't
+ * checked it yet), using the adapter for `type`. Returns null when unreachable or when the endpoint reports no context.
  */
 export async function probeEndpointContext(url, { type = 'llama.cpp', key = null, fetch: get = globalThis.fetch, timeoutMs = 3000 } = {}) {
-  if (type !== 'llama.cpp') return null;
   const base = trimUrl(url);
   const headers = key ? { authorization: `Bearer ${key}` } : {};
-  const fetchJson = async (u) => {
-    const r = await get(u, { headers, signal: AbortSignal.timeout(timeoutMs) });
-    if (!r.ok) return null;
-    return r.json();
-  };
   try {
-    const j = await fetchJson(`${base}/v1/models`);
-    const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : [];
-    const ctxs = [];
-    for (const m of list) {
-      const id = m.id ?? m.model ?? m.name;
-      if (!id) continue;
-      let ctx = null;
-      if (isLoaded(m)) {
-        const p = await fetchJson(`${base}/props?model=${encodeURIComponent(id)}`).catch(() => null);
-        ctx = propsCtx(p);
-      }
-      ctx ??= argsCtx(m.status?.args) ?? m.meta?.n_ctx ?? null;
-      if (Number.isFinite(ctx) && ctx > 0) ctxs.push(ctx);
-    }
+    const models = await adapterFor(type).listModels({ url: base, type, models: {} }, { fetch: get, headers, timeoutMs });
+    const ctxs = models.map(m => m.ctx).filter(c => Number.isFinite(c) && c > 0);
     return ctxs.length ? Math.max(...ctxs) : null;
   } catch { return null; }
 }
 
 /** Text a model wrote, without thinking it put in the answer itself (`<think>…</think>`). */
 export const stripThink = (s) => String(s ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/^[\s\S]*<\/think>/, '').trim();
-
-/** Real context from `/props` (llama.cpp: per-slot `n_ctx`). */
-const propsCtx = (p) => p?.default_generation_settings?.n_ctx ?? p?.n_ctx ?? null;
-/** `--ctx-size N` / `-c N` from a router's model args (that model's whole context; used while it isn't loaded). */
-function argsCtx(args) {
-  if (!Array.isArray(args)) return null;
-  const i = args.findIndex(a => a === '--ctx-size' || a === '-c');
-  const n = i >= 0 ? Number(args[i + 1]) : NaN;
-  return n > 0 ? n : null;
-}
-/** A router lists `status: {value: "loaded"|"unloaded"|"loading"}`; a single-model server lists none: it is loaded. */
-const isLoaded = (m) => (m.status == null ? true : (typeof m.status === 'string' ? m.status : m.status.value) === 'loaded');
 
 /** Token counts and GPU time from an OpenAI (or Anthropic) style response or stream chunk. */
 function usageOf(j, into) {
@@ -229,7 +200,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   };
   const find = (name) => endpoints().find(e => e.name === name);
   const stateOf = (name) => {
-    if (!states.has(name)) states.set(name, { up: null, checkedAt: null, error: null, models: [], busy: false, waiters: [], ctx: new Map() });
+    if (!states.has(name)) states.set(name, { up: null, checkedAt: null, error: null, models: [], busy: false, waiters: [], ctx: new Map(), instances: new Map(), type: null });
     return states.get(name);
   };
   const paused = (name) => kvGet(db, `local:paused:${name}`) === '1';
@@ -245,33 +216,22 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     } catch (e) { log(`local: record failed: ${e.message}`); }
   };
 
-  async function getJson(url, timeoutMs, headers = {}) {
-    const r = await get(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-    if (!r.ok) throw new Error(`HTTP ${r.status} from ${url}`);
-    return r.json();
-  }
   const keyOf = (ep) => secret(ep.name) || ep.key || null;
   const auth = (ep) => { const k = keyOf(ep); return k ? { authorization: `Bearer ${k}` } : {}; };
 
-  /** Discovery and health in one: `/v1/models` within the timeout means up; loaded models' context from `/props`. */
+  /** Discovery and health in one via the endpoint's adapter. */
   async function check(ep) {
     const st = stateOf(ep.name);
     const was = st.up;
+    if (st.type && st.type !== ep.type) {
+      st.ctx.clear();
+      st.instances.clear();
+    }
+    st.type = ep.type;
     try {
-      const j = await getJson(`${ep.url}/v1/models`, checkTimeoutMs, auth(ep));
-      const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : [];
-      const models = [];
-      for (const m of list) {
-        const id = m.id ?? m.model ?? m.name;
-        if (!id) continue;
-        const loaded = isLoaded(m);
-        if (!loaded) st.ctx.delete(id); // it may come back with another --ctx-size
-        else if (!st.ctx.has(id)) {
-          const p = await getJson(`${ep.url}/props?model=${encodeURIComponent(id)}`, checkTimeoutMs, auth(ep)).catch(() => null);
-          if (propsCtx(p)) st.ctx.set(id, propsCtx(p));
-        }
-        models.push({ id, loaded, ctx: st.ctx.get(id) ?? argsCtx(m.status?.args) ?? m.meta?.n_ctx ?? ep.models[id]?.ctx ?? null });
-      }
+      const models = await adapterFor(ep.type).listModels(ep, {
+        fetch: get, headers: auth(ep), timeoutMs: checkTimeoutMs, ctxCache: st.ctx, instanceCache: st.instances,
+      });
       Object.assign(st, { up: true, error: null, models });
     } catch (e) {
       Object.assign(st, { up: false, error: e.name === 'TimeoutError' ? `no answer in ${checkTimeoutMs / 1000} s` : (e.cause?.code || e.message) });
@@ -282,31 +242,39 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   }
 
   /**
-   * A `load: true` model that isn't loaded is asked for (`POST /models/load`, which returns at once) and `/models` is
-   * polled until it is. Null once it is (or needs no loading), else the fallback {reason, detail}.
+   * A `load: true` model that isn't loaded is loaded via the endpoint's adapter (`llama.cpp` router load, Ollama
+   * warm-up, LM Studio REST load, or no-op for `openai`). Null once ready (or needs no loading), else `{reason, detail}`.
    */
   async function load(ep, id, deadline, signal) {
-    const known = stateOf(ep.name).models.find(m => m.id === id);
+    const st = stateOf(ep.name);
+    const known = st.models.find(m => m.id === id);
     if (!known || known.loaded || ep.models[id]?.load !== true) return null;
     const until = Math.min(deadline, now() + loadMs);
-    const slow = { reason: 'timeout', detail: `loading ${id}` };
-    const abort = (ms) => AbortSignal.any([AbortSignal.timeout(Math.max(1, ms)), ...(signal ? [signal] : [])]);
-    let refused = null;
-    try {
-      const r = await get(`${ep.url}/models/load`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify({ model: id }), signal: abort(until - now()) });
-      if (!r.ok) refused = `HTTP ${r.status} loading ${id}`; // it may be loading already: `/models` tells
-    } catch (e) { return signal?.aborted ? { reason: 'gone' } : e.name === 'TimeoutError' ? slow : { reason: 'error', detail: e.cause?.code || e.message }; }
-    while (now() < until && !signal?.aborted) {
-      const j = await getJson(`${ep.url}/models`, Math.min(checkTimeoutMs, Math.max(1, until - now())), auth(ep)).catch(() => null);
-      const m = (j?.data || j?.models || []).find(x => (x.id ?? x.model ?? x.name) === id);
-      if (m && isLoaded(m)) {
-        await check(ep); // contexts, and what the router unloaded for it
-        return null;
-      }
-      if (refused && m && (m.status?.value ?? m.status) !== 'loading') return { reason: 'error', detail: refused };
-      await new Promise(r => setTimeout(r, loadPollMs));
-    }
-    return signal?.aborted ? { reason: 'gone' } : slow;
+    const err = await adapterFor(ep.type).load(ep, id, {
+      fetch: get, headers: auth(ep), until, now, checkTimeoutMs, loadPollMs, signal, instanceCache: st.instances,
+    });
+    if (err) return err;
+    await check(ep); // contexts, and what the server loaded/unloaded
+    return null;
+  }
+
+  /** Unloads a model on the named endpoint via its adapter. */
+  async function unload(name, id, { timeoutMs = checkTimeoutMs, signal = undefined } = {}) {
+    const ep = find(name);
+    if (!ep) throw new Error(`No local endpoint "${name}"`);
+    const st = stateOf(ep.name);
+    const r = await adapterFor(ep.type).unload(ep, id, {
+      fetch: get, headers: auth(ep), timeoutMs, signal, ctxCache: st.ctx, instanceCache: st.instances,
+    });
+    if (r.ok) await check(ep);
+    return r;
+  }
+
+  /** Lightweight reachability check for the named endpoint via its adapter. */
+  async function health(name, { timeoutMs = checkTimeoutMs } = {}) {
+    const ep = find(name);
+    if (!ep) throw new Error(`No local endpoint "${name}"`);
+    return adapterFor(ep.type).health(ep, { fetch: get, headers: auth(ep), timeoutMs });
   }
 
   /** Checks every endpoint (or one) now. */
@@ -443,11 +411,10 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const sent = now();
     try {
       if (left <= 0) return fb('busy', { endpoint: ep.name, model });
-      const body = {
+      const body = adapterFor(ep.type).chatBody({
         model, messages, stream: false, max_tokens: think ? maxTokens + THINK_TOKENS : maxTokens,
-        chat_template_kwargs: { enable_thinking: Boolean(think) }, // llama.cpp passes it to the chat template (Qwen3, Gemma)
         ...(json ? { response_format: { type: 'json_object' } } : {}),
-      };
+      }, { think });
       let r;
       try {
         r = await get(`${ep.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify(body), signal: ctl.signal });
@@ -689,7 +656,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     }
   }
 
-  return { start, stop, refresh, check, call, systemone, decide, decisionChips, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
+  return { start, stop, refresh, check, health, unload, call, systemone, decide, decisionChips, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
 }
 
 /** `hauptling local list` as text. */
