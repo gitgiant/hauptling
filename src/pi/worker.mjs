@@ -183,7 +183,12 @@ export function createReadTracker() {
   };
 }
 
-const READ_ONLY_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
+const READ_ONLY_TOOLS = new Set([
+  'find',
+  'grep',
+  'ls',
+  'read',
+]);
 
 /** True when a single tool call is a non-batched read-only inspection call. */
 function isSingleReadOnly(call) {

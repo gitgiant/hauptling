@@ -148,7 +148,42 @@ export function headline(a, at = Date.now()) {
   return A.shown(a);
 }
 
-const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'start.now', 'wait.reset', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.set', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'plan.retry', 'plan.detach', 'plan.cancel', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke', 'improve.approve', 'improve.reject']);
+const ACTIONS = new Set([
+  'allow',
+  'answer',
+  'delegator.set',
+  'goal.again',
+  'goal.ask',
+  'goal.approve',
+  'goal.adopt',
+  'goal.kill',
+  'goal.pause',
+  'goal.raise',
+  'goal.release',
+  'goal.revise',
+  'goal.set',
+  'goal.spec',
+  'goal.task',
+  'gpu.pause',
+  'gpu.resume',
+  'improve.approve',
+  'improve.reject',
+  'kill',
+  'merge',
+  'models.prefer',
+  'pause',
+  'plan.cancel',
+  'plan.detach',
+  'plan.retry',
+  'reply',
+  'restart',
+  'satellite.revoke',
+  'start.now',
+  'test.run',
+  'unpause',
+  'wait.reset',
+  'unstick',
+]);
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
