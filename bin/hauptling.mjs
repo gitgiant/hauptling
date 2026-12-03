@@ -9,6 +9,7 @@ import { briefWarning, handoffWarning } from '../src/concise.mjs';
 import { trendsText } from '../src/trends.mjs';
 import { qualityText } from '../src/triage.mjs';
 import { candidatesText } from '../src/candidates.mjs';
+import { toolSummary } from '../src/improve.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -186,7 +187,7 @@ function improveShowText(r) {
   if (m) {
     lines.push(`${r.agent}: ${m.role || m.kind} ${m.vendor || ''} ${m.model || ''} ${m.repo || ''}, ${m.state} ${m.ended_at}${m.flagged ? '  [flagged]' : ''}`);
     lines.push(`  duration ${mins(m.duration_s)}  tokens in ${num(m.tokens_in)} (cached ${num(m.tokens_cached)}) out ${num(m.tokens_out)}  cost $${num(m.cost_usd)}  points 5h ${num(m.points_5h)} week ${num(m.points_week)}`);
-    lines.push(`  tool calls ${num(m.tool_calls)} (${Object.entries(m.tools || {}).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}), ${num(m.tool_errors)} failed`);
+    lines.push(`  tool calls ${num(m.tool_calls)} (${toolSummary(m.tools)}), ${num(m.tool_errors)} failed`);
     lines.push(`  re-reads ${num(m.repeated_reads)}  repeated commands ${num(m.repeated_commands)}  test runs ${num(m.test_runs)}  test rounds ${num(m.test_rounds)}  gate failures ${num(m.gate_failures)}  CI failures ${num(m.ci_failures)}  review rounds ${num(m.review_rounds)}  mail in ${num(m.mail_in)} out ${num(m.mail_out)}`);
     lines.push(`  turns ${num(m.turns)}  context per turn avg ${num(m.ctx_avg)} max ${num(m.ctx_max)}  parallel turns ${pct(m.parallel_share)}  big outputs ${num(m.big_outputs)}`);
     for (const o of m.outliers || []) lines.push(`  outlier: ${o.metric} ${num(o.value)} > p90 ${num(o.p90)} of its role × model`);
