@@ -402,6 +402,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         usage: a.usage ? JSON.parse(a.usage) : null,
         stuck: a.stuck ? JSON.parse(a.stuck) : null, // open [stuck] causes (PRD "No stuck agents, part 2")
         spend: a.usage_start != null && core.spend ? core.spend(a) : null,
+        points5h: a.points_5h ?? null, pointsWeek: a.points_week ?? null,
         headroom: core.headroomNote?.(a) ?? null,
         reset_wait: core.resetWaitInfo?.(a) ?? null,
         blocker: core.blockerNote?.(a) ?? null,

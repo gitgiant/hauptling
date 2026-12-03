@@ -64,6 +64,31 @@ test('costLine: merges live usage with spend windows and omits 0 test rounds', (
   assert.equal(costLine({ usage: null, spend: null }), null);
 });
 
+test('costLine: own-share values replace window parts', () => {
+  const usage = { context_pct: 12.2, cost_usd: 0.71, cost_estimated: true, tokens_in: 125000, tokens_out: 23000 };
+  // Own-share overrides spend windows
+  const spend = '125k in/23k out tok · ~$0.71 · week +99 · 5h +99 · 1 test round';
+  assert.equal(costLine({ usage, spend, points5h: 5, pointsWeek: 2 }), 'context 12% · ~$0.71 · 125k in / 23k out · week +2 (own share) · 5h +5 (own share) · 1 test round');
+
+  // Only 5h own-share
+  assert.equal(costLine({ usage, spend, points5h: 3 }), 'context 12% · ~$0.71 · 125k in / 23k out · 5h +3 (own share) · 1 test round');
+
+  // Only week own-share
+  assert.equal(costLine({ usage, spend, pointsWeek: 4 }), 'context 12% · ~$0.71 · 125k in / 23k out · week +4 (own share) · 1 test round');
+
+  // No own-share: falls back to spend windows
+  assert.equal(costLine({ usage, spend }), 'context 12% · ~$0.71 · 125k in / 23k out · week +99 · 5h +99 · 1 test round');
+
+  // Null own-share values: treated as absent, falls back to spend windows
+  assert.equal(costLine({ usage, spend, points5h: null, pointsWeek: null }), 'context 12% · ~$0.71 · 125k in / 23k out · week +99 · 5h +99 · 1 test round');
+
+  // Fractional values are rounded
+  assert.equal(costLine({ usage: null, spend: null, points5h: 3.7, pointsWeek: 12.1 }), 'week +12 (own share) · 5h +4 (own share)');
+
+  // No spend, no windows: just own-share
+  assert.equal(costLine({ usage: null, spend: null, points5h: 7 }), '5h +7 (own share)');
+});
+
 test('kfmt and money helpers', () => {
   assert.equal(kfmt(1600000), '1.6M');
   assert.equal(kfmt(125000), '125k');
