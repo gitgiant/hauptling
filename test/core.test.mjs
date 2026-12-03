@@ -425,6 +425,42 @@ test('watch: idle without reporting (nudge off) → blocked + notified once; und
   assert.deepEqual(toasts[0].choices, []);
 });
 
+test('a dependent whose dependency branch is gone starts from base when GitHub merged that dependency', async () => {
+  // The race: the gate's merge deleted the dependency's branch, and the broker hasn't recorded `merged` yet.
+  const gh = fakeGithub();
+  const { core, db, clones } = setup(gh);
+  await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
+  const dep = (await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' })).id;
+  await settle();
+  await core.call('report', { text: 'done' }, core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(dep).token, 'ADMIN'));
+  await settle();
+  const depBranch = `hl/${dep}`;
+  const mergeCommit = clones.land({ 'dep.txt': 'squash-merged\n' });
+  git(clones.origin, 'update-ref', '-d', `refs/heads/${depBranch}`);
+  gh.prView = async () => ({ state: 'MERGED', headRefOid: 'f'.repeat(40), statusCheckRollup: [], mergeCommit: { oid: mergeCommit } });
+  const { id: app } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(app).state, 'queued', 'the slot is taken');
+  db.prepare('UPDATE agents SET start_from = ? WHERE id = ?').run(depBranch, app); // a plan task released onto the dependency's head
+  await core.call('kill', { agent: dep });
+  await settle();
+  const row = db.prepare('SELECT state, step_error FROM agents WHERE id = ?').get(app);
+  assert.notEqual(row.state, 'failed', row.step_error);
+  assert.equal(clones.head(app), mergeCommit, 'it starts from base, which has the dependency\'s merge');
+});
+
+test('a dependent whose dependency branch is gone and not on base fails, naming the dependency and its branch', async () => {
+  const { core, db } = setup(fakeGithub());
+  await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
+  const busy = (await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' })).id;
+  const { id: app } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  db.prepare('UPDATE agents SET start_from = ? WHERE id = ?').run('hl/gone-task', app);
+  await core.call('kill', { agent: busy });
+  await settle();
+  const row = db.prepare('SELECT state, step_error FROM agents WHERE id = ?').get(app);
+  assert.equal(row.state, 'failed');
+  assert.match(row.step_error, /hl\/gone-task/);
+});
+
 test('pushToMain: no PR; passing gate test rebases and pushes to base', async () => {
   const { db, core, host, clones, gh } = setup();
   await core.call('delegator.start', { repo: 'gitgiant/demo' });

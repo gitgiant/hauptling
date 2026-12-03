@@ -1508,7 +1508,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function placements(a, drow, hubGpu, except = null) {
     const pin = a.unpark ? 'hub' : a.want_host || drow.host; // an unparking agent stays on this host (its clone is here)
     const fits = [];
-    if (stranded(a)) return fits;
+    if (stranded(a) || mergingDep(a)) return fits;
     // The hub's Docker workers obey its role too, but hub-pinned role work (HUB_ROLE_WORK) never waits on it; local-model
     // slots are gated by their endpoint, not by role.
     const hubTakesDocker = a.vendor === 'local' || HUB_ROLE_WORK.has(a.role) || hostTakesAgents('hub');
@@ -2211,6 +2211,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (pin && pin !== 'hub') return !hostAcceptsWork(pin) && hub?.isPaused(pin) ? `waiting: ${pin} is paused` : null;
     if (headroomNote(a)) return null;
     if (stranded(a)) return `waiting: ${a.vendor} is disabled; it moves when an enabled vendor can take it`;
+    if (mergingDep(a)) return `waiting: ${mergingDep(a)} is merging into ${a.base}`;
     const holders = (vendor) => db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND (? IS NULL OR vendor = ?) AND ${inActive} ORDER BY slot, id`).all(vendor, vendor);
     if (workerCount() >= maxWorkers()) return `waiting for a free worker (maxWorkers ${maxWorkers()}, busy: ${holders(null).map(w => w.id).join(', ')})`;
     const lw = localWait(a);
@@ -2876,9 +2877,27 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (base !== a.base && agentRow(a.id)?.base !== base) update(a.id, { base });
     // Recheck queued dependency heads before using any of them as a checkout ref.
     if (!restart && a.stack && !a.stack_base) return checkoutStack({ ...a, base });
-    const from = restart && await clone.pushed(a) ? a.branch : a.start_from || base;
+    let from = restart && await clone.pushed(a) ? a.branch : a.start_from || base;
+    if (from === a.start_from && !(await clone.has(a, `origin/${from}`))) from = await startFromGone(a, base);
     await clone.checkout(a, from, { fetch: false });
     return { ...a, base };
+  }
+
+  /**
+   * A start branch that is gone from origin (its dependency's merge deleted it, and the broker may not have recorded
+   * `merged` yet): base, when GitHub merged that dependency and base has its merge commit. Else it fails, naming them.
+   */
+  async function startFromGone(a, base) {
+    const dep = db.prepare('SELECT * FROM agents WHERE branch = ? AND id != ? ORDER BY rowid DESC LIMIT 1').get(a.start_from, a.id);
+    const baseRef = `origin/${base}`;
+    await clone.fetch(a, base).catch(() => {});
+    if (dep?.sha && await clone.contains(a, dep.sha, baseRef)) return base;
+    const slug = githubSlug(a.repo);
+    if (dep?.pr_number && slug) {
+      const pr = await github.prView(slug, dep.pr_number).catch(() => null);
+      if (pr?.state === 'MERGED' && pr.mergeCommit?.oid && await clone.contains(a, pr.mergeCommit.oid, baseRef)) return base;
+    }
+    throw new Error(`${dep?.task || dep?.id || 'The dependency'} built on branch ${a.start_from}, which is gone from origin, and its work is not on ${base}`);
   }
 
   async function workerOptions(a, { restart = false, newClone = !restart, unpark = null, fresh = false, fixBrief: fixText = null, interactiveResume = false } = {}) {
@@ -4187,6 +4206,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return 'pending';
   }
   const openDeps = (a) => depsOf(a).filter(n => depState(a.plan, n) !== 'merged');
+  /** A dependency whose merge is under way: its branch is about to go, so dependents wait until it is recorded merged. */
+  const mergingDep = (a) => depsOf(a).find(n => { const d = taskAgent(a.plan, n); return d && landing.merging(d.id); }) || null;
   /** The current agents of the tasks that depend on `task` directly. */
   const dependentsOf = (p, task) => planTasks(p).filter(t => t.dependsOn.includes(task)).map(t => taskAgent(p.id, t.name)).filter(Boolean);
 
