@@ -20,6 +20,19 @@ RUN corepack enable \
  && npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex @colbymchenry/codegraph @earendil-works/pi-coding-agent@1.7.0 \
  && pi --version \
  && npm cache clean --force
+# Headless Chromium for scripts/dash-preview.mjs --shots. Ubuntu's chromium package is a snap stub, so this takes
+# Playwright's chrome-headless-shell into /opt/ms-playwright (system libraries from apt via install-deps), drops the
+# playwright package again, and puts the binary on PATH as `chromium`.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm install -g --no-audit --no-fund playwright \
+ && playwright install --with-deps chromium-headless-shell \
+ && npm uninstall -g playwright \
+ && npm cache clean --force \
+ && rm -rf /var/lib/apt/lists/* /root/.npm \
+ && BIN=$(find /opt/ms-playwright -type f \( -name chrome-headless-shell -o -name headless_shell \) | head -n 1) \
+ && test -n "$BIN" \
+ && ln -s "$BIN" /usr/local/bin/chromium \
+ && chmod -R a+rX /opt/ms-playwright
 COPY --chmod=0755 agy /usr/local/bin/agy
 COPY hauptling /opt/hauptling
 RUN chmod 0755 /opt/hauptling/bin/hauptling.mjs \
