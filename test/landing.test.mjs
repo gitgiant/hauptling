@@ -131,7 +131,8 @@ test('local target, base checked out: a merge commit of the reported commit', as
   const dir = repo();
   const t = mergeTargets({ repoClone: hostRepo() }).local;
   const a = localAgent(dir);
-  assert.deepEqual(await t.merge(a), { merged: 'a1 merged into main' });
+  const r = await t.merge(a);
+  assert.deepEqual(r, { merged: 'a1 merged into main', sha: git(dir, 'rev-parse', 'HEAD') }, 'the merge commit is what landed on main');
   assert.equal(git(dir, 'rev-parse', 'HEAD^2'), a.sha);
   assert.match(git(dir, 'log', '-1', '--format=%s'), /^Merge feature: Feature$/);
 });
@@ -140,7 +141,7 @@ test('local target, base not checked out: a fast-forward', async () => {
   const dir = repo();
   git(dir, 'checkout', '--quiet', '--detach');
   const a = localAgent(dir);
-  assert.deepEqual(await mergeTargets({ repoClone: hostRepo() }).local.merge(a), { merged: 'a1 merged into main' });
+  assert.deepEqual(await mergeTargets({ repoClone: hostRepo() }).local.merge(a), { merged: 'a1 merged into main', sha: a.sha });
   assert.equal(git(dir, 'rev-parse', 'main'), a.sha);
 });
 
@@ -177,7 +178,8 @@ test('push target: the reported commit goes onto base and the branch is deleted;
   const w = workerClone();
   const t = mergeTargets({ clone: w.clone }).push;
   assert.deepEqual(await t.merge({ ...w.a, sha: 'f'.repeat(40) }), { moved: w.a.sha });
-  assert.deepEqual(await t.merge(w.a), { merged: 'a1 pushed to main (pushToMain)' });
+  const pushed = await t.merge(w.a);
+  assert.deepEqual(pushed, { merged: 'a1 pushed to main (pushToMain)', sha: git(w.origin, 'rev-parse', 'main') }, 'the sha pushed to main, after any rebase');
   assert.equal(git(w.origin, 'rev-parse', 'main'), w.a.sha);
   assert.throws(() => git(w.origin, 'rev-parse', '--verify', 'refs/heads/feature'));
 });

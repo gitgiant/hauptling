@@ -52,7 +52,7 @@ function fakeGithub({ required = [] } = {}) {
     requiredChecks: async () => required,
     prAutoMerge: async (s, n) => log.push(['auto', n]),
     prMerge: async (s, n) => log.push(['merge', n]),
-    prView: async () => ({ state: 'MERGED', headRefOid: gh.head(), statusCheckRollup: [] }),
+    prView: async () => ({ state: 'MERGED', headRefOid: gh.head(), statusCheckRollup: [], mergeCommit: { oid: 'e'.repeat(40) } }),
   };
   return gh;
 }
@@ -253,7 +253,7 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   const kinds = (await core.call('wait', { timeout: 1 })).events.map(e => e.kind);
   assert.deepEqual(kinds, ['gate-passed', 'merged']);
   await settle();
-  assert.deepEqual(db.prepare("SELECT requester, state FROM tests WHERE purpose = 'main'").all().map(r => ({ ...r })), [{ requester: 'hauptling', state: 'queued' }], 'a merge into main queues the full run on it');
+  assert.deepEqual(db.prepare("SELECT requester, state, sha FROM tests WHERE purpose = 'main'").all().map(r => ({ ...r })), [{ requester: 'hauptling', state: 'queued', sha: 'e'.repeat(40) }], 'a merge into main queues the full run on the merge commit, not the PR head');
   const mainJob = (await core.call('test.claim', { wait: 0 }, runner)).job;
   assert.equal(mainJob.id, db.prepare("SELECT id FROM tests WHERE purpose = 'main'").get().id);
   assert.equal(mainJob.select, undefined, 'the full suite on main');

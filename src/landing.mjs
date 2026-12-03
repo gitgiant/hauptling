@@ -173,9 +173,10 @@ export function mergeTargets({ clone, repoClone, github, slug }) {
       async merge(a) {
         const head = await clone.head(a);
         if (head !== a.sha) return { moved: head };
-        try { await clone.pushToBase(a); }
+        let sha;
+        try { sha = await clone.pushToBase(a); }
         catch (e) { return { failed: `pushing to ${a.base} failed: ${e.message}`, error: e.message, push: true }; }
-        return { merged: `${a.id} pushed to ${a.base} (pushToMain)` };
+        return { merged: `${a.id} pushed to ${a.base} (pushToMain)`, sha };
       },
     },
     github: {
@@ -197,7 +198,7 @@ export function mergeTargets({ clone, repoClone, github, slug }) {
     },
     local: {
       async merge(a) {
-        let checkedOut, head;
+        let checkedOut, head, sha;
         try {
           checkedOut = await repoClone.branch(a) === a.base;
           if (checkedOut && await repoClone.dirty(a)) throw new Error(`${a.base} is checked out with uncommitted changes in ${a.repo}`);
@@ -208,8 +209,9 @@ export function mergeTargets({ clone, repoClone, github, slug }) {
           // The commit, not the branch: it may move while this runs.
           if (checkedOut) await repoClone.mergeCommit(a, a.sha, `Merge ${a.branch}: ${a.title}`);
           else await repoClone.fastForward(a, a.sha, a.base);
+          sha = await repoClone.tip(a, a.base);
         } catch (e) { return { failed: e.message, rework: true }; }
-        return { merged: `${a.id} merged into ${a.base}` };
+        return { merged: `${a.id} merged into ${a.base}`, sha };
       },
     },
   };
@@ -393,7 +395,7 @@ export function createLanding(ctx) {
       await ctx.cleanup(a, 'merged');
       const mergedText = resolvedBy ? `${r.merged} (conflict resolved by ${resolvedBy})` : r.merged;
       emit(a.delegator, a.id, 'merged', mergedText, now(), { sha: a.sha, base: a.base, ...(resolvedBy ? { resolvedBy } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
-      ctx.mainRun?.(a);
+      ctx.mainRun?.(a, r.sha);
       ctx.emitUnread(a, note);
     }
     return null;

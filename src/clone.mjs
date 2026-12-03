@@ -106,7 +106,9 @@ export function createClone(io) {
         await quiet(git(a, ['rebase', '--abort']));
         throw e;
       }
+      const pushed = await git(a, ['rev-parse', 'HEAD']);
       await quiet(git(a, ['push', '--quiet', 'origin', '--delete', a.branch]));
+      return pushed;
     },
     /**
      * Rebases HEAD onto base (as last fetched); with `from`, only the commits after `from`. A stop whose conflicts
