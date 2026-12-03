@@ -629,12 +629,11 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
           result.failed += failed.length;
           result.unloaded += unloaded.length;
           log(failed.length ? `local: unload of ${failed.length}/${unloadResults.length} model(s) on ${n} failed` : `local: unloaded ${unloaded.length} model(s) on ${n}`);
-          await check(ep);
         }
       } else {
         kvDel(db, `local:paused:${n}`);
       }
-      // Re-check the endpoint after pause/unpause so `local list` isn't stale.
+      // Re-check the endpoint after pause/unpause/unload so `local list` isn't stale.
       const ep = find(n);
       if (ep) await check(ep);
     }
