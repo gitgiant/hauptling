@@ -1279,3 +1279,10 @@ Decided by the user, 2026-12-03, from today's eight local workers (items numbere
 - **Unverified live, (2):** after rebuilding the worker image, check that a local pi session exposes `report` and `ask` and receives an answer after asking.
   - Decided while building: one row per local agent, including its resumed sessions, with paid handoffs marked escalated. Report events end work rounds. Gate rounds count distinct commits with a non-cancelled gate job. Wall time runs from creation to settlement or now. `--since` and the #127 cutoff use creation time. Cohort medians skip missing measurements, and wall-time medians and merge rates use settled tasks. Store round turns and longest serial-read streak with ended-agent metrics so they survive transcript pruning. Fetch only the selected local agent's line in the dashboard.
   - **Unverified live:** After `hauptling image` and `hauptling broker restart`, compare `hauptling local stats` with a real pi worker's Board and History detail.
+## Shared registry formatting (2026-12-03)
+
+Shared registry sets and arrays in  with repeated append conflicts are listed one entry per line with trailing commas, sorted where order is irrelevant. This is formatting only; membership and runtime behavior are unchanged.
+
+## Shared registry formatting (2026-12-03)
+
+Shared registry sets and arrays in `src/` with repeated append conflicts are listed one entry per line with trailing commas, sorted where order is irrelevant. This is formatting only; membership and runtime behavior are unchanged.
