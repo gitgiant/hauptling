@@ -534,8 +534,8 @@ async function main() {
         return out(l ? L.listText(l) : 'The broker is not running: it checks the endpoint when it starts.');
       }
       if (sub === 'decisions') {
-        const { summaryText } = await import('../src/decisions.mjs');
-        return out(summaryText(await call('local.decisions')));
+        const { summaryText, outcomesText } = await import('../src/decisions.mjs');
+        return out(`${summaryText(await call('local.decisions'))}\n${outcomesText(await call('local.decisionOutcomes'))}`);
       }
       if (sub === 'calibrate') {
         const { calibrateText } = await import('../src/decisions.mjs');

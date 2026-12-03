@@ -13,6 +13,10 @@ export const DIFFICULTY = 'task-difficulty';
 export const PROPOSAL_MATCH = 'proposal-match';
 /** Report checks: question id → the words of the hold ("report check: <words>"). */
 export const REPORT_CHECKS = { 'report-unfinished': 'admits unfinished work', 'report-untested': "claims tests it didn't run" };
+export const REPORT_UNFINISHED = 'report-unfinished';
+export const REPORT_UNTESTED = 'report-untested';
+/** How often `local calibrate` runs by itself (from the hourly poll): once a day. */
+export const CALIBRATE_EVERY_MS = 864e5;
 
 /** The classes the failure-class question picks from: rules.mjs's, plus `other` (none of them). */
 export const FAILURE_OPTIONS = [...FAILURE_CLASSES.map(c => c.cls), 'other'];
@@ -66,6 +70,15 @@ export const reportState = (report, stat) => `Report:\n${String(report ?? '').sl
 
 /** A report check's cache key: the head and the report text (a new report, even on the same head, is checked again). */
 export const reportSig = (sha, report) => createHash('sha1').update(`${sha}\n${report ?? ''}`).digest('hex').slice(0, 16);
+
+/**
+ * report-untested's label from the gate of the same head: a failed test run → 'yes' (the report claimed tests that
+ * fail, or none ran); a passed one → 'no'; anything else (errors, pending) → null, left unlabelled.
+ */
+export const untestedTruth = (status) => (status === 'fail' ? 'yes' : status === 'pass' ? 'no' : null);
+
+/** Whether the daily calibration is due: never run, or the last run is a day old at `at` (ms). */
+export const calibrateDue = (last, at) => !last || at - Date.parse(last) >= CALIBRATE_EVERY_MS;
 
 /** The subject logged with a report check: `<agent>@<sha>`, which the labels find it by. */
 export const reportSubject = (agent, sha) => `${agent}@${String(sha).slice(0, 12)}`;

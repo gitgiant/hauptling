@@ -36,7 +36,7 @@ import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
 import * as candidates from './candidates.mjs';
 import { decide } from './decide.mjs';
-import { brokerAsk, labelDecision } from './decisions.mjs';
+import { brokerAsk, calibrate, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
 import { buildRebaseBrief, resolveConflictText } from './rebasebrief.mjs';
 import { trends } from './trends.mjs';
@@ -610,7 +610,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (typeof local?.decide !== 'function') return false;
     const stat = meta.stat || '';
     const ids = Object.keys(bd.REPORT_CHECKS);
-    const ask = () => brokerDecide({ state: bd.reportState(a.report, stat), questions: Object.fromEntries(ids.map(q => [q, q])), subject: bd.reportSubject(a.id, a.sha), agent: a.id, timeoutMs: bd.TIMEOUT_MS.report });
+    const ask = async () => { const r = await brokerDecide({ state: bd.reportState(a.report, stat), questions: Object.fromEntries(ids.map(q => [q, q])), subject: bd.reportSubject(a.id, a.sha), agent: a.id, timeoutMs: bd.TIMEOUT_MS.report }); untestedFromGate(a, a.sha); return r; };
     if (!ids.some(q => bd.calibrated(db, q))) { // advisory: logged in the background, the merge goes on now
       kvSet(db, `report-check:${a.id}`, JSON.stringify({ sig, sha: a.sha, fired: null }));
       later(`report check ${a.id}`, ask);
@@ -646,8 +646,40 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (!c?.sha) return;
     const truth = bd.reportTruth({ laterPartial: partial, laterChanged: sha !== c.sha && Boolean(c.fired || heldMerge(a.id)) });
     if (!truth) return;
-    const rows = db.prepare(`SELECT id FROM decision_calls WHERE subject = ? AND truth IS NULL AND question IN (${Object.keys(bd.REPORT_CHECKS).map(() => '?').join(',')})`).all(bd.reportSubject(a.id, c.sha), ...Object.keys(bd.REPORT_CHECKS));
+    const rows = db.prepare('SELECT id FROM decision_calls WHERE subject = ? AND truth IS NULL AND question = ?').all(bd.reportSubject(a.id, c.sha), bd.REPORT_UNFINISHED);
     for (const r of rows) label(r.id, truth);
+  }
+  /**
+   * report-untested is labelled by its head's gate, not by what came after the report (PRD "Decision models" item 5).
+   * The gate's status is kept (kv), since the check may be asked after the gate ran (a merge waits for it).
+   */
+  function labelUntested(a, sha, status) {
+    const subject = bd.reportSubject(a.id, sha);
+    kvSet(db, `untested-gate:${subject}`, status);
+    untestedFromGate(a, sha);
+  }
+  /** Labels the report-untested calls of this head with its gate's status, if a gate has run on it. */
+  function untestedFromGate(a, sha) {
+    const truth = bd.untestedTruth(kvGet(db, `untested-gate:${bd.reportSubject(a.id, sha)}`));
+    if (!truth) return;
+    for (const r of db.prepare('SELECT id FROM decision_calls WHERE subject = ? AND question = ?').all(bd.reportSubject(a.id, sha), bd.REPORT_UNTESTED)) label(r.id, truth);
+  }
+  /** A failed head's report-untested question, asked in the background (advisory or not) so the failed gate can label it. */
+  async function askUntested(a, sha) {
+    if (typeof local?.decide !== 'function' || !a.report) return null;
+    const stat = (() => { try { return JSON.parse(kvGet(db, `report-stat:${a.id}`) || 'null')?.stat || ''; } catch { return ''; } })();
+    const r = await brokerDecide({ state: bd.reportState(a.report, stat), questions: { [bd.REPORT_UNTESTED]: bd.REPORT_UNTESTED }, subject: bd.reportSubject(a.id, sha), agent: a.id, timeoutMs: bd.TIMEOUT_MS.report });
+    untestedFromGate(a, sha);
+    return r;
+  }
+  /** Daily, from the hourly poll: `local calibrate` for every question (a new label has already dropped its stored fit). */
+  function calibrateNightly(at = Date.now()) {
+    if (!bd.calibrateDue(kvGet(db, 'calibrate-at'), at)) return null;
+    const iso = new Date(at).toISOString();
+    kvSet(db, 'calibrate-at', iso);
+    const out = calibrate(db, { at: iso });
+    log(`decision calibration: ${out.filter(r => !r.advisory).length} fitted, ${out.filter(r => r.advisory).length} still advisory`);
+    return out;
   }
   /**
    * Hourly (poll): report checks of work merged REVERT_DAYS ago and not reverted since are labelled no. A revert is a
@@ -657,9 +689,8 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     const last = Date.parse(kvGet(db, 'report-labels-at') || 0);
     if (at - last < 3600e3) return;
     kvSet(db, 'report-labels-at', new Date(at).toISOString());
-    const qs = Object.keys(bd.REPORT_CHECKS);
     const cutoff = new Date(at - bd.REVERT_DAYS * 864e5).toISOString();
-    const rows = db.prepare(`SELECT id, subject FROM decision_calls WHERE truth IS NULL AND at <= ? AND question IN (${qs.map(() => '?').join(',')})`).all(cutoff, ...qs);
+    const rows = db.prepare('SELECT id, subject FROM decision_calls WHERE truth IS NULL AND at <= ? AND question = ?').all(cutoff, bd.REPORT_UNFINISHED);
     for (const r of rows) {
       const [agent, sha12] = String(r.subject || '').split('@');
       const a = agent && agentRow(agent);
@@ -6212,6 +6243,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const failed = round.find(x => x.id === t.id && x.report && x.report.status !== 'pass') || round.find(x => x.report && x.report.status !== 'pass');
     // Its class (decision model, PRD "Decision models"): labelled by the flaky rerun; a calibrated flaky/infra answer reruns it.
     const cls = failed ? await gateClass(a, failed) : null;
+    // A gate that ran labels report-untested of its head; a failed run asks it now (the report check only runs at merge).
+    if (round.some(x => x.report?.status === 'pass' || x.report?.status === 'fail')) {
+      const status = round.some(x => x.report?.status === 'fail') ? 'fail' : 'pass';
+      labelUntested(a, t.sha, status);
+      if (status === 'fail') later(`report-untested ${a.id}`, () => askUntested(a, t.sha));
+    }
     if (cls && !cls.fallback && (agentRow(a.id)?.sha !== t.sha || heldMerge(a.id) || !reportStands(agentRow(a.id)))) return;
     const infra = Boolean(cls?.acts && bd.RERUN_CLASSES.includes(cls.answer) && failed.report.status !== 'fail' && !failed.gpu && !failed.on_host
       && !kvGet(db, `rerun-of:${failed.id}`) && takeRule(a.delegator, a.id, 'gate-failed', { class: cls.answer, classBy: 'decision' }));
@@ -7301,6 +7338,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     await watch();
     await reconcile().catch(e => log(`reconcile: ${e.message}`));
     try { reportMergeLabels(); } catch (e) { log(`report check labels: ${e.message}`); }
+    try { calibrateNightly(); } catch (e) { log(`decision calibration: ${e.message}`); }
     await tests.watch().catch(e => log(`test watchdog: ${e.message}`));
     tests.sync();
     goalEngine.tick();
@@ -7825,5 +7863,5 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   hub?.bind({ receive, onState: hostUsageChanged, onResult: commandDone, onPause: hostPauseChanged, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
   if (satellite) tests.sync();
 
-  return { call, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, publicUrl };
+  return { call, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };
 }
