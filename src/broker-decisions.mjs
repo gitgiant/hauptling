@@ -13,6 +13,9 @@ export const DIFFICULTY = 'task-difficulty';
 export const PROPOSAL_MATCH = 'proposal-match';
 export const FINDING_MATCH = 'finding-match';
 export const BRIEF_ANSWERS = 'brief-answers-question';
+export const RESTATES = 'restates-broker-facts';
+export const PADDING = 'padding';
+export const PAD_MAX = 2000;
 /** Report checks: question id → the words of the hold ("report check: <words>"). */
 export const REPORT_CHECKS = { 'report-unfinished': 'admits unfinished work', 'report-untested': "claims tests it didn't run" };
 export const REPORT_UNFINISHED = 'report-unfinished';
@@ -25,7 +28,7 @@ export const FAILURE_OPTIONS = [...FAILURE_CLASSES.map(c => c.cls), 'other'];
 /** Gate-output classes that are rerun once rather than sent back to the worker. */
 export const RERUN_CLASSES = ['flaky', 'infra'];
 /** Per-use timeouts (ms): a deferred event or a watch pass waits this long at most. */
-export const TIMEOUT_MS = { failure: 10e3, gate: 15e3, screen: 10e3, difficulty: 10e3, proposal: 20e3, report: 20e3, finding: 20e3, brief: 15e3 };
+export const TIMEOUT_MS = { failure: 10e3, gate: 15e3, screen: 10e3, difficulty: 10e3, proposal: 20e3, report: 20e3, finding: 20e3, brief: 15e3, pad: 15e3 };
 /** A worker's brief longer than this is not asked about (the model's context can't take it whole): the ask goes on as it is. */
 export const BRIEF_MAX = 8000;
 /** Characters of a worker's question the brief question reads. */
@@ -85,6 +88,18 @@ export const findingState = (f) => `Severity: ${f.severity}\nFile: ${f.file ?? '
 
 /** The place (1-based) of the previous finding an answer picks (`f<n>`), or 0 for `new` and anything else. */
 export const findingPick = (answer) => { const m = /^f(\d+)$/.exec(String(answer ?? '')); return m ? Number(m[1]) : 0; };
+
+/** The state of the padding checks (restates-broker-facts, padding): one report or review verdict's text. */
+export const paddingState = (text) => { const t = String(text ?? '').trim(); return t ? `Message:\n${t.slice(0, PAD_MAX)}` : null; };
+
+/** The padding questions by their request key; a request answers each of them. */
+const PAD_KEYS = { restates: RESTATES, padding: PADDING };
+
+/** The padding flags a request answered yes (advisory or not), as question ids, for message_sizes. */
+export const padFlags = (res) => Object.entries(PAD_KEYS).filter(([k]) => res?.[k]?.answer === 'yes').map(([, id]) => id);
+
+/** The padding flags a sure yes acts on (calibrated, not a fallback): these get the warning line. */
+export const padActs = (res) => Object.entries(PAD_KEYS).filter(([k]) => res?.[k]?.answer === 'yes' && acts(res[k])).map(([, id]) => id);
 
 /** The state of brief-answers-question: the worker's brief and its question; null when there is no brief or it is too long. */
 export const briefState = (brief, question) => { const b = String(brief ?? ''); return b.trim() && b.length <= BRIEF_MAX ? `Brief:\n${b}\n\nQuestion:\n${String(question ?? '').slice(0, BRIEF_QUESTION_MAX)}` : null; };
