@@ -1420,3 +1420,10 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
 
 - **Decided while building:** persist auto mode separately from the fixed integer cap; auto counts joined satellites by non-null host key (including offline hosts), and CLI/status/dashboard show the live effective cap. New delegators default to auto; explicit numeric caps remain fixed.
 - **Review effort (user, 2026-12-03):** local-work reviews and handovers use low effort where the vendor can set it. Otherwise they use the vendor's lowest fixed effort for a tier 1 model, e.g. agy `gemini-3.8-flash-medium`. Seen: a handover found no eligible vendor while agy had Gemini headroom, because flash-medium never counted as low.
+
+## Small fixes from 2026-12-03 (user: local workers, cheap reviewers)
+
+- **Mail race:** a reply that a worker received before its report (mail `at` earlier than the report) never holds that report's merge. A worker that's brought back and ends its turn with no new commit and no new report has its earlier report stand again: the gate is queued once more.
+- **Waiting isn't stuck:** an agent that is only waiting for a vendor reset, its vendor's reserve, or a paused or busy local endpoint gets no `[stuck]` event. It shows as waiting with the reason and the reset time. `[stuck]` is kept for real stalls.
+- **`hauptling local pause ENDPOINT --unload`** also unloads the endpoint's loaded models. Paused endpoints never auto-load `load: true` models. `local list` re-reads the server after a pause, unload or unpause.
+- **CLI:** `--help` / `-h` after a command name (`local --help`) prints that command's usage. `plan retry PLAN TASK --model M` also works on a task that hasn't started (waiting or queued): it replaces the agent. `spawn --difficulty 1|2|3` means easy|normal|hard.
