@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
+import { hostname } from 'node:os';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import * as A from './agents.mjs';
+import { deriveTaskActivity } from './task-activity.mjs';
 import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
 import { createLanding, mergeTargets } from './landing.mjs';
 import { createTestQueue } from './test-queue.mjs';
@@ -4984,6 +4986,136 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return null;
   }
 
+  /** Quota wait details for a queued agent (`{ resets_at, vendor, detail }`), or null when not held by quota. */
+  function quotaWaitInfo(a) {
+    if (!a || !A.queued(a)) return null;
+    const rw = resetWaitInfo(a);
+    if (rw?.waiting) {
+      return {
+        resets_at: rw.resets_at || null,
+        vendor: rw.vendor,
+        detail: `waiting for ${rw.vendor} ${rw.window_label} reset`,
+      };
+    }
+    const hn = headroomNote(a);
+    if (hn) {
+      let resets_at = nextPoolReset(a.vendor, a.model)?.resets_at || null;
+      if (!resets_at) {
+        const nowMs = Date.now();
+        resets_at = allReadings()
+          .filter(r => r.resets_at && Date.parse(r.resets_at) > nowMs)
+          .sort((x, y) => Date.parse(x.resets_at) - Date.parse(y.resets_at))[0]?.resets_at || null;
+      }
+      return { resets_at, vendor: a.vendor, detail: hn };
+    }
+    if (a.vendor !== 'local' && !refused(a.vendor, a.model) && billingFor(a.vendor, a.model) !== 'api' && exhausted(a.vendor, a.model)) {
+      return {
+        resets_at: nextPoolReset(a.vendor, a.model)?.resets_at || null,
+        vendor: a.vendor,
+        detail: `waiting for ${a.vendor} reset`,
+      };
+    }
+    if (a.vendor !== 'local' && refused(a.vendor, a.model)) {
+      return { resets_at: null, vendor: a.vendor, detail: `${a.vendor} API credit ran out` };
+    }
+    if (a.unpark?.startsWith(A.QUOTA_PARK)) {
+      return {
+        resets_at: nextPoolReset(a.vendor, a.model)?.resets_at || null,
+        vendor: a.vendor,
+        detail: a.unpark,
+      };
+    }
+    return null;
+  }
+
+  /** Display host name for a task node: the satellite name, or this hub's hostname (`old`, etc.). */
+  const taskHostName = (a) => (!a ? null : !a.host || a.host === 'hub' ? (host?.name || hostname()) : a.host);
+
+  /** Spend summary for a plan or goal task (combining rebasers, keeping `estimated` flag when cost is estimated). */
+  function taskCostSummary(a) {
+    if (!a) return null;
+    const { usage } = taskSpendData(a);
+    if (!usage) return null;
+    const s = goals.agentSpend(usage);
+    const usd = Math.round(s.usd * 10000) / 10000;
+    if (!(usd > 0 || s.tokens > 0)) return null;
+    return { usd, tokens: s.tokens, priced: s.priced, ...(usage.cost_estimated ? { estimated: true } : {}) };
+  }
+
+  /**
+   * Shared server-side task graph metadata for `planShow` and `goal.status`: derived `activity` (one icon + subtitle),
+   * `vendor`, `host`, `prNumber`, `retries`, `testRounds`, and `spent`.
+   */
+  function taskGraphMeta(p, t, a, { map = null, status = null, review = null, retries = 0, alwaysSpent = false } = {}) {
+    const openDeps = a
+      ? (planWaits(a) || [])
+      : (t.dependsOn || []).filter(n => !A.merged(taskAgent(p.id, n)));
+    const tw = a?.depends_on && A.waiting(a) ? agentRow(a.depends_on) : null;
+    const gateJobs = a?.sha ? tests.gateRound(a.id, a.sha) : [];
+    const openGateJob = a
+      ? db.prepare(`SELECT * FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')
+          ORDER BY CASE WHEN state = 'running' THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT 1`).get(a.id) ?? null
+      : null;
+    const openAgentJob = a
+      ? db.prepare(`SELECT * FROM tests WHERE agent = ? AND purpose = 'agent' AND state IN ('queued', 'running')
+          ORDER BY CASE WHEN state = 'running' THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT 1`).get(a.id) ?? null
+      : null;
+    const activeJob = openGateJob || openAgentJob;
+    const tProg = activeJob?.state === 'running' ? tests.progress(activeJob.id, activeJob.claimed_at) : null;
+    const expTests = activeJob?.state === 'running'
+      ? tests.views.expectedTests(activeJob.repo, activeJob.gpu, activeJob.selector, activeJob.on_host)
+      : null;
+    const land = a ? landing.store.get(a.id) : null;
+    const qw = a && A.queued(a) ? quotaWaitInfo(a) : null;
+    const ask = a && A.blocked(a)
+      ? db.prepare('SELECT question, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1').get(a.id) ?? null
+      : null;
+    const revRow = review && !review.verdict && review.reviewer ? agentRow(review.reviewer) : null;
+    const revQuota = revRow && A.queued(revRow) ? quotaWaitInfo(revRow) : null;
+    let hostDown = null;
+    if (a && A.live(a) && a.host && a.host !== 'hub') {
+      const h = db.prepare('SELECT online, lost_at FROM hosts WHERE name = ?').get(a.host);
+      if (h && !h.online) hostDown = h.lost_at ? 'lost' : 'offline';
+    }
+    const blocker = a && A.queued(a) && !qw ? blockerNote(a) : null;
+    const activity = deriveTaskActivity({
+      agent: a,
+      dependsOn: t.dependsOn || [],
+      openDeps,
+      review,
+      reviewerSince: revRow?.updated_at || revRow?.created_at || null,
+      reviewerResetsAt: revQuota?.resets_at || null,
+      gateJobs,
+      openGateJob,
+      openAgentJob,
+      testProgress: tProg,
+      expectedTests: expTests,
+      testWriter: tw?.role === 'tests' ? tw : null,
+      landing: land,
+      quotaWait: qw,
+      ask,
+      hostDown,
+      status,
+      blocker,
+      map,
+    });
+    const implCount = db.prepare("SELECT COUNT(*) n FROM agents WHERE plan = ? AND task = ? AND role = 'impl'").get(p.id, t.name).n;
+    const totalRetries = Math.max(Number(retries) || 0, Math.max(0, implCount - 1));
+    const testRounds = a ? tests.rounds(a.id) : 0;
+    const spent = taskCostSummary(a);
+    const vendor = a?.vendor ?? null;
+    const hostName = taskHostName(a);
+    return {
+      activity,
+      ...(vendor ? { vendor } : {}),
+      ...(hostName ? { host: hostName } : {}),
+      ...(a?.pr_number ? { prNumber: a.pr_number } : {}),
+      ...(totalRetries ? { retries: totalRetries } : {}),
+      ...(testRounds ? { testRounds } : {}),
+      ...(spent ? { spent } : alwaysSpent && a ? { spent: { usd: 0, tokens: 0, priced: true } } : {}),
+    };
+  }
+
   /** `hauptling plan show [P]`: the delegator's plans, or one plan's tasks. */
   function planShow({ delegator, plan }) {
     if (!plan) {
@@ -4998,7 +5130,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const tw = a?.depends_on && A.waiting(a) ? agentRow(a.depends_on) : null;
         const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(tw?.id || a.id)?.text ?? null : null;
         const review = taskReview(a);
-        return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, ...(tw ? { testWriter: tw.id, testWriterState: A.shown(tw) } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(review ? { review } : {}), ...(t.map ? { map: mapShow(p, t) } : {}) };
+        const map = t.map ? mapShow(p, t) : null;
+        const meta = taskGraphMeta(p, t, a, { map, status, review });
+        return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, ...(tw ? { testWriter: tw.id, testWriterState: A.shown(tw) } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(review ? { review } : {}), ...(map ? { map } : {}), ...meta };
       }),
     };
   }
@@ -5355,7 +5489,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     plans: {
       check: checkPlan, submit: planSubmit, amend: planAmend, retry: planRetry, detach: planDetach,
       row: planRow, tasks: planTasks, reqs: planReqs, taskAgent, taskSpec: taskSpecOf, mayOverlap,
-      mapStarted, mapOfBatch, mapBatches, mapShow, countsLine, flagged, review: taskReview, followupOf, spawnFollowup,
+      mapStarted, mapOfBatch, mapBatches, mapShow, countsLine, flagged, review: taskReview, taskMeta: taskGraphMeta, followupOf, spawnFollowup,
     },
   });
 

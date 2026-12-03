@@ -49,40 +49,75 @@ const delegators = [
   { id: 'd_f1c20a', repo: 'example/docs', cli: 'codex', created_at: ago(120), handoff_waiting: true },
 ];
 // A goal (PRD "Software Factory" part 4): a running one with its task agents, and one that ended.
-const goalTasks = [['schema', [], 'merged'], ['api', ['schema'], 'working'], ['ui', ['api'], 'waiting'], ['docs', [], 'killed']];
-goalTasks.forEach(([task, , st], i) => agents.push({ ...agent(10 + i, 'g_4b1c2e', 'example/shop'), state: st, ended: st === 'merged', title: `Task ${task}` }));
-const goalTask = ([task, dependsOn, st], i) => ({ task, agent: agents[10 + i].id, state: st, dependsOn, covers: [`R${i + 1}`], pr: st === 'merged' ? 'https://github.com/example/shop/pull/7' : null, status: st === 'working' ? 'writing the handlers' : null, retries: st === 'killed' ? 1 : 0, spent: { usd: 0.3 + i * 0.4, tokens: 90e3 * (i + 1) } });
+const goalTasks = [
+  ['schema', [], 'merged', 'claude', 'old', { kind: 'merged', since: ago(28) }, { pr: 'https://github.com/example/shop/pull/7', prNumber: 7, testRounds: 1 }],
+  ['api', ['schema'], 'working', 'agy', 'old', { kind: 'tests', progress: { done: 5, total: 8 }, since: ago(3) }, { pr: 'https://github.com/example/shop/pull/8', prNumber: 8, testRounds: 2 }],
+  ['ui', ['api'], 'waiting', 'codex', 'gpu-box', { kind: 'dep', since: ago(12), detail: 'waiting on api' }, {}],
+  ['docs', [], 'killed', 'claude', 'old', { kind: 'failed', label: 'killed', since: ago(15) }, { retries: 1 }],
+];
+goalTasks.forEach(([task, , st, vendor], i) => agents.push({ ...agent(10 + i, 'g_4b1c2e', 'example/shop'), vendor, state: st, ended: st === 'merged', title: `Task ${task}` }));
+const goalTask = ([task, dependsOn, st, vendor, host, activity, extra], i) => ({
+  task, agent: agents[10 + i].id, state: st, dependsOn, covers: [`R${i + 1}`],
+  vendor, host, activity, pr: extra.pr ?? null, ...(extra.prNumber ? { prNumber: extra.prNumber } : {}),
+  status: st === 'working' ? 'writing the handlers' : null, retries: extra.retries || 0,
+  ...(extra.testRounds ? { testRounds: extra.testRounds } : {}),
+  spent: { usd: 0.31 + i * 0.4, tokens: 90e3 * (i + 1), estimated: i % 2 === 1 },
+  is: { merged: st === 'merged' },
+});
 const goalReqs = [1, 2, 3, 4].map(i => ({ id: `R${i}`, text: ['Orders persist', 'The API lists orders', 'The UI shows them', 'Docs explain it'][i - 1] }));
 const goalsData = [
   { id: 'g_4b1c2e', title: 'Order history', repo: 'example/shop', state: 'running', paused: 0, merged: 1, tasks: goalTasks.map(goalTask), amendments: 1, amend_limit: 3, retries: { docs: 1 },
     blocks: [{ kind: 'retries', text: 'task docs was lost twice; raise --retries or retry it yourself', agent: agents[13].id }], budget: { unit: 'usd', used: 3.9, cap: 5, pct: 78, warn: false, over: false },
     spent: { usd: 3.9, tokens: 1.2e6 }, byRole: { impl: { usd: 2.4, tokens: 8e5, n: 4 }, plan: { usd: 1.1, tokens: 3e5, n: 1 }, review: { usd: 0.4, tokens: 1e5, n: 1 } },
     planner: { id: 'claude_opus-5-5_p1', state: 'parked', model: 'opus-5-5', warmMinutes: 32 }, requirements: goalReqs, verdict: null, final: null, spec: '# Order history\n\nCustomers see their past orders.', created_at: ago(80) },
-  { id: 'g_77aa01', title: 'Coupon codes', repo: 'example/shop', state: 'done', paused: 0, merged: 2, tasks: goalTasks.slice(0, 2).map(goalTask).map(t => ({ ...t, state: 'merged' })), amendments: 0, amend_limit: 3, retries: {},
+  { id: 'g_77aa01', title: 'Coupon codes', repo: 'example/shop', state: 'done', paused: 0, merged: 2, tasks: goalTasks.slice(0, 2).map(goalTask).map(t => ({ ...t, state: 'merged', activity: { kind: 'merged', since: ago(1380) }, is: { merged: true } })), amendments: 0, amend_limit: 3, retries: {},
     blocks: [], budget: null, spent: { usd: 2.1, tokens: 7e5 }, byRole: { impl: { usd: 1.5, tokens: 5e5, n: 2 }, plan: { usd: 0.6, tokens: 2e5, n: 1 } }, planner: null,
     requirements: goalReqs.slice(0, 2), verdict: goalReqs.slice(0, 2).map(r => ({ id: r.id, met: true, reason: '' })), final: { stage: 'done' }, spec: '# Coupon codes', created_at: ago(1500), done_at: ago(1380) },
 ];
 delegators.push({ id: 'g_4b1c2e', repo: 'example/shop', cli: null, kind: 'goal', created_at: ago(80), handoff_waiting: false });
-// An interactive plan showing every task-graph review state (none, in progress, approved, changes).
+// An interactive plan showing every task-graph activity, review state, vendor+host chip, PR link, and blocking vs plain edge.
 const planReviewers = [
   { id: 'codex_gpt-5.5_r1a2b', vendor: 'codex', model: 'gpt-5.5-codex', role: 'review', state: 'closed', ended: true, depends_on: agents[8].id, title: 'Review: schema', headline: 'Approved round 1' },
   { id: 'codex_gpt-5.5_r2c3d', vendor: 'codex', model: 'gpt-5.5-codex', role: 'review', state: 'working', ended: false, depends_on: agents[0].id, title: 'Review: api', headline: `Reviewing ${agents[0].id}` },
-  { id: 'codex_gpt-5.5_r3e4f', vendor: 'codex', model: 'gpt-5.5-codex', role: 'review', state: 'queued', ended: false, depends_on: agents[3].id, title: 'Review: auth', headline: 'Waits for codex 5h reset' },
   { id: 'agy_gemini-3.8-flash_r4g5h', vendor: 'agy', model: 'gemini-3.8-flash', role: 'review', state: 'parked', ended: false, depends_on: agents[1].id, title: 'Review: worker', headline: 'Changes requested (round 1)' },
 ].map((r, i) => ({ ...agent(20 + i, agents[0].delegator, agents[0].repo), ...r, shown: r.state, is: { ended: r.ended, live: !r.ended } }));
 agents.push(...planReviewers);
 const plansData = [{
-  plan: 'p_preview1', title: 'Task graph review states', state: 'active', delegator: agents[0].delegator, merged: 1, ended_at: null,
+  plan: 'p_preview1', title: 'Task graph activity & review states', state: 'active', delegator: agents[0].delegator, merged: 2, ended_at: null,
   tasks: [
-    { task: 'schema', agent: agents[8].id, state: 'merged', dependsOn: [], pr: 'https://github.com/example/hauptling/pull/48', is: { merged: true },
+    { task: 'schema', agent: agents[8].id, state: 'merged', dependsOn: [], vendor: 'claude', host: 'old',
+      pr: 'https://github.com/example/hauptling/pull/48', prNumber: 48, spent: { usd: 0.42, tokens: 120e3 }, testRounds: 1, is: { merged: true },
+      activity: { kind: 'merged', since: ago(40) },
       review: { reviewer: planReviewers[0].id, round: 1, state: 'approved', verdict: 'approve', summary: 'Clean migration and indexes.' } },
-    { task: 'api', agent: agents[0].id, state: 'done', dependsOn: ['schema'], is: {},
+    { task: 'seed', agent: agents[9].id, state: 'merged', dependsOn: [], vendor: 'agy', host: 'old',
+      pr: 'https://github.com/example/hauptling/pull/49', prNumber: 49, spent: { usd: 0.18, tokens: 45e3, estimated: true }, is: { merged: true },
+      activity: { kind: 'merged', since: ago(35) } },
+    { task: 'api', agent: agents[0].id, state: 'done', dependsOn: ['schema'], vendor: 'agy', host: 'old',
+      pr: 'https://github.com/example/hauptling/pull/50', prNumber: 50, spent: { usd: 0.31, tokens: 95e3, estimated: true }, retries: 1, testRounds: 2, is: {},
+      activity: { kind: 'review', round: 2, verdict: null, since: ago(4), detail: 'reviewing' },
       review: { reviewer: planReviewers[1].id, round: 2, state: 'reviewing', verdict: null } },
-    { task: 'auth', agent: agents[3].id, state: 'done', dependsOn: ['schema'], is: {},
-      review: { reviewer: planReviewers[2].id, round: 1, state: 'waiting for codex reset', verdict: null } },
-    { task: 'worker', agent: agents[1].id, state: 'working', dependsOn: [], is: {},
-      review: { reviewer: planReviewers[3].id, round: 1, state: 'changes', verdict: 'changes', summary: 'Handle retry timeout when queue is full.' } },
-    { task: 'ui', agent: agents[4].id, state: 'waiting', dependsOn: ['api', 'auth'], is: {} },
+    { task: 'gate-job', agent: agents[3].id, state: 'done', dependsOn: ['schema'], vendor: 'codex', host: 'old',
+      pr: 'https://github.com/example/hauptling/pull/51', prNumber: 51, spent: { usd: 0.55, tokens: 160e3 }, testRounds: 3, is: {},
+      activity: { kind: 'gate', progress: { done: 3, total: 7 }, since: ago(6), detail: 'test/core.test.mjs' } },
+    { task: 'quota-wait', agent: agents[6].id, state: 'queued', dependsOn: ['seed'], vendor: 'agy', host: 'old',
+      spent: { usd: 0.12, tokens: 30e3, estimated: true }, is: {},
+      activity: { kind: 'quota', resets_at: ago(-238), since: ago(9), detail: 'waiting for agy Gemini 5h reset' } },
+    { task: 'worker', agent: agents[1].id, state: 'working', dependsOn: [], vendor: 'claude', host: 'gpu-box',
+      pr: 'https://github.com/example/hauptling/pull/52', prNumber: 52, spent: { usd: 0.89, tokens: 240e3 }, testRounds: 1, is: {},
+      activity: { kind: 'review', round: 1, verdict: 'changes', since: ago(7), detail: 'Handle retry timeout when queue is full.' },
+      review: { reviewer: planReviewers[2].id, round: 1, state: 'changes', verdict: 'changes', summary: 'Handle retry timeout when queue is full.' } },
+    { task: 'ingest', agent: agents[2].id, state: 'working', dependsOn: ['seed'], vendor: 'codex', host: 'old',
+      spent: { usd: 0.24, tokens: 70e3 }, is: {},
+      activity: { kind: 'building', since: ago(11) } },
+    { task: 'landing', agent: agents[5].id, state: 'done', dependsOn: ['seed'], vendor: 'claude', host: 'old',
+      pr: 'https://github.com/example/hauptling/pull/53', prNumber: 53, spent: { usd: 0.44, tokens: 115e3 }, is: {},
+      activity: { kind: 'merging', since: ago(1) } },
+    { task: 'blocked-ui', agent: agents[7].id, state: 'blocked', dependsOn: ['api', 'gate-job'], vendor: 'agy', host: 'old',
+      spent: { usd: 0.08, tokens: 22e3, estimated: true }, is: {},
+      activity: { kind: 'blocked', label: 'stuck', since: ago(14), detail: 'idle 14m waiting for prompt' } },
+    { task: 'deploy', agent: agents[4].id, state: 'waiting', dependsOn: ['api', 'gate-job'], vendor: 'claude', host: 'old',
+      is: {},
+      activity: { kind: 'dep', since: ago(18), detail: 'waiting on api, gate-job' } },
   ],
 }];
 const board = { agents, delegators, goals: goalsData, plans: plansData, blocked: 1, gpu: { available: true, paused: false, freeMB: 6210, running: [{ id: 'g12', agent: agents[0].id }], queued: [{ id: 'g13', waiting_since: ago(1) }] } };

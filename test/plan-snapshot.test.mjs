@@ -393,3 +393,88 @@ test('plan and goal snapshots include current-head review state, clear on new he
   assert.equal(goalBoard.agents.find(a => a.id === goalRev)?.plan_only, true);
 });
 
+test('plan and goal snapshots derive task activity, progress, quota countdowns, vendor/host, cost, retries, test rounds and PR number server-side', async (t) => {
+  const { db, core, dash, host, submit, mergeTask, goalPlan } = await setup(t);
+  host.name = 'old';
+  const { plan, tasks } = await submit([
+    task('api', { vendor: 'agy', model: 'gemini-3.8-flash-medium' }),
+    task('ui', { dependsOn: ['api'], vendor: 'claude', model: 'haiku-5-5' }),
+    task('quota-t', { vendor: 'codex', model: 'gpt-6-luna' }),
+  ], 'Activity plan');
+  const api = tasks.find(x => x.task === 'api').id;
+  const ui = tasks.find(x => x.task === 'ui').id;
+  const qt = tasks.find(x => x.task === 'quota-t').id;
+  const snapPlan = async () => Object.fromEntries((await dash.snapshot()).plans.find(p => p.plan === plan).tasks.map(x => [x.task, x]));
+
+  // Initial states: api building on hub ('old'), ui waiting on dep 'api'.
+  let byTask = await snapPlan();
+  assert.equal(byTask.api.activity.kind, 'building');
+  assert.equal(byTask.api.vendor, 'agy');
+  assert.equal(byTask.api.host, 'old');
+  assert.equal(byTask.ui.activity.kind, 'dep');
+  assert.match(byTask.ui.activity.detail, /api/);
+
+  // Gate progress 3/7 from prior passing full-suite job (passed=7) + running gate heartbeat (results=3).
+  const nowIso = new Date().toISOString();
+  db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, selector, gpu, on_host, artifacts, timeout_s, round, purpose, state, report, created_at, claimed_at, done_at)
+    VALUES ('t_prev', ?, 'hauptling', 'gitgiant/demo', 'sha0', '', 0, 0, '[]', 600, 1, 'gate', 'done', ?, ?, ?, ?)`)
+    .run(api, JSON.stringify({ status: 'pass', passed: 7, failed: 0, skipped: 0, duration_s: 12 }), ago(1), ago(1), ago(0.9));
+  db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, selector, gpu, on_host, artifacts, timeout_s, round, purpose, state, created_at, claimed_at)
+    VALUES ('t_gate1', ?, 'hauptling', 'gitgiant/demo', 'sha1', '', 0, 0, '[]', 600, 1, 'gate', 'running', ?, ?)`)
+    .run(api, nowIso, nowIso);
+  db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, selector, gpu, on_host, artifacts, timeout_s, round, purpose, state, report, created_at, done_at)
+    VALUES ('t_ag1', ?, ?, 'gitgiant/demo', 'sha1', 'test/a.mjs', 0, 0, '[]', 600, 1, 'agent', 'done', ?, ?, ?),
+           ('t_ag2', ?, ?, 'gitgiant/demo', 'sha1', 'test/b.mjs', 0, 0, '[]', 600, 2, 'agent', 'done', ?, ?, ?)`)
+    .run(api, api, JSON.stringify({ status: 'pass', passed: 2, failed: 0, skipped: 0 }), ago(0.5), ago(0.4),
+      api, api, JSON.stringify({ status: 'pass', passed: 3, failed: 0, skipped: 0 }), ago(0.3), ago(0.2));
+  await core.call('test.heartbeat', { id: 't_gate1', progress: { step: 'tests', line: 'ok 3 - routes', results: 3 } });
+  db.prepare("UPDATE agents SET state = 'done', sha = 'sha1', gate = 'tests', pr_url = 'https://github.com/gitgiant/demo/pull/48', pr_number = 48, usage = ? WHERE id = ?")
+    .run(JSON.stringify({ cost_usd: 0.31, cost_estimated: true, tokens_in: 50000, tokens_out: 4000 }), api);
+
+  // Quota wait with future reset timestamp on quota-t.
+  const resetIso = new Date(Date.now() + 3 * 3600e3 + 58 * 60e3).toISOString();
+  db.prepare("UPDATE agents SET state = 'queued', container = 'none' WHERE id = ?").run(qt);
+  db.prepare("INSERT INTO kv (key, value) VALUES (?, ?)").run(`reset-override:${qt}`, JSON.stringify({ mode: 'wait', vendor: 'codex', window: '5h', resets_at: resetIso }));
+
+  byTask = await snapPlan();
+  assert.equal(byTask.api.activity.kind, 'gate');
+  assert.deepEqual(byTask.api.activity.progress, { done: 3, total: 7, step: 'tests' });
+  assert.equal(byTask.api.prNumber, 48);
+  assert.equal(byTask.api.testRounds, 2);
+  assert.equal(byTask.api.spent.usd, 0.31);
+  assert.equal(byTask.api.spent.estimated, true);
+  assert.equal(byTask['quota-t'].activity.kind, 'quota');
+  assert.equal(byTask['quota-t'].activity.resets_at, resetIso);
+
+  // Merging state via landing.merging_since, then merged.
+  db.prepare("UPDATE tests SET state = 'done', report = ? WHERE id = 't_gate1'").run(JSON.stringify({ status: 'pass', passed: 7, failed: 0, skipped: 0 }));
+  db.prepare("INSERT OR REPLACE INTO landing (agent, merging_since) VALUES (?, ?)").run(api, nowIso);
+  byTask = await snapPlan();
+  assert.equal(byTask.api.activity.kind, 'merging');
+  assert.equal(byTask.api.activity.since, nowIso);
+
+  db.prepare("DELETE FROM landing WHERE agent = ?").run(api);
+  db.prepare("UPDATE agents SET state = 'working' WHERE id = ?").run(api);
+  await mergeTask(api);
+  byTask = await snapPlan();
+  assert.equal(byTask.api.activity.kind, 'merged');
+
+  // Satellite host name + offline host → blocked.
+  db.prepare("INSERT INTO hosts (name, key_hash, online, created_at, last_seen) VALUES ('gpu-box', 'h', 1, ?, ?)").run(nowIso, nowIso);
+  db.prepare("UPDATE agents SET state = 'working', host = 'gpu-box' WHERE id = ?").run(ui);
+  byTask = await snapPlan();
+  assert.equal(byTask.ui.host, 'gpu-box');
+  assert.equal(byTask.ui.activity.kind, 'building');
+  db.prepare("UPDATE hosts SET online = 0 WHERE name = 'gpu-box'").run();
+  byTask = await snapPlan();
+  assert.equal(byTask.ui.activity.kind, 'blocked');
+  assert.equal(byTask.ui.activity.label, 'host offline');
+
+  // Goal panel tasks also carry derived activity, vendor and host.
+  const { goal } = await goalPlan();
+  const goalTasks = (await dash.snapshot()).goals.find(g => g.id === goal).tasks;
+  assert.equal(goalTasks.find(x => x.task === 'api').activity.kind, 'building');
+  assert.equal(goalTasks.find(x => x.task === 'api').host, 'old');
+  assert.equal(goalTasks.find(x => x.task === 'ui').activity.kind, 'dep');
+});
+

@@ -14,6 +14,7 @@ import { dotState, byDelegator, stripGroup } from './strip.js';
 import { goalPanel, endedGoals } from './goals.js';
 import { mapBlock } from './maps.js';
 import { planPanel, endedPlans } from './plans.js';
+import { tickTaskGraph } from './taskgraph.js';
 import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, countLabel, trendsView, triageView } from './improve.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
 import { shortId, modelEffort, branchLabel, billingLabel, costLine, kfmt, money as fmtMoney } from './facts.js';
@@ -1729,7 +1730,7 @@ setInterval(() => {
     refreshLocalStats($('#detail > .local-stats'));
   }
 }, 30e3); // elapsed times
-setInterval(() => { tickWheels(document); tickCountdowns(document); }, 1000); // seconds in a start step & live reset countdowns
+setInterval(() => { tickWheels(document); tickCountdowns(document); tickTaskGraph(document); }, 1000); // seconds in a start step & live reset countdowns
 const hash = location.hash.slice(1);
 connect();
 loadUsage();

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { graphLayout, reviewBadge, taskGraph } from '../web/dashboard/taskgraph.js';
+import { readFileSync } from 'node:fs';
+import { activitySubtitle, compactDuration, graphLayout, reviewBadge, taskGraph, taskTooltip, tickTaskGraph } from '../web/dashboard/taskgraph.js';
 import { graphLayout as goalsGraphLayout, goalPanel } from '../web/dashboard/goals.js';
 import { planPanel } from '../web/dashboard/plans.js';
 
@@ -63,7 +64,9 @@ test('taskGraph draws nodes, edges, state classes, selection, and click/Enter ha
 
   const edges = svg.kids.filter(k => k.tag === 'path');
   assert.equal(edges.length, 3, 'one edge per known dependency (2 for ui, 1 for map)');
-  assert.ok(edges.every(e => e.attrs.class === 'edge' && /^M\d+ /.test(e.attrs.d)));
+  assert.ok(edges.every(e => /^M\d+ /.test(e.attrs.d)));
+  assert.deepEqual(edges.map(e => e.attrs.class), ['edge', 'edge edge-blocking', 'edge'],
+    'unmerged dependency (db -> ui) is dashed amber; merged dependencies (api -> ui, api -> map) stay plain');
 
   const nodes = svg.kids.filter(k => k.tag === 'g');
   assert.equal(nodes.length, 4, 'one node per task');
@@ -97,7 +100,7 @@ test('taskGraph draws nodes, edges, state classes, selection, and click/Enter ha
   assert.equal(nodes[1].kids[3].kids[0], 'working · R1,R2');
   assert.equal(nodes[2].kids[3].kids[0], '—');
   assert.match(nodes[3].attrs['aria-label'], /item map · 1\/2 batches merged/);
-  assert.equal(nodes[3].kids[2].kids[0], 'map-items-very-lo…');
+  assert.equal(nodes[3].kids[2].kids[0], 'map-items-very-long-name');
   assert.equal(nodes[3].kids[3].kids[0], 'working · 1/2 batches');
   assert.equal(wrap.kids.filter(k => k.tag === 'button').length, 0, 'no review buttons when no task has a review');
 });
@@ -202,4 +205,137 @@ test('planPanel and goalPanel wire review button clicks to select(reviewer)', ()
   planBtns[0].attrs.onclick();
   goalBtns[0].attrs.onclick();
   assert.deepEqual(picked, ['plan:codex_r_22222', 'goal:codex_r_22222']);
+});
+
+test('taskGraph renders one activity icon per node for all 10 kinds, formatted subtitles, vendor+host chips, tooltips, PR links, and live ticks', () => {
+  const now = Date.parse('2026-12-03T12:00:00.000Z');
+  const minsAgo = (m) => new Date(now - m * 60e3).toISOString();
+  const minsFromNow = (m) => new Date(now + m * 60e3).toISOString();
+  const picked = [];
+
+  const tasks = [
+    { task: 't-build', agent: 'a_1', state: 'working', vendor: 'agy', host: 'old', dependsOn: [],
+      activity: { kind: 'building', since: minsAgo(4) } },
+    { task: 't-tests', agent: 'a_2', state: 'working', vendor: 'claude', host: 'gpu-box', dependsOn: [],
+      activity: { kind: 'tests', progress: { done: 2, total: 5 }, since: minsAgo(2) }, testRounds: 2 },
+    { task: 't-gate', agent: 'a_3', state: 'done', vendor: 'codex', host: 'old', dependsOn: ['t-merged'],
+      pr: 'https://github.com/gitgiant/hauptling/pull/48', prNumber: 48,
+      spent: { usd: 0.31, tokens: 85e3, estimated: true }, retries: 1, testRounds: 3,
+      activity: { kind: 'gate', progress: { done: 3, total: 7 }, since: minsAgo(6), detail: 'test/core.test.mjs' } },
+    { task: 't-gate-time', agent: 'a_4', state: 'done', vendor: 'claude', host: 'old', dependsOn: [],
+      activity: { kind: 'gate', since: minsAgo(6) } },
+    { task: 't-rev', agent: 'a_5', state: 'done', vendor: 'agy', host: 'old', dependsOn: ['t-build'],
+      activity: { kind: 'review', round: 2, verdict: null, since: minsAgo(3) },
+      review: { reviewer: 'codex_m_rev01', round: 2, state: 'reviewing', verdict: null } },
+    { task: 't-quota', agent: 'a_6', state: 'queued', vendor: 'agy', host: 'old', dependsOn: [],
+      activity: { kind: 'quota', resets_at: minsFromNow(238), since: minsAgo(10), detail: 'waiting for agy 5h reset' } },
+    { task: 't-dep', agent: 'a_7', state: 'waiting', vendor: 'claude', host: 'old', dependsOn: ['t-gate'],
+      activity: { kind: 'dep', since: minsAgo(15), detail: 'waiting on t-gate' } },
+    { task: 't-blocked', agent: 'a_8', state: 'blocked', vendor: 'codex', host: 'old', dependsOn: [],
+      activity: { kind: 'blocked', label: 'stuck', since: minsAgo(12), detail: 'idle 12m' } },
+    { task: 't-merging', agent: 'a_9', state: 'done', vendor: 'claude', host: 'old', dependsOn: [],
+      activity: { kind: 'merging', since: minsAgo(1) } },
+    { task: 't-merged', agent: 'a_10', state: 'merged', vendor: 'agy', host: 'old', dependsOn: [], is: { merged: true },
+      pr: 'https://github.com/gitgiant/hauptling/pull/41',
+      activity: { kind: 'merged', since: minsAgo(30) } },
+    { task: 't-merged-rev', agent: 'a_11', state: 'merged', vendor: 'claude', host: 'old', dependsOn: [], is: { merged: true },
+      activity: { kind: 'merged', since: minsAgo(25) },
+      review: { reviewer: 'codex_m_rev02', round: 1, state: 'approved', verdict: 'approve', summary: 'Ship it' } },
+    { task: 't-failed', agent: 'a_12', state: 'failed', vendor: 'codex', host: 'old', dependsOn: [],
+      activity: { kind: 'failed', label: 'failed', since: minsAgo(8), detail: 'exit 1' } },
+  ];
+
+  const wrap = taskGraph(mk, tasks, { select: (id) => picked.push(id), svg: mk, now });
+  const svg = wrap.kids[0];
+  const nodes = svg.kids.filter(k => k.tag === 'g');
+  assert.equal(nodes.length, tasks.length);
+
+  // Strictly ONE icon per node (either .act-badge or .review-btn), never a row.
+  const badges = wrap.kids.filter(k => k.tag === 'span' && /\bact-badge\b/.test(k.attrs.class || ''));
+  const revBtns = wrap.kids.filter(k => k.tag === 'button' && /\breview-btn\b/.test(k.attrs.class || ''));
+  assert.equal(badges.length + revBtns.length, tasks.length, 'exactly one activity icon per node');
+  assert.equal(revBtns.length, 2, 'only t-rev (🔍) and t-merged-rev (👍) render clickable review buttons');
+  assert.equal(revBtns[1].kids[0], '👍', 'merged task with approved review keeps 👍 clickable reviewer button');
+  assert.deepEqual(
+    badges.map(b => b.kids[0].attrs.class),
+    ['act-ico ico-building', 'act-ico ico-tests', 'act-ico ico-gate', 'act-ico ico-gate',
+      'act-ico ico-quota', 'act-ico ico-dep', 'act-ico ico-blocked', 'act-ico ico-merging',
+      'act-ico ico-merged', 'act-ico ico-failed'],
+  );
+  assert.ok(badges.every(b => b.attrs['aria-hidden'] === 'true'), 'non-interactive activity badges are decorative');
+
+  // Subtitles match PRD examples.
+  const subOf = (i) => nodes[i].kids[3].kids[0];
+  assert.equal(subOf(0), 'building · 4m');
+  assert.equal(subOf(1), 'tests · 2/5 · 2m');
+  assert.equal(subOf(2), 'gate · 3/7 · 6m');
+  assert.equal(subOf(3), 'gate · 6m');
+  assert.equal(subOf(4), 'review r2 · 3m');
+  assert.equal(subOf(5), 'quota · 3h58m');
+  assert.equal(subOf(6), 'dep · 15m');
+  assert.equal(subOf(7), 'stuck · 12m');
+  assert.equal(subOf(8), 'merging · 1m');
+  assert.equal(subOf(9), 'merged');
+  assert.equal(subOf(10), 'merged');
+  assert.equal(subOf(11), 'failed');
+  assert.equal(activitySubtitle({ activity: { kind: 'review', round: 2 } }, now).text, 'review r2');
+  assert.equal(activitySubtitle({ activity: { kind: 'gate', progress: { done: 3, total: 7 } } }, now).text, 'gate · 3/7');
+
+  // Vendor + host chip on nodes (`agy · old`), keeping `<g>` count 1:1 with tasks.
+  assert.equal(nodes[0].kids[4].attrs.class, 'chip-bg');
+  assert.equal(nodes[0].kids[5].attrs.class, 'vdot v-agy');
+  assert.equal(nodes[0].kids[6].kids[0], 'agy · old');
+
+  // Tooltip carries full activity, vendor·host, cost, retries, test rounds, and PR number.
+  const gateTip = nodes[2].attrs['aria-label'];
+  assert.match(gateTip, /t-gate: gate · 3\/7 · 6m/);
+  assert.match(gateTip, /codex · old/);
+  assert.match(gateTip, /~\$0\.31/);
+  assert.match(gateTip, /retried 1×/);
+  assert.match(gateTip, /3 test rounds/);
+  assert.match(gateTip, /PR #48/);
+  assert.equal(nodes[2].kids[0].kids[0], gateTip);
+
+  // PR links are sibling <a> elements (keyboard reachable, don't steal node click-to-focus).
+  const prLinks = wrap.kids.filter(k => k.tag === 'a' && k.attrs.class === 'tg-pr');
+  assert.equal(prLinks.length, 2);
+  assert.equal(prLinks[0].attrs.href, 'https://github.com/gitgiant/hauptling/pull/48');
+  assert.equal(prLinks[0].attrs.target, '_blank');
+  assert.match(prLinks[0].attrs.rel, /noopener/);
+  assert.equal(prLinks[0].kids[0], '#48');
+  assert.match(prLinks[0].attrs['aria-label'], /t-gate.*PR #48/);
+  assert.equal(prLinks[1].kids[0], '#41', 'PR number extracted from URL when prNumber is omitted');
+  nodes[2].attrs.onclick();
+  assert.deepEqual(picked, ['a_3'], 'clicking the node still focuses its agent');
+
+  // Edges: t-merged -> t-gate is plain; t-build -> t-rev and t-gate -> t-dep are dashed amber.
+  const edges = svg.kids.filter(k => k.tag === 'path');
+  assert.deepEqual(edges.map(e => e.attrs.class), ['edge', 'edge edge-blocking', 'edge edge-blocking']);
+
+  // Live ticking updates countdowns and elapsed times without full re-render.
+  const quotaSub = nodes[5].kids[3];
+  const gateSub = nodes[3].kids[3];
+  const fakeEl = (node) => ({
+    getAttribute: (k) => node.attrs[k] ?? null,
+    textContent: node.kids[0],
+  });
+  const fakeQuota = fakeEl(quotaSub);
+  const fakeGate = fakeEl(gateSub);
+  tickTaskGraph({ querySelectorAll: () => [fakeQuota, fakeGate] }, now + 120e3);
+  assert.equal(fakeQuota.textContent, 'quota · 3h56m');
+  assert.equal(fakeGate.textContent, 'gate · 8m');
+
+  // Compact duration edge cases and token-only cost fallback.
+  assert.equal(compactDuration(45e3), '45s');
+  assert.equal(compactDuration(3600e3), '1h');
+  assert.equal(compactDuration(25 * 3600e3), '1d1h');
+  assert.match(taskTooltip({ task: 'x', spent: { usd: 0, tokens: 90e3 } }), /90k tok/);
+});
+
+test('style.css supports reduced motion, dashed-amber blocking edges, and light/dark variables for task graph', () => {
+  const css = readFileSync(new URL('../web/dashboard/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.goal-graph \.edge\.edge-blocking\s*\{[^}]*stroke:\s*var\(--warn\)[^}]*stroke-dasharray:/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.act-ring\s*\{[^}]*animation:\s*none/);
+  assert.match(css, /:root\[data-theme=light\]/);
+  assert.match(css, /\.goal-graph-wrap \.tg-pr:focus-visible/);
 });
