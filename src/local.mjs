@@ -603,15 +603,42 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     up.end(body);
   }
 
-  /** Pauses (or unpauses) one endpoint or all: every job takes its fallback at once, queued ones too. */
-  function setPaused(name, on) {
+  /** Pauses (or unpauses) one endpoint or all: every job takes its fallback at once, queued ones too.
+   * When `unload` is true and pausing, unloads every loaded model first so the endpoint doesn't keep them.
+   * Always re-checks the endpoint afterward so `local list` isn't stale.
+   * Returns `{endpoint, unloaded, failed}` per name for the caller to report. */
+  async function setPaused(name, on, { unload: doUnload = false } = {}) {
     const names = name ? [name] : endpoints().map(e => e.name);
     if (name && !find(name)) throw new Error(`No local endpoint "${name}"`);
+    const result = { endpoint: names, unloaded: 0, failed: 0 };
     for (const n of names) {
-      if (on) { kvSet(db, `local:paused:${n}`, '1'); for (const w of [...stateOf(n).waiters]) w.refuse('paused'); } else kvDel(db, `local:paused:${n}`);
+      if (on) {
+        kvSet(db, `local:paused:${n}`, '1');
+        for (const w of [...stateOf(n).waiters]) w.refuse('paused');
+        // Unload every loaded model on this endpoint.
+        if (doUnload) {
+          const ep = find(n);
+          const st = stateOf(n);
+          const loadedModels = st.models.filter(m => m.loaded);
+          const unloadResults = await Promise.all(loadedModels.map(m => adapterFor(ep.type).unload(ep, m.id, {
+            fetch: get, headers: auth(ep), timeoutMs: checkTimeoutMs,
+            ctxCache: st.ctx, instanceCache: st.instances,
+          })));
+          const failed = unloadResults.filter(r => r && !r.ok);
+          const unloaded = unloadResults.filter(r => r && r.ok);
+          result.failed += failed.length;
+          result.unloaded += unloaded.length;
+          log(failed.length ? `local: unload of ${failed.length}/${unloadResults.length} model(s) on ${n} failed` : `local: unloaded ${unloaded.length} model(s) on ${n}`);
+        }
+      } else {
+        kvDel(db, `local:paused:${n}`);
+      }
+      // Re-check the endpoint after pause/unpause/unload so `local list` isn't stale.
+      const ep = find(n);
+      if (ep) await check(ep);
     }
     log(`local: ${on ? 'paused' : 'unpaused'} ${names.join(', ') || '(no endpoints)'}`);
-    return names;
+    return result;
   }
 
   /** `local set JOB on|off`: off makes the job take its fallback without asking. */
@@ -767,7 +794,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       case 'local.list': return { ...list(), usage: usage() };
       case 'local.refresh': return refresh(args.endpoint);
       case 'local.test': return test(args.endpoint);
-      case 'local.pause': return { endpoints: setPaused(args.endpoint, args.paused !== false) };
+      case 'local.pause': return await setPaused(args.endpoint, args.paused !== false, { unload: args.unload });
       case 'local.set': return setJob(args.job, args.on !== false);
       case 'local.decisions': return decisions.summary(db, questions());
       case 'local.decisionOutcomes': return decisionOutcomes(new Date(now() - 86400e3).toISOString());
