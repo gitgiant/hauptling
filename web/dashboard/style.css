@@ -402,8 +402,6 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 .chip.host.paused { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
 .dot.host-offline, .dot.host-lost { background: var(--muted); opacity: .45; border: none; animation: none; }
 .dhead .hosthint { margin: .4rem 0 0; }
-.hostusage { display: grid; gap: .3rem; border-top: 1px dashed var(--line); padding-top: .4rem; }
-.hostusage > .chip { justify-self: start; }
 #hosts-panel summary { cursor: pointer; list-style: revert; }
 #hosts-panel summary h2 { display: inline; }
 table.hosts td, table.hosts th { white-space: nowrap; }

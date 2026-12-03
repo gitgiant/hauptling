@@ -1445,13 +1445,33 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return spendLine({ usage, start: a.usage_start ? JSON.parse(a.usage_start) : null, now: windowSnapshot(db, a.vendor, a.model), rounds });
   }
   const live = (at) => !at || Date.parse(at) > Date.now();
-  /**
-   * The newest reading of each of the vendor's windows. One account per vendor, signed in on every slot (or one
-   * API key): the newest reading from any slot speaks for all of them.
-   */
-  const readings = (vendor) => [...new Map(db.prepare('SELECT window, used_pct, resets_at FROM slot_usage WHERE vendor = ? ORDER BY at, used_pct').all(vendor).map(r => [r.window, r])).values()];
-  /** The newest reading per (vendor, window) across every vendor, for `balance.rankVendors`. */
-  const allReadings = () => [...new Map(db.prepare('SELECT vendor, window, used_pct, resets_at FROM slot_usage ORDER BY at, used_pct').all().map(r => [`${r.vendor}\0${r.window}`, r])).values()];
+  /** One account per vendor across slots and hosts: take the newest reading of each window. */
+  function allReadings() {
+    const latest = new Map();
+    const add = (r) => {
+      const at = Date.parse(r.at);
+      if (!Number.isFinite(at)) return;
+      const key = `${r.vendor}\0${r.window}`;
+      const previous = latest.get(key);
+      if (!previous || at > previous.at || (at === previous.at && !r.host && r.used_pct > previous.reading.used_pct)) {
+        latest.set(key, { at, reading: r });
+      }
+    };
+    for (const r of db.prepare('SELECT vendor, window, used_pct, resets_at, at, slot FROM slot_usage ORDER BY slot').all()) add(r);
+    if (hub && !satellite) {
+      for (const { name, capabilities } of db.prepare('SELECT name, capabilities FROM hosts WHERE key_hash IS NOT NULL AND capabilities IS NOT NULL ORDER BY name').all()) {
+        const limits = JSON.parse(capabilities)?.usage;
+        if (!Array.isArray(limits)) continue;
+        for (const r of limits) {
+          if (typeof r?.vendor !== 'string' || typeof r.window !== 'string' || typeof r.at !== 'string' || !Number.isFinite(r.used_pct)) continue;
+          const { vendor, window, used_pct, resets_at, at } = r;
+          add({ vendor, window, used_pct, resets_at: typeof resets_at === 'string' ? resets_at : null, at, host: name });
+        }
+      }
+    }
+    return [...latest.values()].map(r => r.reading);
+  }
+  const readings = (vendor) => allReadings().filter(r => r.vendor === vendor);
   /** The windows `model` draws from (agy's Claude/GPT models have their own) at `pct` or more that haven't reset yet. */
   const over = (vendor, model, pct) => readings(vendor).filter(r => windowPool(r.window) === poolOf(vendor, model) && r.used_pct >= pct && live(r.resets_at));
   /** The vendor's account is at 100% of one of the model's windows (until it resets). */
@@ -2515,6 +2535,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function usageSummary() {
     const m = models();
     const nowMs = Date.now();
+    const latest = allReadings();
     const resetWaits = db.prepare(`SELECT * FROM agents WHERE ${A.sql.queued()} AND host = 'hub' ORDER BY priority, id`).all()
       .flatMap(a => {
         const wait = effectiveResetWait(a, nowMs);
@@ -2528,7 +2549,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const plan = vendorPlan(vendor);
         const sampleModel = m.vendors[vendor]?.models?.[0]?.id ?? null;
         const billing = sampleModel ? billingFor(vendor, sampleModel) : 'plan';
-        const vReadings = readings(vendor);
+        const vReadings = latest.filter(r => r.vendor === vendor);
         const pools = [''];
         if (vendor === 'agy' && vReadings.some(r => windowPool(r.window) === THIRD_PARTY)) pools.push(THIRD_PARTY);
         return {
@@ -2540,6 +2561,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           cap: Math.max(0, 100 - reserve),
           waiting: resetWaits.filter(r => r.vendor === vendor).length,
           unused: unused.filter(u => u.vendor === vendor),
+          limits: vReadings.map(({ vendor: _vendor, ...r }) => r),
           pools: pools.map(pool => scorePool(vReadings, { vendor, pool, reserve, now: nowMs })),
         };
       }),
@@ -7611,7 +7633,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'satellite.list': () => mustHub().list(),
     'satellite.pause': (a) => mustHub().pause(a),
     'satellite.resume': (a) => mustHub().resume(a),
-    'satellite.revoke': (a) => mustHub().revoke(a),
+    'satellite.revoke': (a) => {
+      const result = mustHub().revoke(a);
+      hostUsageChanged();
+      return result;
+    },
     'host.stats': ({ host: h = null, res = '5s', limit = null } = {}) => {
       if (!hostStats) return h ? { host: String(h).toLowerCase(), res, latest: null, history: [] } : { res, hosts: {} };
       return hostStats.query({ host: h, res, limit });
@@ -7675,8 +7701,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       placeSoon();
     }
   }
+  function hostUsageChanged() {
+    armUsageReset();
+    placeSoon();
+  }
 
-  hub?.bind({ receive, onState: placeSoon, onResult: commandDone, onPause: hostPauseChanged, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
+  hub?.bind({ receive, onState: hostUsageChanged, onResult: commandDone, onPause: hostPauseChanged, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
   if (satellite) tests.sync();
 
   return { call, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };

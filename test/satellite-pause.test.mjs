@@ -284,13 +284,13 @@ test('dashboard board/usage/actions and CLI satellite pause/resume/list show pau
     { name: 'sat1', online: true, lost: false, paused: true },
   ]);
 
-  // Usage snapshot includes paused in hosts panel and per-vendor host usage chips
+  // Usage snapshot includes paused in hosts panel; shared vendor limits carry sat1's reading without per-host rows
   const usage = (await h.dashReq('/dash/usage')).json;
   assert.equal(usage.hosts[0].name, 'sat1');
   assert.equal(usage.hosts[0].paused, true);
   const claude = usage.vendors.find(v => v.vendor === 'claude');
-  assert.equal(claude.hosts[0].host, 'sat1');
-  assert.equal(claude.hosts[0].paused, true);
+  assert.equal('hosts' in claude, false);
+  assert.equal(claude.limits[0].host, 'sat1');
 
   // CLI satellite list, resume, pause against this broker
   const cli = (args) => execFileAsync(process.execPath, [join(process.cwd(), 'bin/hauptling.mjs'), ...args], {
