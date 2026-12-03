@@ -345,3 +345,15 @@ test('the dashboard shows what a plan task waits on', async () => {
   assert.deepEqual(a.waits_on, ['api']);
   assert.equal(headline(a), 'Waiting for api to pass gate and review');
 });
+
+test('plan retry on a waiting task is refused, not a silent replacement', async () => {
+  const { core, row, submit, ids } = await setup();
+  const r = await submit([task('api'), task('ui', { dependsOn: ['api'] })]);
+  const { api, ui } = ids(r);
+  // api is working, ui is waiting for api
+  assert.equal(row(api).state, 'working');
+  assert.equal(row(ui).state, 'waiting');
+  // Retrying the waiting task should be refused
+  await assert.rejects(core.call('plan.retry', { plan: r.plan, task: 'ui', model: 'sonnet-5-5' }),
+    /ui is waiting/);
+});

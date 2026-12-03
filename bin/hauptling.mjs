@@ -205,7 +205,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = cmd === 'decide' ? { _: [] } : cmd === 'local' ? parseArgs(rest, { bool: ['key-stdin', 'no-key', 'json', 'unload'] }) : cliArgs(cmd, rest); // decide's flags are ordered: it parses its own
+  const args = cmd === 'decide' ? { _: [] } : cmd === 'local' ? parseArgs(rest, { bool: ['key-stdin', 'no-key', 'json', 'unload', 'help'] }) : cliArgs(cmd, rest); // decide's flags are ordered: it parses its own
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -246,6 +246,7 @@ async function main() {
       return out(`${r.token}\nOne use, expires ${r.expiresAt}. On the other host run:\n  hauptling satellite join <hub-url> ${r.token}\n<hub-url>: this broker's tailnet address, e.g. its \`tailscale serve\` https://<name>.<tailnet>.ts.net`);
     }
     case 'satellite': {
+      if (args.help) return out('satellite join HUB KEY [--name NAME] | list | status | revoke HOST | pause HOST | resume HOST | role HOST ROLE');
       const sub = args._[0];
       if (sub === 'join') {
         const { joinHub } = await import('../src/satellite.mjs');
@@ -334,8 +335,10 @@ async function main() {
       if (!args.brief) throw new Error('--brief FILE is required');
       const briefText = readFileSync(args.brief, 'utf8');
       const briefNote = briefWarning(briefText);
+      /** `--difficulty 1|2|3` → easy|normal|hard. */
+      const difficulty = args.difficulty == null ? null : { 1: 'easy', 2: 'normal', 3: 'hard' }[String(args.difficulty)] ?? args.difficulty;
       const r = await call('spawn', {
-        delegator: args.delegator, vendor: args.vendor, model: args.model, mode: args.mode, difficulty: args.difficulty,
+        delegator: args.delegator, vendor: args.vendor, model: args.model, mode: args.mode, difficulty,
         repo: args.repo && normalizeRepo(args.repo), base: args.base, title: args.title, allowTier: args.allowTier, effort: args.effort,
         forceVendor: Boolean(args.forceVendor),
         testWriter: args.testWriter || args.testWriterModel ? { vendor: args.testWriterVendor, model: args.testWriterModel } : false,
@@ -427,6 +430,7 @@ async function main() {
       return out(`local (pi workers: Qwen tier 1, others tier 0, $0, no usage windows; tier ≤ 1 tasks go here first while an endpoint has free worker slots):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
     }
     case 'local': {
+      if (args.help) return out('local stats | local add NAME URL [--type llama.cpp|ollama] [--workers N] [--key-stdin] [--no-key] [--json]');
       const [sub, a, b] = args._;
       if (sub === 'stats') {
         const { localStatsText } = await import('../src/local-stats.mjs');
