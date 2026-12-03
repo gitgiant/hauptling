@@ -1,10 +1,14 @@
 // Flaky tests (PRD "Software Factory" part 3, deterministic core): a failed gate reruns its failing tests once.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { detect, fill } from '../src/detect.mjs';
+import { parseJunit } from '../src/junit.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
@@ -128,4 +132,33 @@ test('flakyRerun: zero-tests rerun falls back to another whole-suite rerun', asy
   const { job: rerun2 } = await s.core.call('test.claim', { wait: 0 });
   assert.ok(rerun2, 'second rerun queued');
   assert.equal(rerun2.selector, '', 'second rerun is whole suite');
+});
+
+test('flakyRerun: file-level after-test-end async failure selects that file, not the whole suite', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-flaky-async-'));
+  let parsed;
+  try {
+    mkdirSync(join(dir, 'test'));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+    writeFileSync(join(dir, 'test/quiet-events.test.mjs'), [
+      'import { test } from "node:test";',
+      'test("quiet events do not end a wait", () => {',
+      '  setTimeout(() => { Promise.reject(new Error("database is not open")); }, 10);',
+      '});',
+    ].join('\n'));
+    const junit = join(dir, 'report.xml');
+    const argv = fill(detect(dir).test, { junit });
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const res = spawnSync(argv[0], argv.slice(1), { cwd: dir, encoding: 'utf8', env });
+    assert.notEqual(res.status, 0);
+    parsed = parseJunit(readFileSync(junit, 'utf8'), { log: (res.stdout || '') + (res.stderr || '') });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const s = await setup();
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', ...parsed } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  assert.equal(rerun.selector, 'test/quiet-events.test.mjs');
 });
