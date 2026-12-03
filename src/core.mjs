@@ -34,6 +34,7 @@ import * as candidates from './candidates.mjs';
 import { decide } from './decide.mjs';
 import { brokerAsk, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
+import { buildRebaseBrief, resolveConflictText } from './rebasebrief.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
 import { staticSettings } from './settings.mjs';
@@ -109,7 +110,7 @@ const PLACE_FIELDS = ['state', 'container', 'paused_at'];
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'parked', 'unparked', 'woken', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest', 'escalated']);
+const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'rebase-requested', 'parked', 'unparked', 'woken', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest', 'escalated']);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind === 'escalated' && String(text).includes(ESCALATE_FAILED))) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */
@@ -663,6 +664,9 @@ ${WORKER_RULES}
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Do not push.
 ${common}`;
+    }
+    if (a.role === 'rebaser') {
+      return `${WORKER_RULES}\n\n---\n\n${a.brief.trim()}\n\n---\nHauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):\n- Work only in this clone. Do not push (hauptling pushes for you).\n- When resolved: run \`hauptling report "<what you resolved, ≤300 chars>"\` on its own.\n- If you cannot resolve safely: abort any rebase (\`git rebase --abort\`) and run \`hauptling report --status partial "<why, ≤300 chars>"\`.`;
     }
     if (a.vendor === 'local') return localBrief(a);
     return `${WORKER_RULES}
@@ -1269,9 +1273,31 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- usage (phase 4b) ----------
+  /** Combines an agent's own usage/points with any rebaser workers spawned for its task (PRD "Cheap rebases"). */
+  function taskSpendData(a) {
+    const rows = [a, ...(a.role === 'rebaser' ? [] : db.prepare("SELECT usage, points_5h, points_week FROM agents WHERE role = 'rebaser' AND depends_on = ?").all(a.id))];
+    let usage = null;
+    let p5 = null, pw = null;
+    for (const r of rows) {
+      if (r.usage) {
+        const u = typeof r.usage === 'string' ? JSON.parse(r.usage) : r.usage;
+        if (!usage) usage = { ...u };
+        else {
+          usage.tokens_in = (usage.tokens_in || 0) + (u.tokens_in || 0);
+          usage.tokens_out = (usage.tokens_out || 0) + (u.tokens_out || 0);
+          usage.cache_read_tokens = (usage.cache_read_tokens || 0) + (u.cache_read_tokens || 0);
+          if (u.cost_usd != null) usage.cost_usd = (usage.cost_usd || 0) + u.cost_usd;
+          if (u.cost_estimated) usage.cost_estimated = true;
+        }
+      }
+      if (r.points_5h != null) p5 = (p5 || 0) + r.points_5h;
+      if (r.points_week != null) pw = (pw || 0) + r.points_week;
+    }
+    return { usage, points: { '5h': p5, week: pw } };
+  }
   /** A report's spend line: this worker's own spend since its previous report; this one becomes the new mark. */
   function reportSpend(a) {
-    const spent = { usage: a.usage ? JSON.parse(a.usage) : null, points: { '5h': a.points_5h, week: a.points_week } };
+    const spent = taskSpendData(a);
     const key = `spend:mark:${a.id}`;
     const line = reportSpendLine({ ...spent, mark: JSON.parse(kvGet(db, key) || 'null'), rounds: tests.rounds(a.id) });
     kvSet(db, key, JSON.stringify(spendMark(spent)));
@@ -1280,7 +1306,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** The dashboard's per-task totals line (token economy): tokens, cost, window rise since launch, test rounds. */
   function spend(a) {
     const rounds = tests.rounds(a.id);
-    return spendLine({ usage: a.usage ? JSON.parse(a.usage) : null, start: a.usage_start ? JSON.parse(a.usage_start) : null, now: windowSnapshot(db, a.vendor, a.model), rounds });
+    const { usage } = taskSpendData(a);
+    return spendLine({ usage, start: a.usage_start ? JSON.parse(a.usage_start) : null, now: windowSnapshot(db, a.vendor, a.model), rounds });
   }
   const live = (at) => !at || Date.parse(at) > Date.now();
   /**
@@ -2529,6 +2556,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     agents.fail(a.id, { report: String(why).slice(0, 600), step_error: stepError, idle: 0 });
     cancelAgentTests(a.id, 'failed');
     emit(a.delegator, a.id, 'failed', text, now(), data);
+    if (a.role === 'rebaser') {
+      const impl = agentRow(a.depends_on);
+      if (impl && A.reported(impl)) wakeImplAfterRebaser(impl, a.id, `Rebaser ${a.id} failed to start (${why})`).catch(e => log(`rebaser fallback ${impl.id}: ${e.message}`));
+    }
     startQueued(a.delegator).catch(e => log(`start ${a.delegator}: ${e.message}`));
   }
   /** A start that ran on after its agent was failed (watchdog) or killed: the container it made goes, and a killed one's clone. */
@@ -2779,6 +2810,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (r && !A.ended(r)) await cleanup(r, 'closed').catch(e => log(`close reviewer ${r.id}: ${e.message}`));
     }
     if (row?.role === 'review') reviewerGone(row, options?.quotaVendor);
+    // Cheap rebases: an implementer's active rebaser ends with it; a rebaser killed mid-rebase wakes the implementer.
+    if (row && row.role !== 'rebaser') {
+      const rb = activeRebaser(row.id);
+      if (rb && !A.ended(rb)) await cleanup(rb, 'closed', { fromImpl: true }).catch(e => log(`close rebaser ${rb.id}: ${e.message}`));
+    }
+    if (row?.role === 'rebaser' && state !== 'handed-off' && !options?.fromImpl) {
+      const impl = agentRow(row.depends_on);
+      if (impl && A.reported(impl) && !activeRebaser(impl.id)) {
+        await wakeImplAfterRebaser(impl, row.id, `Rebaser ${row.id} ended (${state})`).catch(e => log(`rebaser fallback ${impl.id}: ${e.message}`));
+      }
+    }
     await startQueued(a.delegator);
   }
 
@@ -3400,6 +3442,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'verify') throw new Error('The final reviewer gives a verdict instead of a report: `hauptling goal verdict --file .hauptling/verdict.json`');
     if (a.role === 'score') throw new Error('A Score worker submits scores instead of a report: `hauptling improve submit .hauptling/scores.json`');
     if (fields.status === 'question') return reportQuestion(a, body, fields);
+    if (a.role === 'rebaser') return reportRebaser(a, body, fields);
     const committed = await commitFor(a, a.title);
     const fixNote = a.role === 'impl' ? await autoFix(a) : null;
     // Handoff note ("Decisions and why", ≤ 15 lines; PRD "Lean fix rounds"): from the report call or .hauptling/decisions.md.
@@ -3507,7 +3550,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     protectOf: (a) => protectOf(a), protectWhy: (p) => protectWhy(p), releasePlan: (plan) => releasePlan(plan),
     reportHeld: (a) => reportHeld(a), headMoved: (a, head) => headMoved(a, head), unreadNote: (a) => unreadNote(a),
     emitUnread: (a, note) => emitUnread(a, note), cleanup: (a, state) => cleanup(a, state), reworkAgent: (id, why) => reworkAgent(id, why),
-    rebaseReported: (a) => rebaseReported(a), gateResult: (a, t, r) => gateResult(a, t, r), testGet: (x) => tests.get(x), poll: () => poll(),
+    rebaseReported: (a) => rebaseReported(a), conflictResolvedBy: (id) => conflictResolvedBy(id), conflictBy: (id, by) => conflictBy(id, by),
+    gateResult: (a, t, r) => gateResult(a, t, r), testGet: (x) => tests.get(x), poll: () => poll(),
     targets: mergeTargets({ clone, repoClone, github, slug: (a) => githubSlug(a.repo) }),
   });
 
@@ -4436,15 +4480,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   };
   /**
    * The agent's clone rebased onto base (only its commits after `from`, when given). A stop whose conflicts are all in
-   * generated files (the repo's `regenerate` globs, then REGENERATE) is finished by writing each again with its
-   * command in the worker's container (only while it has one). Returns 'clean' or 'conflict' (aborted).
+   * generated files (the repo's `regenerate` globs, then REGENERATE) or add-only union hunks (JS/TS import blocks and
+   * the repo's `unionGlobs`) is finished here. Returns 'clean' or 'conflict' (aborted).
    */
-  async function rebase(a, from = null) {
+  async function rebase(a, from = null, { onConflict = null } = {}) {
     const live = Boolean(host.workerExec && a.slot && A.atWork(agentRow(a.id)));
+    let cfgLoaded = null;
+    const loadCfg = async () => (cfgLoaded ||= await repoConfig(a).catch(() => ({})));
     let rules = null;
     const regenRule = async (f) => {
       if (!rules) {
-        const cfg = await repoConfig(a).catch(() => ({}));
+        const cfg = await loadCfg();
         const own = cfg.regenerate && typeof cfg.regenerate === 'object' && !Array.isArray(cfg.regenerate) ? cfg.regenerate : {};
         rules = [...Object.entries(own), ...Object.entries(REGENERATE)]
           .filter(([g, argv]) => typeof g === 'string' && Array.isArray(argv) && argv.length && argv.every(x => typeof x === 'string'))
@@ -4452,32 +4498,151 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       }
       return rules.find(r => r.re.test(f));
     };
+    let unionRes = null;
+    const resolve = async (f, text) => {
+      if (!unionRes) {
+        const cfg = await loadCfg();
+        const globs = Array.isArray(cfg.unionGlobs) ? cfg.unionGlobs.filter(g => typeof g === 'string' && g.trim()) : [];
+        unionRes = globs.map(globRegex);
+      }
+      return resolveConflictText(f, text, { union: unionRes.some(re => re.test(f)) });
+    };
     const regenerate = live ? async (f) => {
       const rule = await regenRule(f);
       if (!rule) return null;
       const dir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.';
       return () => host.workerExec(a.id, ['sh', '-c', 'cd "$1" && shift && exec "$@"', 'sh', dir, ...rule.argv], { timeout: 600e3 });
     } : null;
-    return clone.rebase(a, { from, regenerate, log: (m) => log(`rebase ${a.id}: ${m}`) });
+    return clone.rebase(a, { from, regenerate, resolve, onConflict, log: (m) => log(`rebase ${a.id}: ${m}`) });
   }
+  // ---------- cheap rebases (PRD "Cheap rebases") ----------
+  const getRebaseState = (id) => { try { return JSON.parse(kvGet(db, `rebase:${id}`) || 'null'); } catch { return null; } };
+  const setRebaseState = (id, st) => kvSet(db, `rebase:${id}`, JSON.stringify(st));
+  const conflictResolvedBy = (id) => {
+    const st = getRebaseState(id);
+    if (!st?.by) return null;
+    return st.by === 'rebaser' && st.rebaser ? `rebaser ${st.rebaser}` : st.by;
+  };
+  const conflictBy = (id, by, extra = {}) => setRebaseState(id, { ...(getRebaseState(id) || {}), by, ...extra });
+  /** An active or queued rebaser worker for implementer `id`, or null. */
+  const activeRebaser = (id) => db.prepare(`SELECT * FROM agents WHERE role = 'rebaser' AND depends_on = ? AND ${A.sql.live()} ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(id) || null;
+
+  /**
+   * Spawns a fresh cheap rebaser on `a`'s branch: balancer tier 1 with local preferred (as rule mode easy).
+   * Returns `{ id, vendor, model }` or null if no vendor/model is available.
+   */
+  async function spawnRebaser(a, { conflicts = [], gateFailure = null } = {}) {
+    const cfg = models();
+    const localOpt = localCandidate({ queued: true });
+    const res = rankVendors(balanceOpts({ cfg, resetSoonMin: resetSoonMinutes(), tier: 1, hard: false, mode: 'cheapest', allowTier: true, local: localOpt }));
+    const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
+    if (!picked) return null;
+    const vendor = picked.vendor;
+    const entry = findModel(cfg, vendor, picked.model);
+    if (!entry) return null;
+    if (vendor !== 'local' && refused(vendor, entry.id)) return null;
+    const eff = effortForMoved(cfg, vendor, entry, undefined);
+    if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
+    const slug = githubSlug(a.repo);
+    const ownPr = slug && a.pr_number && github.prDetails ? await github.prDetails(slug, a.pr_number).catch(() => null) : null;
+    let basePrs = [];
+    try {
+      const mb = await clone.forkPoint(a, a.sha).catch(() => null);
+      if (mb) {
+        const files = conflicts.map(c => c.file);
+        const commits = (await clone.logRange(a, `${mb}..origin/${a.base}`, files)).slice(0, 5);
+        basePrs = await Promise.all(commits.map(async c => {
+          const m = /\(#(\d+)\)\s*$/.exec(c.subject);
+          const num = m ? Number(m[1]) : null;
+          let title = c.subject, body = c.body;
+          if (num && slug && github.prDetails && !body) {
+            const pr = await github.prDetails(slug, num).catch(() => null);
+            if (pr) { title = pr.title || title; body = pr.body || body; }
+          }
+          return { sha: c.sha, number: num, title, body };
+        }));
+      }
+    } catch (e) { log(`rebaser context ${a.id}: ${e.message}`); }
+    const testCfg = await repoConfig(a).catch(() => ({}));
+    const brief = buildRebaseBrief({ impl: a, conflicts, ownPr, basePrs, testCfg, gateFailure });
+    const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
+    const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(a.delegator).n;
+    const auto = vendor === 'local' ? null : JSON.stringify({ mode: 'cheapest', tier: 1, allowTier: true });
+    agents.create({
+      id, delegator: a.delegator, vendor, model: entry.id, repo: a.repo, base: a.base, branch: a.branch,
+      brief, title: `Rebase: ${a.title}`.slice(0, 72), role: 'rebaser', depends_on: a.id, start_from: a.branch,
+      effort: eff, want_host: 'hub', auto, priority: front,
+    });
+    emit(a.delegator, a.id, 'rebase-requested', `${a.id}: conflict with ${a.base}; spawned rebaser ${id} (${vendor}/${entry.id})`, now(), { rebaser: id, vendor, model: entry.id });
+    await startQueued(a.delegator);
+    return { id, vendor, model: entry.id };
+  }
+
+  /** Wakes the original implementer after a rebaser couldn't resolve, failed, or exited. */
+  async function wakeImplAfterRebaser(impl, rebaserId, why) {
+    const cur = agentRow(impl.id);
+    if (!cur || A.ended(cur)) return;
+    conflictBy(cur.id, 'implementer');
+    reworkAgent(cur.id, 'rebaser could not resolve');
+    emit(cur.delegator, cur.id, 'merge-failed', `${cur.id}: ${why}; waking implementer to rebase`, now(), { sha: cur.sha, rebaser: rebaserId });
+    await sendMail('hauptling', cur.id, `${why}. Rebase onto origin/${cur.base}, resolve conflicts, test, then report again.`.slice(0, MAIL_MAX));
+  }
+
+  /** `hauptling report` from a fresh rebaser: push & gate on success, or wake the implementer on partial. */
+  async function reportRebaser(r, body, fields) {
+    const impl = agentRow(r.depends_on);
+    if (fields.status === 'partial') {
+      update(r.id, { report: body });
+      await cleanup(r, 'handed-off');
+      if (impl && !A.ended(impl)) await wakeImplAfterRebaser(impl, r.id, `Rebaser ${r.id} could not resolve the conflict with ${impl.base}: ${body}`);
+      return { sha: null, pushed: false, branch: r.branch, committed: false, status: 'partial', note: 'Handed back to the implementer. You are done; this session will close.' };
+    }
+    const committed = await commitFor(r, r.title);
+    const sha = await pushBranch(r);
+    update(r.id, { report: body, sha });
+    if (impl && !A.ended(impl)) {
+      const prev = getRebaseState(impl.id) || {};
+      const gateFails = prev.by === 'rebaser' ? (prev.gateFails || 0) : 0;
+      setRebaseState(impl.id, { by: 'rebaser', rebaser: r.id, sha, gateFails });
+      landing.store.set(impl.id, { rebased: sha, held: null, gated: null });
+      const keep = approved(impl);
+      update(impl.id, { sha, gate: null, ...(keep ? { review_sha: sha } : {}) });
+      emit(impl.delegator, impl.id, 'rebased', `${impl.id}: conflict with ${impl.base} resolved by rebaser ${r.id} (${sha.slice(0, 8)}): ${body}; gate runs again${keep ? ', review approval kept' : ''}`, now(), { sha, rebaser: r.id, resolvedBy: `rebaser ${r.id}` });
+    }
+    await cleanup(r, 'handed-off');
+    if (impl && !A.ended(agentRow(impl.id))) {
+      landing.advance(impl.id, 'rebased').catch(e => emit(impl.delegator, impl.id, 'gate-error', `${impl.id}: ${e.message}`));
+    }
+    return { sha, pushed: true, branch: r.branch, committed, status: 'done', note: 'Rebase pushed for gate verification. You are done; this session will close.' };
+  }
+
   /**
    * A PR that won't merge (conflicts with base) while its worker is reported: the broker rebases it onto base itself.
-   * Clean (or only generated files in the way): pushed and gated again, a review approval kept. Else null.
+   * Clean (or only generated files / union hunks in the way): pushed and gated again, a review approval kept.
+   * Real conflict: spawns a fresh cheap rebaser on the task's branch instead of waking the implementer.
    */
   async function rebaseReported(a) {
     if (!githubSlug(a.repo) || !A.reported(a) || a.stack_base || heldMerge(a.id)) return null;
-    if (landing.store.get(a.id).rebased === a.sha) return null; // its own rebase didn't merge either: the worker takes over
+    const running = activeRebaser(a.id);
+    if (running) return running.id;
+    if (landing.store.get(a.id).rebased === a.sha) return null; // broker/rebaser head didn't merge either: the worker takes over
     await clone.fetch(a, a.base);
     if (await clone.head(a) !== a.sha) return null;
-    if (await rebase(a) !== 'clean') return null;
-    if (await clone.head(a) === a.sha) return null; // nothing moved: not a conflict a rebase fixes
-    const sha = await pushBranch(a);
-    landing.store.set(a.id, { rebased: sha });
-    const keep = approved(a);
-    update(a.id, { sha, gate: null, ...(keep ? { review_sha: sha } : {}) });
-    emit(a.delegator, a.id, 'rebased', `${a.id}: its PR conflicted with ${a.base}; the broker rebased it (${sha.slice(0, 8)}), gate runs again${keep ? ', review approval kept' : ''}`, now(), { sha });
-    landing.advance(a.id, 'rebased').catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
-    return sha;
+    let conflicts = [];
+    const r = await rebase(a, null, { onConflict: (c) => { conflicts = c; } });
+    if (r === 'clean') {
+      if (await clone.head(a) === a.sha) return null; // nothing moved: not a conflict a rebase fixes
+      const sha = await pushBranch(a);
+      landing.store.set(a.id, { rebased: sha });
+      setRebaseState(a.id, { by: 'union', sha, gateFails: 0 });
+      const keep = approved(a);
+      update(a.id, { sha, gate: null, ...(keep ? { review_sha: sha } : {}) });
+      emit(a.delegator, a.id, 'rebased', `${a.id}: its PR conflicted with ${a.base}; resolved by union (${sha.slice(0, 8)}), gate runs again${keep ? ', review approval kept' : ''}`, now(), { sha, resolvedBy: 'union' });
+      landing.advance(a.id, 'rebased').catch(e => emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`));
+      return sha;
+    }
+    const rb = await spawnRebaser(a, { conflicts });
+    return rb ? rb.id : null;
   }
   const restackHow = (a, from) => `run \`git rebase --onto origin/${a.base} ${from.slice(0, 12)}\` (it keeps only your own commits), resolve the conflicts, test, then report again`;
   /** A reported plan task after its last dependency merged: restacked, pushed and gated again (a clean move keeps its review approval). */
@@ -5423,6 +5588,19 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const pending = round.filter(x => !x.report);
       if (pending.length) tests.cancel(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
       const kind = gateKind(failed), summary = gateSummary(failed.report);
+      // Cheap rebases: a gate failure after broker union resolution goes to a fresh rebaser;
+      // after a rebaser's resolution, a first failure gets another fresh rebaser and a second wakes the implementer.
+      const rs = getRebaseState(a.id);
+      if (rs?.sha === t.sha && (rs.by === 'union' || rs.by === 'rebaser')) {
+        const fails = rs.by === 'rebaser' ? (rs.gateFails || 0) + 1 : 0;
+        if (rs.by === 'union' || fails < 2) {
+          if (rs.by === 'rebaser') setRebaseState(a.id, { ...rs, gateFails: fails });
+          emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`, now(), { sha: t.sha, job: failed.id, kind, status: failed.report.status, passed: failed.report.passed, failed: failed.report.failed, tests: (failed.report.failures || []).slice(0, 10).map(f => f.test_id) });
+          const rb = await spawnRebaser(a, { gateFailure: `${kind} tests ${summary}\n${failureText(failed.report).slice(0, 2000)}` }).catch(e => { log(`rebaser ${a.id}: ${e.message}`); return null; });
+          if (rb) return;
+        }
+        setRebaseState(a.id, { ...rs, by: 'implementer', gateFails: fails });
+      }
       reworkAgent(a.id, 'gate failed');
       digestFailure({ key: a.id, job: failed.id, delegator: a.delegator, agent: a.id, what: `${a.id} ${kind} test job ${failed.id}`, command: `hauptling test get ${failed.id}`, output: () => failureText(failed.report) });
       emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`, now(), { sha: t.sha, job: failed.id, kind, status: failed.report.status, passed: failed.report.passed, failed: failed.report.failed, tests: (failed.report.failures || []).slice(0, 10).map(f => f.test_id) });
@@ -6289,6 +6467,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           agents.exit(a.id, { idle: 0 });
           setStatus(a.id, `exited: ${a.title}`.slice(0, STATUS_MAX));
           emit(a.delegator, a.id, 'exited', `${a.id} TUI exited${tail ? `: ${tail}` : ''}. \`hauptling attach ${a.id}\` to look, \`hauptling kill ${a.id}\` to free its slot.`, now(), { cause: 'exited', error: tail.slice(0, 300) });
+          if (a.role === 'rebaser') {
+            const impl = agentRow(a.depends_on);
+            if (impl && A.reported(impl) && !activeRebaser(impl.id)) await wakeImplAfterRebaser(impl, a.id, `Rebaser ${a.id} exited without reporting`).catch(e => log(`rebaser fallback ${impl.id}: ${e.message}`));
+          }
           await startQueued(a.delegator);
           continue;
         }
@@ -6468,9 +6650,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           const state = pr.state.toLowerCase();
           await lifecycle(a.id, async current => {
             const note = state === 'merged' ? unreadNote(current) : null;
+            const resolvedBy = state === 'merged' ? conflictResolvedBy(a.id) : null;
             await cleanup(current, state, { resumeQueue: false });
-            const message = state === 'merged' ? `merged: ${a.pr_url}` : 'PR closed without merge';
-            emit(a.delegator, a.id, state, `${a.id} ${message}`);
+            const message = state === 'merged' ? `merged: ${a.pr_url}${resolvedBy ? ` (conflict resolved by ${resolvedBy})` : ''}` : 'PR closed without merge';
+            emit(a.delegator, a.id, state, `${a.id} ${message}`, now(), { ...(resolvedBy ? { resolvedBy } : {}) });
             emitUnread(a, note);
           });
           continue;

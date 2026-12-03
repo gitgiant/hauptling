@@ -389,8 +389,10 @@ export function createLanding(ctx) {
     if (r.failed) return failed(a, r.failed, r);
     if (r.merged) {
       const note = ctx.unreadNote(a);
+      const resolvedBy = ctx.conflictResolvedBy?.(a.id) || null;
       await ctx.cleanup(a, 'merged');
-      emit(a.delegator, a.id, 'merged', r.merged, now(), { sha: a.sha, base: a.base, ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
+      const mergedText = resolvedBy ? `${r.merged} (conflict resolved by ${resolvedBy})` : r.merged;
+      emit(a.delegator, a.id, 'merged', mergedText, now(), { sha: a.sha, base: a.base, ...(resolvedBy ? { resolvedBy } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
       ctx.emitUnread(a, note);
     }
     return null;
@@ -402,6 +404,7 @@ export function createLanding(ctx) {
     if (rework && conflict && await ctx.rebaseReported(agentRow(a.id)).catch(e => { log(`rebase ${a.id}: ${e.message}`); return null; })) return message;
     const current = agentRow(a.id);
     if (rework && !A.ended(current)) {
+      if (conflict) ctx.conflictBy?.(a.id, 'implementer');
       ctx.reworkAgent(a.id, 'merge failed');
       await ctx.sendMail('hauptling', a.id, `Merge failed: ${message.slice(0, 120)}. Rebase onto origin/${a.base}, resolve conflicts, test, then report again.`.slice(0, ctx.mailMax));
     }

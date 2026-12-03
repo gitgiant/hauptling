@@ -202,3 +202,36 @@ test('hostAdapter: git in the slot\'s container with the repo\'s auth env; fresh
     ['w1', 'git ls-remote https://github.com/gitgiant/demo.git refs/heads/main', 't'],
   ]);
 });
+
+test('rebase: resolve callback finishes union hunks; onConflict captures hunks before abort; logRange lists commits', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w1');
+  c.land({ 'src/x.mjs': "import { a } from './a.mjs';\n\nexport const v = 0;\n" }, { message: 'seed' });
+  await started(c, a);
+  c.commit(a, { 'src/x.mjs': "import { a } from './a.mjs';\nimport { mine } from './mine.mjs';\n\nexport const v = 0;\n" }, 'mine');
+  c.land({ 'src/x.mjs': "import { a } from './a.mjs';\nimport { base } from './base.mjs';\n\nexport const v = 0;\n" }, { message: 'add base (#9)\n\nDetails.' });
+  await c.clone.fetch(a, 'main');
+  const { resolveConflictText } = await import('../src/rebasebrief.mjs');
+  assert.equal(await c.clone.rebase(a, { resolve: (f, text) => resolveConflictText(f, text) }), 'clean');
+  assert.equal(c.git(a, 'show', 'HEAD:src/x.mjs'), "import { a } from './a.mjs';\nimport { base } from './base.mjs';\nimport { mine } from './mine.mjs';\n\nexport const v = 0;");
+
+  // Real conflict captures hunks via onConflict and aborts.
+  const b = agent('w2');
+  await started(c, b);
+  const before = c.commit(b, { 'src/x.mjs': "import { a } from './a.mjs';\nimport { base } from './base.mjs';\n\nexport const v = 1;\n" }, 'edit v=1');
+  c.land({ 'src/x.mjs': "import { a } from './a.mjs';\nimport { base } from './base.mjs';\n\nexport const v = 2;\n" }, { message: 'edit v=2 (#10)\n\nWhy: needed 2.' });
+  await c.clone.fetch(b, 'main');
+  let captured = [];
+  assert.equal(await c.clone.rebase(b, { resolve: (f, text) => resolveConflictText(f, text), onConflict: (list) => { captured = list; } }), 'conflict');
+  assert.equal(c.head(b), before);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].file, 'src/x.mjs');
+  assert.match(captured[0].hunks, /export const v = 1/);
+  assert.match(captured[0].hunks, /export const v = 2/);
+
+  const mb = await c.clone.forkPoint(b, before);
+  const commits = await c.clone.logRange(b, `${mb}..origin/main`, ['src/x.mjs']);
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0].subject, 'edit v=2 (#10)');
+  assert.equal(commits[0].body, 'Why: needed 2.');
+});

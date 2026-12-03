@@ -62,6 +62,10 @@ export const prMerge = (slug, n, sha) => gh(['pr', 'merge', String(n), '-R', slu
 export async function prView(slug, n) {
   return JSON.parse(await gh(['pr', 'view', String(n), '-R', slug, '--json', 'state,headRefOid,statusCheckRollup,mergeCommit']));
 }
+/** A PR's title and body (used for rebaser briefs). */
+export async function prDetails(slug, n) {
+  return JSON.parse(await gh(['pr', 'view', String(n), '-R', slug, '--json', 'title,body']));
+}
 /** One comment on a PR (the review's verdict and findings, PRD "Software Factory"); the body goes on stdin. */
 export const prComment = (slug, n, body) => gh(['pr', 'comment', String(n), '-R', slug, '--body-file', '-'], { input: body });
 /** Updates a PR's description (e.g. a refreshed "Decisions and why" note on re-report); the body goes on stdin. */
