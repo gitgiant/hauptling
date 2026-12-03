@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
-import { detectAgyPlan, formatScores, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, scorePool } from './balance.mjs';
+import { detectAgyPlan, formatScores, hardListOf, difficultyTier, modelForVendor, neededTier, rankVendors, reserveFor, scorePool } from './balance.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
@@ -755,12 +755,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const pinEntry = checkTier(cfg, vendor, model ? findModel(cfg, vendor, model) : pick(cfg, vendor, mode, difficulty), allowTier);
       // Validate requested effort against the pinned vendor before balancing (e.g. --effort on agy).
       const pinEff = effortFor(cfg, vendor, pinEntry, effort);
+      // A move picks the model for the difficulty's tier, not the pin's: a tier-3 pin moved to agy for normal work is neon-medium.
+      const moveTier = difficultyTier(cfg, { difficulty, allowTier: Boolean(allowTier) }) ?? pinEntry.tier;
       const res = rankVendors(balanceOpts({
         cfg,
         pin: { vendor, model: pinEntry.id, tier: pinEntry.tier },
         forceVendor: Boolean(forceVendor),
-        tier: pinEntry.tier,
-        hard: difficulty === 'hard' || pinEntry.tier >= 3,
+        tier: moveTier,
+        hard: difficulty === 'hard' || moveTier >= 3,
         mode,
         difficulty,
         allowTier: Boolean(allowTier),
@@ -774,7 +776,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         eff = effortForMoved(cfg, vendor, entry, effort);
         moved = res.moved.reason;
         if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
-        auto = JSON.stringify({ mode, difficulty, tier: pinEntry.tier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: res.moved.from.vendor, pinModel: res.moved.from.model });
+        auto = JSON.stringify({ mode, difficulty, tier: moveTier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: res.moved.from.vendor, pinModel: res.moved.from.model });
       } else {
         entry = pinEntry;
         eff = pinEff;
