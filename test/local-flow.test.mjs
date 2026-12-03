@@ -173,12 +173,13 @@ async function router(polls) {
   await new Promise(r => s.listen(0, '127.0.0.1', r));
   return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
 }
-const localAt = (url, load = true) => createLocal({ db: openDb(':memory:'), config: () => ({ local: { endpoints: [{ name: 'desk', url, models: { big: { load } } }] } }), loadPollMs: 5, loadMs: 150 });
+const localAt = (url, load = true, loadMs = 150) => createLocal({ db: openDb(':memory:'), config: () => ({ local: { endpoints: [{ name: 'desk', url, models: { big: { load } } }] } }), loadPollMs: 5, loadMs });
 
 test('an unloaded load: true model is loaded first; one that doesn’t load in time falls back', async (t) => {
   const f = await router(3);
   t.after(f.close);
-  const r = await localAt(f.url).call('decide', { messages: [{ role: 'user', content: 'x' }] });
+  // A wide load budget: the three polls must finish under a loaded host (parallel test files).
+  const r = await localAt(f.url, true, 10000).call('decide', { messages: [{ role: 'user', content: 'x' }] });
   assert.equal(r.text, 'OK');
   assert.equal(f.seen.filter(x => x === 'POST /models/load').length, 1);
   assert.ok(f.seen.indexOf('POST /models/load') < f.seen.indexOf('POST /v1/chat/completions'));

@@ -6,7 +6,7 @@
   "bin": { "hauptling": "bin/hauptling.mjs" },
   "files": ["bin", "src", "web", "skills", "scripts", "transcript-lints", "rubrics", "prompts", "decisions", "models.json"],
   "engines": { "node": ">=22.5" },
-  "scripts": { "test": "node --test test/*.test.mjs", "test:mod": "node scripts/test-mod.mjs" },
+  "scripts": { "test": "node --test --test-concurrency=8 test/*.test.mjs", "test:mod": "node scripts/test-mod.mjs" },
   "license": "UNLICENSED",
   "private": true
 }
