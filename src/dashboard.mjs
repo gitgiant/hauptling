@@ -237,7 +237,7 @@ export function joinLine(headers, tok) {
  * `hub`: on the hub, its satellites (src/hub.mjs), for the Hosts panel and the relayed terminal, diff and timeline.
  * `termSpawn`: starts a terminal channel's process (tests pass a fake tmux).
  */
-export function createDashboard({ db, dbPath, core, host, hub = null, local = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn }) {
+export function createDashboard({ db, dbPath, core, host, hub = null, local = null, hostStats = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn }) {
   const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
   const satellites = () => db.prepare('SELECT name, online, lost_at FROM hosts ORDER BY name').all();
   const offline = (e) => /is offline/.test(e.message);
@@ -274,6 +274,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   const HIST = 120;
   const hist = { cpu: [], mem: [], gpu: [] };
   async function hostLoad() {
+    const s = hostStats?.latest('hub');
+    if (s) return { name: hostname(), cpu: s.cpu ?? null, mem: s.mem ?? null, gpu: s.gpu?.util ?? null };
     const now = cpuTimes();
     const all = now.all - cpuPrev.all;
     const cpu = all > 0 ? Math.round(100 * (1 - (now.idle - cpuPrev.idle) / all)) : null;
@@ -858,6 +860,13 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         const ip = /^\/dash\/improve\/proposal\/(ip_\w+)$/.exec(p);
         if (ip) { json(res, 200, improveProposal(ip[1])); return true; }
         if (p === '/dash/hostinfo') { json(res, 200, await hostInfo()); return true; }
+        if (p === '/dash/host-stats') {
+          const h = url.searchParams.get('host') || null;
+          const r = url.searchParams.get('res') || '5s';
+          const lim = url.searchParams.get('limit');
+          json(res, 200, await core.call('host.stats', { host: h, res: r, limit: lim != null ? Number(lim) : null }));
+          return true;
+        }
         const ts = /^\/dash\/term\/([\w.-]+)\/stream$/.exec(p);
         if (ts) { try { termStream(req, res, ts[1]); } catch (e) { json(res, 404, { error: e.message }); } return true; }
         if (p === '/dash/delegators/options') { json(res, 200, await mustSessions().options()); return true; }

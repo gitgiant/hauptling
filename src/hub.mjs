@@ -9,6 +9,7 @@ import { token } from './util.mjs';
  *   GET  /hub/link    text/event-stream: hello, command, revoked, `: ping`
  *   POST /hub/state   {capabilities} → {acked}         the 30 s heartbeat
  *   POST /hub/events  {events:[{id, agent, kind, text, at}]} → {acked}
+ *   POST /hub/stats   {samples:[...]} → {ok, accepted}  batched 5 s host stats (separate from heartbeat)
  *   POST /hub/reply   {req, ok, result|error}           the answer to an `rpc` (part 3: terminal, diff, timeline)
  * Commands (part 2) are stored in `commands` and resent, in id order, every time the link opens, until the
  * satellite's `cmd` event acknowledges them (core's `receive` calls `ack`).
@@ -53,6 +54,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
   let receive = (host, a, kind, text, at, data) => emit(a.delegator, a.id, kind, text, at, data);
   let onState = () => {};
   let onResult = () => {}; // (host, command, result) once a command is acknowledged
+  let onStats = () => ({ accepted: 0 }); // (host, samples) batched 5 s host stats
   const row = (name) => db.prepare('SELECT * FROM hosts WHERE name = ?').get(name);
 
   function issueToken() {
@@ -223,8 +225,14 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
   }
 
   const linked = (name) => links.has(name);
-  /** Core's hooks; see `receive` and `onState` above. */
-  function bind(hooks = {}) { ({ receive = receive, onState = onState, onResult = onResult } = hooks); }
+  function stats(name, { samples } = {}) {
+    if (!Array.isArray(samples) || samples.length > 720) throw new HubError(400, 'samples must be an array of at most 720');
+    const r = onStats(name, samples);
+    return { ok: true, accepted: r?.accepted ?? samples.length };
+  }
+
+  /** Core's hooks; see `receive`, `onState`, `onResult`, `onStats` above. */
+  function bind(hooks = {}) { ({ receive = receive, onState = onState, onResult = onResult, onStats = onStats } = hooks); }
 
   function revoke({ host } = {}) {
     const name = String(host || '').toLowerCase();
@@ -280,11 +288,12 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
         log(`hub refused ${req.method} ${path} from ${hostHeader || '?'}: bad or revoked key`);
         return send(401, { error: 'Bad or revoked satellite key; join again with a new `hauptling hub token`' }), true;
       }
-      if (path !== '/hub/reply') log(`hub ${who.host} ${req.method} ${path}`); // replies come several a second while a terminal is open
+      if (path !== '/hub/reply' && path !== '/hub/stats') log(`hub ${who.host} ${req.method} ${path}`); // replies and stats batches come frequently
       seen(who.host);
       if (path === '/hub/link' && req.method === 'GET') return openLink(who.host, req, res), true;
       if (path === '/hub/state' && req.method === 'POST') return send(200, state(who.host, await body())), true;
       if (path === '/hub/events' && req.method === 'POST') return send(200, events(who.host, await body())), true;
+      if (path === '/hub/stats' && req.method === 'POST') return send(200, stats(who.host, await body())), true;
       if (path === '/hub/reply' && req.method === 'POST') return send(200, reply(who.host, await body(REPLY_MAX))), true;
       return send(404, { error: 'Not found' }), true;
     } catch (e) {

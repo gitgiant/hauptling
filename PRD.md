@@ -1374,3 +1374,8 @@ Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (
   1. Stats reporting and history.
   2. Roles and auto-shift.
   3. Host menu UI and the band.
+- **Decided while building:**
+  - Stats reporting uses a dedicated `POST /hub/stats` endpoint (`{ samples }`, up to 720 per batch) on a separate 15 s batch timer in `src/satellite.mjs` (capped at 720 buffered samples in memory while offline), rather than piggybacking on the 30 s `/hub/state` heartbeat.
+  - `src/hoststats.mjs` keeps 1 h of 5 s samples in memory per host (deduped by timestamp) and folds each sample into `1m` (24 h) and `5m` (7 d) rows in a new `host_stats` SQLite table with per-metric non-null counts in `extra._n` so sparse nulls don't skew averages; `nvidia-smi` throttle bitmask ignores `gpu_idle` (`0x1`) and `applications_clocks_setting` (`0x2`); Tailscale status/ping is cached for 30 s per host; optional `dockerDir` and `modelsDir` keys in `config.json` configure the Docker and models drive paths.
+  - Query API: broker op `host.stats` and dashboard route `GET /dash/host-stats` (`?host=&res=5s|1m|5m&limit=`); `dashboard.hostLoad()` reads from `hostStats.latest('hub')` when wired (falling back to the old OS probe otherwise) so the existing hub CPU/Mem/GPU chip keeps working without duplicate `nvidia-smi` calls.
+- **Unverified live:** `src/hoststats.mjs` live probes on `shittylappy` (WSL: `cpuTempC` null, `/usr/lib/wsl/lib/nvidia-smi`), `desktop` and `old` (real `nvidia-smi` power/clocks/throttle, Linux hwmon/Windows WMI CPU temp, llama.cpp `/slots` + `/props`, `tailscale status --json` / `tailscale ping` RTT, sleep/wake gap detection), and satellite → hub `/hub/stats` batching + `GET /dash/host-stats` across a real hub/satellite link.

@@ -80,11 +80,13 @@ const REPLY_MAX = 4 << 20;
  * `onCommand(cmd)` receives hub commands (part 2); `onRpc(op, args)` answers the hub's `rpc`s (part 3: terminal,
  * diff, timeline). Timers and randomness are injectable for tests.
  */
-export function createSatellite({ db, config, capabilities = async () => ({}), onCommand = () => {}, onRpc = async (op) => { throw new Error(`Unknown rpc ${op}`); }, log = () => {}, fetchImpl = fetch, heartbeatMs = 30e3, minDelayMs = 1e3, maxDelayMs = 60e3, random = Math.random }) {
+export function createSatellite({ db, config, capabilities = async () => ({}), onCommand = () => {}, onRpc = async (op) => { throw new Error(`Unknown rpc ${op}`); }, log = () => {}, fetchImpl = fetch, heartbeatMs = 30e3, statsBatchMs = 15e3, minDelayMs = 1e3, maxDelayMs = 60e3, random = Math.random }) {
   const { hub, host, key } = config;
   const headers = { authorization: `Bearer ${key}`, 'x-hauptling-host': host };
   let stopped = false, connected = false, revoked = false;
-  let ctl = null, loop = null, flushing = Promise.resolve(), delay = minDelayMs, wake = null, rpcs = 0;
+  let ctl = null, loop = null, flushing = Promise.resolve(), flushingStats = Promise.resolve(), delay = minDelayMs, wake = null, rpcs = 0;
+  const statsBuf = [];
+  const STATS_MAX = 720;
 
   // A new join restarts the hub's event ids for this host; whatever an old membership left queued is dropped.
   if (kvGet(db, 'satellite_joined') !== String(config.joinedAt)) {
@@ -167,6 +169,25 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
     await post('/hub/reply', r).catch(e => log(`satellite: reply to ${op} failed: ${e.message}`));
   }
 
+  /** Buffers a 5 s host stats sample to be sent to the hub in the next stats batch (capped at 1 h). */
+  function pushStats(sample) {
+    if (!sample || typeof sample !== 'object') return;
+    statsBuf.push(sample);
+    if (statsBuf.length > STATS_MAX) statsBuf.splice(0, statsBuf.length - STATS_MAX);
+  }
+
+  /** Sends buffered host stats samples to POST /hub/stats, separate from the 30 s heartbeat. */
+  function flushStats() {
+    const run = async () => {
+      if (!connected || !statsBuf.length) return;
+      const batch = statsBuf.slice();
+      await post('/hub/stats', { samples: batch });
+      statsBuf.splice(0, batch.length);
+    };
+    flushingStats = flushingStats.catch(() => {}).then(run);
+    return flushingStats;
+  }
+
   async function beat() {
     await post('/hub/state', { capabilities: await capabilities() });
     await flush();
@@ -181,9 +202,11 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
     delay = minDelayMs;
     log(`satellite: linked to ${hub} as ${host}`);
     const timer = setInterval(() => beat().catch(e => { log(`satellite: heartbeat failed: ${e.message}`); ctl.abort(); }), heartbeatMs);
+    const statsTimer = setInterval(() => flushStats().catch(e => log(`satellite: sending stats failed: ${e.message}`)), statsBatchMs);
     try {
       const first = beat();
       first.catch(() => {});
+      flushStats().catch(e => log(`satellite: sending stats failed: ${e.message}`));
       for await (const m of sseMessages(res.body)) {
         if (m.event === 'hello') prune(JSON.parse(m.data).acked);
         else if (m.event === 'command') { try { command(JSON.parse(m.data)); } catch (e) { log(`satellite: bad command: ${e.message}`); } }
@@ -193,6 +216,7 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
       await first;
     } finally {
       clearInterval(timer);
+      clearInterval(statsTimer);
       connected = false;
       ctl.abort();
     }
@@ -210,9 +234,9 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
   }
 
   return {
-    queue, flush, command, rpc,
+    queue, flush, pushStats, flushStats, command, rpc,
     start() { if (!loop) { stopped = false; revoked = false; delay = minDelayMs; loop = run(); } return this; },
     async stop() { stopped = true; ctl?.abort(); wake?.(); await loop; loop = null; },
-    status: () => ({ hub, host, connected, revoked, queued: queued() }),
+    status: () => ({ hub, host, connected, revoked, queued: queued(), statsQueued: statsBuf.length }),
   };
 }

@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { writeFileSync, appendFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, brokerFile, readBrokerFile, startedBy } from './brokerfile.mjs';
 import { openDb } from './db.mjs';
@@ -8,9 +8,10 @@ import { createCore } from './core.mjs';
 import { createDashboard } from './dashboard.mjs';
 import { createHub } from './hub.mjs';
 import { createSatellite, readSatellite } from './satellite.mjs';
+import { createHostStats } from './hoststats.mjs';
 import { platform } from './platform/index.mjs';
 import { createDelegatorSessions } from './delegators.mjs';
-import { createLocal } from './local.mjs';
+import { createLocal, localConfig } from './local.mjs';
 import { loadModels } from './models.mjs';
 import { hostSettings } from './settings.mjs';
 import { ensureBaseImage, config as dockerConfig, dockerHost, gpuAvailable, vendorRoot, signinSlot, signOutSlot, WORKER_BROKER_URL } from './docker.mjs';
@@ -158,10 +159,36 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   }
   // Local model endpoints (hub only): checked every minute once recovery is done.
   const local = joined ? null : createLocal({ db, log, config: loadModels });
-  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, local, settings, log });
+  // Host stats (PRD "Host stats and satellite roles"): sampled every 5 s on hub and satellites alike.
+  const localLlmEndpoint = () => {
+    try {
+      const eps = localConfig(loadModels()).endpoints;
+      return eps.find((e) => {
+        try {
+          const h = new URL(e.url).hostname.toLowerCase();
+          return h === 'localhost' || h === '127.0.0.1' || h === '::1' || (joined && h === joined.host);
+        } catch { return false; }
+      }) || null;
+    } catch { return null; }
+  };
+  const tsTarget = () => {
+    if (!joined) return null;
+    try { return new URL(joined.hub).hostname; } catch { return null; }
+  };
+  const hostStats = createHostStats({
+    db,
+    hostName: joined ? joined.host : 'hub',
+    log,
+    diskDockerPath: () => settings.get().dockerDir || (existsSync('/var/lib/docker') ? '/var/lib/docker' : '/'),
+    diskModelsPath: () => settings.get().modelsDir || process.env.HAUPTLING_MODELS_DIR || null,
+    llmEndpoint: localLlmEndpoint,
+    tailscaleTarget: tsTarget,
+    onSample: satellite ? (s) => satellite.pushStats(s) : null,
+  });
+  const core = createCore({ db, host, github, notify: plat.notify, workerUrl: WORKER_BROKER_URL, publicUrl: base, runnerToken, hub, satellite, sessions, local, hostStats, settings, log });
   const updater = createUpdater({ log, announce: (from, to) => core.call('update.announce', { from, to }) });
   // The dashboard's host features (Hosts panel, relayed terminal/diff) are the hub's; a joined satellite has none.
-  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, local, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
+  const dash = createDashboard({ db, dbPath, core, host, hub: joined ? null : hub, local, hostStats, updater, sessions, log, slotDir: vendorRoot, signinSlot, logins, report: { gh: github.gh, logPath, config: dockerConfig, secrets: () => [adminToken, runnerToken] } });
 
   // Recovery acts on containers and the queue, so it waits for the port: a second broker must fail before touching anything.
   let bound;
@@ -189,6 +216,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   setInterval(() => { try { hub.tick(); } catch (e) { log(`hub tick: ${e.message}`); } }, 30e3).unref();
   core.tests.pump().catch(e => log(`test pump: ${e.message}`));
   local?.start();
+  hostStats.start();
   // Is main ahead? Quietly, for the dot on the dashboard's ⋯ button (PRD "Update from the dashboard").
   const lookForUpdate = () => updater.check().catch(e => log(`update check: ${e.message}`));
   setTimeout(lookForUpdate, 30e3).unref();

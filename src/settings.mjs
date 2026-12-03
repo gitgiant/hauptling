@@ -119,6 +119,8 @@ export const SCHEMA = {
   smallFixPoints: { default: 2, check: number(0), doc: 'The same in 5h window points, for a points budget' },
   // other
   issueRepo: { default: null, check: optional(text), doc: '`owner/name` that `hauptling report` files issues in' },
+  dockerDir: { default: null, check: optional(text), doc: 'Path on the Docker drive for host stats disk-free sampling' },
+  modelsDir: { default: null, check: optional(text), doc: 'Path on the local models drive for host stats disk-free sampling' },
 };
 
 /** The defaults of every key. */
