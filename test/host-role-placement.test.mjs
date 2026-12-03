@@ -1,0 +1,104 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDb } from '../src/db.mjs';
+import { createCore } from '../src/core.mjs';
+import { staticSettings } from '../src/settings.mjs';
+import { createHub } from '../src/hub.mjs';
+import { joinHub, readSatellite } from '../src/satellite.mjs';
+import { brokerHandler } from '../src/server.mjs';
+import { createDashboard } from '../src/dashboard.mjs';
+import * as keyStore from '../src/keys.mjs';
+import { loadModels } from '../src/models.mjs';
+import { tempClones } from './clone-fixture.mjs';
+
+// Placement by host role: a `local` host takes no Docker agents (spawn, start-now, handover all call placements()).
+const CAPS = { vendors: { claude: ['hl-w1', 'hl-w2'] }, free: { claude: 2 }, gpu: false, maxWorkers: 6, usage: [] };
+const fakeHost = () => ({
+  workRoot: '/work', started: [],
+  planSlots: async () => new Map([['hl-w1:claude', true], ['hl-w2:claude', true]]),
+  startWorker: async (slot, id) => ({ container: `c-${id}` }), stopWorker: async () => {}, unpauseWorker: async () => {},
+  run: async () => ({ stdout: '' }),
+});
+
+/** A hub whose local model endpoints are `endpoints` (what `local.list()` reports). */
+async function startHub(t, endpoints = []) {
+  const path = join(mkdtempSync(join(tmpdir(), 'hl-role-')), 'hauptling.db');
+  const db = openDb(path);
+  const clones = tempClones();
+  let core;
+  const hub = createHub({ db, log: () => {}, emit: (...a) => core.emit(...a), pingMs: 500 });
+  const local = { list: () => ({ endpoints }), setWorkers() {} };
+  core = createCore({
+    db, host: fakeHost(), settings: staticSettings(), clone: clones.clone, github: {}, notify: () => false,
+    hub, local, parkDelayMs: 0, log: () => {},
+    keys: { ...keyStore, getKey: () => null, getBudget: () => null },
+    models: () => loadModels(join(tmpdir(), 'none.json')),
+    workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN',
+  });
+  const dash = createDashboard({ db, dbPath: path, core, host: fakeHost(), hub, log: () => {} });
+  const server = createServer(brokerHandler({ core, hub, dash, adminToken: 'ADMIN', log: () => {} }));
+  server.requestTimeout = 0;
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => { hub.close(); server.closeAllConnections(); await new Promise(r => server.close(r)); });
+  const api = async (call, args = {}) => {
+    const res = await fetch(`${url}/api/${call}`, { method: 'POST', headers: { authorization: 'Bearer ADMIN', 'content-type': 'application/json' }, body: JSON.stringify(args) });
+    return { status: res.status, ...(await res.json()) };
+  };
+  return { db, hub, core, api, url };
+}
+
+/** Joins a satellite and marks it online with capabilities (as in satellite-pause.test.mjs). */
+async function joinOnlineSat(h, name) {
+  const { result } = await h.api('hub.token');
+  const prev = process.env.HAUPTLING_HOME;
+  process.env.HAUPTLING_HOME = mkdtempSync(join(tmpdir(), `hl-${name}-`));
+  let config;
+  try { await joinHub(h.url, result.token, { name }); config = readSatellite(); } finally {
+    if (prev === undefined) delete process.env.HAUPTLING_HOME; else process.env.HAUPTLING_HOME = prev;
+  }
+  const r = await fetch(`${h.url}/hub/state`, {
+    method: 'POST', headers: { authorization: `Bearer ${config.key}`, 'x-hauptling-host': name, 'content-type': 'application/json' },
+    body: JSON.stringify({ capabilities: CAPS }),
+  });
+  assert.equal(r.status, 200);
+}
+
+const claudeAgent = { id: 'claude_opus-5-5_placeme', vendor: 'claude', model: 'opus-5-5', repo: 'gitgiant/demo', gpu: 0, want_host: null, unpark: null };
+/** Names of the hosts placements() would take this agent on, after the role of `sat1` is set. */
+const landsOn = (h, a = claudeAgent) => h.core.placements(a, { host: null }, false).map(p => p.name);
+
+test('role local: a satellite serving a busy local endpoint takes no Docker agents; agents takes them', async (t) => {
+  const h = await startHub(t, [{ name: 'desktop', url: 'http://sat1:9931', busy: true, models: [{ id: 'q', loaded: true }] }]);
+  await joinOnlineSat(h, 'sat1');
+  assert.ok(landsOn(h).includes('sat1'), 'before any role is observed the satellite takes agents');
+
+  // The satellite's endpoint is busy on the hub: observed role is local (satellite stats never report it)
+  await h.api('satellite.role', { host: 'sat1', role: 'auto' });
+  assert.equal((await h.api('satellite.list')).result.find(r => r.name === 'sat1').role, 'local');
+  assert.ok(!landsOn(h).includes('sat1'), 'local satellite is skipped by placement');
+
+  await h.api('satellite.role', { host: 'sat1', role: 'agents' });
+  assert.ok(landsOn(h).includes('sat1'), 'agents pin takes agents');
+});
+
+test('role mixed: local work with agents still running takes no new agents on that host', async (t) => {
+  const h = await startHub(t);
+  await joinOnlineSat(h, 'sat1');
+  await h.api('satellite.role', { host: 'sat1', role: 'mixed' });
+  assert.equal((await h.api('satellite.list')).result.find(r => r.name === 'sat1').role, 'mixed');
+  assert.ok(!landsOn(h).includes('sat1'));
+});
+
+test('hub role local: the hub takes no Docker agents', async (t) => {
+  const h = await startHub(t, [{ name: 'hub-llm', url: 'http://127.0.0.1:9931', busy: true, models: [{ id: 'q', loaded: true }] }]);
+  await joinOnlineSat(h, 'sat1');
+  await h.api('satellite.role', { host: 'sat1', role: 'agents' });
+  assert.equal(h.core.placements({ ...claudeAgent }, { host: null }, false).some(p => p.name === 'hub'), false, 'hub busy: no Docker agent on hub');
+  assert.deepEqual(landsOn(h), ['sat1'], 'the agents satellite takes it');
+});
+
