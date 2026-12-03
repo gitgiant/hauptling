@@ -377,6 +377,7 @@ export function rankVendors({
   now = Date.now(),
   resetSoonMin = settings.resetSoonMin ?? 15,
   ignoreFit = false,
+  fitWithoutHistory = false,
   tier: wantTier = null,
   hard: wantHard = null,
   mode = 'rule',
@@ -453,8 +454,8 @@ export function rankVendors({
   const pinEst = pin?.vendor && !ignoreFit && !forceVendor && pinBillEarly === 'plan'
     ? estimateTaskCost(history, { vendor: pin.vendor, model: pin.model, difficulty })
     : null;
-  // History for any eligible candidate enables fits-until-reset (replacing the fixed resetSoonMin projection).
-  const useFitMode = !ignoreFit && (specs.some(s => s.est != null) || pinEst != null);
+  // Escalations also track the earliest reset when only reserve readings are available.
+  const useFitMode = !ignoreFit && (fitWithoutHistory || specs.some(s => s.est != null) || pinEst != null);
   const effResetSoon = ignoreFit || useFitMode ? 0 : resetSoonMin;
 
   const matchingReadings = (vendor, pool) => (readings || []).filter(r => (!r.vendor || r.vendor === vendor) && windowPool(r.window) === pool);

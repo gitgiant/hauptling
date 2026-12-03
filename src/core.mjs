@@ -7,7 +7,7 @@ import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
-import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, nextVendor, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
+import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
@@ -255,12 +255,12 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (ev.data?.classBy === 'decision') ev.line = `${ev.line.slice(0, 500)} (class ${ev.data.class}: decision model)`;
   });
   eventPipe.react('local', (ev) => {
-    // A local worker that failed, was lost twice or failed its gate 3 rounds goes to a paid vendor instead of the rules.
+    // Local failures follow the escalation policy before the general failure rules.
     const escalation = ev.agent ? localTrigger(agentRow(ev.agent), ev.kind, ev.text, ev.data) : null;
     if (!escalation) return;
     ev.escalation = escalation;
     ev.data = { ...ev.data, noRule: true, escalate: escalation };
-    ev.line = `${ev.line.slice(0, 480)} → escalating to a paid vendor (local worker: ${escalation})`;
+    ev.line = `${ev.line.slice(0, 480)} → escalating local worker (${escalation})`;
     ev.quiet = true;
     later(`escalate ${ev.agent}`, () => escalate(ev.agent, escalation));
   });
@@ -737,8 +737,10 @@ Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
    * (asking, test requests, flows) is in its `hauptling-worker` skill and appended system prompt (src/pi/).
    */
   function localBrief(a) {
+    const { retryWhy } = localState(a.id);
+    const handoff = retryWhy ? `## Handoff from the previous local worker\n\n${retryWhy}. ${a.start_from ? `This clone starts from branch \`${a.start_from}\`. Review its changes first.` : 'This clone starts from the base branch.'}\n\n` : '';
     const relevant = a.relevant ? `\n\n## Likely relevant\n\n${a.relevant.trim()}` : '';
-    return `${a.brief.trim()}${buildsOn(a)}${relevant}
+    return `${handoff}${a.brief.trim()}${buildsOn(a)}${relevant}
 
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
@@ -784,7 +786,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * first and starts the queue after. `plan`/`task`: a plan task (PRD "Software Factory" part 2); `hold`: it waits for
    * its dependencies (`waiting`; with a test writer, the test writer waits and the implementer waits for it).
    */
-  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, hold = false, forceVendor = false }) {
+  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, hold = false, forceVendor = false }, { localHandoff = false } = {}) {
     const d = delegatorId(delegator);
     const drow = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     repo ||= drow.repo;
@@ -811,7 +813,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const localOpt = () => (allowLocal ? localCandidate({ queued: true }) : null);
     let entry, eff, auto, scores = null, moved = null;
     if (explicitVendor) {
-      if (vendor === 'local' && local) { // by name: refused when no model qualifies; a busy endpoint just queues it
+      if (vendor === 'local' && local && !localHandoff) { // a handoff can queue while its endpoint is away
         const r = local.workerReady({ model });
         if (r.reason) throw new Error(`No local worker now: ${r.reason}`);
         model ||= r.model;
@@ -963,49 +965,46 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return has.length === 1 ? has[0] : null;
   }
 
-  /**
-   * Highest-headroom paid vendor (with round-robin tie-breaking) for callers picking a vendor without a full spawn.
-   */
-  function rotate(cfg, modelOf, { tier = 1, hard = false, mode = 'cheapest' } = {}) {
-    const res = rankVendors(balanceOpts({ cfg, tier, hard, mode, allowTier: true, exactTier: false, local: null }));
-    const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
-    const v = picked?.vendor || nextVendor(db, cfg);
-    kvSet(db, 'rr_vendor', v);
-    return v;
-  }
-
   // ---------- local workers (PRD "Local models" phase 2) ----------
   /** The endpoint a local model belongs to. */
   const localEndpoint = (model, cfg = models()) => cfg.vendors.local?.models.find(m => m.id === model)?.endpoint ?? null;
   /**
    * endpoint → the local worker on it (this host; a paused one parked for room holds nothing). `queued`: queued ones
-   * count too (a spawn's choice). One local worker per endpoint: its GPU runs one request at a time.
+   * count too (a spawn's choice). `reserveRework` counts only queued rework. One local worker per endpoint.
    */
-  function localBusy({ except = null, queued = false } = {}) {
+  function localBusy({ except = null, queued = false, reserveRework = false } = {}) {
     const cfg = models(), out = new Map();
-    for (const r of db.prepare(`SELECT id, model FROM agents WHERE vendor = 'local' AND host = 'hub' AND ${notIn} AND (${inActive}${queued ? ` OR ${A.sql.queued()}` : ''}) ORDER BY rowid`).all(ids(except))) {
+    const add = (r) => {
       const ep = localEndpoint(r.model, cfg);
       if (ep && !out.has(ep)) out.set(ep, r.id);
+    };
+    for (const r of db.prepare(`SELECT id, model FROM agents WHERE vendor = 'local' AND host = 'hub' AND ${notIn} AND ${inActive} ORDER BY rowid`).all(ids(except))) add(r);
+    if (queued || reserveRework) {
+      for (const r of db.prepare(`SELECT id, model, auto, role, unpark, delegator FROM agents WHERE vendor = 'local' AND host = 'hub' AND ${notIn} AND ${A.sql.queued()} ORDER BY ${A.sql.queueOrder()}`).all(ids(except))) {
+        if (autoOpts(r)?.paidOnly) continue;
+        if (queued || (A.reworkUnpark(r) && !goalEngine.holds(r.delegator))) add(r);
+      }
     }
     return out;
   }
   local?.setWorkers?.(() => Object.fromEntries(localBusy()));
   /** May a local worker of `model` start now: its endpoint ready (when this broker knows endpoints) and free. */
-  function localFree(model, except = null) {
-    const busy = localBusy({ except });
+  function localFree(model, except = null, reserveRework = false) {
+    const busy = localBusy({ except, reserveRework });
     if (!local?.workerReady) return !busy.has(localEndpoint(model));
     return !local.workerReady({ model, busy }).reason;
   }
   /** Why a queued local worker waits, or null. */
   function localWait(a) {
-    if (a.vendor !== 'local' || localFree(a.model)) return null;
-    const busy = localBusy();
-    return local?.workerReady ? local.workerReady({ model: a.model, busy }).reason : `${busy.get(localEndpoint(a.model))} runs on its endpoint`;
+    if (a.vendor !== 'local' || autoOpts(a)?.paidOnly) return null;
+    const busy = localBusy({ except: a.id, reserveRework: !A.reworkUnpark(a) });
+    const holder = busy.get(localEndpoint(a.model));
+    return local?.workerReady ? local.workerReady({ model: a.model, busy }).reason : holder ? `${holder} runs on its endpoint` : null;
   }
   /** The rotation's pick for a tier ≤ 1 task: {endpoint, model} while an endpoint can take a worker, else null. */
-  function localPick({ queued = true, except = null } = {}) {
+  function localPick({ queued = true, except = null, reserveRework = true } = {}) {
     if (!local?.workerReady || isDisabled(models(), 'local')) return null;
-    const r = local.workerReady({ busy: localBusy({ queued, except }) });
+    const r = local.workerReady({ busy: localBusy({ queued, except, reserveRework }) });
     return r.reason ? null : r;
   }
   /** Local candidate descriptor for `rankVendors`. */
@@ -1014,7 +1013,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return lp ? { free: true, model: lp.model, endpoint: lp.endpoint } : null;
   }
   const localTurns = () => cfg().localTurns;
-  /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating, round: {sessionId, turns, at}}. */
+  /** kv `local-worker:<id>` = {lost, gates: [sha], parked, escalating, retryWhy, round: {sessionId, turns, at}}. */
   const localState = (id) => { try { return JSON.parse(kvGet(db, `local-worker:${id}`) || '{}') || {}; } catch { return {}; } };
   const setLocalState = (id, patch) => kvSet(db, `local-worker:${id}`, JSON.stringify({ ...localState(id), ...patch }));
   function localTranscript(a) {
@@ -1030,7 +1029,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   /** A local implementer's event that escalates it: why, else null. Counts its exits and failed gate rounds. */
   function localTrigger(a, kind, text, data) {
-    if (satellite || a?.vendor !== 'local' || a.role !== 'impl' || a.host !== 'hub' || a.escalated || localState(a.id).escalating) return null;
+    if (satellite || a?.vendor !== 'local' || a.role !== 'impl' || a.host !== 'hub' || autoOpts(a)?.paidOnly || a.escalated || localState(a.id).escalating) return null;
     if (kind === 'failed') return `failed: ${String(data?.error || text).replace(/^\S+ failed:? */, '').slice(0, 120)}`;
     if (kind === 'exited') {
       if (data?.ruleFailed) return 'lost, and restarting it failed'; // its rule's restart failed: the same exit again
@@ -1045,24 +1044,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     return null;
   }
-  /** The model the rotation's next paid vendor runs at tier 1 (closest tier if it has none). */
-  const tierOne = (cfg, v) => { const ms = cfg.vendors[v]?.models || []; return ms.find(m => m.tier === 1) || [...ms].sort((x, y) => Math.abs(x.tier - 1) - Math.abs(y.tier - 1))[0] || null; };
   /**
-   * A local worker is killed and its task respawned once on the rotation's next paid vendor at tier 1, from its branch
-   * (what it has is committed and pushed first). A plan or goal task stays that task; mail to the old id reaches the
+   * A local worker hands off to a paid vendor with headroom, or retries once locally before waiting for a reset.
+   * Its work is committed and pushed first. A plan or goal task stays that task; mail to the old id reaches the
    * new one. `[escalated]` is quiet unless the respawn fails (then the local worker is left as it is). The ended row
    * keeps `escalated` (JSON {why, to}), which the self-improvement loop records as a local failure.
    */
   async function escalate(id, why, tries = 0) {
     const a0 = agentRow(id);
-    if (!a0 || a0.vendor !== 'local' || a0.escalated || A.ended(a0) || localState(id).escalating) return null;
+    if (!a0 || a0.vendor !== 'local' || autoOpts(a0)?.paidOnly || a0.escalated || A.ended(a0) || localState(id).escalating) return null;
     if (changing.has(id) || landing.merging(id)) { // another lifecycle action first
       if (tries < 20) { const t = setTimeout(() => escalate(id, why, tries + 1).catch(e => log(`escalate ${id}: ${e.message}`)), 3000); t.unref?.(); }
       return null;
     }
     setLocalState(id, { escalating: true });
     return lifecycle(id, async a => {
-      let made, vendor, entry, from = null;
+      let made, vendor, model, retry, from = a.start_from;
       try {
         if (a.dir && a.slot) {
           try {
@@ -1071,22 +1068,28 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
             from = a.branch;
           } catch (e) { log(`escalate ${a.id}: keeping its branch failed: ${e.message}`); }
         }
-        const cfg = models();
-        vendor = rotate(cfg, v => tierOne(cfg, v)?.id ?? null);
-        entry = tierOne(cfg, vendor);
-        if (!entry) throw new Error(`no ${vendor} model`);
         await readPlanSlots();
+        const difficulty = a.difficulty || 'normal';
+        const paid = JSON.stringify({ paidOnly: true, mode: 'cheapest', tier: 1, difficulty, allowTier: true });
+        const { chosen } = rankForAgent({ ...a, auto: paid });
+        const ready = chosen?.available && !chosen.resetWait;
+        vendor = ready ? chosen.vendor : 'local';
+        model = ready ? chosen.model : a.model;
+        retry = !ready && !localState(a.id).retryWhy;
         const p = a.plan && planRow(a.plan);
         const task = p?.state === 'active' && a.task && taskAgent(p.id, a.task)?.id === a.id ? taskSpecOf(p, a.task) : null;
         made = allOrNothing(() => {
-          let r;
+          let opts;
           if (task) {
             const { testWriter: _tw, ...spec } = task;
-            r = spawnRows(taskSpawn(p.delegator, p.id, { ...spec, vendor, model: entry.id }, false, planReqs(p)));
+            opts = taskSpawn(p.delegator, p.id, spec, false, planReqs(p));
           } else {
-            r = spawnRows({ delegator: a.delegator, vendor, model: entry.id, repo: a.repo, base: a.base || undefined, brief: a.brief, title: a.title, gpu: Boolean(a.gpu), host: a.want_host || undefined, review: Boolean(a.review), allowTier: true });
+            opts = { delegator: a.delegator, repo: a.repo, base: a.base || undefined, title: a.title, gpu: Boolean(a.gpu), host: a.want_host || undefined, review: Boolean(a.review) };
           }
-          if (from) update(r.id, { start_from: from });
+          const r = spawnRows({ ...opts, brief: opts.brief ?? a.brief, vendor, model, difficulty, forceVendor: true, allowTier: true }, { localHandoff: vendor === 'local' });
+          update(r.id, { start_from: from, auto: retry ? null : paid });
+          if (retry) setLocalState(r.id, { retryWhy: why || 'The previous local worker was escalated' });
+          db.prepare('UPDATE aliases SET new = ? WHERE new = ?').run(r.id, a.id);
           db.prepare('INSERT INTO aliases (old, new) VALUES (?, ?)').run(a.id, r.id);
           update(a.id, { escalated: JSON.stringify({ why, to: r.id, at: now() }) });
           return r;
@@ -1100,9 +1103,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       setStatus(a.id, `escalated: ${why} → ${made.id}`.slice(0, STATUS_MAX));
       const slug = githubSlug(a.repo);
       if (slug && a.pr_number && github.prClose) Promise.resolve(github.prClose(slug, a.pr_number, `Escalated (${why}): ${made.id} goes on from this branch (hauptling).`)).catch(e => log(`close PR ${a.id}: ${e.message}`));
-      emit(a.delegator, a.id, 'escalated', `${a.id} (local ${a.model}) escalated: ${why} → ${made.id} (${vendor} ${entry.id})${from ? `, going on from ${from}` : ', from base'}`, now(), { why, to: made.id, vendor, model: entry.id, from, plan: a.plan || null, task: a.task || null, noRule: true });
+      const next = retry ? 'fresh local retry' : vendor === 'local' ? 'waiting for paid headroom' : `${vendor} ${model}`;
+      emit(a.delegator, a.id, 'escalated', `${a.id} (local ${a.model}) escalated: ${why} → ${made.id} (${next})${from ? `, going on from ${from}` : ', from base'}`, now(), { why, to: made.id, vendor, model, from, plan: a.plan || null, task: a.task || null, noRule: true });
       await startQueued(a.delegator);
-      return { escalated: a.id, to: made.id, vendor, model: entry.id, from };
+      return { escalated: a.id, to: made.id, vendor, model, from };
     });
   }
   /** Parks a local worker whose endpoint stays away (it resumes when the endpoint is back). */
@@ -1180,7 +1184,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const pin = a.unpark ? 'hub' : a.want_host || drow.host; // an unparking agent stays on this host (its clone is here)
     const fits = [];
     if (stranded(a)) return fits;
-    if ((!pin || pin === 'hub') && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers() && (headroomGated(a) ? roomy(a.vendor, a.model) : startable(a.vendor, a.model))) fits.push({ name: 'hub', live: workerCount(except) });
+    if ((!pin || pin === 'hub') && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers()) {
+      const ready = a.vendor === 'local'
+        ? !autoOpts(a)?.paidOnly && localFree(a.model, except, !A.reworkUnpark(a))
+        : headroomGated(a) ? roomy(a.vendor, a.model) : startable(a.vendor, a.model);
+      if (ready) fits.push({ name: 'hub', live: workerCount(except) });
+    }
     if (hub && pin !== 'hub' && githubSlug(a.repo)) {
       for (const h of db.prepare('SELECT name, capabilities FROM hosts WHERE online = 1 AND key_hash IS NOT NULL ORDER BY name').all()) {
         if (pin && pin !== h.name) continue;
@@ -1418,12 +1427,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const o = autoOpts(a) || {};
     const tier = o.tier ?? neededTier(cfg, { mode: o.mode, difficulty: o.difficulty, allowTier: Boolean(o.allowTier) })
       ?? cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier ?? null;
-    const hard = o.difficulty === 'hard' || (tier != null && tier >= 3);
-    const localOpt = allowLocal ? localCandidate({ queued: false, except }) : null;
-    const where = a.want_host || delegatorRow(a.delegator)?.host;
+    const hard = !o.paidOnly && (o.difficulty === 'hard' || (tier != null && tier >= 3));
+    const where = a.unpark ? 'hub' : a.want_host || delegatorRow(a.delegator)?.host;
+    const localOpt = allowLocal && !o.paidOnly && (!where || where === 'hub')
+      ? localCandidate({ queued: false, except, reserveRework: !A.reworkUnpark(a) }) : null;
     const forceNow = ignoreFit || isStartNow(a);
     const resetSoonMin = !forceNow && !ignoreWait && (!where || where === 'hub') ? resetSoonMinutes() : 0;
-    if (o.pinned) {
+    if (o.pinned && !(forceNow && localOpt && tier != null && tier <= 1 && (o.pinVendor || a.vendor) !== 'local')) {
       const pv = o.pinVendor || a.vendor;
       const pm = o.pinModel || a.model;
       return rankVendors(balanceOpts({
@@ -1451,11 +1461,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       cfg,
       resetSoonMin,
       ignoreFit: forceNow,
+      fitWithoutHistory: Boolean(o.paidOnly),
       tier,
       hard,
       mode: o.mode || 'rule',
       difficulty: o.difficulty || 'normal',
       allowTier: Boolean(o.allowTier),
+      exactTier: !o.paidOnly,
       effort: o.effort ?? null,
       only: room?.room || null,
       local: localOpt,
@@ -1478,10 +1490,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (headroomGated(a)) {
       const res = rankForAgent(a, { allowLocal: true, except: a.id, ignoreFit: true, ignoreWait: true });
       const c = res?.chosen;
-      if (!c || (c.billing === 'plan' && !c.local && c.inReserve)) return null;
+      if (!c?.available || (c.local && !localFree(c.model, a.id, !A.reworkUnpark(a)))) return null;
       return { vendor: c.vendor, model: c.model, pool: c.pool || '' };
     }
-    if (!roomy(a.vendor, a.model)) return null;
+    if (a.vendor === 'local' ? !localFree(a.model, a.id, !A.reworkUnpark(a)) : !roomy(a.vendor, a.model)) return null;
     return { vendor: a.vendor, model: a.model, pool: poolOf(a.vendor, a.model) };
   }
   /** Structured wait + override metadata for a queued hub agent (dashboard cards/strips and `status --json`). */
@@ -1677,14 +1689,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const allowLocal = !where || where === 'hub';
     const off = isUnpinned(a) && vendorOff(a.vendor);
     // Pinned (non-forced) whose pinned vendor is disabled stays on it (matches `vendor disable` rule for explicit spawns).
-    if (disabledPin(a)) {
+    if (disabledPin(a) && !(isStartNow(a) && startNowTarget(a)?.vendor === 'local')) {
       const [place] = placements(a, drow, hubGpu);
       return place ? { a, place } : null;
     }
     for (const { moved, candidate, res } of alternatives(a, { room, allowLocal, otherOnly: false, except: a.id, bestOnly: bestOnly && allowLocal })) {
       const same = moved.vendor === a.vendor && moved.model === a.model;
       if (candidate.resetWait) {
-        if (!same) shift(a, moved, null, formatResetWait(candidate.resetWait));
+        if (!same && !(a.vendor === 'local' && o.paidOnly)) shift(a, moved, null, formatResetWait(candidate.resetWait));
         return null;
       }
       const place = placements(moved, drow, hubGpu).find(p => same || off || p.name === 'hub');
@@ -1713,6 +1725,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const a of queued) {
       const where = a.want_host || drow.host;
       if (manualResetWait(a) || !headroomGated(a) || changing.has(a.id) || (where && where !== 'hub')) continue;
+      if (a.vendor === 'local' && autoOpts(a)?.paidOnly) continue; // keep its id until paid placement is ready
       if (disabledPin(a)) continue;
       const [best] = alternatives(a, { room, allowLocal: true, except: a.id, bestOnly: true });
       if (!best || best.candidate.local) continue;

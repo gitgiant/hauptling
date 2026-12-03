@@ -754,7 +754,7 @@ test('core emit reactor order: exact registration order and live behavioral orde
   const localRule = core.emit(d, 'loc1', 'failed', 'loc1 failed: ECONNRESET', nowIso(), { cause: 'failed', error: 'ECONNRESET' });
   assert.equal(localRule, null, 'local escalation blocked the rules reactor');
   const locRow = db.prepare("SELECT text, data, quiet FROM events WHERE agent = 'loc1' ORDER BY id DESC LIMIT 1").get();
-  assert.match(locRow.text, /escalating to a paid vendor/);
+  assert.match(locRow.text, /escalating local worker/);
   assert.equal(JSON.parse(locRow.data).noRule, true);
   assert.equal(locRow.quiet, 1);
 });
