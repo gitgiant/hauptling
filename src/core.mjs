@@ -2684,7 +2684,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   function resetLiveContext(id) {
     const cur = agentRow(id);
-    const usage = goalJson(cur?.usage, null);
+    const usage = json(cur?.usage, null);
     update(id, { session_id: null, ...(usage ? { usage: JSON.stringify({ ...usage, context_pct: null, context_tokens: null }) } : {}) });
   }
   async function deliverAfterCompact(a) {
