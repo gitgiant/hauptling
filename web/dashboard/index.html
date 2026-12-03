@@ -23,7 +23,10 @@
 <main id="view-board" class="split">
   <section id="board" class="board" aria-label="Agents"></section>
   <div class="splitter" data-split="board" aria-label="Resize the agent list and detail"></div>
-  <section id="detail" class="detail" aria-label="Agent detail"><p class="empty">Pick an agent.</p></section>
+  <section id="detail" class="detail" aria-label="Agent detail">
+    <button id="detail-back" class="detail-back" type="button" aria-label="Back to agents">← Back</button>
+    <div id="detail-content"><p class="empty">Pick an agent.</p></div>
+  </section>
 </main>
 
 <main id="view-usage" class="usage" hidden>

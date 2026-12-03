@@ -1581,6 +1581,7 @@ The dashboard adapts to the window: fluid sizing everywhere, plus a few breakpoi
 - **Usage page:** one column at every width; the panels stack in their current order, each full width, with a readable max width on wide screens. Vendor cards stay an auto-fit grid inside their panel.
 - **Header on phones:** one slim row: logo, the single worst usage chip, connection dot, and a ☰ menu holding the views (Usage, History, DB, …) and the host-load/GPU details. The draggable top handle is hidden on phones.
 - **Board on phones:** list, then detail. The agent list fills the screen; tapping an agent opens its detail full screen with a Back button; browser Back returns to the list (hash route). No splitter on phones. Desktop keeps the split.
+- **Decided while building (2026-12-03):** Selecting an agent pushes one `#agent=` history entry; changing its detail tab replaces that entry. Phone Back follows browser history to the list, while the desktop split remains visible. The detail pane content lives under a wrapper so its Back control stays fixed at the top on phones.
 - **Other views (history, db, plans, goals, terminal):** tables become cards or scroll inside their panel, toolbars wrap, graphs fit the width; nothing overflows the page.
 - **Check:** `scripts/dash-preview.mjs --shots` at 360×780, 390×844, 768×1024, 1366×768 and 1920×1080, both themes; the worker reads the PNGs.
 

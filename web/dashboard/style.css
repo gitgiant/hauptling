@@ -117,6 +117,8 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .split { --split: .4; display: grid; grid-template-columns: calc((100% - 1rem) * var(--split)) 1rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); padding: 0 1rem 1rem; height: calc(100vh - var(--header-h, 3rem)); height: calc(100dvh - var(--header-h, 3rem)); }
 .split > :not(.splitter) { min-width: 0; min-height: 0; overflow: auto; }
 .detail { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; }
+.detail-back { display: none; }
+.detail #detail-content { min-width: 0; }
 .detail .dhead h2, .detail .prompt, .detail .report, .detail ol.timeline { max-width: 110ch; }
 .splitter { position: relative; display: flex; justify-content: center; cursor: col-resize; touch-action: none; border-radius: 4px; outline: none; }
 .splitter::before { content: ""; width: 1px; background: var(--line); }
@@ -388,6 +390,15 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
   .gpu .pop button, button { min-height: 44px; }
   input, textarea, select { font-size: 16px; }
   .split { padding: 0 .5rem .5rem; }
+  #view-board.phone-detail { display: block; position: relative; }
+  #view-board.phone-detail > #board, #view-board.phone-detail > .splitter { display: none; }
+  #view-board.phone-detail > #detail { width: 100%; height: 100%; min-height: 0; overflow: auto; border: 0; border-radius: 0; padding: .5rem; }
+  #view-board.phone-detail .detail-back { position: sticky; top: 0; z-index: 1; display: inline-flex; align-items: center; justify-content: center; min-height: 44px; margin: 0 0 .4rem; background: var(--panel); }
+  #detail-content .subtabs { display: flex; overflow-x: auto; }
+  #detail-content .subtabs button { flex: 1 0 auto; min-height: 44px; }
+  #detail-content .actions, #detail-content .reply, #detail-content .choices { display: flex; flex-wrap: wrap; gap: .4rem; }
+  #detail-content button, #detail-content a { min-height: 44px; }
+  #detail-content .term { max-width: 100%; }
   .usage { padding-inline: .5rem; }
   .panel { padding: clamp(.65rem, 3vw, 1rem); }
   .metergrid { grid-template-columns: minmax(0, 1fr); }
