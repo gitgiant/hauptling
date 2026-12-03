@@ -1,5 +1,4 @@
-- Cause: a clone the old broker was still running could be cut mid-way by the new broker's fresh clone (rm -rf, then clone in place).
-- Fix: `fresh` (localAdapter and hostAdapter) clones into a sibling `<dir>.cloning-<rand>`, then rm the place and rename in; the temp dir is removed in `finally`.
-- A recovered start at step `cloning` (no work yet) clones again; one retry is made if that clone fails (core.mjs continueStart).
-- Tests: clone.test.mjs (fresh over a half-made clone leaves no temp dir; hostAdapter call sequence updated), spawn-recover.test.mjs (recovery at cloning step clones once and the start goes on).
-- Not covered: the retry branch itself (failing clone) — no test injects a clone failure.
+- Race fix (2): a dependent whose start branch is gone from origin falls back to base only when GitHub shows the dependency merged and base contains its merge commit (or its reported sha); otherwise the spawn fails naming the dependency and branch.
+- Race fix (1): a dependent waits while a dependency's merge is in flight (`landing.merging`); it starts once the merge is recorded. Stacked dependents on unmerged heads are unchanged (they start on `cleared` when no merge is running).
+- Test choice: spawn takes no start_from, so the tests set it in the DB and kill a blocker to start the queued dependent through the real clone path.
+- The in-flight guard has no direct test; a failed merge leaves dependents waiting until the next start pass.
