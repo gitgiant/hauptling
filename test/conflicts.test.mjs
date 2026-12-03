@@ -301,3 +301,23 @@ test('gate fails twice after rebaser resolution → first failure spawns another
   assert.equal(s.row().state, 'working', 'implementer woken after 2nd gate failure');
 });
 
+test('fresh rebaser skips delegator max_agents when at cap', async () => {
+  const s = await setup({
+    seed: { 'src/app.mjs': 'export const v = 0;\n' },
+    mine: { 'src/app.mjs': 'export const v = 1;\n' },
+    theirs: { 'src/app.mjs': 'export const v = 2;\n' },
+  });
+  const { delegator } = s.row();
+  const { id: busy } = await s.core.call('spawn', { brief: 'other task', vendor: 'codex', mode: 'cheapest' });
+  await settle(6);
+  assert.equal(s.row(busy).state, 'working', 'other worker is active');
+  s.db.prepare('UPDATE delegators SET max_agents = 1 WHERE id = ?').run(delegator);
+
+  await s.core.call('report', { text: 'done' }, s.who);
+  await settle(8);
+  const rbs = s.rebasers();
+  assert.equal(rbs.length, 1, 'rebaser spawned despite max_agents = 1');
+  assert.equal(rbs[0].state, 'working', 'rebaser started immediately (skipped max_agents)');
+});
+
+
