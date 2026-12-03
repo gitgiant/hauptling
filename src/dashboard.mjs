@@ -626,15 +626,11 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const all = logins(slotNames, VENDOR_LIST);
     const signedIn = new Map(all.map(l => [`${l.slot}:${l.vendor}`, l.ok]));
     const keyOf = new Map(all.filter(l => l.key).map(l => [l.vendor, l.key]));
-    const rows = db.prepare('SELECT * FROM slot_usage ORDER BY at DESC').all();
     // A slot runs one worker per vendor: key by both, or a codex worker would hide the claude one on the same slot.
     const busy = new Map(db.prepare(`SELECT slot, id, vendor FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND ${A.sql.active()}`).all().map(r => [`${r.slot}:${r.vendor}`, r.id]));
     const summary = core.usageSummary?.();
     const bySummary = new Map((summary?.vendors || []).map(v => [v.vendor, v]));
-    // One account per vendor (signed in on every slot, or one API key): the newest reading of each window, from any slot.
     const vendors = VENDOR_LIST.map(vendor => {
-      const latest = new Map();
-      for (const r of rows) if (r.vendor === vendor && !latest.has(r.window)) latest.set(r.window, { window: r.window, used_pct: r.used_pct, resets_at: r.resets_at, at: r.at, slot: r.slot });
       const sv = bySummary.get(vendor);
       return {
         vendor,
@@ -648,7 +644,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         budget: core.budgetState?.(vendor) || null, // API first, then the plan: { usd, spent, stop_at, until, … }
         up_to: core.ceiling?.(vendor) || null, // the key pays for models up to this tier: { tier, name }
         out_of_credit: core.keyOut?.(vendor) || null, // the API refused the key: { at, until }
-        limits: [...latest.values()],
+        limits: sv?.limits || [],
         refresh: core.lastRefresh?.(vendor) || null, // the Refresh button's last result: { status, note, at }
         // One row per sign-in (PRD "Shared sign-ins"): the slot that holds it, busy while any slot using it runs a worker.
         signins: { count: Math.min(host.signins?.(vendor) ?? slotNames.length, slotNames.length), max: slotNames.length, adjustable: Boolean(host.setSignins) },
@@ -661,15 +657,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         })),
       };
     });
-    // With satellites: their readings under each vendor (labelled by host), and the Hosts panel.
     const sats = hub && satellites().length ? hub.list() : [];
-    if (sats.length) {
-      for (const v of vendors) {
-        v.hosts = sats.map(h => ({ host: h.name, online: h.online, limits: (Array.isArray(h.capabilities?.usage) ? h.capabilities.usage : [])
-          .filter(l => l?.vendor === v.vendor && typeof l.used_pct === 'number').map(({ window, used_pct, resets_at, at }) => ({ window, used_pct, resets_at, at })) }))
-          .filter(x => x.limits.length);
-      }
-    }
     // Vendor `local` (pi workers, PRD "Local models" phase 2): its own card, not a paid vendor (no sign-ins or windows).
     const chips = local?.chips() || [];
     const localVendor = chips.length || core.vendorOff('local') ? { vendor: 'local', enabled: !core.vendorOff('local'), endpoints: chips } : null;

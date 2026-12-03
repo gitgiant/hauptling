@@ -79,12 +79,12 @@ const screen = { text: Array.from({ length: 40 }, (_, i) => `✓ step ${i}: ${TI
 
 // The fake data goes into the page itself (stub EventSource and fetch that answer in microtasks), so it is
 // rendered before the load event: headless --screenshot fires then, and --virtual-time-budget hangs on WSL Edge.
-// --hosts: two satellites (one offline), host chips, the Hosts panel and per-host usage.
+// --hosts: two satellites (one offline), host chips, the Hosts panel and one window read on a satellite.
 if (process.argv.includes('--hosts')) {
   board.hosts = [{ name: 'hub', online: true, lost: false }, { name: 'gpu-box', online: true, lost: false }, { name: 'laptop', online: false, lost: false }];
   board.agents.forEach((a, i) => { a.host = ['hub', 'gpu-box', 'laptop'][i % 3]; });
   for (const a of board.agents.filter(x => x.host === 'laptop' && !x.ended)) { a.host_state = 'offline'; a.headline = 'Host offline: laptop'; }
-  usage.vendors[0].hosts = [{ host: 'gpu-box', online: true, limits: [{ window: '5h', used_pct: 64, resets_at: ago(-40) }, { window: '7d', used_pct: 30, resets_at: ago(-4000) }] }];
+  usage.vendors[0].limits[0] = { window: '5h', used_pct: 64, resets_at: ago(-40), at: ago(2), host: 'gpu-box' };
   usage.hosts = [
     { name: 'gpu-box', online: true, revoked: false, lost: false, lastSeen: ago(0.3), vendors: { claude: ['hl-w1', 'hl-w2'], codex: ['hl-w1'] }, free: { claude: 1, codex: 1 }, gpu: true, maxWorkers: 6, workers: 3, pendingCommands: 0, revoke: 'hauptling satellite revoke gpu-box' },
     { name: 'laptop', online: false, revoked: false, lost: false, lastSeen: ago(25), vendors: { claude: ['hl-w1'] }, free: { claude: 0 }, gpu: false, maxWorkers: 2, workers: 1, pendingCommands: 2, revoke: 'hauptling satellite revoke laptop' },

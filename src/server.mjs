@@ -104,10 +104,10 @@ export function brokerHandler({ core, hub, dash, local = null, adminToken, log =
   };
 }
 
-/** A satellite's newest usage reading per vendor and window, for the hub's Usage page (part 3). */
+/** A satellite's newest local usage reading per vendor and window, for the hub's shared account readings. */
 export const usageReadings = (db) => {
   const seen = new Set();
-  return db.prepare('SELECT vendor, window, used_pct, resets_at, at FROM slot_usage ORDER BY at DESC').all()
+  return db.prepare('SELECT vendor, window, used_pct, resets_at, at FROM slot_usage ORDER BY at DESC, used_pct DESC').all()
     .filter(r => !seen.has(`${r.vendor}:${r.window}`) && seen.add(`${r.vendor}:${r.window}`)).slice(0, 30);
 };
 
