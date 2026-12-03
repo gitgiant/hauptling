@@ -43,9 +43,9 @@ const noSpawn = () => assert.fail('spawned a second broker');
 
 test('a live broker that answers /health only after 5 s is waited for, not replaced', async (t) => {
   const child = await fakeBroker(t, 5000);
-  const t0 = Date.now();
+  const t0 = performance.now();
   assert.equal((await ensureBroker({ spawn: noSpawn })).pid, child.pid);
-  assert.ok(Date.now() - t0 >= 4000);
+  assert.ok(performance.now() - t0 >= 4000);
 });
 
 test('a live broker that stays unresponsive is reported with its pid and not replaced', async (t) => {
