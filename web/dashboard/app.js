@@ -1398,7 +1398,7 @@ async function loadUsage() {
   } catch (e) { if (state.view === 'usage') toast(e.message, true); }
   finally { usageTimer = setTimeout(loadUsage, state.view === 'usage' ? 15e3 : 30e3); }
 }
-/** Vendor `local`: pi workers on the local endpoints (tier 0, free, one per endpoint); no sign-ins, no usage windows. */
+/** Vendor `local`: pi workers on the local endpoints; no sign-ins, no usage windows. */
 function localVendorCard(v) {
   const on = v.enabled !== false;
   return h('section', { class: 'vendor' },
@@ -1408,11 +1408,11 @@ function localVendorCard(v) {
       h('button', { 'aria-label': `${on ? 'Disable' : 'Enable'} local`,
         title: on ? 'No new local workers; running ones and those queued for it by name keep going.' : 'Easy tasks may go to a local worker again.',
         onclick: () => setVendor('local', !on) }, on ? 'Disable' : 'Enable')),
-    h('p', { class: 'resets', text: 'Tier 0, $0, no usage windows. Easy tasks go here first while an endpoint is up; one worker per endpoint. Pause: hauptling local pause' }),
+    h('p', { class: 'resets', text: 'Local workers have no usage windows or token charges. Pause with hauptling local pause.' }),
     v.endpoints.length ? v.endpoints.map(e => h('div', { class: 'slotrow' },
       h('span', { class: 'mono', text: e.name }),
       h('span', { class: e.state === 'up' ? 'ok' : 'no', title: e.error || null, text: e.state }),
-      h('span', { class: 'resets', text: e.worker ? `worker: ${e.worker}` : 'no worker' })))
+      h('span', { class: 'resets', title: e.worker_ids?.join(', ') || e.worker, text: `${e.workers_used ?? Number(Boolean(e.worker))}/${e.workers ?? 1} worker slots` })))
     : h('p', { class: 'resets', text: 'No local endpoints. Add one: hauptling local add NAME URL' }));
 }
 /** "up to sonnet (tier 2)" for a vendor whose API key has a ceiling. */
@@ -1476,7 +1476,7 @@ function renderUsageBar(u) {
       : e.state === 'down' ? `down${e.error ? ` (${e.error})` : ''}: jobs take their fallback` : e.state === 'paused' ? 'paused: jobs take their fallback. Resume: hauptling local unpause' : 'not checked yet')
       + (decided ? `\nDecisions, last 24 h:${decided}` : '');
     chips.push(h('span', { class: `uchip local ${e.state === 'down' ? 'full' : ''}${e.state === 'paused' ? ' off' : ''}`, title: `local endpoint ${e.name}: ${tip}` },
-      h('span', { class: 'vname', text: e.name }), h('span', { class: 'vnone', text: e.state })));
+      h('span', { class: 'vname', text: e.name }), h('span', { class: 'vnone', text: `${e.state} · ${e.workers_used ?? Number(Boolean(e.worker))}/${e.workers ?? 1}` })));
   }
   const t = u.spend.total;
   chips.push(h('span', { class: 'uchip spend', title: t ? `Spend, last 30 days: ${t.agents} agents · ${kfmt(t.tokens_in)} in / ${kfmt(t.tokens_out)} out tokens` : 'No spend recorded yet', text: t ? money(t.cost_usd, t.estimated > 0) : '$0' }));
