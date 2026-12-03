@@ -485,6 +485,58 @@ test('verdict severities: a gap needs one; old gaps without one are blocking; in
   assert.match(goals.followupBrief({ id: 'g_1', title: 'Thing', spec: '# Thing' }, [{ id: 'R3', reason: 'odd wording' }]), /minor gaps[\s\S]*- R3: odd wording[\s\S]*# Thing/);
 });
 
+test('small-fix incremental final review: broker collects the prior-to-current diff and delivers it in the verifier brief', async () => {
+  const mergeAll = async (t, planId) => {
+    for (let round = 0; round < 5; round++) {
+      const working = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND role = 'impl' AND state = 'working'").all(planId);
+      if (!working.length) break;
+      for (const { id } of working) {
+        await t.core.call('report', { text: 'done' }, t.as(id)); await settle();
+        await t.runTests();
+        const rv = t.row(id).reviewer;
+        if (rv) { await t.core.call('review.submit', { verdict: 'approve' }, t.as(rv)); await settle(); }
+        await t.core.poll(); await settle();
+      }
+    }
+    await t.runTests();
+  };
+  const verifierOf = (t, goal) => JSON.parse(t.goal(goal).final).verifier;
+
+  const t = await setup();
+  const r = await planned(t);
+  await t.stop(r.planner);
+  const planId = t.goal(r.goal).plan;
+  await mergeAll(t, planId);
+  t.db.prepare("UPDATE agents SET usage = ? WHERE plan = ? AND role = 'impl'").run(JSON.stringify({ cost_usd: 0.05, tokens_in: 1000, tokens_out: 100 }), planId);
+  const gateSha = JSON.parse(t.goal(r.goal).final).sha;
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: false, severity: 'blocking', reason: 'answers 500 on empty input' }, { id: 'R2', met: false, severity: 'minor', reason: 'label cut on narrow screens' }] }, t.as(verifierOf(t, r.goal))); await settle();
+
+  const p = plan();
+  p.tasks.push({ name: 'empty', goal: 'Answer 400 on empty input', paths: ['src/api/**'], dependsOn: ['api'], covers: ['R1'], difficulty: 'easy', vendor: 'claude', model: 'haiku-5-5' });
+  await t.core.call('goal.submit', { plan: p }, t.as(t.goal(r.goal).planner)); await settle();
+  const fix = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'empty'").get(planId).id;
+  assert.equal(t.row(fix).review, 0);
+  const moved = t.clones.land({ 'fix.txt': 'status 400 on empty\n' });
+  await mergeAll(t, planId);
+  assert.equal(t.row(fix).reviewer, null, 'small-fix round skips task review');
+  assert.equal(t.row(fix).state, 'merged');
+
+  const range = `${gateSha.slice(0, 12)}..${moved.slice(0, 12)}`;
+  const brief = t.host.inputs.filter(x => x.includes('# Final review of goal')).at(-1);
+  assert.match(brief, /\(incremental\)/);
+  assert.match(brief, /- R1 \(The API answers\): answers 500 on empty input/);
+  assert.ok(brief.includes(`git diff ${range}`), 'brief names the prior-to-current diff range');
+  assert.ok(brief.includes(`## The change (\`git diff ${range}\`)`), 'brief embeds the incremental diff heading');
+  assert.match(brief, /fix\.txt/, 'collected diff includes the landed fix file');
+  assert.match(brief, /\+status 400 on empty/, 'collected diff includes the landed change');
+  assert.doesNotMatch(brief, /Not included \(/, 'diff was collected rather than falling back');
+  assert.doesNotMatch(brief, /## Spec/);
+
+  await t.core.call('goal.verdict', { verdict: [{ id: 'R1', met: true, reason: 'answers 400 now' }] }, t.as(verifierOf(t, r.goal))); await settle();
+  assert.equal(t.goal(r.goal).state, 'done');
+  assert.deepEqual(JSON.parse(t.goal(r.goal).review).followup.gaps.map(x => x.id), ['R2']);
+});
+
 test('point estimates: medians per model and difficulty per vendor, the $ fallback, total caps and wording', () => {
   const history = [
     { vendor: 'claude', model: 'm', difficulty: 'easy', usd: 1, p5: 4, pw: 1 }, { vendor: 'claude', model: 'm', difficulty: 'easy', usd: 1, p5: 6, pw: 1 }, { vendor: 'claude', model: 'm', difficulty: 'easy', usd: 1, p5: 20, pw: 3 },

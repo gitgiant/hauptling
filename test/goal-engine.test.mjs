@@ -14,6 +14,7 @@ import { createAgents } from '../src/agents.mjs';
 import { loadModels } from '../src/models.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import * as goals from '../src/goals.mjs';
+import { rankVendors as balanceRank } from '../src/balance.mjs';
 import { createCore, createEmitter } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { tempClones } from './clone-fixture.mjs';
@@ -36,7 +37,7 @@ const samplePlan = (extra = {}) => ({
 /**
  * Goal engine alone, with in-memory SQLite and fakes for spawn, respawn, cleanup, rework, mail, plans, tests and GitHub.
  */
-function setupEngine({ models = () => loadModels(join(tmpdir(), 'none.json')), settings: raw = {}, baseSha = 'b'.repeat(40), notes = {}, github: ghExtra = {} } = {}) {
+function setupEngine({ models = () => loadModels(join(tmpdir(), 'none.json')), settings: raw = {}, baseSha = 'b'.repeat(40), notes = {}, github: ghExtra = {}, rankVendors } = {}) {
   const db = openDb(':memory:');
   const bus = new EventEmitter();
   const settings = staticSettings(raw);
@@ -158,6 +159,7 @@ function setupEngine({ models = () => loadModels(join(tmpdir(), 'none.json')), s
 
   const engine = goals.createGoalEngine({
     db, bus, cfg: () => settings.get(), models, agents,
+    ...(rankVendors ? { rankVendors } : {}),
     spawn: async (opts) => { const id = makeAgent(opts); spawns.push({ id, ...opts }); return { id }; },
     respawn: async (a) => { const id = makeAgent({ delegator: a.delegator, repo: a.repo, base: a.base, brief: a.brief, title: a.title }); respawns.push({ from: a.id, id }); return { id }; },
     cleanup: async (a, state) => { cleanups.push([a.id, state]); if (!A.ended(row(a.id))) agents.end(a.id, state); },
@@ -755,4 +757,87 @@ test('core emit reactor order: exact registration order and live behavioral orde
   assert.match(locRow.text, /escalating to a paid vendor/);
   assert.equal(JSON.parse(locRow.data).noRule, true);
   assert.equal(locRow.quiet, 1);
+});
+
+test('vendor ranking: taskTargets estimates and final reviewer selection follow headroom rank', async () => {
+  const resets = new Date(Date.now() + 2 * 3600e3).toISOString();
+  const makeRank = (readings, settings) => (opts) => balanceRank({ settings, readings, now: Date.now(), ...opts });
+  const seedHistory = (db, plannerId) => {
+    for (const [id, vendor, model] of [['h_c', 'claude', 'haiku-5-5'], ['h_x', 'codex', 'gpt-6.2-astra-low']]) {
+      db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, test_writer, state, token, created_at, updated_at, role, difficulty, usage, points_5h, points_week)
+        SELECT ?, delegator, ?, ?, repo, base, branch, brief, title, 0, 'merged', ?, created_at, updated_at, 'impl', 'easy', ?, 40, 4 FROM agents WHERE id = ?`)
+        .run(id, vendor, model, `tok-${id}`, JSON.stringify({ cost_usd: 1, tokens_in: 100, tokens_out: 10 }), plannerId);
+    }
+  };
+  const unpinnedPlan = samplePlan({
+    requirements: [{ id: 'R1', text: 'The API answers' }],
+    tasks: [{ name: 'api', goal: 'Add it', paths: ['src/api/**'], covers: ['R1'], difficulty: 'easy' }],
+  });
+
+  // 1. taskTargets: claude is at 60% used (lower headroom pace) while codex is at 10% (higher pace).
+  // Even with rr_vendor = 'codex' (old round-robin would pick claude first), ranking picks codex.
+  const readings1 = [
+    { vendor: 'claude', window: '5h', used_pct: 60, resets_at: resets },
+    { vendor: 'codex', window: '5h', used_pct: 10, resets_at: resets },
+  ];
+  const s1 = setupEngine({ models: noAgy, rankVendors: makeRank(readings1, {}) });
+  const r1 = await s1.startGoal({ budget: 'claude:30pt/total,codex:100pt/total' }, null);
+  s1.db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES ('rr_vendor', 'codex')").run();
+  seedHistory(s1.db, r1.planner);
+  const admitted = await s1.engine.submit(s1.as(r1.planner), { plan: unpinnedPlan });
+  assert.equal(admitted.status, 'started', 'charged against codex (100pt), not claude (30pt)');
+  assert.match(s1.engine.status({ goal: r1.goal }).estimate, /40 codex 5h points/);
+
+  // Flip the caps: codex is capped at 30pt (still in room because 0 spent so far), so charging codex refuses.
+  const s2 = setupEngine({ models: noAgy, rankVendors: makeRank(readings1, {}) });
+  const r2 = await s2.startGoal({ budget: 'codex:30pt/total,claude:100pt/total' }, null);
+  s2.db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES ('rr_vendor', 'codex')").run();
+  seedHistory(s2.db, r2.planner);
+  await assert.rejects(s2.engine.submit(s2.as(r2.planner), { plan: unpinnedPlan }), /≈ 40 codex points, over the 30 left/);
+
+  // 2. goalVerify: codex is at 70% while agy is at 10% (and gemini is allowed for hard tasks).
+  // Old vendorsAfter(m, 'claude') picked codex first; headroom ranking picks agy.
+  const readings2 = [
+    { vendor: 'codex', window: '5h', used_pct: 70, resets_at: resets },
+    { vendor: 'agy', window: '5h', used_pct: 10, resets_at: resets },
+  ];
+  const hardSettings = { hard: ['claude', 'codex', 'gemini'] };
+  const s3 = setupEngine({ settings: hardSettings, rankVendors: makeRank(readings2, hardSettings) });
+  const r3 = await s3.startGoal({}, samplePlan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [samplePlan().tasks[0]] }));
+  s3.agents.merge(s3.taskOf(r3.goal, 'api').id, { sha: 'a'.repeat(40) });
+  await s3.feed(r3.goal, null, 'plan-done', 'done');
+  await s3.engine.jobResult(s3.testJobs.at(-1).id, { sha: 'b'.repeat(40), status: 'pass', passed: 1, failed: 0, failures: [] });
+  const verifier3 = s3.row(JSON.parse(s3.goal(r3.goal).final).verifier);
+  assert.equal(verifier3.vendor, 'agy', 'final reviewer picks higher-headroom agy over codex');
+
+  // When every non-claude vendor is in reserve, goalVerify falls back to claude's planner model.
+  const readingsReserve = [
+    { vendor: 'codex', window: '5h', used_pct: 90, resets_at: resets },
+    { vendor: 'agy', window: '5h', used_pct: 90, resets_at: resets },
+    { vendor: 'agy', window: '3p-5h', used_pct: 90, resets_at: resets },
+  ];
+  const s4 = setupEngine({ settings: hardSettings, rankVendors: makeRank(readingsReserve, hardSettings) });
+  const r4 = await s4.startGoal({}, samplePlan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [samplePlan().tasks[0]] }));
+  s4.agents.merge(s4.taskOf(r4.goal, 'api').id, { sha: 'a'.repeat(40) });
+  await s4.feed(r4.goal, null, 'plan-done', 'done');
+  await s4.engine.jobResult(s4.testJobs.at(-1).id, { sha: 'b'.repeat(40), status: 'pass', passed: 1, failed: 0, failures: [] });
+  const verifier4 = s4.row(JSON.parse(s4.goal(r4.goal).final).verifier);
+  assert.equal(verifier4.vendor, 'claude');
+
+  // 3. Broker wiring: createCore passes live balanceOpts/rankVendors into createGoalEngine.
+  const coreDb = openDb(':memory:');
+  const core = createCore({
+    db: coreDb, host: fakeHost(), settings: staticSettings({ hard: ['claude', 'codex', 'gemini'] }), clone: tempClones().clone,
+    github: fakeGithub(), keys: { ...keyStore, getKey: () => null, getBudget: () => null },
+    models: noAgy, saveVendor: () => {}, workerUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN',
+  });
+  coreDb.prepare("INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', 'claude', '5h', 60, ?, ?), ('hl-w1', 'codex', '5h', 10, ?, ?)")
+    .run(resets, nowIso(), resets, nowIso());
+  coreDb.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES ('rr_vendor', 'codex')").run();
+  const gCore = await core.call('goal.start', { spec: '# Thing\n\nBuild it', repo: 'gitgiant/demo', budget: 'claude:30pt/total,codex:100pt/total' });
+  await flush(10);
+  seedHistory(coreDb, gCore.planner);
+  const coreSub = await core.call('goal.submit', { plan: unpinnedPlan }, { role: 'agent', agent: gCore.planner });
+  assert.equal(coreSub.status, 'started', 'broker estimate uses live headroom rank (codex), admitting the plan');
+  assert.match((await core.call('goal.status', { goal: gCore.goal })).estimate, /40 codex 5h points/);
 });

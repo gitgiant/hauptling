@@ -16,6 +16,7 @@ import { runHostJob } from './host-runner.mjs';
 import * as sessions from './sessions.mjs';
 import { hostSources, slotSources } from './improve.mjs';
 import { PROBE } from './usage-refresh.mjs';
+import { detectClaudePlan, detectCodexPlan } from './balance.mjs';
 import { hostSettings } from './settings.mjs';
 
 /*
@@ -615,6 +616,19 @@ export function signinStamp(slot, vendor, dir = vendorRoot(slot, vendor)) {
 }
 
 /**
+ * Plan type from a slot's sign-in file (PRD "Balancing by headroom"), reading only the plan fields
+ * (claude `subscriptionType`/`rateLimitTier`, codex `chatgpt_plan_type`). Never logs or returns tokens.
+ */
+export function slotPlan(slot, vendor, dir = vendorRoot(slot, vendor)) {
+  if (vendor !== 'claude' && vendor !== 'codex') return null;
+  try {
+    const p = join(dir, CREDS[vendor]);
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    return vendor === 'claude' ? detectClaudePlan(j) : detectCodexPlan(j);
+  } catch { return null; }
+}
+
+/**
  * Signs a slot out of a vendor: removes its credential file (nothing else; settings and sessions stay), so the
  * next sign-in asks for an account. Returns whether it was signed in.
  */
@@ -1049,6 +1063,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     signinSlot: (slot, vendor) => signinSlot(slot, vendor),
     /** When the credential file a worker slot uses was last written (ms), or null when it is missing or empty. */
     signinStamp: (slot, vendor) => signinStamp(slot, vendor),
+    /** Plan type detected from a signed-in slot's credential file (claude/codex), or null. */
+    slotPlan: (slots, vendor) => { for (const s of slots) { const p = slotPlan(s, vendor); if (p) return p; } return null; },
     signins: (vendor) => signins(vendor),
     setSignins,
 

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import { trends, trendsText, bucketStart } from '../src/trends.mjs';
-import { chartLayout, inbox, stateCounts, improveWorkers, waitingCount } from '../web/dashboard/improve.js';
+import { chartLayout, inbox, stateCounts, improveWorkers, waitingCount, countLabel, proposalDetail } from '../web/dashboard/improve.js';
 
 // Self-improvement loop, part C: trend series, judge separation, fix markers, the inbox and the loop's workers.
 const AT = Date.parse('2026-12-20T00:00:00.000Z');
@@ -109,12 +109,23 @@ test('inbox sorted by evidence count; the loop\'s workers, those needing someone
   const board = { agents: [a('1'), a('2', { state: 'blocked' }), a('3', { state: 'failed' }), a('4', { ask: { id: 1 } }), a('5', { state: 'merged' }), a('6', { delegator: 'd_1', state: 'blocked' })] };
   assert.deepEqual(improveWorkers(board).map(x => x.id), ['2', '3', '4', '1']);
   assert.equal(waitingCount(board), 3);
+  assert.equal(countLabel({ count: 3, merged_at: null, before_fix: null, since_fix: null }), '3×');
+  assert.equal(countLabel({ count: 3, merged_at: day(5), before_fix: 2, since_fix: 1 }), '2 before fix · 1 since fix');
+  const h = (tag, attrs = {}, ...kids) => ({ tag, attrs, kids: kids.flat().filter(Boolean) });
+  const find = (n, tag) => (n?.tag === tag ? n : (n?.kids || []).map(k => find(k, tag)).find(Boolean));
+  const base = { id: 'ip_1', state: 'open', count: 2, failure_mode: 'f', cause: 'c', suggested: 's', target: 'r', difficulty: 'easy', rubric: 'efficiency', evidence: [{ agent: 'a', excerpt: 'x' }, { agent: 'b', excerpt: 'y' }] };
+  assert.equal(find(proposalDetail(h, base, { act: () => {}, open: () => {} }), 'h4').attrs.text, 'Evidence (2)');
+  assert.equal(find(proposalDetail(h, { ...base, state: 'watching', merged_at: day(5), before_fix: 2, since_fix: 0 }, { act: () => {}, open: () => {} }), 'h4').attrs.text, 'Evidence (2: 2 before fix · 0 since fix)');
 });
 
 test('dashboard routes: proposals, detail, trends, approve/reject actions; prompts are packaged', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hl-imp-'));
   const s = store(openDb(join(dir, 'h.db')));
   s.proposal('ip_aaaaaa', null, { state: 'open', count: 2 });
+  s.proposal('ip_merged', day(5), { state: 'watching', count: 3 });
+  s.db.prepare("INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, created_at, updated_at) VALUES ('b_before', 'd', 'claude', 'm', 'r', 'main', 'b1', 'x', 't', 'killed', 'tok1', ?, ?), ('b_after', 'd', 'claude', 'm', 'r', 'main', 'b2', 'x', 't', 'killed', 'tok2', ?, ?)")
+    .run(day(2), day(2), day(6), day(6));
+  s.db.prepare("INSERT INTO proposal_evidence (proposal, agent, rubric, excerpt, at) VALUES ('ip_merged', 'b_before', 'efficiency', 'before', ?), ('ip_merged', 'b_after', 'efficiency', 'again', ?)").run(day(2), day(6));
   s.db.prepare("INSERT INTO events (delegator, agent, kind, text, at) VALUES ('improve', 'w', 'failed', 'w failed to start', ?)").run(day(2));
   const calls = [];
   const core = { call: async (n, b) => { calls.push([n, b]); return {}; } };
@@ -127,10 +138,17 @@ test('dashboard routes: proposals, detail, trends, approve/reject actions; promp
     return { code: res.code, json: JSON.parse(res.body) };
   };
   const panel = (await req('/dash/improve')).json;
-  assert.deepEqual(panel.proposals.map(p => p.id), ['ip_aaaaaa']);
+  assert.deepEqual(panel.proposals.map(p => p.id).sort(), ['ip_aaaaaa', 'ip_merged']);
+  const openP = panel.proposals.find(p => p.id === 'ip_aaaaaa');
+  const mergedP = panel.proposals.find(p => p.id === 'ip_merged');
+  assert.deepEqual([openP.before_fix, openP.since_fix], [null, null]);
+  assert.deepEqual([mergedP.merged_at, mergedP.before_fix, mergedP.since_fix], [day(5), 2, 1]);
   assert.equal(panel.events[0].kind, 'failed');
   const d = (await req('/dash/improve/proposal/ip_aaaaaa')).json;
   assert.equal(d.evidence[0].known, false);
+  assert.deepEqual([d.before_fix, d.since_fix], [null, null]);
+  const dm = (await req('/dash/improve/proposal/ip_merged')).json;
+  assert.deepEqual([dm.before_fix, dm.since_fix], [2, 1]);
   assert.equal((await req('/dash/improve/proposal/ip_nope')).code, 400);
   assert.equal((await req('/dash/improve/trends?role=impl')).json.agents, 0);
   assert.equal((await req('/dash/do/improve.approve', 'POST', { proposal: 'ip_aaaaaa' })).code, 200);

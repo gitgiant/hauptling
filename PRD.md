@@ -1110,6 +1110,13 @@ Decided by the user (design interview, 2026-12-02). The rotation was round robin
 - **API billing:** API-billed vendors only when every allowed plan vendor is in its reserve, or when pinned.
 - **Shown:** each spawn's line gives the scores it chose between; `hauptling usage` shows pace and reserve per window, and the plan type.
 
+**Decided while building (2026-12-02):**
+- Deprecated `headroomPct` stays as an alias in `src/settings.mjs` (when set without `reserve`, sets every vendor's reserve to `100 − headroomPct`) so existing `config.json` files keep working.
+- Unmeasured windows/pools score `1.0` (on pace); score ties break by round-robin order (`rr_vendor`) on new spawns, and by keeping the current vendor when re-scoring a queued task so ties never cause pointless renames.
+- `agy`'s `3p` (Claude/GPT) pool joins auto-balancing when Gemini is disallowed (e.g., `hard` excludes `gemini`, so Opus on agy still runs as `claude`), when `3p` readings exist, or for reviewers (cheapest at tier).
+
+**Built (2026-12-02):** `src/balance.mjs` (pure pace scoring, reserve/hard/local-first/API-fallback/pin-move ranking, Claude/Codex/agy plan detection, `hauptling usage` formatter), `reserve`/`hard` settings in `src/settings.mjs`, local Qwen tier 1 in `src/local.mjs`, `slotPlan` in `src/docker.mjs`, core start-time re-scoring / reviewer scoring / `usage.summary` in `src/core.mjs`, `--force-vendor` + spawn scores + `hauptling usage` in `bin/hauptling.mjs` and `src/cliargs.mjs`, and `test/balance.test.mjs`.
+
 ## Lean fix rounds (2026-12-02)
 
 Decided by the user, 2026-12-02. A reported implementer woken for more work (review changes, a failed gate or CI, a rebase, mail) resumes its session with all its context: the Agents task (PR #110) went from $8.59 at its first report to $18.45, mostly from three fix rounds and a rebase at ~186k context per turn. Unlike a reviewer, a fixer needs the session's reasons (deliberate choices, the tests that matter), so it isn't simply restarted fresh.
@@ -1121,6 +1128,7 @@ Decided by the user, 2026-12-02. A reported implementer woken for more work (rev
 ## Proposal counts split at the fix (2026-12-02)
 
 Decided by the user, 2026-12-02. A watching proposal's count kept rising after its fix merged because the judge scores agents in batches after they end, and all the new evidence came from agents that started before the merge. Once a proposal's fix has merged, its count shows as "N before fix · M since fix" (by each evidence agent's start time against `merged_at`), in `improve list|show` and on the Improve tab; only "since fix" can reopen it (as today). Before a merge, one count as now.
+- **Built** (2026-12-02): `judge.proposalCounts(db, proposal)` splits distinct `proposal_evidence` agents at `merged_at` using `agentStart` (`> merged_at` → `since`, `<=` or unknown → `before`; `null` before merge); `listProposals` (now selecting `merged_at`) and `showProposal` attach `before_fix` and `since_fix`; `bin/hauptling.mjs` (`improveListText`, `proposalText`) and `web/dashboard/improve.js` (`countLabel`, `proposalDetail`) / `app.js` show `"N before fix · M since fix"` when `merged_at` is set, one count otherwise. Tests: `improve-judge`, `dashboard-improve`.
 
 ## Richer pi harness for local workers (2026-12-02)
 
@@ -1132,3 +1140,31 @@ Decided by the user, 2026-12-02. Local Qwen workers (pi) had pi's built-in tools
 4. **`read_many`:** a pi tool reading several files or line ranges in one call (bounded output), and a nudge after 4 turns in a row of a single read-only call.
 5. **Worked example:** `APPEND_SYSTEM.md` shows one good exploration step (one batched search, then ranged reads, then the edit) instead of only rules.
 - Judged on the next local tasks: turns, re-reads, input tokens and merge rate per task, against the ip_1343be case.
+
+## Dashboard: Needs you, flight strips, one fact once (2026-12-02)
+
+Decided by the user, 2026-12-02 (design interview). The Board answered "what is running" but not "what needs me": an agent's state was a coloured dot with the word on hover, questions looked like any other card, plan tasks showed twice (plan rows and cards), reviewers had cards of their own, and vendor, model and effort appeared three times in one detail header (id, meta line, branch), cost twice (live usage and the Spent line).
+
+- **Needs you:** a lane at the top of the Board. Always: the user's own waits (Allow merge on a hold, sign-in lost, a login or other prompt only the user can answer, every vendor at its reserve, proposals awaiting approval). A delegator's wait (worker question, review-stuck, failed agent) joins only once overdue (the 20-minute question escalation), marked "delegator hasn't answered". One list, computed by the broker, feeds every surface below.
+- **Alerts:** tab title `(N) Hauptling`, a dot on the favicon, and a browser notification per new item (permission asked once).
+- **CLI:** `hauptling wait` gets a `[needs-you]` event (the delegator relays it in one line); `hauptling status` lists the Needs-you items first.
+- **Step track:** each agent shows work › report › gate › review › merge with the current step lit and the time in that step ("gate 6m"); time in step comes from the agent's events.
+- **Plans hold their tasks:** the plan header shows title and "3/4 merged", its graph folded by default; its tasks' strips sit inside it, unstarted tasks as faint stubs. The plan's separate task rows go. Agents outside a plan stay below.
+- **Reviewers and test writers fold into their worker:** they are its review and tests steps ("review round 1 · approved"); clicking the step opens them. No card of their own.
+- **Story tab** in the detail pane: the run as steps (spawned, with vendor, model and the balancer's reason; report; gate result and duration; each review round with its summary; merge or rebase; cost per step), from what the broker already stores; no model is called. Opens on Story unless the agent is working (then Terminal). Events stays as the raw log.
+- **Usage bar:** per vendor, its worst window as a number ("claude 79% wk"), a tick at the reserve, colour by pace (spare / on pace / in reserve), and "next → agy" for where the next unpinned spawn goes; all from the balancer.
+- **One fact once** (strips and detail header):
+  - The agent id shows as its short suffix (`7997b`) beside a vendor badge; the full id only in the detail header's copy button and tooltips. Vendor, model and effort show once, as the badge plus "gemini 4 neon · high".
+  - The branch shows only when it isn't the default `hl/<id>`; the base only when it isn't the repo's default branch. The repo shows in the group header, not on strips or the detail header.
+  - Start time once, as "22m" (clock time on hover).
+  - Cost once: live usage and the report's spend line merge into one line ("context 12% · ~$0.71 · 125k in / 23k out · week +1 · 5h +5"); test rounds only when above 0; billing only when it is API (plan is the default).
+- **Look:** a full redesign in a "flight strips" direction (an air-traffic strip board): each agent a long strip tinted by its vendor, its step track reading across like a route; Needs you is the rack at the top; plans are strip holders; Recent a folded rack of dimmed finished strips; on a phone a strip's track shrinks to its current step. Dark and light themes stay. A static mock-up with real board data is approved by the user before the plan builds structure and look together.
+
+## Reset-aware balancing (2026-12-02)
+
+Decided by the user, 2026-12-02. With every enabled vendor in its reserve, queued work waited for "one to free up", but nothing acted at the moment a window reset: readings past `resets_at` only counted as reset when something next re-scored, and a vendor about to reset could lose a task to a worse one minutes before.
+
+- **Wake at resets:** the broker keeps a timer for the next known `resets_at` across all vendors' windows. When it fires it refreshes that vendor's usage reading (no model tokens), then re-scores every queued task and queued plan task: each moves (renamed as today) to the best vendor now, and those that can start, start. Same on enabling a vendor or a key.
+- **Wait for a near reset:** when choosing a vendor, a window in reserve that resets within `resetSoonMin` (config, default 15) is scored as it will be after the reset. If that vendor then wins, the task is queued for it ("waits for agy Gemini 5h reset at 16:53") rather than started on a worse vendor now; the reset timer starts it.
+- **Shown:** a queued task's line and `hauptling usage` name the reset it waits for; `hauptling usage` lists the next resets.
+- Running workers never move.

@@ -118,7 +118,7 @@ test('100% of a vendor account (reported from any slot): new spawns of that vend
   await core.call('delegator.start', { repo: 'gitgiant/demo', max: 5 });
   const future = new Date(Date.now() + 3600e3).toISOString();
   db.prepare("INSERT INTO slot_usage VALUES ('hl-w2', 'claude', '5h', 100, ?, ?)").run(future, future);
-  const c = await core.call('spawn', { brief: 'a', vendor: 'claude', mode: 'cheapest' });
+  const c = await core.call('spawn', { brief: 'a', vendor: 'claude', mode: 'cheapest', forceVendor: true });
   const x = await core.call('spawn', { brief: 'b', vendor: 'codex', mode: 'cheapest' });
   await settle();
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(c.id).state, 'queued', 'one account: hl-w1 and hl-w3 are just as exhausted');
@@ -168,7 +168,7 @@ test('API budget: API first until 90% of it is spent, then the plan; one warning
   assert.equal(toasts.length, 1, 'one warning per period');
   assert.match(toasts[0].title, /claude API budget 90%/);
   assert.match((await core.call('wait', { timeout: 0, all: true })).events.find(e => e.kind === 'api-budget').text, /new claude workers use your plan/);
-  const c = await core.call('spawn', { brief: 'c', vendor: 'claude', mode: 'cheapest' });
+  const c = await core.call('spawn', { brief: 'c', vendor: 'claude', mode: 'cheapest', forceVendor: true });
   await settle();
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(c.id).state, 'queued', 'budget used up and the plan at 100%: waits');
   db.prepare("DELETE FROM slot_usage").run();

@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { kvDel, kvGet, kvSet, tx } from './db.mjs';
 import * as A from './agents.mjs';
 import { effortFor, enabledVendors, findModel, isDisabled, pick, vendorsAfter } from './models.mjs';
+import { neededTier, rankVendors as balanceRank } from './balance.mjs';
 import { MAIL_MAX, bounded, githubSlug, hex, now, sanitizeModel } from './util.mjs';
 import { BATCH_RULES } from './reviewbrief.mjs';
 import { failureText } from './digest.mjs';
@@ -539,7 +540,7 @@ export function createGoalEngine(ctx) {
     agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id),
     delegatorRow = (id) => db.prepare('SELECT * FROM delegators WHERE id = ?').get(id),
     checkHost = () => {},
-    roomy = () => true,
+    rankVendors = (opts) => balanceRank({ settings: cfg(), readings: [], now: Date.now(), tieOrder: vendorsAfter(opts.cfg || models(), kvGet(db, 'rr_vendor')), ...opts }),
     spawn,
     respawn,
     cleanup,
@@ -933,22 +934,28 @@ ${footer}`;
   /** Each vendor's measured window points per $, from any worker with both. */
   const pointsPerUsd = () => pointRates(db.prepare('SELECT vendor, model, difficulty, usage, points_5h, points_week FROM agents WHERE usage IS NOT NULL AND (points_5h IS NOT NULL OR points_week IS NOT NULL) ORDER BY updated_at DESC LIMIT 500').all().map(historyRow));
   /**
-   * The vendor and model each task of a goal would start on, as spawn picks them; a task naming neither follows the
-   * rotation from its last vendor, over the vendors the goal's point caps leave room on (without advancing it).
+   * The vendor and model each task of a goal would start on, as spawn picks them; a task naming neither is ranked by
+   * headroom over the vendors the goal's point caps leave room on (without advancing the rotation).
    */
   function taskTargets(g, tasks) {
     const m = models();
     const room = goalRoom(g)?.room;
     let last = kvGet(db, 'rr_vendor');
     return new Map(tasks.map(t => {
-      const model = (v) => { try { return (t.model ? findModel(m, v, t.model) : pick(m, v, t.mode || (t.difficulty ? 'rule' : 'suggest'), t.difficulty || 'normal')).id; } catch { return null; } };
+      const mode = t.mode || (t.difficulty ? 'rule' : 'suggest');
+      const difficulty = t.difficulty || 'normal';
+      const model = (v) => { try { return (t.model ? findModel(m, v, t.model) : pick(m, v, mode, difficulty)).id; } catch { return null; } };
       let vendor = t.vendor || (t.model && impliedVendor(m, t.model));
+      let chosenModel = vendor ? model(vendor) : null;
       if (!vendor) {
-        const next = vendorsAfter(m, last);
-        vendor = next.find(v => (!room || room.includes(v)) && roomy(v, model(v))) || next[0];
-        last = vendor;
+        const tier = neededTier(m, { mode, difficulty, allowTier: Boolean(t.allowTier) });
+        const res = rankVendors({ cfg: m, tier, hard: difficulty === 'hard' || (tier != null && tier >= 3), mode, difficulty, allowTier: Boolean(t.allowTier), only: room || null, tieOrder: vendorsAfter(m, last) });
+        const picked = res.chosen || res.ranked[0];
+        vendor = picked?.vendor ?? vendorsAfter(m, last)[0];
+        chosenModel = picked?.model ?? (vendor ? model(vendor) : null);
+        if (vendor) last = vendor;
       }
-      return [t, vendor ? { vendor, model: model(vendor) } : null];
+      return [t, vendor ? { vendor, model: chosenModel } : null];
     }));
   }
   /** A plan's new tasks estimated in $ and tokens (estimatePlan), with `points` per vendor beside them. */
@@ -1382,15 +1389,15 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     return wakePlanner(g, `The final gate fails on ${g.base || 'base'} (${(fin.failing || []).join('; ') || 'tests'}); bisect named ${String(fin.culprit).slice(0, 8)}, and its fix task was lost twice (${kind}). Amend the plan with a task that fixes it.`);
   }
 
-  /** The final gate passed: a fresh reviewer (another vendor than the planner's if one has headroom) judges each requirement. */
+  /** The final gate passed: a fresh reviewer (another vendor than the planner's ranked by headroom) judges each requirement. */
   async function goalVerify(g) {
     g = goalRow(g.id);
     const fin = json(g.final, {});
     const commits = fin.commits?.length ? fin.commits : await goalCommits(g);
     const m = models();
-    const hard = (v) => { try { return pick(m, v, 'rule', 'hard'); } catch { return null; } };
-    const vendor = vendorsAfter(m, 'claude').filter(v => v !== 'claude').find(v => hard(v) && roomy(v, hard(v).id)) || 'claude';
-    const entry = vendor === 'claude' ? plannerModel(m, null) : hard(vendor);
+    const finalRes = rankVendors({ cfg: m, tier: 3, hard: true, exclude: ['claude'], review: true, allowTier: true, exactTier: false });
+    const vendor = finalRes.chosen?.vendor || 'claude';
+    const entry = vendor === 'claude' ? plannerModel(m, null) : findModel(m, vendor, finalRes.chosen.model);
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
     const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(g.id).n;
     agents.create({ id, delegator: g.id, vendor, model: entry.id, repo: g.repo, base: g.base || '', brief: g.spec, title: `Final review: ${g.title}`.slice(0, 72), role: 'verify', effort: effortFor(m, vendor, entry), want_host: 'hub', priority: front });

@@ -43,6 +43,41 @@ const signinCount = (v) => {
 };
 const text = (v) => (typeof v === 'string' && v.trim() ? { value: v.trim() } : { why: 'not text' });
 
+export const DEFAULT_RESERVE = { claude: 20, codex: 30, agy: 30 };
+export const DEFAULT_HARD = ['claude', 'codex', 'gemini'];
+const HARD_VENDORS = new Set(['claude', 'codex', 'gemini', 'agy']);
+
+/** Per-vendor reserve (% of each window, 0–100): `{ vendor: pct }` (omitted vendors keep their default) or one number for all. */
+const reserveMap = (v) => {
+  if (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) {
+    const r = number(0, 100)(v);
+    if (r.why) return r;
+    return { value: Object.fromEntries(Object.keys(DEFAULT_RESERVE).map(k => [k, r.value])) };
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return { why: 'not a { vendor: pct } map or number (0–100)' };
+  const ok = { ...DEFAULT_RESERVE };
+  const bad = [];
+  for (const [k, pct] of Object.entries(v)) {
+    const r = number(0, 100)(pct);
+    if (r.why) bad.push(k);
+    else ok[k] = r.value;
+  }
+  return bad.length ? { value: ok, why: `${bad.join(', ')}: not a number 0–100, ignored` } : { value: ok };
+};
+
+/** Vendors allowed for hard tasks: non-empty list of claude, codex, gemini (agy Gemini) or agy. */
+const hardList = (v) => {
+  if (!Array.isArray(v)) return { why: 'not a list' };
+  const ok = [], bad = [];
+  for (const x of v) {
+    const s = typeof x === 'string' ? x.trim().toLowerCase() : null;
+    if (s && HARD_VENDORS.has(s)) { if (!ok.includes(s)) ok.push(s); }
+    else bad.push(x);
+  }
+  if (!ok.length) return { why: 'must name at least one of claude, codex, gemini' };
+  return bad.length ? { value: ok, why: `${bad.length} entr${bad.length === 1 ? 'y is' : 'ies are'} unknown and ignored` } : { value: ok };
+};
+
 /**
  * Every config.json key: its default, its check and what it does. A check answers `{ value }` (accepted, maybe
  * cleaned), `{ why }` (rejected: the default applies) or both (partly accepted: the cleaned value applies, with a warning).
@@ -71,7 +106,9 @@ export const SCHEMA = {
   flakyRerun: { default: true, check: bool, doc: 'false: a failed gate is not rerun for flakes' },
   hostTests: { default: [], check: strings, doc: 'Repos whose host tests this host runs' },
   // agents and goals
-  headroomPct: { default: 80, check: number(0, 100, { above: true }), doc: 'A vendor at this % of a usage window is skipped' },
+  reserve: { default: DEFAULT_RESERVE, check: reserveMap, doc: 'Per-vendor window % reserved for your own use ({ claude: 20, codex: 30, agy: 30 })' },
+  hard: { default: DEFAULT_HARD, check: hardList, doc: 'Vendors allowed for hard tasks / tier 3 (default [claude, codex, gemini]; Opus on agy counts as claude)' },
+  headroomPct: { default: null, check: optional(number(0, 100, { above: true })), doc: 'Deprecated alias for reserve (100 − headroomPct for every vendor)' },
   contextPct: { default: 60, check: number(0, 100, { above: true }), doc: 'A `delegator run` delegator rotates at this % of its context' },
   localTurns: { default: 80, check: integer(1), doc: 'A local (pi) worker is escalated past this many turns' },
   reviewTurns: { default: 15, check: integer(1), doc: 'A reviewer is mailed for its verdict after this many turns of a round' },
@@ -103,6 +140,11 @@ export function validate(raw) {
     const r = s.check(value);
     if ('value' in r) values[key] = r.value;
     if (r.why) problems.push({ key, value, why: 'value' in r ? r.why : `${r.why}; using the default ${JSON.stringify(s.default)}` });
+  }
+  // Deprecated `headroomPct` alias: when set without `reserve`, sets every vendor's reserve to 100 - headroomPct.
+  if (values.headroomPct != null && raw.reserve === undefined) {
+    const res = Math.round((100 - values.headroomPct) * 1000) / 1000;
+    values.reserve = Object.fromEntries(Object.keys(DEFAULT_RESERVE).map(k => [k, res]));
   }
   return { values, problems };
 }
