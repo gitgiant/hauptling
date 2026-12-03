@@ -502,7 +502,13 @@ const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fa
 /** Blocks that hold a goal's new starts. */
 const HOLDING = ['budget', 'points'];
 /** Events the engine itself sent, or that need nothing from it (a lost dependency is handled where the task was lost). */
-const ENGINE_KINDS = new Set(['plan-ready', 'planner-fresh', 'plan-started', 'plan-cancelled', 'dep-lost']);
+const ENGINE_KINDS = new Set([
+  'dep-lost',
+  'plan-cancelled',
+  'plan-ready',
+  'plan-started',
+  'planner-fresh',
+]);
 const NOTES_MAX = 16384;
 const NOTES_TRUNC = '\n… (truncated)';
 const capNotes = (text) => {

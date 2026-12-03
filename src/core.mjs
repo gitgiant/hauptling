@@ -66,13 +66,59 @@ const UNPAUSE_PREAMBLE = 'You were paused mid-task, and your container was remov
 const UNPARK_PROMPT = 'You were parked after your report and are back because new mail arrived for you (it comes with this message). Continue from the current state of the branch and working tree.';
 const QUOTA_PARK = 'usage limit: ';
 /** Screen prompt kinds that wait on the user or a reset and park the worker once uncleared (PRD "Blocked workers give up their place"). */
-const PARKABLE_PROMPTS = new Set(['login', 'trust', 'limit', 'permission']);
+const PARKABLE_PROMPTS = new Set([
+  'limit',
+  'login',
+  'permission',
+  'trust',
+]);
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
-const AGENT_CALLS = new Set(['hook', 'report', 'ask', 'mail.send', 'mail.check', 'mail.status', 'mail.peers', 'test.request', 'test.wait', 'test.get', 'whoami', 'usage.report', 'flow.beat', 'flow.done', 'flow.decide', 'decision.ask', 'review.submit', 'review.show', 'review.facts', 'goal.submit', 'goal.mail', 'goal.retry', 'goal.detach', 'goal.cancelTask', 'goal.verdict', 'goal.status', 'goal.mapScript', 'improve.submit']);
+const AGENT_CALLS = new Set([
+  'ask',
+  'decision.ask',
+  'flow.beat',
+  'flow.decide',
+  'flow.done',
+  'goal.cancelTask',
+  'goal.detach',
+  'goal.mail',
+  'goal.mapScript',
+  'goal.retry',
+  'goal.status',
+  'goal.submit',
+  'goal.verdict',
+  'hook',
+  'improve.submit',
+  'mail.check',
+  'mail.peers',
+  'mail.send',
+  'mail.status',
+  'report',
+  'review.facts',
+  'review.show',
+  'review.submit',
+  'test.get',
+  'test.request',
+  'test.wait',
+  'usage.report',
+  'whoami',
+]);
 /** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
-const PROOF_CALLS = new Set(['hook', 'report', 'ask', 'test.request', 'mail.send', 'mail.check', 'usage.report', 'review.submit', 'goal.submit', 'goal.verdict', 'improve.submit']);
+const PROOF_CALLS = new Set([
+  'ask',
+  'goal.submit',
+  'goal.verdict',
+  'hook',
+  'improve.submit',
+  'mail.check',
+  'mail.send',
+  'report',
+  'review.submit',
+  'test.request',
+  'usage.report',
+]);
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
 const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
 /** Why a worker recorded as working has no CLI at all (`host.cliState`). */
@@ -110,7 +156,42 @@ const PLACE_FIELDS = ['state', 'container', 'paused_at'];
 const HOST_CMDS = { pause: 'pause', unpause: 'resume', restart: 'restart', kill: 'kill', merge: 'merge', unstick: 'unstick', allow: 'allow' };
 
 /** Event kinds that need no action from the delegator: they don't end its `wait` (PRD "Leaner long sessions"). */
-const QUIET_KINDS = new Set(['checks-weak', 'test-rounds', 'flaky', 'rebased', 'rebase-requested', 'parked', 'unparked', 'woken', 'paused', 'resumed', 'restarted', 'killed', 'renamed', 'held', 'updated', 'mcp-missing', 'gate-cpu-passed', 'gate-failed', 'merge-failed', 'merged-unread', 'review-requested', 'review-approved', 'review-changes', 'plan-started', 'plan-cancelled', 'restacked', 'restack-conflict', 'map-started', 'map-leftovers', 'proposal', 'scored', 'review-turns', 'failure-digest', 'escalated']);
+const QUIET_KINDS = new Set([
+  'checks-weak',
+  'escalated',
+  'failure-digest',
+  'flaky',
+  'gate-cpu-passed',
+  'gate-failed',
+  'held',
+  'killed',
+  'map-leftovers',
+  'map-started',
+  'mcp-missing',
+  'merge-failed',
+  'merged-unread',
+  'parked',
+  'paused',
+  'plan-cancelled',
+  'plan-started',
+  'proposal',
+  'rebased',
+  'rebase-requested',
+  'renamed',
+  'resumed',
+  'restarted',
+  'restack-conflict',
+  'restacked',
+  'review-approved',
+  'review-changes',
+  'review-requested',
+  'review-turns',
+  'scored',
+  'test-rounds',
+  'unparked',
+  'updated',
+  'woken',
+]);
 /** By kind and text, so an event from a satellite is judged the same way; `gate-passed` is quiet only when the PR merged by itself. */
 export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind === 'escalated' && String(text).includes(ESCALATE_FAILED))) || (kind === 'gate-passed' && /; PR \S* ?merged$/.test(String(text)));
 /** Quiet events are delivered after this long at the latest. */

@@ -144,5 +144,7 @@ test('migration: an existing goal gets approve_amend = approve_plan, once', () =
 
 test('the dashboard allows goal.set', async () => {
   const src = (await import('node:fs')).readFileSync(new URL('../src/dashboard.mjs', import.meta.url), 'utf8');
-  assert.match(src.match(/const ACTIONS = new Set\(\[(.*)\]\)/)[1], /'goal\.set'/);
+  const match = src.match(/const ACTIONS = new Set\(\[([\s\S]*?)\]\)/);
+  assert.ok(match, 'ACTIONS should be defined');
+  assert.match(match[1], /'goal\.set'/);
 });
