@@ -5,6 +5,7 @@
 import type { Register } from 'claude-code'
 
 import { registerBand } from './band'
+import { registerCompact, startCompact } from './compact'
 import { registerCommands, startCommands } from './commands'
 import { startLive } from './live'
 import { registerPane, startPane } from './pane'
@@ -16,6 +17,7 @@ export const register: Register = on => {
     await startCommands($, e).catch(() => {})
     await startPane($, e).catch(() => {})
     await startTerminal($, e).catch(() => {})
+    await startCompact($, e).catch(() => {})
     await startLive($, e).catch(() => {})
     return started
   })
@@ -23,4 +25,5 @@ export const register: Register = on => {
   registerPane(on)
   registerTerminal(on)
   registerCommands(on)
+  registerCompact(on)
 }
