@@ -263,7 +263,7 @@ export function modelForVendor(cfg, vendor, {
 } = {}) {
   const all = (cfg?.vendors?.[vendor]?.models || []).filter(m => poolOf(vendor, m.id) === pool);
   let list = all.filter(m => (!hard || hardAllowed(hardList, vendor, m.id)) && (!excludeModel || m.id !== excludeModel));
-  if (!review && !allowTier) {
+  if (!allowTier) {
     const cap = maxTier(cfg);
     list = list.filter(m => m.tier <= cap);
   }
