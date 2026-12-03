@@ -2,7 +2,7 @@
 import { readFileSync, readdirSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { githubSlug, home, testTiming, timingText, withUserBin } from '../src/util.mjs';
+import { githubSlug, home, parseArgs, testTiming, timingText, withUserBin } from '../src/util.mjs';
 import { cliArgs, raiseBudget, onOff } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
 import { trendsText } from '../src/trends.mjs';
@@ -66,7 +66,10 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
   models prefer [cheap|balanced|best]      show or set the highest tier workers may use (spawn --allow-tier overrides)
-  local add NAME URL | local rm NAME       a llama.cpp endpoint (OpenAI-compatible; e.g. desktop http://desktop:9931)
+  local add NAME URL [--type T] [--workers N] [--key-stdin]   add a local endpoint (type: llama.cpp|ollama|lmstudio|openai; key read from stdin)
+  local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]   edit an endpoint or its key (stored in ~/.hauptling/secrets.json)
+  local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N]   configure a model on an endpoint
+  local rm NAME                            remove a local endpoint and its stored key
   local list | local test [ENDPOINT]       endpoints (up/down/paused), models with context and loaded state; a tiny call's latency
   local stats [--since D]                 per-task local worker metrics and medians before and after the pi harness
   local pause|unpause [ENDPOINT] | local set JOB on|off   paused/off: jobs take their fallback (JOB: triage, summary, decide, decision, digest, worker)
@@ -198,7 +201,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 
 async function main() {
   const { call } = await import('../src/client.mjs');
-  const args = cmd === 'decide' ? { _: [] } : cliArgs(cmd, rest); // decide's flags are ordered: it parses its own
+  const args = cmd === 'decide' ? { _: [] } : cmd === 'local' ? parseArgs(rest, { bool: ['key-stdin', 'no-key', 'json'] }) : cliArgs(cmd, rest); // decide's flags are ordered: it parses its own
   const text = () => args._.join(' ');
   /** The agent id to use for what was typed; says so when it is the old id of a renamed agent. */
   const target = async (agent) => {
@@ -407,16 +410,40 @@ async function main() {
         return out(localStatsText(await call('local.stats', { since: args.since })));
       }
       const L = await import('../src/local.mjs');
-      if (sub === 'add' || sub === 'rm') {
-        const { setLocalEndpoint } = await import('../src/models.mjs');
-        const ep = sub === 'add' ? L.checkEndpoint(a, b) : { name: a, url: null };
-        if (!ep.name) throw new Error('local rm NAME');
-        const r = setLocalEndpoint(ep.name, ep.url);
-        if (sub === 'rm' && !r.existed) throw new Error(`No local endpoint "${a}"`);
-        out(sub === 'rm' ? `Removed ${a}.` : `${r.existed ? 'Updated' : 'Added'} ${ep.name} → ${ep.url} (~/.hauptling/models.json).`);
-        if (sub === 'rm') return;
+      const readStdinKey = async (label) => {
+        const { parseKeyLine } = await import('../src/secrets.mjs');
+        const raw = process.stdin.isTTY
+          ? await hiddenPrompt(`API key for ${label}: `)
+          : await (async () => { let s = ''; for await (const c of process.stdin) s += c; return s; })();
+        return parseKeyLine(raw);
+      };
+      if (sub === 'add') {
+        const { addLocalEndpoint } = await import('../src/models.mjs');
+        const { setSecret } = await import('../src/secrets.mjs');
+        const ep = L.checkEndpoint(a, b);
+        const type = L.checkEndpointType(args.type ?? 'llama.cpp');
+        if (args.workers !== undefined) L.checkWorkers(args.workers);
+        const key = args.keyStdin ? await readStdinKey(ep.name) : null;
+        let workers = 1;
+        if (args.workers !== undefined) {
+          const knownCtx = await L.probeEndpointContext(ep.url, { type, key });
+          workers = L.checkWorkers(args.workers, knownCtx);
+        }
+        const r = addLocalEndpoint(ep.name, ep.url, { type, workers });
+        if (key != null) setSecret(ep.name, key);
+        out(`${r.existed ? 'Updated' : 'Added'} ${ep.name} → ${ep.url} (type ${type}, workers ${workers}${key != null ? ', key set' : ''}; ~/.hauptling/models.json).`);
         const l = await call('local.refresh', { endpoint: ep.name }, { autoStart: false }).catch(() => null);
         return out(l ? L.listText(l) : 'The broker is not running: it checks the endpoint when it starts.');
+      }
+      if (sub === 'rm') {
+        const { removeLocalEndpoint } = await import('../src/models.mjs');
+        const { deleteSecret } = await import('../src/secrets.mjs');
+        if (!a) throw new Error('local rm NAME');
+        const r = removeLocalEndpoint(a);
+        if (!r.existed) throw new Error(`No local endpoint "${a}"`);
+        const hadKey = deleteSecret(a);
+        await call('local.refresh', {}, { autoStart: false }).catch(() => null);
+        return out(`Removed ${a}${hadKey ? ' (and its key)' : ''}.`);
       }
       if (sub === 'list' || !sub) return out(L.listText(await call('local.list')));
       if (sub === 'test') return out(L.testText(await call('local.test', { endpoint: a })));
@@ -425,9 +452,69 @@ async function main() {
         return out(r.endpoints.length ? `${sub === 'pause' ? 'Paused' : 'Unpaused'}: ${r.endpoints.join(', ')}${sub === 'pause' ? ' (every job takes its fallback)' : ''}` : 'No local endpoints.');
       }
       if (sub === 'set') {
-        if (!['on', 'off'].includes(b)) throw new Error(`local set JOB on|off (jobs: ${L.JOBS.join(', ')})`);
-        const r = await call('local.set', { job: a, on: b === 'on' });
-        return out(`${r.job}: ${r.on ? 'on (asks a local model)' : 'off (takes its fallback)'}${r.resumed ? '; it escalates to the judge again' : ''}`);
+        const hasEpFlags = args.url !== undefined || args.type !== undefined || args.workers !== undefined || args.keyStdin || args.noKey;
+        if (!hasEpFlags && L.JOBS.includes(a) && ['on', 'off'].includes(b)) {
+          const r = await call('local.set', { job: a, on: b === 'on' });
+          return out(`${r.job}: ${r.on ? 'on (asks a local model)' : 'off (takes its fallback)'}${r.resumed ? '; it escalates to the judge again' : ''}`);
+        }
+        if (!a || !hasEpFlags) throw new Error(`local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key] | local set JOB on|off (jobs: ${L.JOBS.join(', ')})`);
+        if (args.keyStdin && args.noKey) throw new Error('Pass --key-stdin or --no-key, not both');
+        const { loadModels, updateLocalEndpoint } = await import('../src/models.mjs');
+        const { deleteSecret, getSecret, setSecret } = await import('../src/secrets.mjs');
+        const cur = L.localConfig(loadModels()).endpoints.find(e => e.name === a);
+        if (!cur) throw new Error(`No local endpoint "${a}"`);
+        const nextUrl = args.url !== undefined ? L.checkEndpoint(a, args.url).url : cur.url;
+        const nextType = args.type !== undefined ? L.checkEndpointType(args.type) : cur.type;
+        if (args.workers !== undefined) L.checkWorkers(args.workers);
+        const key = args.keyStdin ? await readStdinKey(a) : null;
+        let nextWorkers;
+        if (args.workers !== undefined) {
+          const listed = await call('local.list', {}, { autoStart: false }).catch(() => null);
+          const brokerEp = listed?.endpoints?.find(e => e.name === a) || null;
+          let knownCtx = L.knownEndpointContext(cur, brokerEp);
+          if (knownCtx == null) {
+            const probeKey = args.noKey ? null : (key ?? getSecret(a));
+            knownCtx = await L.probeEndpointContext(nextUrl, { type: nextType, key: probeKey });
+          }
+          nextWorkers = L.checkWorkers(args.workers, knownCtx);
+        }
+        const patch = {};
+        if (args.url !== undefined) patch.url = nextUrl;
+        if (args.type !== undefined) patch.type = nextType;
+        if (nextWorkers !== undefined) patch.workers = nextWorkers;
+        if (Object.keys(patch).length) updateLocalEndpoint(a, patch);
+        if (key != null) setSecret(a, key);
+        if (args.noKey) deleteSecret(a);
+        const changes = [
+          args.url !== undefined ? `url ${nextUrl}` : null,
+          args.type !== undefined ? `type ${nextType}` : null,
+          nextWorkers !== undefined ? `workers ${nextWorkers}` : null,
+          key != null ? 'key set' : null,
+          args.noKey ? 'key removed' : null,
+        ].filter(Boolean);
+        out(`Updated ${a}: ${changes.join(', ')}.`);
+        const l = await call('local.refresh', { endpoint: a }, { autoStart: false }).catch(() => null);
+        return out(l ? L.listText(l) : 'The broker is not running: it checks the endpoint when it starts.');
+      }
+      if (sub === 'model') {
+        const hasModelFlags = args.jobs !== undefined || args.tier !== undefined || args.load !== undefined || args.ctx !== undefined;
+        if (!a || !b || !hasModelFlags) throw new Error('local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N]');
+        const { setLocalModel } = await import('../src/models.mjs');
+        const patch = {};
+        if (args.jobs !== undefined) patch.jobs = L.parseModelJobs(args.jobs);
+        if (args.tier !== undefined) patch.tier = L.parseModelTier(args.tier);
+        if (args.load !== undefined) patch.load = onOff(args.load, 'load');
+        if (args.ctx !== undefined) patch.ctx = L.parseModelCtx(args.ctx);
+        const r = setLocalModel(a, b, patch);
+        const changes = [
+          patch.jobs !== undefined ? `jobs ${patch.jobs.join(',') || 'none'}` : null,
+          patch.tier !== undefined ? `tier ${patch.tier}` : null,
+          patch.load !== undefined ? `load ${patch.load ? 'on' : 'off'}` : null,
+          patch.ctx !== undefined ? `ctx ${Math.round(patch.ctx / 1024)}k` : null,
+        ].filter(Boolean);
+        out(`Updated ${r.name} / ${r.model}: ${changes.join(', ')} (~/.hauptling/models.json).`);
+        const l = await call('local.refresh', { endpoint: a }, { autoStart: false }).catch(() => null);
+        return out(l ? L.listText(l) : 'The broker is not running: it checks the endpoint when it starts.');
       }
       if (sub === 'decisions') {
         const { summaryText } = await import('../src/decisions.mjs');
@@ -442,7 +529,7 @@ async function main() {
         const r = await call('local.label', { id: Number(a), truth: b });
         return out(`${r.question} v${r.version} #${r.id}: answered ${r.answer}, labelled ${r.truth}.`);
       }
-      throw new Error('local add NAME URL | local rm NAME | local list | local stats [--since D] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
+      throw new Error('local add NAME URL [--type T] [--workers N] [--key-stdin] | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key] | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list | local stats [--since D] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
     }
     case 'vendor': {
       const [what, vendor] = args._;

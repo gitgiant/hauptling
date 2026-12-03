@@ -3,8 +3,25 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home } from './util.mjs';
 import { kvGet, kvSet } from './db.mjs';
+import { hasSecret, setSecret } from './secrets.mjs';
 
 const SHIPPED = fileURLToPath(new URL('../models.json', import.meta.url));
+export const ENDPOINT_TYPES = ['llama.cpp', 'ollama', 'lmstudio', 'openai'];
+
+/** Validates an endpoint type (default `llama.cpp`). */
+export function checkEndpointType(type = 'llama.cpp') {
+  if (!ENDPOINT_TYPES.includes(type)) throw new Error(`Unknown endpoint type "${type}" (have: ${ENDPOINT_TYPES.join(', ')})`);
+  return type;
+}
+
+/** Validates an endpoint's `workers` count (integer >= 1). */
+export function checkWorkersCount(value) {
+  const n = Number(value);
+  if (value === '' || value == null || typeof value === 'boolean' || !Number.isInteger(n) || n < 1) {
+    throw new Error(`--workers must be an integer >= 1 (got "${value}")`);
+  }
+  return n;
+}
 
 function merge(a, b) {
   if (Array.isArray(b) || typeof b !== 'object' || b === null) return b;
@@ -13,10 +30,27 @@ function merge(a, b) {
   return out;
 }
 
-/** Shipped models.json deep-merged with ~/.hauptling/models.json (arrays replace). */
-export function loadModels(override = join(home(), 'models.json')) {
+/**
+ * Shipped models.json deep-merged with ~/.hauptling/models.json (arrays replace).
+ * Migrates any legacy `key` on `local.endpoints[]` into secrets.json (mode 600) and removes it from models.json.
+ */
+export function loadModels(override = join(home(), 'models.json'), secrets = join(dirname(override), 'secrets.json')) {
   const base = JSON.parse(readFileSync(SHIPPED, 'utf8'));
-  return existsSync(override) ? merge(base, JSON.parse(readFileSync(override, 'utf8'))) : base;
+  if (!existsSync(override)) return base;
+  const user = JSON.parse(readFileSync(override, 'utf8'));
+  if (Array.isArray(user?.local?.endpoints)) {
+    let migrated = false;
+    for (const ep of user.local.endpoints) {
+      if (!ep || !Object.hasOwn(ep, 'key')) continue;
+      if (ep.name && typeof ep.key === 'string' && ep.key.trim() && !hasSecret(ep.name, secrets)) {
+        setSecret(ep.name, ep.key, secrets);
+      }
+      delete ep.key;
+      migrated = true;
+    }
+    if (migrated) writeFileSync(override, JSON.stringify(user, null, 2) + '\n');
+  }
+  return merge(base, user);
 }
 
 export function enabledVendors(cfg) {
@@ -94,6 +128,68 @@ export function setLocalEndpoint(name, url, override = join(home(), 'models.json
     l.endpoints = url == null ? eps.filter(e => e.name !== name) : found ? eps.map(e => (e.name === name ? { ...e, url } : e)) : [...eps, { name, url, api: 'openai' }];
   });
   return { name, url, existed: found };
+}
+
+/** Adds (or updates) a local endpoint with `type` and `workers` in models.json. */
+export function addLocalEndpoint(name, url, { type = 'llama.cpp', workers = 1 } = {}, override = join(home(), 'models.json')) {
+  const validType = checkEndpointType(type);
+  const validWorkers = checkWorkersCount(workers);
+  let found = false;
+  editOverride(override, cur => {
+    const l = (cur.local ||= {});
+    const eps = Array.isArray(l.endpoints) ? l.endpoints : [];
+    found = eps.some(e => e.name === name);
+    l.endpoints = found
+      ? eps.map(e => (e.name === name ? { ...e, url, type: validType, workers: validWorkers } : e))
+      : [...eps, { name, url, api: 'openai', type: validType, workers: validWorkers }];
+  });
+  return { name, url, type: validType, workers: validWorkers, existed: found };
+}
+
+/** Updates fields (`url`, `type`, `workers`) on an existing local endpoint in models.json. */
+export function updateLocalEndpoint(name, { url, type, workers } = {}, override = join(home(), 'models.json')) {
+  const validType = type !== undefined ? checkEndpointType(type) : undefined;
+  const validWorkers = workers !== undefined ? checkWorkersCount(workers) : undefined;
+  let updated = null;
+  editOverride(override, cur => {
+    const l = (cur.local ||= {});
+    const eps = Array.isArray(l.endpoints) ? l.endpoints : [];
+    const i = eps.findIndex(e => e.name === name);
+    if (i < 0) throw new Error(`No local endpoint "${name}"`);
+    const next = { ...eps[i] };
+    if (url !== undefined) next.url = url;
+    if (validType !== undefined) next.type = validType;
+    if (validWorkers !== undefined) next.workers = validWorkers;
+    eps[i] = next;
+    l.endpoints = eps;
+    updated = { ...next };
+  });
+  return { name, endpoint: updated };
+}
+
+/** Removes a local endpoint from models.json. */
+export function removeLocalEndpoint(name, override = join(home(), 'models.json')) {
+  return setLocalEndpoint(name, null, override);
+}
+
+/** Sets per-model config (`jobs`, `tier`, `load`, `ctx`) under an endpoint's `models[model]` in models.json. */
+export function setLocalModel(name, model, { jobs, tier, load, ctx } = {}, override = join(home(), 'models.json')) {
+  if (!name) throw new Error('Endpoint name is required');
+  if (!model) throw new Error('Model name is required');
+  let entry = null;
+  editOverride(override, cur => {
+    const eps = Array.isArray(cur.local?.endpoints) ? cur.local.endpoints : [];
+    const ep = eps.find(e => e.name === name);
+    if (!ep) throw new Error(`No local endpoint "${name}"`);
+    const models = (ep.models ||= {});
+    const m = (models[model] ||= {});
+    if (jobs !== undefined) m.jobs = jobs;
+    if (tier !== undefined) m.tier = tier;
+    if (load !== undefined) m.load = Boolean(load);
+    if (ctx !== undefined) m.ctx = ctx;
+    entry = { ...m };
+  });
+  return { name, model, config: entry };
 }
 
 /** Switches a vendor off for new work (`vendors.<v>.enabled: false` in the override file) or back on (removes it). */

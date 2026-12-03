@@ -1333,3 +1333,9 @@ Grilled with the user. Goal: run more work on local hardware across several host
   3. Workers per endpoint and endpoint choice.
   4. The `local` preference.
   5. Dashboard Endpoints panel.
+- **Decided while building:**
+  - `local set` keeps `local set JOB on|off` when given a job name and `on|off` with no endpoint flags; otherwise it edits the named endpoint.
+  - `local model --jobs` stores a per-model `jobs` array under `endpoints[].models[MODEL].jobs` (taking precedence over legacy `endpoints[].jobs[JOB]` in `jobAllows`), so editing one model's jobs never hides other models on the same endpoint.
+  - `local add`/`set --workers N` checks `N × 48k` against the largest known model context from broker discovery, `models.json`, or a best-effort probe of a `llama.cpp` server; when context is unknown (e.g. unreachable or non-`llama.cpp` before adapters land), `N` is accepted.
+  - `loadModels` migrates any legacy `key` on `local.endpoints[]` into `secrets.json` (mode 600, next to the override file) without overwriting an already-stored secret for that endpoint, and removes `key` from `models.json`.
+- **Unverified live:** `local add`/`set`/`model`/`rm` against a running broker and real llama.cpp endpoint with `--key-stdin`, verifying `secrets.json` mode 600, `local list` showing `key set`, and live broker refresh without restart.
