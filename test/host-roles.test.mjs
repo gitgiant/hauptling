@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
 import { createHub } from '../src/hub.mjs';
-import { createRoleTracker, decideRole, IDLE_MS, ROLE_PINS } from '../src/host-roles.mjs';
+import { createRoleTracker, decideRole, endpointLoadOn, IDLE_MS, ROLE_PINS } from '../src/host-roles.mjs';
 
 const MIN = 60e3;
 
@@ -109,4 +109,27 @@ test('endpointLoadOn: an endpoint counts for the host its URL names; hub also ta
   assert.deepEqual(endpointLoadOn('hub', eps), { busy: false, loaded: false });
   assert.deepEqual(endpointLoadOn('hub', eps, { isHub: true }), { busy: false, loaded: true });
   assert.deepEqual(endpointLoadOn('desktop', []), { busy: false, loaded: false });
+});
+
+test('endpointLoadOn: a live worker holding the endpoint is busy between requests', () => {
+  const eps = [{ name: 'desktop', url: 'http://desktop:9931', busy: false, models: [{ id: 'q', loaded: true }] }];
+  assert.deepEqual(endpointLoadOn('desktop', eps), { busy: false, loaded: true });
+  assert.deepEqual(endpointLoadOn('desktop', eps, { holding: new Set(['desktop']) }), { busy: true, loaded: true });
+  assert.deepEqual(endpointLoadOn('desktop', eps, { holding: new Set(['other']) }), { busy: false, loaded: true });
+});
+
+test('roles: a worker holding its endpoint stays local between calls; once it ends, idle 10 min, then agents', () => {
+  let t = 0;
+  const tr = createRoleTracker({ clock: () => t });
+  const eps = [{ name: 'hub', url: 'http://127.0.0.1:9931', busy: false, models: [{ id: 'q', loaded: true }] }];
+  const observe = (holding) => {
+    const { busy, loaded } = endpointLoadOn('hub', eps, { isHub: true, holding: new Set(holding) });
+    return tr.observe('hub', { loaded, busy, agentsLive: 0 });
+  };
+  assert.equal(observe(['hub']).role, 'local');
+  t = MIN; assert.equal(observe(['hub']).role, 'local'); // idle between requests: still local
+  t = 5 * MIN; assert.equal(observe([]).role, 'idle'); // worker ended
+  t = 5 * MIN + IDLE_MS - 1; assert.equal(observe([]).role, 'idle');
+  t = 5 * MIN + IDLE_MS; const r = observe([]);
+  assert.deepEqual([r.role, r.from, r.changed], ['agents', 'idle', true]);
 });
