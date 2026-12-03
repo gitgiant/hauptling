@@ -217,7 +217,7 @@ async function running(s) {
 }
 const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
 
-test('local rework taking mail during parking gets the endpoint ahead of another delegator's queued task', async () => {
+test('local rework taking mail during parking gets the endpoint ahead of another delegator’s queued task', async () => {
   const s = await setup({ parkDelayMs: 0 });
   const id = await running(s);
   const { id: other } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 6, label: 'other' });
@@ -379,7 +379,6 @@ test('a local reviewer waits for paid headroom and starts when a vendor becomes 
   }, 'reviewer on the vendor with headroom');
   assert.equal(started.vendor, 'claude');
   assert.equal(started.effort, 'low');
-});
 });
 
 function piTranscript(host, sessionId) {
