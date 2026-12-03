@@ -1,6 +1,6 @@
-- Reviewer fix-up (`review fixup --summary`): the broker, not the reviewer, checks the limits on the commits since the reviewed head (no added files, ≤3 files, ≤30 changed lines); refused fix-ups stay unpushed local commits.
-- Approved fix-up: pushed to the implementer's branch, implementer sha moves to the new head, review approved, landing.advance runs; the merge waits for the gate on that head. Implementer not woken (quiet `review-fixup` event). Stored as verdict `approve` with summary "Fix-up: …".
-- Hand-off on [review-stuck] for a local implementer: a free paid model is picked first; only then the local worker is ended and its PR closed; new paid `impl` starts from the old branch (start_from), with open findings from the last `changes` round in its brief.
-- Hand-off is a direct call after `reviewSubmit` emits review-stuck, not an event reactor (the goal-engine test pins the reactor list).
-- Worker CLI changed (bin/hauptling.mjs `review fixup`): rebuild the worker image (`hauptling image`), then `hauptling broker restart`.
-- Tests: `review fix-up` (review.test.mjs: accept+gate, limits/refusals/undo), `stuck after its fix rounds` (local-workers.test.mjs).
+- Per-tool counts are keyed by tool kind (shell, read, edit, …), as before; `tools` becomes `{kind: {calls, errors}}`.
+- Old rows `{kind: calls}` stay readable: `toolCounts()` gives `errors: null` (unknown, not zero).
+- `tool_errors` stays the total, so existing dashboards and outliers keep working.
+- `bin/hauptling.mjs` `improve show` line not changed (outside the task's file list): it prints `[object Object]` until it uses `toolCounts`. Needs a one-line change.
+- No local transcripts readable in this container; `docs/local-tool-errors.md` holds the host run steps and an empty failure table.
+- Updated old assertions in `improve-parse` and `improve-store` to the new shape (intended contract change).

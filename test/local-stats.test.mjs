@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { openDb } from '../src/db.mjs';
-import { localTurnStats, measure, parsePi, transcriptMetrics } from '../src/improve.mjs';
+import { localTurnStats, measure, parsePi, toolCounts, toolKind, transcriptMetrics } from '../src/improve.mjs';
 import { localStatsSummary, localStatsText, localTaskStats, PI_HARNESS_MERGED_AT } from '../src/local-stats.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/transcripts/pi-session.jsonl', import.meta.url), 'utf8');
@@ -64,4 +64,30 @@ test('batched file reads count re-reads and break the serial streak, and edits r
   const transcript = parsePi([fixture, ...more].join('\n'));
   assert.deepEqual(localTurnStats(transcript, [{ at: '2026-12-02T12:39:43.000Z' }]), { rounds: [5, 3], streak: 2 });
   assert.equal(transcriptMetrics(transcript).repeated_reads, 3);
+});
+
+test('transcript metrics count calls and failed calls per tool kind', () => {
+  const line = (o) => JSON.stringify(o);
+  const call = (id, name, args) => line({ type: 'message', timestamp: '2026-12-02T10:00:00.000Z', message: { role: 'assistant', content: [{ type: 'toolCall', id, name, arguments: args }] } });
+  const result = (id, name, text, isError) => line({ type: 'message', timestamp: '2026-12-02T10:00:01.000Z', message: { role: 'toolResult', toolCallId: id, toolName: name, content: [{ type: 'text', text }], isError } });
+  const text = [
+    call('c1', 'bash', { command: 'npm test' }), result('c1', 'bash', 'not ok', true),
+    call('c2', 'bash', { command: 'ls' }), result('c2', 'bash', 'a.mjs', false),
+    call('c3', 'read', { path: 'src/a.mjs' }), result('c3', 'read', 'code', false),
+  ].join('\n');
+  const m = transcriptMetrics(parsePi(text));
+  assert.equal(m.tool_calls, 3);
+  assert.equal(m.tool_errors, 1);
+  const kinds = Object.values(m.tools);
+  assert.equal(kinds.reduce((s, k) => s + k.calls, 0), 3);
+  assert.equal(kinds.reduce((s, k) => s + k.errors, 0), 1);
+  const shell = Object.entries(m.tools).find(([kind]) => kind === toolKind('local', 'bash'))[1];
+  assert.deepEqual(shell, { calls: 2, errors: 1 });
+  assert.deepEqual(m.tools[toolKind('local', 'read')], { calls: 1, errors: 0 });
+});
+
+test('stored tools read back with errors, and rows from before the errors were kept still read', () => {
+  assert.deepEqual(toolCounts({ shell: { calls: 4, errors: 2 } }), { shell: { calls: 4, errors: 2 } });
+  assert.deepEqual(toolCounts({ shell: 4 }), { shell: { calls: 4, errors: null } });
+  assert.deepEqual(toolCounts(null), {});
 });

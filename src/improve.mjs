@@ -543,13 +543,14 @@ export function turnCount(source, { since = null } = {}) {
  * between), repeated commands (the same command line again with no edit anywhere in between), test commands, duration.
  */
 export function transcriptMetrics(t) {
-  const tools = {};
+  const tools = {}; // kind → { calls, errors }
   let errors = 0, rereads = 0, repeats = 0, tests = 0;
   const readSince = new Set(); // files read since their last edit
   const ranSince = new Set(); // commands run since the last edit
   for (const c of t.tools) {
-    tools[c.kind] = (tools[c.kind] || 0) + 1;
-    if (c.error) errors++;
+    const k = tools[c.kind] ||= { calls: 0, errors: 0 };
+    k.calls++;
+    if (c.error) { errors++; k.errors++; }
     if (c.edits) {
       ranSince.clear();
       if (!c.edits.length) readSince.clear();
@@ -736,7 +737,7 @@ export function measure(db, a, t, { lints = [], facts = null, at = new Date().to
     for (const h of hits) ins.run(a.id, h.lint, h.at, h.note, at);
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
-  return { ...row, tools: tm.tools || {}, outliers: out, fix_wakes: parse(row.fix_wakes, []), hits };
+  return { ...row, tools: toolCounts(tm.tools), outliers: out, fix_wakes: parse(row.fix_wakes, []), hits };
 }
 
 /**
@@ -759,7 +760,10 @@ export function backfillTurns(db, load) {
 
 export const lintHits = (db, agent) => db.prepare('SELECT lint, at, note FROM lint_hits WHERE agent = ? ORDER BY id').all(agent);
 
-const readRow = (r) => (r ? { ...r, tools: parse(r.tools, {}), outliers: parse(r.outliers, []), fix_wakes: parse(r.fix_wakes, []) } : null);
+/** `agent_metrics.tools` as {kind: {calls, errors}}; rows measured before the errors were kept hold a bare call count. */
+export const toolCounts = (v) => Object.fromEntries(Object.entries(v && typeof v === 'object' ? v : {}).map(([k, x]) =>
+  [k, typeof x === 'number' ? { calls: x, errors: null } : { calls: Number(x?.calls) || 0, errors: Number.isFinite(x?.errors) ? x.errors : null }]));
+const readRow = (r) => (r ? { ...r, tools: toolCounts(parse(r.tools, {})), outliers: parse(r.outliers, []), fix_wakes: parse(r.fix_wakes, []) } : null);
 
 /** `improve show`: an agent's metrics, lint hits and kept transcript (null when it was never measured). */
 export function show(db, agent) {
