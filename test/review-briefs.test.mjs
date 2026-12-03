@@ -131,7 +131,7 @@ test('round 2: the reviewer starts with no resume; its brief has the last sha, t
   const start = host.startWorker;
   host.startWorker = async (o) => { starts.push(o); return start(o); };
   await core.call('hook', { vendor: row(rid).vendor, event: 'SessionStart', sessionId: 'sess-old' }, as(rid));
-  await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid));
+  await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'blocking', text: 'Off by one' }] }, as(rid));
   await waitWorking(id);
   const fixed = clones.commit(id, { 'src/x.mjs': X.replace('line 1', 'fixed line 1') });
   const since = head.slice(0, 12);
@@ -147,7 +147,7 @@ test('round 2: the reviewer starts with no resume; its brief has the last sha, t
   assert.match(b, /^# Review round 2/, 'no restart preamble');
   assert.ok(b.includes(`Review only \`git diff ${since}..HEAD\``));
   assert.match(b, /## Task brief\n\n# Add thing/);
-  assert.match(b, /1\. high `src\/x\.mjs:1`: Off by one/);
+  assert.match(b, /1\. \*\*blocking\*\* `src\/x\.mjs:1`: Off by one/);
   assert.match(b, /## The implementer's report since\n\nfixed the bound/);
   assert.match(b, new RegExp(`## The change \\(\`git diff ${since}\\.\\.HEAD\`\\)\\n\\n\`\`\`diff[\\s\\S]*\\+fixed line`));
   assert.match(b, new RegExp(`Facts for \\S+ at ${fixed.slice(0, 8)}[\\s\\S]*lint clean`), 'facts for the new head');
@@ -166,7 +166,7 @@ for (const [name, from, to, line] of [
     const starts = [];
     const start = host.startWorker;
     host.startWorker = async (o) => { starts.push(o); return start(o); };
-    await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'high', text: 'Off by one' }] }, as(rid));
+    await core.call('review.submit', { verdict: 'changes', summary: 'bound', findings: [{ file: 'src/x.mjs', line: 1, severity: 'blocking', text: 'Off by one' }] }, as(rid));
     await waitWorking(id);
     clones.commit(id);
     await core.call('report', { text: 'fixed' }, as(id));
@@ -226,7 +226,7 @@ test('turn budget: the reviewer is mailed once at reviewTurns turns; a new round
   await core.poll();
   assert.equal(budgetMail().length, 1, 'once per round');
   // Round 2: the count starts again from the round's start.
-  await core.call('review.submit', { verdict: 'changes', summary: 'x', findings: [{ file: 'a', severity: 'low', text: 'y' }] }, as(rid));
+  await core.call('review.submit', { verdict: 'changes', summary: 'x', findings: [{ file: 'a', severity: 'minor', text: 'y' }] }, as(rid));
   await waitWorking(id);
   clones.commit(id);
   db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run(vendor, rid); // it starts again as what it is

@@ -72,7 +72,7 @@ async function setup(review = { review: true }, overrides = null) {
   return { db, host, gh, clones, core, d, row, as, claim, pass, kinds, spawnImpl };
 }
 
-const findings = [{ file: 'src/x.mjs', line: 3, severity: 'high', text: 'Off by one in the loop bound' }];
+const findings = [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }];
 
 test('review after the gate: a codex reviewer is spawned once the gate passes; its approval merges and is posted on the PR', async () => {
   const { db, host, gh, core, row, as, claim, pass, kinds, spawnImpl } = await setup();
@@ -286,4 +286,30 @@ test('--review-vendor and --review-model override the tier rule', async () => {
   assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewModel: 'gpt-6.2-astra' }), ['codex', 'gpt-6.2-astra']);
   assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewVendor: 'codex', reviewModel: 'gpt-6-luna' }), ['codex', 'gpt-6-luna']);
   assert.deepEqual(await reviewerFor({ model: 'opus-5-5', reviewVendor: 'claude' }), ['claude', 'opus-5-5'], 'a vendor alone still follows the tier');
+});
+
+test('concise findings: at most 8, text ≤200, severity blocking|minor; {still} repeats the last verdict and the event counts it', async () => {
+  const { db, core, row, as, claim, pass, spawnImpl, clones, d } = await setup();
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const rid = row(id).reviewer;
+  const nine = Array.from({ length: 9 }, (_, i) => ({ text: `finding ${i}`, severity: 'minor' }));
+  await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: nine }, as(rid)), /At most 8/);
+  await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: [{ text: 'x'.repeat(201), severity: 'blocking' }] }, as(rid)), /over 200/);
+  await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: [{ text: 'x', severity: 'high' }] }, as(rid)), /blocking or minor/);
+  await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: [{ still: 1 }] }, as(rid)), /there is none yet/, 'no earlier verdict to repeat');
+  await core.call('review.submit', { verdict: 'changes', findings: [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }, { file: 'b.mjs', severity: 'minor', text: 'rename x' }] }, as(rid)); await settle();
+  assert.match(db.prepare("SELECT text FROM events WHERE kind = 'review-changes' ORDER BY id DESC").get().text, /1 blocking, 1 minor: Off by one in the loop bound/);
+  clones.commit(id);
+  await core.call('report', { text: 'fixed the bound' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  await assert.rejects(core.call('review.submit', { verdict: 'changes', findings: [{ still: 3 }] }, as(rid)), /"still" must be the number of a finding in the last verdict \(1–2\)/);
+  await core.call('review.submit', { verdict: 'changes', findings: [{ still: 1, text: 'now bounded to 10' }, { file: 'c.mjs', severity: 'minor', text: 'new nit' }] }, as(rid)); await settle();
+  const stored = JSON.parse(db.prepare('SELECT findings FROM reviews WHERE agent = ? AND round = 2').get(id).findings);
+  assert.deepEqual(stored[0], { file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound', still: 1, note: 'now bounded to 10' });
+  assert.equal(stored[1].still, undefined);
+  assert.match(db.prepare("SELECT text FROM events WHERE kind = 'review-changes' ORDER BY id DESC").get().text, /0 blocking, 1 minor, 1 still open: Off by one in the loop bound/);
+  const shown = await core.call('review.show', {}, as(id));
+  assert.match(shown.text, /still open from #1.*Off by one in the loop bound Now: now bounded to 10/s);
 });

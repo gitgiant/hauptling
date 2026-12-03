@@ -111,7 +111,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   runner [--gpu] [--once] [--dir D] | runner token   run test jobs on this machine, no container (GPU: set "gpuRunner": "host"
                                            in config.json; on another OS, e.g. Windows, set HAUPTLING_BROKER and HAUPTLING_TOKEN=<runner token>)
 Worker (inside a slot; HAUPTLING_AGENT is set):
-  report <≤300 chars> [--status done|partial|question] [--followup F…] [--question Q…] | report --file R.json
+  report <≤300 chars> [--status done|partial|question] [--open O…] [--question Q…] | report --file R.json
                                            finish: hauptling pushes, opens the PR, gates the merge; partial: PR only, no
                                            merge; question: nothing pushed, your delegator answers by mail. The report
                                            and each followup and question: at most 300 characters, longer is refused
@@ -673,7 +673,10 @@ async function main() {
     case 'report': {
       // Structured part (PRD "Software Factory" part 3): --status done|partial|question, --followup/--question lines,
       // --decisions/--decisions-file (or .hauptling/decisions.md; PRD "Lean fix rounds"), or --file r.json.
-      let body = { status: args.status || 'done', followups: [].concat(args.followup || []), questions: [].concat(args.question || []) };
+      // `--open` (PRD "Concise agent-to-agent text"): work seen outside the task, ≤150 characters each; `--followup` is the same.
+      const opens = [].concat(args.open || []);
+      if (opens.some(x => String(x).length > 150)) throw new Error('Each --open is at most 150 characters');
+      let body = { status: args.status || 'done', followups: [...[].concat(args.followup || []), ...opens], questions: [].concat(args.question || []) };
       let summary = args._.length ? text() : '';
       let decisions = args.decisionsFile ? readFileSync(args.decisionsFile, 'utf8') : (args.decisions ?? null);
       if (args.file) {

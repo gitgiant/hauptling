@@ -144,10 +144,15 @@ export const REVIEW_ORDERS = ['after-gate', 'parallel', 'before-gate'];
 /** A worker's report status (PRD "Software Factory" part 3): done gates and merges; partial opens a PR only; question pushes nothing. */
 export const REPORT_STATUSES = ['done', 'partial', 'question'];
 const REPORT_LIST_MAX = 10;
-const SEVERITIES = ['high', 'medium', 'low'];
-/** Findings per verdict, and characters per finding text. */
-const FINDINGS_MAX = 50;
-const FINDING_TEXT_MAX = 2000;
+const SEVERITIES = ['blocking', 'minor'];
+/** Findings per verdict (PRD "Concise agent-to-agent text"): at most 8, each text ≤ 200 characters; a `still` entry's note ≤ 100. */
+const FINDINGS_MAX = 8;
+const FINDING_TEXT_MAX = 200;
+const STILL_NOTE_MAX = 100;
+/** One finding as text: `**blocking** (still open from #2) file:line: text. Now: note`. */
+function findingLine(f) {
+  return `**${f.severity}**${f.still ? ` (still open from #${f.still})` : ''}${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}${f.note ? ` Now: ${f.note}` : ''}`;
+}
 const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
@@ -698,7 +703,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (a.role === 'verify') return goalEngine.verifierBrief(a);
     if (a.role === 'score') return `${a.brief.trim()}\n\n---\nHauptling worker notes: you are ${a.id}. Work only in this clone. Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn.`;
     const common = `- Blocked on a decision only the user can make? \`hauptling ask "question" --choice "A" --choice "B"\`, then end your turn; the answer arrives as your next message.
-- When finished: first write a short "Decisions and why" note (≤ 15 lines) to \`.hauptling/decisions.md\` (or pass \`--decisions\`), then run \`hauptling report "<what you did, ≤300 chars>"\` (a hard limit: a longer report, followup, question or mail is refused) as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--followup "<later work you saw>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
+- When finished: first write a short "Decisions and why" note (≤ 15 lines) to \`.hauptling/decisions.md\` (or pass \`--decisions\`), then run \`hauptling report "<what changed and why, what is left open, ≤300 chars>"\` (a hard limit: a longer report, question or mail is refused) as a command on its own (not chained with git or anything else); it commits and pushes for you. Add \`--open "<later work you saw, ≤150 chars>"\` (repeatable) for work outside this task. Stopping short on purpose: \`--status partial\` (a PR is opened, nothing merges). Need your delegator to decide something before you can go on: \`hauptling report --status question --question "<what to decide>"\`, then end your turn; the answer arrives as your next message.
 - The same operation over many items (more than about 10 files, records or calls)? Don't make the calls one by one: write a script and run it with \`hauptling flow run\` (\`hauptling flow help\` shows how). Only a short digest comes back to you.${a.codegraph ? `
 - This clone has a CodeGraph index: find code with the codegraph_explore and codegraph_node tools (in a shell: \`codegraph explore "<what you look for>"\`, \`codegraph node <symbol or file>\`) before grep or reading whole files, and tell any subagent you start to use them too.` : ''}`;
     if (a.role === 'review') {
@@ -713,7 +718,7 @@ You are the adversarial reviewer of another worker's change: ${a.depends_on} on 
 - This brief carries what you need to start: the task brief, the review facts (what Hauptling already checked for this head: the repo's lint, typecheck and coverage commands when it has them, debug leftovers the diff adds, where changed files are used) and the diff. Don't repeat those checks; judge design and behaviour. \`hauptling review facts\` refreshes the facts.
 - The change: \`git diff ${range}\` and \`git log ${range.replace('...', '..')}\`${impl?.stack_base ? ' (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)' : ''}${ctx ? ', below' : ''}. Run its tests if that helps you judge it.
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
-- Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "high", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
+- Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
 ${REVIEW_ENDING}
 
 ${DIFF_RULES}
@@ -776,7 +781,7 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
   const handedOverRound = (a, impl) => kvGet(db, `review-handover:${a.id}`) === String(impl.review_round);
 
   function roundVerdict(review) {
-    const findings = JSON.parse(review.findings || '[]').map((f, i) => `${i + 1}. ${f.severity}${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}`);
+    const findings = JSON.parse(review.findings || '[]').map((f, i) => `${i + 1}. ${findingLine(f)}`);
     return `## Round ${review.round} verdict (on ${review.sha.slice(0, 8)}): ${review.verdict === 'approve' ? 'approved' : 'changes requested'}
 
 ${review.summary || '(no summary)'}${findings.length ? `\n\n${findings.join('\n')}` : ''}`;
@@ -810,7 +815,7 @@ You are the adversarial reviewer of another worker's change: ${impl.id} on branc
 - ${handover ? `Verify that the earlier findings below were addressed, using the implementer's replies, then review the new head with \`git diff ${full}\`.` : `${since ? `Review only \`git diff ${last}..HEAD\` (the change since the last reviewed commit ${last})` : `The last reviewed commit ${last} is not behind this head (rebased, or nothing new): review \`git diff ${range}\``}, then confirm that each earlier finding below is fixed. Don't review the rest again (the whole change: \`git diff ${full}\`).`}
 - Judge design and behaviour against the task brief; the review facts below are already checked (\`hauptling review facts\` refreshes them).
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
-- Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "high", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
+- Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] (severity blocking or minor; at most 8), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. An earlier finding still unfixed: \`{"still": <its number in the last verdict above>, "text": "optional: what changed, ≤100 chars"}\`, never restated. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
 ${REVIEW_ENDING}
 
 ${DIFF_RULES}
@@ -5881,18 +5886,28 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     await clone.checkout(r, a.branch);
   }
 
-  /** `findings` as the reviewer gave them → checked [{file, line, severity, text}]. */
-  function checkFindings(findings) {
+  /**
+   * `findings` as the reviewer gave them → checked [{file, line, severity, text}]. `{still: n}` repeats finding n of the
+   * last changes verdict `prev` (its text is kept, so the next round needn't restate it); `note` says what changed.
+   */
+  function checkFindings(findings, prev = []) {
     if (findings == null) return [];
-    if (!Array.isArray(findings)) throw new Error('Findings must be a JSON array of {file, line?, severity, text}');
+    if (!Array.isArray(findings)) throw new Error('Findings must be a JSON array of {file, line?, severity, text} or {still: n}');
     if (findings.length > FINDINGS_MAX) throw new Error(`At most ${FINDINGS_MAX} findings; keep the ones worth a fix round`);
     return findings.map((f, i) => {
       const at = `Finding ${i + 1}`;
-      if (!f || typeof f !== 'object') throw new Error(`${at} is not an object`);
+      if (!f || typeof f !== 'object' || Array.isArray(f)) throw new Error(`${at} is not an object`);
+      if (f.still != null) {
+        const n = Number(f.still);
+        if (!Number.isInteger(n) || n < 1 || n > prev.length) throw new Error(`${at}: "still" must be the number of a finding in the last verdict${prev.length ? ` (1–${prev.length})` : ' (there is none yet: this is the first round)'}`);
+        if (f.text != null && (typeof f.text !== 'string' || f.text.length > STILL_NOTE_MAX)) throw new Error(`${at}: "text" (what changed) is over ${STILL_NOTE_MAX} characters`);
+        const was = prev[n - 1];
+        return { file: was.file, line: was.line, severity: was.severity, text: was.text, still: n, ...(f.text?.trim() ? { note: f.text.trim() } : {}) };
+      }
       if (typeof f.text !== 'string' || !f.text.trim()) throw new Error(`${at} has no "text"`);
       if (f.text.length > FINDING_TEXT_MAX) throw new Error(`${at}: "text" is over ${FINDING_TEXT_MAX} characters`);
-      const severity = String(f.severity || 'medium').toLowerCase();
-      if (!SEVERITIES.includes(severity)) throw new Error(`${at}: severity must be high, medium or low`);
+      const severity = String(f.severity || '').toLowerCase();
+      if (!SEVERITIES.includes(severity)) throw new Error(`${at}: severity must be blocking or minor`);
       if (f.file != null && typeof f.file !== 'string') throw new Error(`${at}: "file" must be a path`);
       const line = f.line == null ? null : Number(f.line);
       if (line != null && !(Number.isInteger(line) && line > 0)) throw new Error(`${at}: "line" must be a positive whole number`);
@@ -5900,10 +5915,19 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     });
   }
 
+  /** The broker's own summary of a changes verdict: counts, then the first blocking finding (the event and mail text). */
+  function findingsSummary(list) {
+    const fresh = list.filter(f => !f.still);
+    const count = (sev) => fresh.filter(f => f.severity === sev).length;
+    const still = list.length - fresh.length;
+    const first = list.find(f => f.severity === 'blocking');
+    return `${count('blocking')} blocking, ${count('minor')} minor${still ? `, ${still} still open` : ''}${first ? `: ${first.text}` : ''}`;
+  }
+
   /** The PR comment for one verdict (also the text `review show` prints). */
   function reviewText(rev, findings) {
     const head = `**Hauptling review, round ${rev.round}** (${rev.reviewer}, ${rev.sha.slice(0, 8)}): ${rev.verdict === 'approve' ? 'approved' : 'changes requested'}${rev.summary ? `\n\n${rev.summary}` : ''}`;
-    const lines = findings.map(f => `- **${f.severity}**${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}`);
+    const lines = findings.map(f => `- ${findingLine(f)}`);
     return [head, ...(lines.length ? ['', ...lines] : [])].join('\n');
   }
 
@@ -5913,9 +5937,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (r.role !== 'review') throw new Error('Only a reviewer gives a verdict; run `hauptling report` when your task is done');
     if (!['approve', 'changes'].includes(verdict)) throw new Error('Verdict must be approve or changes');
     const text = String(summary || '').trim() ? bounded(String(summary).trim(), MAIL_MAX, 'Summary') : '';
-    const list = checkFindings(findings);
-    if (verdict === 'changes' && !list.length) throw new Error('Requesting changes needs at least one finding (--file findings.json)');
     const a = agentRow(r.depends_on);
+    const prevVerdict = a ? db.prepare("SELECT findings FROM reviews WHERE agent = ? AND verdict = 'changes' AND round < ? ORDER BY round DESC, id DESC LIMIT 1").get(a.id, a.review_round || 1) : null;
+    const list = checkFindings(findings, JSON.parse(prevVerdict?.findings || '[]'));
+    if (verdict === 'changes' && !list.length) throw new Error('Requesting changes needs at least one finding (--file findings.json)');
     if (!a || A.ended(a)) throw new Error(`${r.depends_on} has ended: there is nothing left to review. End your turn.`);
     if (a.reviewer !== r.id || a.review_state !== 'reviewing') throw new Error(`No review of ${a.id} is waiting on you now (it is being fixed, or your verdict is in). End your turn; a new round comes as a message.`);
     const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: a.review_sha, verdict, summary: text };
@@ -5937,7 +5962,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       return { recorded: 'approve', note: 'Approved. End your turn.' };
     }
     const fixes = (a.review_fixes || 0) + 1;
-    const gist = text || `${list.length} finding(s)`;
+    const gist = findingsSummary(list);
     if (rv && fixes > rv.rounds) {
       update(a.id, { review_state: 'stuck', review_fixes: 0 });
       setStatus(a.id, `blocked: review still requests changes after ${rv.rounds} fix round(s)`.slice(0, STATUS_MAX));
@@ -5948,7 +5973,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     emit(a.delegator, a.id, 'review-changes', `${a.id} changes requested by ${r.id} (round ${rev.round}, fix ${fixes}/${rv?.rounds ?? '?'}): ${gist}`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fix: fixes, findings: list.length });
     if (awaitingMerge(a) && !heldMerge(a.id)) {
       reworkAgent(a.id, 'review requested changes');
-      await sendMail('hauptling', a.id, `Review round ${rev.round} requested changes (${list.length} finding(s)): ${gist}`.slice(0, MAIL_MAX - 90) + ` \`hauptling review show\` lists them. Fix, commit, then report again.`);
+      await sendMail('hauptling', a.id, `Review round ${rev.round} requested changes: ${gist}`.slice(0, MAIL_MAX - 90) + ` \`hauptling review show\` lists them. Fix, commit, then report again.`);
     }
     return { recorded: 'changes', note: 'Recorded; the worker fixes and reports again, and you are started fresh for the next round. End your turn.' };
   }

@@ -257,7 +257,7 @@ test('unpark/restart and rework: refused or deferred on paused satellite, runnin
 
   // Rework (review requests changes) on parked agent on paused satellite: deferred, no unpark/mail command sent
   const revWho = h.core.authenticate(reviewer.token, 'ADMIN');
-  await h.core.call('review.submit', { verdict: 'changes', summary: 'fix bug', findings: [{ file: 'a.mjs', line: 1, severity: 'high', text: 'fix bug' }] }, revWho);
+  await h.core.call('review.submit', { verdict: 'changes', summary: 'fix bug', findings: [{ file: 'a.mjs', line: 1, severity: 'blocking', text: 'fix bug' }] }, revWho);
   assert.equal(h.db.prepare('SELECT state, container FROM agents WHERE id = ?').get(parked.id).state, 'done');
   assert.equal(h.db.prepare("SELECT COUNT(*) n FROM commands WHERE host = 'sat1' AND type = 'mail'").get().n, 0, 'rework mail deferred while sat1 paused');
   assert.equal(h.db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(parked.id).n, 1, 'mail stays unread on hub');

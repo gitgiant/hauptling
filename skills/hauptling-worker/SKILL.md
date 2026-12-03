@@ -9,11 +9,11 @@ Each text (report, question, followup, mail) holds at most 300 characters; a lon
 
 ## Finish: report
 
-    hauptling report "<what you did, ≤300 chars>"
+    hauptling report "<what changed and why, what is left open, ≤300 chars>"
 
-Run it as a command on its own, never chained with `&&`. It commits what is left and pushes for you.
+Run it as a command on its own, never chained with `&&`. It commits what is left and pushes for you. The broker adds the rest (the `spent:` line, gate result, PR), so leave out test results, PR links, costs and file lists.
 
-- Work you saw that is outside this task: add `--followup "<what>"` (repeatable).
+- Work you saw that is outside this task: add `--open "<what, ≤150 chars>"` (repeatable).
 - Before reporting, write a short "Decisions and why" note (≤ 15 lines: deliberate choices, invariants, tests that matter) to `.hauptling/decisions.md` (read automatically) or pass `--decisions "<note>"` / `--decisions-file <path>`. It goes into the PR description and any fresh fix session.
 - Stopping short on purpose: `--status partial`.
 - Your delegator must decide something before you can go on: `hauptling report --status question --question "<what to decide>"`, then stop.
