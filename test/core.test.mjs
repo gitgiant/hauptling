@@ -263,7 +263,7 @@ test('a newer report supersedes the agent\'s older gate jobs; only the newest sh
   await settle();
   clones.started(id);
   const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(id).token, 'ADMIN');
-  const gates = () => db.prepare("SELECT sha, state, report FROM tests WHERE agent = ? AND purpose = 'gate' ORDER BY created_at, rowid").all(id);
+  const gates = () => db.prepare("SELECT sha, state, report FROM tests WHERE agent = ? AND purpose = 'gate' ORDER BY rowid").all(id);
   const runner = core.authenticate('RUN', 'ADMIN');
   const pass = (job) => core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
   // Queued gate for sha A is cancelled by a second report (sha B).
