@@ -8,7 +8,7 @@
  *             closed, handed-off, failed, exited. A pause never overwrites it.
  *   container running | frozen (paused with it) | none (no container: not started, parked, or given way while paused).
  *   paused_at set while paused (by you): "paused" is this, not a state.
- * "Parked" is derived: reported with no container. `unpark` stays the start mode of a queued row coming back from
+ * "Parked" is derived: reported or blocked with no container. `unpark` stays the start mode of a queued row coming back from
  * parked (its reason), kept on a paused row too until it is unpaused (PRD "Pause model").
  */
 import * as mail from './mail.mjs';
@@ -54,14 +54,18 @@ export const restarting = (a) => is(a, RESTARTING) && calm(a);
 export const starting = (a) => spawning(a) || restarting(a);
 export const working = (a) => is(a, WORKING) && calm(a);
 export const blocked = (a) => is(a, BLOCKED) && calm(a);
-/** Mid-task: working or blocked on an answer. */
-export const midTask = (a) => working(a) || blocked(a);
+/** Blocked on an answer or prompt, with its container still there. */
+export const blockedRunning = (a) => blocked(a) && hasContainer(a);
+/** Blocked, its container removed to free its slot (PRD "Blocked workers give up their place"). */
+export const parkedBlocked = (a) => blocked(a) && !hasContainer(a);
+/** Mid-task with a container: working, or blocked and not parked. */
+export const midTask = (a) => working(a) || blockedRunning(a);
 /** Reported: its gate, review and merge still to come (with or without its container). */
 export const reported = (a) => is(a, DONE) && calm(a);
 /** Reported with its container still there. */
 export const reportedRunning = (a) => reported(a) && hasContainer(a);
-/** Reported, then its container removed to free its slot (PRD "Parking"). */
-export const parked = (a) => reported(a) && !hasContainer(a);
+/** Reported or blocked, then its container removed to free its slot (PRD "Parking", "Blocked workers give up their place"). */
+export const parked = (a) => (reported(a) || blocked(a)) && !hasContainer(a);
 /** Paused with its container frozen. */
 export const frozen = (a) => paused(a) && hasContainer(a);
 /** Paused with no container (queued, parked, or parked to give way): counts toward no limit and holds no slot. */
@@ -100,8 +104,8 @@ export const handedOff = (a) => is(a, HANDED_OFF);
 export const exited = (a) => is(a, EXITED);
 /** Has a worker to restart: at work, parked, paused, exited, failed or restarting (with a clone; the caller checks). */
 export const restartable = (a) => atWork(a) || parked(a) || paused(a) || exited(a) || failed(a) || restarting(a);
-/** May be paused: queued, at work, or reported (parked included). */
-export const pausable = (a) => queued(a) || midTask(a) || reported(a);
+/** May be paused: queued, working, blocked, or reported (parked included). */
+export const pausable = (a) => queued(a) || working(a) || blocked(a) || reported(a);
 /** Still holds or waits for a worker somewhere. */
 export const live = (a) => LIVE.includes(a?.state);
 /** Ended for good: merged, killed, closed or handed off. */
@@ -130,6 +134,7 @@ export const shown = (a, { started = false } = {}) => (started ? SPAWNING : paus
 export const flags = (a) => ({
   live: live(a), ended: ended(a), finished: finished(a), settled: settled(a), lost: lost(a), lostOrExited: lostOrExited(a),
   queued: queued(a), unstarted: unstarted(a), starting: starting(a), restarting: restarting(a), working: working(a), blocked: blocked(a),
+  blockedRunning: blockedRunning(a), parkedBlocked: parkedBlocked(a),
   atWork: atWork(a), active: active(a), reported: reported(a), parked: parked(a), paused: paused(a), held: held(a), frozen: frozen(a),
   pausedQueued: pausedQueued(a), gaveWay: gaveWay(a), unparking: unparking(a), exited: exited(a), failed: failed(a), merged: merged(a),
   restartable: restartable(a), pausable: pausable(a),
@@ -150,14 +155,15 @@ export const sql = {
   spawning: (t) => `(${col(t)}state = '${SPAWNING}' AND ${calmSql(t)})`,
   starting: (t) => `(${stateSql(t, [SPAWNING, RESTARTING])} AND ${calmSql(t)})`,
   working: (t) => `(${col(t)}state = '${WORKING}' AND ${calmSql(t)})`,
-  midTask: (t) => `(${stateSql(t, [WORKING, BLOCKED])} AND ${calmSql(t)})`,
+  midTask: (t) => `((${col(t)}state = '${WORKING}' OR (${col(t)}state = '${BLOCKED}' AND ${runningSql(t)})) AND ${calmSql(t)})`,
+  parkedBlocked: (t) => `(${col(t)}state = '${BLOCKED}' AND ${calmSql(t)} AND ${col(t)}container = '${NONE}')`,
   reported: (t) => `(${col(t)}state = '${DONE}' AND ${calmSql(t)})`,
   reportedRunning: (t) => `(${col(t)}state = '${DONE}' AND ${calmSql(t)} AND ${runningSql(t)})`,
   paused: (t) => `${col(t)}paused_at IS NOT NULL`,
   frozen: (t) => `(${col(t)}paused_at IS NOT NULL AND ${runningSql(t)})`,
   held: (t) => `(${col(t)}paused_at IS NOT NULL AND ${col(t)}container = '${NONE}')`,
   inQueue: (t) => `${col(t)}state = '${QUEUED}'`,
-  atWork: (t) => `((${stateSql(t, [WORKING, BLOCKED])} OR (${col(t)}state = '${DONE}' AND ${runningSql(t)})) AND ${calmSql(t)})`,
+  atWork: (t) => `((${col(t)}state = '${WORKING}' OR (${stateSql(t, [BLOCKED, DONE])} AND ${runningSql(t)})) AND ${calmSql(t)})`,
   active: (t) => `(${sql.starting(t)} OR ${sql.atWork(t)} OR ${sql.frozen(t)})`,
   engaged: (t) => `(${sql.starting(t)} OR ${sql.atWork(t)} OR ${sql.paused(t)})`,
   pausedOrRestarting: (t) => `(${col(t)}paused_at IS NOT NULL OR ${col(t)}state = '${RESTARTING}')`,
@@ -292,6 +298,8 @@ export function createAgents({ db, changed = () => {}, log = () => {} }) {
     report: (id, f) => move(id, DONE, f),
     /** Reported, its container removed to free its slot. */
     park: (id, f) => move(id, DONE, f, NONE),
+    /** Blocked, its container removed to free its slot (PRD "Blocked workers give up their place"). */
+    parkBlocked: (id, f) => move(id, BLOCKED, f, NONE),
     fail: (id, f) => move(id, FAILED, f, NONE),
     exit: (id, f) => move(id, EXITED, f),
     merge: (id, f) => move(id, MERGED, f, NONE),

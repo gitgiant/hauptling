@@ -63,6 +63,9 @@ const ROTATE_PREAMBLE = `You were restarted fresh to keep your context small. Fi
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
 const UNPAUSE_PREAMBLE = 'You were paused mid-task, and your container was removed to free its slot; you are unpaused now. Check your working tree for unfinished work (an interrupted command or edit) and continue. If you were waiting for an answer to a question, keep waiting: end your turn.';
 const UNPARK_PROMPT = 'You were parked after your report and are back because new mail arrived for you (it comes with this message). Continue from the current state of the branch and working tree.';
+const QUOTA_PARK = 'usage limit: ';
+/** Screen prompt kinds that wait on the user or a reset and park the worker once uncleared (PRD "Blocked workers give up their place"). */
+const PARKABLE_PROMPTS = new Set(['login', 'trust', 'limit', 'permission']);
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
@@ -324,6 +327,8 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (r.action !== 'wake') { counts[r.key] = (counts[r.key] || 0) + 1; kvSet(db, `rules:${agent}`, JSON.stringify(counts)); }
     return r;
   }
+  /** Agents with an in-flight rules action (e.g. `unstick` timer or promise), so reconcile waits for its check. */
+  const ruleRunning = new Map();
   /** Runs a rule's action after its delay; one that fails sends the event again, waking, with why (and no rule). */
   function runRule(delegator, agent, kind, text, data, r) {
     const act = async () => {
@@ -337,6 +342,8 @@ export function createCore({ db, host, github, notify = () => false, models: bas
       if (r.action === 'followup') return spawnFollowup(a, r.rule);
       // keep-going: nothing to do; the caller acted on the returned rule.
     };
+    ruleRunning.set(agent, (ruleRunning.get(agent) || 0) + 1);
+    const done = () => { const n = (ruleRunning.get(agent) || 1) - 1; if (n <= 0) ruleRunning.delete(agent); else ruleRunning.set(agent, n); };
     const go = () => act().then(() => {
       if (kind === 'stuck' && data.cause && !A.ended(agentRow(agent))) {
         kvSet(db, `stuck-rule:${agent}`, JSON.stringify({ cause: data.cause, action: r.action }));
@@ -344,7 +351,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     }).catch(e => {
       log(`rule ${r.rule} ${agent}: ${e.message}`);
       emit(delegator, agent, kind, `${text.slice(0, 400)} (rules: ${DONE_WORDS[r.action]} failed: ${shortError(e.message)})`, now(), { ...data, rule: undefined, noRule: true, ruleFailed: r.rule });
-    });
+    }).finally(done);
     const t = setTimeout(go, r.delayMs || 0);
     t.unref?.();
   }
@@ -2151,6 +2158,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const stamp = await host.signinStamp(a.slot, a.vendor);
     if (stamp != null && stamp !== s.stamp) {
       kvSet(db, key, JSON.stringify({ stamp }));
+      kvDel(db, `watch:${a.id}`);
       log(`sign-in lost ${a.id}: restarting with the current ${a.vendor} sign-in`);
       try {
         await restart({ agent: a.id });
@@ -2160,6 +2168,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     if (s.told) return;
     kvSet(db, key, JSON.stringify({ stamp: s.stamp ?? null, told: now() }));
+    kvSet(db, `watch:${a.id}`, JSON.stringify({
+      cause: 'prompt on screen',
+      what: `signed out of ${a.vendor}`,
+      todo: `sign in again (\`hauptling login ${own} ${a.vendor}\`)`,
+      since: Date.now(),
+      minutes: QUIET_BUDGETS.prompt,
+      park: { kind: 'login', label: 'signed out' },
+    }));
     agents.block(a.id);
     setStatus(a.id, 'blocked: signed out');
     const why = stamp == null ? `the ${a.vendor} sign-in is gone` : `still signed out of ${a.vendor} after a restart, so the sign-in itself is no longer valid`;
@@ -2694,11 +2710,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced,
-    busy: (id) => launching.has(id) || changing.has(id) || fixWaking.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)),
+    busy: (id) => launching.has(id) || changing.has(id) || fixWaking.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)) || ruleRunning.has(id),
     relaunch, fail: failAgent, startQueued, clone, gateOf: (id, sha) => tests.gateOf(id, sha),
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), deferred: (id) => landing.store.deferred(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
     watched: (a) => watched(a),
+    parkBlocked: (id, info) => parkBlocked(id, info),
   });
   /** A queued agent pinned to another host waits for it (placement). */
   function pinnedNote(a) {
@@ -2816,6 +2833,43 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return true;
   }
 
+  /**
+   * A blocked running worker whose block waits on the user or a reset gives up its container (PRD "Blocked workers
+   * give up their place"): last screen and vendor session saved, container removed, slot / maxWorkers / max_agents
+   * freed, the next queued agent started. Unparks on answer/reply/mail, sign-in restored, or manual restart.
+   */
+  async function parkBlocked(id, { kind, label } = {}) {
+    const a = agentRow(id);
+    if (!a || !A.blockedRunning(a) || !a.slot || a.host !== 'hub' || changing.has(id) || landing.merging(id)) return false;
+    changing.add(id);
+    try {
+      const screen = await grabScreen(a);
+      const saved = await saveParkedSession(a);
+      if (!A.blockedRunning(agentRow(id))) return false;
+      if (screen) kvSet(db, `screen:${id}`, screen);
+      let stamp = null;
+      if (kind === 'login' && host.signinStamp) {
+        const lost = json(kvGet(db, `signin:lost:${id}`), null);
+        stamp = lost && 'stamp' in lost ? lost.stamp : await Promise.resolve(host.signinStamp(a.slot, a.vendor)).catch(() => null);
+      }
+      await host.stopWorker(a.slot, a.id);
+      const cur = agentRow(id);
+      if (A.ended(cur)) { await Promise.resolve(host.dropSession?.(id)).catch(() => {}); kvDel(db, `screen:${id}`); return false; }
+      const what = label || kind || 'blocked';
+      agents.parkBlocked(id, { idle: 0 });
+      if (!A.blocked(cur)) {
+        unpark(agentRow(id), 'unblocked while parking');
+      } else {
+        kvSet(db, `parked-block:${id}`, JSON.stringify({ kind: kind || 'blocked', label: what, slot: a.slot, vendor: a.vendor, stamp, at: now() }));
+        setStatus(id, `parked: ${what}`.slice(0, STATUS_MAX));
+        emit(a.delegator, id, 'parked', `${id} parked: ${what} (container removed, ${a.slot} free for ${a.vendor}${saved.length ? '' : '; no session saved'}). Reply, sign in, or \`hauptling restart ${id}\` brings it back.`, now(), { cause: kind || 'blocked' });
+        if (mail.unread(db, id)) unpark(agentRow(id), 'mail arrived');
+      }
+    } finally { changing.delete(id); }
+    await startAll();
+    return true;
+  }
+
   /** A parked agent is needed again: queued at the front of its delegator's queue, on this host. */
   function unpark(a, why) {
     const m = scriptMapOf(a);
@@ -2824,6 +2878,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       kvSet(db, `map-rework:${a.id}`, a.sha || '-');
       emit(a.delegator, a.id, 'map-rework', `${a.id} (plan ${m.p.id}, script map ${m.t.name}) is needed again (${why}), but a script map has no worker to rework it. Fix it by hand on ${a.branch}, or \`hauptling kill ${a.id}\`, then \`hauptling plan retry ${m.p.id} ${m.t.name}\` (maybe after \`plan map-script\`).`, now(), { plan: m.p.id, task: m.t.name });
       return;
+    }
+    if (A.parkedBlocked(a)) {
+      for (const k of [`parked-block:${a.id}`, `watch:${a.id}`, `stall:${a.id}`, `stuck-rule:${a.id}`, `signin:lost:${a.id}`]) kvDel(db, k);
     }
     agents.queue(a.id, { unpark: String(why).slice(0, 200), idle: 0 });
     setStatus(a.id, `queued: unparking (${why})`.slice(0, STATUS_MAX));
@@ -3170,7 +3227,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvDel(db, `question:${id}`);
     const a = agentRow(id);
     if (A.pausedBlocked(a)) agents.work(id, { paused_at: a.paused_at }); // still paused: it resumes working
-    if (!A.blocked(a)) return;
+    if (!A.blockedRunning(a)) return;
     agents.work(id);
     setStatus(id, `working: ${a.title}`.slice(0, STATUS_MAX));
   }
@@ -3562,7 +3619,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const mustPlan = (id) => { const p = planRow(String(id || '')); if (!p) throw new Error(`No plan ${id}`); return p; };
   const planTasks = (p) => JSON.parse(p.tasks);
   /** The implementer doing a plan task now (a retry replaces the one before). */
-  const taskAgent = (plan, task) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(plan, task);
+  const taskAgent = (plan, task) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY rowid DESC LIMIT 1").get(plan, task);
   /** A plan task's dependencies (task names); [] for an agent outside a plan. */
   function depsOf(a) {
     if (!a?.plan || !a.task) return [];
@@ -5240,9 +5297,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     db.prepare('UPDATE asks SET answer = ?, answered_at = ? WHERE id = ?').run(String(value), now(), q.id);
     const a = agentRow(q.agent);
     if (a.host !== 'hub' && hub) return { answered: value, ...(await remote(a, 'answer', { agent: a.id, ask: q.remote_id, text: String(value) })) };
-    if (A.blocked(a)) agents.work(a.id);
-    if (A.pausedBlocked(a)) agents.work(a.id, { paused_at: a.paused_at }); // answered while paused: working once unpaused
-    setStatus(a.id, `working: ${a.title}`.slice(0, STATUS_MAX));
+    if (A.blockedRunning(a)) {
+      agents.work(a.id);
+      setStatus(a.id, `working: ${a.title}`.slice(0, STATUS_MAX));
+    } else if (A.pausedBlocked(a)) {
+      agents.work(a.id, { paused_at: a.paused_at }); // answered while paused: working once unpaused
+      setStatus(a.id, `working: ${a.title}`.slice(0, STATUS_MAX));
+    }
     await sendMail('user', a.id, `Answer to "${q.question.slice(0, 120)}": ${value}`.slice(0, MAIL_MAX));
     return { answered: value };
   }
@@ -5901,6 +5962,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       emit(a.delegator, a.id, 'resumed', `${a.id} resumed`);
       return { resumed: a.id };
     }
+    if (A.pausedBlocked(a) && !A.frozen(a) && kvGet(db, `parked-block:${a.id}`)) { // paused while parked-blocked: parked again, no container
+      agents.unpause(a.id);
+      const info = json(kvGet(db, `parked-block:${a.id}`), {});
+      setStatus(a.id, `parked: ${info.label || 'blocked'}`.slice(0, STATUS_MAX));
+      await releaseHeldWork(a.id);
+      await wake(a.id).catch(e => log(`wake ${a.id}: ${e.message}`));
+      emit(a.delegator, a.id, 'resumed', `${a.id} resumed`);
+      return { resumed: a.id };
+    }
     if (!A.frozen(a)) { // gave way (or reworked while parked): back to the front of the queue, to resume where it was
       const why = a.unpark || A.UNPAUSED;
       unpark(a, why);
@@ -5978,6 +6048,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       kvDel(db, `stall:${a.id}`);
       kvDel(db, `watch:${a.id}`);
       kvDel(db, `api-error:${a.id}`);
+      return result();
+    }
+    if (a.billing !== 'api' && signedOut(a.vendor, screen)) {
+      found.push(`signed out of ${a.vendor}`);
+      did.push(`still blocked on sign-in: sign in again on ${signinOf(a.slot, a.vendor)}`);
       return result();
     }
     if (view.prompt) {
@@ -6168,6 +6243,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const a of db.prepare(`SELECT a.id, i.seen_at FROM agents a JOIN identities i ON i.identity = a.id WHERE ${A.sql.reportedRunning('a')} AND a.slot IS NOT NULL AND a.host = 'hub'`).all()) {
       if (at - Date.parse(a.seen_at) >= parkMinutes * 60e3) await park(a.id).catch(e => log(`park ${a.id}: ${e.message}`));
     }
+    // Blocked-and-parked workers waiting for a sign-in: unpark once the credential file changes (PRD "Blocked workers give up their place").
+    if (host.signinStamp) {
+      for (const a of db.prepare(`SELECT * FROM agents WHERE ${A.sql.parkedBlocked()} AND host = 'hub'`).all()) {
+        try {
+          const info = json(kvGet(db, `parked-block:${a.id}`), null);
+          if (info?.kind !== 'login') continue;
+          const slot = info.slot || a.slot;
+          if (!slot) continue;
+          const own = signinOf(slot, a.vendor);
+          if (held.has(`${own}:${a.vendor}`) || cliSignin(own, a.vendor) || await host.signingIn?.(own, a.vendor)) continue;
+          const stamp = await host.signinStamp(slot, a.vendor);
+          if (stamp != null && stamp !== info.stamp) unpark(a, 'sign-in restored');
+        } catch (e) { log(`watch parked ${a.id}: ${e.message}`); }
+      }
+    }
     for (const a of db.prepare(`SELECT a.*, i.seen_at FROM agents a JOIN identities i ON i.identity = a.id WHERE ${A.sql.midTask('a')} AND a.slot IS NOT NULL AND a.host = 'hub'`).all()) {
       const unchanged = () => {
         const current = agentRow(a.id);
@@ -6219,7 +6309,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           continue;
         }
         if (!A.working(a)) {
-          if (screen && !view.prompt && watched(a)?.cause === 'prompt on screen' && kvGet(db, `stuck-rule:${a.id}`)) {
+          if (screen && !view.prompt && !(a.billing !== 'api' && signedOut(a.vendor, screen)) && watched(a)?.cause === 'prompt on screen' && kvGet(db, `stuck-rule:${a.id}`)) {
             kvDel(db, `watch:${a.id}`);
             kvDel(db, `stall:${a.id}`);
             refreshAgent(a, 'work');
@@ -6242,7 +6332,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           // A prompt waits for you: named, never answered for the worker.
           if (once()) {
             screenLabel(a, screen);
-            stuckBlock(a, 'prompt on screen', { what: `${view.what} on screen`, todo: `\`hauptling attach ${a.id}\` to answer it (nothing is answered for it)`, since: lastActive(a), minutes: QUIET_BUDGETS.prompt },
+            const park = PARKABLE_PROMPTS.has(view.prompt) ? { kind: view.prompt, label: view.what } : undefined;
+            stuckBlock(a, 'prompt on screen', { what: `${view.what} on screen`, todo: `\`hauptling attach ${a.id}\` to answer it (nothing is answered for it)`, since: lastActive(a), minutes: QUIET_BUDGETS.prompt, ...(park ? { park } : {}) },
               view.what, `${view.what} on screen for ${min(quiet)} min. Run: hauptling attach ${a.id} to answer it`);
           }
           continue;
@@ -6254,7 +6345,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           if (!unchanged()) continue;
           if (s === 'prompt') {
             if (once()) {
-              stuckBlock(a, 'prompt on screen', { what: 'a prompt on screen (decision model)', todo: `\`hauptling attach ${a.id}\` to answer it (nothing is answered for it)`, since: lastActive(a), minutes: QUIET_BUDGETS.prompt },
+              stuckBlock(a, 'prompt on screen', { what: 'a prompt on screen (decision model)', todo: `\`hauptling attach ${a.id}\` to answer it (nothing is answered for it)`, since: lastActive(a), minutes: QUIET_BUDGETS.prompt, park: { kind: 'permission', label: 'permission prompt' } },
                 'a prompt on screen', `A prompt on screen for ${min(quiet)} min (decision model). Run: hauptling attach ${a.id} to answer it`);
             }
             continue;
@@ -6684,6 +6775,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'attach': ({ agent }) => {
       const a = mustAgent(agent);
       if (A.gaveWay(a) && !a.unpark) throw new Error(`${a.id} is paused and parked: its container was removed to free its slot. \`hauptling unpause ${a.id}\` brings it back with its session.`);
+      if (A.parkedBlocked(a)) {
+        const info = json(kvGet(db, `parked-block:${a.id}`), {});
+        throw new Error(`${a.id} is parked (${info.label || 'blocked'}): its container was removed to free its slot. Reply, sign in, or \`hauptling restart ${a.id}\` brings it back with its session.`);
+      }
       if (A.parked(a) || (A.inQueue(a) && a.unpark) || (A.held(a) && (!A.pausedQueued(a) || a.unpark))) {
         throw new Error(`${a.id} is parked: its container was removed after it reported, to free its slot. \`hauptling restart ${a.id}\` brings it back with its session; mail to it does too.`);
       }

@@ -87,6 +87,11 @@ export function headline(a, at = Date.now()) {
   if (A.paused(a)) return A.held(a) && !A.pausedQueued(a) ? 'Paused by you (parked, slot freed)' : 'Paused by you';
   if (A.restarting(a)) return 'Restarting its session';
   if (A.blocked(a)) {
+    if (A.parkedBlocked(a)) {
+      if (a.ask) return `Parked: needs your answer: ${a.ask.question}`;
+      if (a.report_status === 'question') return `Parked: asked its delegator: ${why || 'a question'}`;
+      return `Parked: ${why || 'blocked'}`;
+    }
     if (a.ask) return `Needs your answer: ${a.ask.question}`;
     if (a.report_status === 'question') return `Asked its delegator: ${why || 'a question'}`;
     return `Stuck${why ? `: ${why}` : ''}; attach or message it`;

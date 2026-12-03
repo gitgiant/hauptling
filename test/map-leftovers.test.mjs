@@ -108,7 +108,7 @@ async function setup({ rules = true } = {}) {
   const finish = async (id, result) => { host.finish(id, result); await settle(); };
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
   const report = async (id, extra = {}) => { await core.call('report', { text: `did ${row(id).task}`, ...extra }, as(id)); await settle(); };
-  const current = (plan, name) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY created_at DESC, rowid DESC").all(plan, name);
+  const current = (plan, name) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY rowid DESC").all(plan, name);
   const ev = (kind) => db.prepare('SELECT * FROM events WHERE kind = ? ORDER BY id').all(kind);
   return { db, host, gh, clones, core, d, row, passAll, events, submit, ids, shown, finish, as, report, current, ev };
 }

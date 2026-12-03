@@ -568,7 +568,7 @@ export function createGoalEngine(ctx) {
     row: (id) => db.prepare('SELECT * FROM plans WHERE id = ?').get(id),
     tasks: (p) => JSON.parse(p.tasks),
     reqs: (p) => { try { return JSON.parse(p?.requirements || '[]') || []; } catch { return []; } },
-    taskAgent: (plan, task) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(plan, task),
+    taskAgent: (plan, task) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY rowid DESC LIMIT 1").get(plan, task),
     taskSpec: (p, name) => (p ? JSON.parse(p.tasks).find(t => t.name === name) || null : null),
     mayOverlap: () => false,
     mapStarted: () => false,
