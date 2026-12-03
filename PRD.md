@@ -1202,6 +1202,7 @@ Decided 2026-12-02 after an agy reviewer sat 40 min on "⚠ Third-party quota re
 - **Act:** a blocked reviewer is replaced by one on the best other vendor (as a kill does today); a blocked worker is parked and re-queued to wait for the reset or move (reset-aware balancing), like other usage-limit stops.
 - **Escalate when rules fail:** when a rules action (`unstick`, restart) leaves the same cause in place on its next check, the delegator is woken with `[stuck] … rules: unstick did not clear it`, and the item joins Needs you once overdue.
 - **Decided while building:** screen exhaustion is a separate reading per pool, so a status line cannot overwrite it. If the notice and exhausted usage windows give no future reset, the screen reading expires after 15 minutes. Re-queued work keeps its checkout and branch. Only a clean checkout with no commits ahead can move to another model, which starts a fresh session.
+- **Quota windows in display:** synthetic quota windows (`*-quota`, `quota`) are hidden from the dashboard bars/meters and `statusText`; the balancer and placement still see them. Expired quota rows (resets_at in the past) are ignored by displays.
 - **Unverified live:** real quota stops on Claude, Codex and both agy pools, including session resume after a reset and the waking event after an ineffective unstick.
 
 ## Rework skips max_agents (2026-12-02)

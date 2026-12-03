@@ -194,13 +194,17 @@ export function lastTokenCount(text) {
   return null;
 }
 
-/** Short text a worker's status line shows (the vendor TUI prints it): of agy's two pools, only its model's. */
+/** Short text a worker's status line shows (the vendor TUI prints it): of agy's two pools, only its model's. Quota windows are hidden. */
 export function statusText(u) {
   const pool = poolOf(u.limits.some(l => windowPool(l.window)) ? 'agy' : null, u.model);
   const parts = [];
   if (u.context_pct != null) parts.push(`ctx ${Math.round(u.context_pct)}%`);
   if (u.cost_usd != null) parts.push(`${u.cost_estimated ? '~' : ''}$${u.cost_usd.toFixed(2)}`);
-  for (const l of u.limits) if (windowPool(l.window) === pool) parts.push(`${bareWindow(l.window)} ${Math.round(l.used_pct)}%`);
+  for (const l of u.limits) {
+    if (windowPool(l.window) !== pool) continue;
+    if (l.window === 'quota' || String(l.window).endsWith('-quota')) continue;
+    parts.push(`${bareWindow(l.window)} ${Math.round(l.used_pct)}%`);
+  }
   return `hauptling · ${parts.join(' · ') || 'usage pending'}`;
 }
 
