@@ -60,6 +60,8 @@ export function createClone(io) {
       return (await git(a, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '')).replace(/^origin\//, '');
     },
     /** Whether the agent's branch is on the remote (as of the clone's last fetch). */
+    /** The sha of `branch` on the remote, or null when the branch isn't there. */
+    async remoteSha(a, branch) { const line = (await io.lsRemote(a, `refs/heads/${branch}`)).trim(); return line ? line.split(/\s/)[0] : null; },
     async pushed(a) {
       return Boolean(await git(a, ['branch', '--remotes', '--list', `origin/${a.branch}`]));
     },

@@ -1118,13 +1118,28 @@ test('report: truncated body returns a warning', async () => {
   assert.match(r.warning, /Report truncated to 300/);
 });
 
-test('report: followup claiming push failed is dropped when branch exists at reported sha', async () => {
-  const { core, db, host } = setup();
+test('report: an over-long question report is trimmed and still warns the worker', async () => {
+  const { core, db } = setup();
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
   const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const who = core.authenticate(agent.token, 'ADMIN');
+  const r = await core.call('report', { text: 'y'.repeat(400), status: 'question', questions: ['which one?'] }, who);
+  assert.equal(r.status, 'question');
+  assert.match(r.warning, /Report truncated to 300/);
+  const stored = db.prepare('SELECT text FROM events WHERE agent = ? AND kind = ?').get(id, 'question');
+  assert.ok(!stored.text.includes('y'.repeat(301)), 'the question event carries the trimmed text');
+});
+
+test('report: followup claiming push failed is dropped when branch exists at reported sha', async () => {
+  const { core, db, host, clones } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent);
   const r = await core.call('report', { text: 'done', followups: ['Push failed, I\'m on main'] }, who);
   // The branch was pushed successfully at the reported sha, so the followup is dropped
   assert.ok(!r.note?.includes('Push failed'), 'Followup about push failure should be dropped');

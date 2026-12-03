@@ -3880,9 +3880,16 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return (await commitFor(a, 'hauptling: auto-fix')) ? 'auto-fix committed changes' : null;
   }
 
-  async function report(who, { text, status = 'done', followups = [], questions = [], decisions = null }) {
+  /** The broker's report entry: a text over 300 characters is trimmed, and the worker warned on every path (note, question, partial, done). */
+  async function report(who, args) {
+    const r = await reportInner(who, args);
+    if (!(String(args.text ?? '').trim().length > MAIL_MAX)) return r;
+    const trunc = 'Report truncated to 300 characters.';
+    return { ...r, warning: r.warning ? `${trunc} ${r.warning}` : trunc };
+  }
+  async function reportInner(who, { text, status = 'done', followups = [], questions = [], decisions = null }) {
     const a = agentRow(who.agent);
-    const { text: body, truncated } = boundedTrim(text, MAIL_MAX, 'Report');
+    const { text: body } = boundedTrim(text, MAIL_MAX, 'Report');
     const sizeId = sized('report', body, a);
     const fields = reportFields({ status, followups, questions });
     if (!A.atWork(a)) throw new Error(`Agent is ${A.shown(a)}`);
@@ -3916,9 +3923,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const bad = fields.followups.filter(f => pushFail.test(f));
       if (bad.length) {
         try {
-          const remote = await clone.lsRemote(a, `refs/heads/${a.branch}`);
-          const remoteSha = remote.split('\n').find(l => l.includes(`refs/heads/${a.branch}`))?.split(/	/)?.[0];
-          if (remoteSha === sha) {
+          if (await clone.remoteSha(a, a.branch) === sha) {
             fields.followups = fields.followups.filter(f => !pushFail.test(f));
             if (!fields.followups.length) fields.followups = ['Push succeeded; branch is at reported sha.'];
           }
@@ -3969,9 +3974,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else if (ahead) advanceReport(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
-    const trunc = truncated ? 'Report truncated to 300 characters.' : null;
-    const untested = untestedSrc.length ? `Warning: changed ${formatFiles(untestedSrc)} with no test changes. Auto-merge will hold until you add or update a behaviour test and report again.` : null;
-    const warning = trunc && untested ? `${trunc} ${untested}` : trunc || untested;
+    const warning = untestedSrc.length ? `Warning: changed ${formatFiles(untestedSrc)} with no test changes. Auto-merge will hold until you add or update a behaviour test and report again.` : null;
     return { sha, pushed: Boolean(ahead), branch: a.branch, committed, status: fields.status, ...(fixNote ? { fix: fixNote } : {}), ...(warning ? { warning } : {}) };
   }
 
