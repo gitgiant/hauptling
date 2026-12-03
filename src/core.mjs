@@ -246,6 +246,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
   const later = (what, fn) => Promise.resolve().then(fn).catch(e => log(`${what}: ${e.message}`));
   const changing = new Set();
+  const advancingReports = new Set();
   /** Workers currently compacting before fix-round delivery: id → { sentAt, stoppedAt, sessionStartedAt }. */
   const compacting = new Map();
   /** Workers with a detached over-threshold fix wake in flight (compacting or restarting fresh). */
@@ -2853,8 +2854,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced,
-    busy: (id) => launching.has(id) || changing.has(id) || fixWaking.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)) || ruleRunning.has(id),
+    busy: (id) => launching.has(id) || changing.has(id) || fixWaking.has(id) || advancingReports.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)) || ruleRunning.has(id),
     relaunch, fail: failAgent, startQueued, clone, gateOf: (id, sha) => tests.gateOf(id, sha),
+    recoverGate: (a) => advanceReport(a.id, 'recover-gate'), gateRecoveryHeld,
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), deferred: (id) => landing.store.deferred(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
     watched: (a) => watched(a),
@@ -3614,7 +3616,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (slug) Promise.resolve(github.prEdit(slug, a.pr_number, prBodyFor(agentRow(a.id), { partial }))).catch(e => log(`pr edit ${a.id}: ${e.message}`));
     }
     if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
-    else if (ahead) landing.advance(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
+    else if (ahead) advanceReport(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
     const warning = untestedSrc.length ? `Warning: changed ${formatFiles(untestedSrc)} with no test changes. Auto-merge will hold until you add or update a behaviour test and report again.` : null;
     return { sha, pushed: Boolean(ahead), branch: a.branch, committed, status: fields.status, ...(fixNote ? { fix: fixNote } : {}), ...(warning ? { warning } : {}) };
@@ -3661,7 +3663,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     delegatorRow: (id) => delegatorRow(id), awaitingMerge: (a) => awaitingMerge(a), reportStands: (a) => reportStands(a),
     slug: (a) => githubSlug(a.repo), repoConfig: (a) => repoConfig(a), stackedNote: (a) => stackedNote(a), prBody: (a) => prBodyFor(a),
     reviewOf: (a) => reviewOf(a), approved: (a) => approved(a), requestReview: (a) => requestReview(a),
-    gateRound: (id, sha) => tests.gateRound(id, sha), requestGate: (a) => requestGate(a), openDeps: (a) => openDeps(a),
+    gateRound: (id, sha) => tests.gateRound(id, sha), requestGate, openDeps: (a) => openDeps(a),
     protectOf: (a) => protectOf(a), protectWhy: (p) => protectWhy(p), releasePlan: (plan) => releasePlan(plan),
     reportHeld: (a) => reportHeld(a), headMoved: (a, head) => headMoved(a, head), unreadNote: (a) => unreadNote(a),
     emitUnread: (a, note) => emitUnread(a, note), cleanup: (a, state) => cleanup(a, state), reworkAgent: (id, why) => reworkAgent(id, why),
@@ -3670,11 +3672,24 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     targets: mergeTargets({ clone, repoClone, github, slug: (a) => githubSlug(a.repo) }),
   });
 
+  async function advanceReport(id, trigger) {
+    advancingReports.add(id);
+    try { return await landing.advance(id, trigger); }
+    finally { advancingReports.delete(id); }
+  }
+
+  function gateRecoveryHeld(a) {
+    const protectedChange = protectOf(a);
+    if (protectedChange?.sha === a.sha && landing.store.get(a.id).allowed !== a.sha) return true;
+    return (a.gate == null || a.gate === 'push') && a.review_sha === a.sha
+      && ['reviewing', 'stuck'].includes(a.review_state) && reviewOf(a)?.order === 'before-gate';
+  }
+
   /**
    * The gate's test jobs for the agent's head: the container job, and a host job when the repo has a host suite
    * this host runs (else the one-time note). Decided before either is queued, so both start together.
    */
-  async function requestGate(a) {
+  async function requestGate(a, trigger) {
     const suite = await hostSuite(a).catch(e => { log(`host tests ${a.id}: ${e.message}`); return null; });
     // Per-repo opt-in ("gateGpu": true): the GPU command must pass too. It starts with the container job, not after it.
     const cfg = await repoConfig(a).catch(() => ({}));
@@ -3682,7 +3697,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // A plan task's checks (PRD "Software Factory" part 4) run in the container job, on its head and its start point.
     const checks = taskChecks(a);
     const checkFrom = checks.length ? (a.stack_base || await clone.forkPoint(a, a.sha).catch(e => { log(`checks ${a.id}: no start point: ${e.message}`); return null; })) : null;
-    if (heldMerge(a.id) || agentRow(a.id).sha !== a.sha) return;
+    const cur = agentRow(a.id);
+    if (!cur || heldMerge(a.id) || cur.sha !== a.sha) return;
+    if (trigger === 'recover-gate' && (!A.reported(cur) || !['tests', 'push'].includes(cur.gate) ||
+      !delegatorRow(cur.delegator)?.gate || gateRecoveryHeld(cur) || tests.gateOf(a.id, a.sha))) return;
     const job = ({ gpu: g = false, onHost = false }) => {
       const withChecks = !g && !onHost && checkFrom;
       const req = { agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', gpu: g, onHost, reuse: withChecks ? null : tests.passedOn(a.repo, a.sha, g, onHost), checks: withChecks ? { checks, from: checkFrom } : null };
@@ -5649,6 +5667,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const maps = await recoverMaps();
     const followups = await recoverLeftovers();
     const t = await tests.recover();
+    await reconciler.recoverGates();
     return { ...t, ...(starts.length ? { starts } : {}), ...(maps.length ? { maps } : {}), ...(followups.length ? { followups } : {}) };
   }
 
