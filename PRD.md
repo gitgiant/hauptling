@@ -1434,3 +1434,20 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
 - **Decision failures:** find why local decision calls fail (246/387 ok over the last 24 h on 2026-12-03), using `decision_calls`, and fix or route around the main cause. Decision inputs are logged (bounded, opt-out) so benchmarks can replay them.
 - **dash-preview shots:** `node scripts/dash-preview.mjs --shots` shows the fake data on every view before the screenshot fires. Today the board came out blank, showing only "Pick an agent".
 - **Report hygiene:** a report over the 300-character limit is trimmed with a warning to the worker, not rejected. A follow-up that says a push failed is checked against the remote branch, and if the branch is there it is dropped with a note.
+
+## Test audit and a leaner gate (user, 2026-12-03)
+
+- Today: 104 test files, about 27k lines. The gate runs the full suite on every report: 3m20s median, 5m20s at p90. Over the last two days, 182 gates ran; 29 failed and 11 were cancelled.
+- **Audit first, then cut:** one worker writes `docs/test-audit.md` in a PR that deletes nothing. It has:
+  - each file's runtime;
+  - the source modules each file exercises;
+  - duplicate and overlapping tests, each with a merge or cut proposal;
+  - slow outliers and why they're slow (real timers, polling, sleeps);
+  - flaky history (`tests`/`flaky` tables).
+- The user approves cuts from that report; cheap workers then apply them.
+- The same report proposes gate changes, with the expected savings for each:
+  - parallel test files (`--test-concurrency`);
+  - gating only the tests affected by the change, via the import graph, with the full suite on main or nightly;
+  - no re-gate after a clean rebase onto a base that touches none of the PR's files;
+  - dropping redundant rerun or host-test steps.
+- Nothing changes until the user picks.
