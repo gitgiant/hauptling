@@ -729,7 +729,7 @@ test('board: host chips and offline/lost headlines only with satellites; actions
   assert.match(a.headline, /^Host lost: sat1/);
 });
 
-test('hosts panel and per-host usage on the Usage page; nothing of it without satellites', async (t) => {
+test('Hosts panel and shared usage on the Usage page', async (t) => {
   const caps = { ...CAPS, gpu: true, usage: [{ vendor: 'claude', window: '5h', used_pct: 42, resets_at: null, at: new Date().toISOString() }] };
   const hub = await startBroker(t, 'hub', { host: fakeHost() });
   const before = (await hub.dashReq('/dash/usage')).json;
@@ -757,8 +757,46 @@ test('hosts panel and per-host usage on the Usage page; nothing of it without sa
   assert.ok(h.lastSeen);
   assert.equal(h.revoke, 'hauptling satellite revoke sat1');
   const claude = u.vendors.find(v => v.vendor === 'claude');
-  assert.deepEqual(claude.hosts.map(x => [x.host, x.limits.map(l => [l.window, l.used_pct])]), [['sat1', [['5h', 42]]]]);
-  assert.ok(!u.vendors.find(v => v.vendor === 'codex').hosts.length, 'no codex readings on sat1');
+  assert.deepEqual(claude.limits, [{ window: '5h', used_pct: 42, resets_at: null, at: caps.usage[0].at, host: 'sat1' }]);
+  assert.ok(u.vendors.every(v => !('hosts' in v)));
+});
+
+test('the dashboard and balancer use the newest reading per vendor window across hosts', async (t) => {
+  const hub = await startBroker(t, 'hub', { host: fakeHost(), github: fakeGithub() });
+  const now = Date.now();
+  const ago = min => new Date(now - min * 60e3).toISOString();
+  const reading = (window, used_pct, min) => ({ vendor: 'claude', window, used_pct, resets_at: ago(-120), at: ago(min) });
+  for (const r of [reading('5h', 20, 3), reading('week', 35, 1)]) {
+    hub.db.prepare('INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('hl-w1', r.vendor, r.window, r.used_pct, r.resets_at, r.at);
+  }
+  const addHost = (name, online, usage) => hub.db.prepare('INSERT INTO hosts (name, key_hash, created_at, online, capabilities) VALUES (?, ?, ?, ?, ?)')
+    .run(name, `key-${name}`, ago(100), online, JSON.stringify({ usage }));
+  addHost('desktop', 1, [reading('5h', 95, 2), reading('week', 60, 2)]);
+  addHost('old', 0, [reading('5h', 100, 5), reading('week', 100, 5)]);
+
+  const u = (await hub.dashReq('/dash/usage')).json;
+  const claude = u.vendors.find(v => v.vendor === 'claude');
+  assert.deepEqual(claude.limits.map(l => [l.window, l.used_pct, l.host ?? 'hub']).sort(), [['5h', 95, 'desktop'], ['week', 35, 'hub']]);
+  assert.equal(u.hosts.find(h => h.name === 'old').online, false);
+  const summary = (await hub.api('usage.summary')).result.vendors.find(v => v.vendor === 'claude');
+  assert.deepEqual(summary.limits, claude.limits);
+  assert.deepEqual(summary.pools[0].windows.map(w => [w.window, w.used_pct, w.inReserve]).sort(), [['5h', 95, true], ['week', 35, false]]);
+  const { result: delegator } = await hub.api('delegator.start', { repo: 'gitgiant/demo' });
+  const { result: task } = await hub.api('spawn', { delegator: delegator.id, host: 'hub', brief: 'task', vendor: 'claude', model: 'sonnet-5-5' });
+  assert.ok(task?.vendor && task.vendor !== 'claude');
+  assert.match(task.moved, /moved from claude.*95%/);
+
+  await hub.api('satellite.revoke', { host: 'desktop' });
+  const after = (await hub.api('usage.summary')).result.vendors.find(v => v.vendor === 'claude');
+  assert.deepEqual(after.limits.map(l => [l.window, l.used_pct, l.host ?? 'hub']).sort(), [['5h', 20, 'hub'], ['week', 35, 'hub']]);
+
+  hub.db.prepare('UPDATE hosts SET capabilities = ? WHERE name = ?').run(
+    JSON.stringify({ usage: [reading('5h', 65, 1), reading('week', 60, 1)] }), 'old');
+  const offline = (await hub.dashReq('/dash/usage')).json;
+  assert.equal(offline.hosts.find(h => h.name === 'old').online, false);
+  assert.deepEqual(offline.vendors.find(v => v.vendor === 'claude').limits.map(l => [l.window, l.used_pct, l.host ?? 'hub']).sort(),
+    [['5h', 65, 'old'], ['week', 35, 'hub']]);
 });
 
 test('dashboard: join token and revoke need the dashboard cookie; satellite keys are refused', async (t) => {

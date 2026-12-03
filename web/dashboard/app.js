@@ -66,12 +66,12 @@ async function act(name, args, done) {
   } catch (e) { toast(`${name}: ${e.message}`, true); }
 }
 
-const ago = (iso) => {
+const ago = (iso, minutes = 'm') => {
   if (!iso) return '';
   const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
   if (s < 60) return `${Math.floor(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  if (s < 3600) return `${Math.floor(s / 60)}${minutes}`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}${minutes}`;
   return `${Math.floor(s / 86400)}d`;
 };
 const clock = (iso) => new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -1340,11 +1340,13 @@ function freshness(v) {
     r && r.status !== 'ok' ? h('span', { class: r.status === 'failed' ? 'refresh-note no' : 'refresh-note resets', text: r.status === 'failed' ? `✗ refresh failed: ${r.note}` : r.note }) : null,
   ];
 }
+const readingSource = (l) => l.host ? `read on ${l.host}, ${ago(l.at, ' min')} ago` : null;
+
 function meter(l, vendor) {
   const cls = l.used_pct >= 100 ? 'full' : l.used_pct >= 90 ? 'warn' : '';
   const label = windowLabel(l.window, vendor);
   const future = l.resets_at && Date.parse(l.resets_at) > Date.now();
-  return h('div', { class: 'acct' },
+  return h('div', { class: 'acct', title: readingSource(l) },
     h('div', { class: `meter ${cls}${vendor === 'agy' ? ' wide' : ''}`, role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(l.used_pct), 'aria-label': `${label} window used` },
       h('span', { text: label }), h('span', { class: 'track' }, h('span', { class: 'fill', style: `width:${Math.min(100, l.used_pct)}%` })), h('span', { class: 'val', text: `${Math.round(l.used_pct)}%` })),
     future
@@ -1385,9 +1387,6 @@ async function loadUsage() {
           v.waiting > 0 ? h('span', { class: 'chip vwait', text: `waiting: ${v.waiting}` }) : null,
           ...(v.unused || []).map(u => h('span', { class: 'chip vunused', title: `Unused headroom above reserve resets soon (${u.pts} pts)` }, `unused ${u.pts} · `, cdSpan(u.resets_at)))) : null,
         freshness(v),
-        (v.hosts || []).map(x => h('div', { class: 'hostusage' },
-          h('span', { class: `chip host${x.paused ? ' paused' : ''}`, title: x.paused ? (x.online ? 'paused: no new placements' : 'offline · paused: last reading') : (x.online ? 'online' : 'offline: last reading'), text: x.paused ? `${x.host} · paused` : x.host }),
-          meters(x.limits, v.vendor))),
         v.key && !v.budget && !v.up_to ? null : h('details', { class: 'slots', open: signed < v.slots.length },
           h('summary', { text: 'Sign-ins' }),
           v.signins?.adjustable ? h('div', { class: 'slotrow', title: `How many separate ${v.vendor} sign-ins the ${v.signins.max} worker slots use. 1: sign in once, every worker shares it. More: workers are spread over them, so fewer share one. Applies to workers started from now on.` },
@@ -1444,7 +1443,11 @@ function renderUsageBar(u) {
     const ls = sortWindows(v.limits);
     const nextAt = nextResetAt(ls);
     const u0 = v.unused?.[0] || null;
-    const tipParts = [ls.length ? ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%${l.resets_at ? ` (resets in ${countdown(l.resets_at)} · ${clock(l.resets_at)})` : ''}`).join(' · ') : 'no usage reported yet'];
+    const tipParts = ls.length ? ls.map(l => {
+      const reset = l.resets_at ? `resets in ${countdown(l.resets_at)} · ${clock(l.resets_at)}` : null;
+      const details = [reset, readingSource(l)].filter(Boolean).join(', ');
+      return `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%${details ? ` (${details})` : ''}`;
+    }) : ['no usage reported yet'];
     if (v.waiting > 0) tipParts.push(`waiting: ${v.waiting}`);
     if (u0) tipParts.push(`unused ${u0.pts} · ${countdown(u0.resets_at)}`);
     return h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)}${v.key ? ' (API key)' : ''}: ${tipParts.join(' · ')}` },
@@ -1455,13 +1458,6 @@ function renderUsageBar(u) {
       v.waiting > 0 ? h('span', { class: 'vwait', text: `waiting: ${v.waiting}` }) : null,
       u0 ? h('span', { class: 'vunused' }, `unused ${u0.pts} · `, cdSpan(u0.resets_at)) : null);
   });
-  // Satellites' accounts (part 3): one chip per vendor and host, `vendor@host`.
-  for (const v of u.vendors) for (const x of v.hosts || []) {
-    const ls = sortWindows(x.limits);
-    chips.push(h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)} on ${x.host}${x.online ? '' : ' (offline)'}: ${ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%`).join(' · ')}` },
-      h('span', { class: 'vname', text: `${v.vendor}@${x.host}` }),
-      minis(ls)));
-  }
   for (const v of u.vendors.filter(x => x.budget || x.out_of_credit || x.up_to)) {
     const b = v.budget;
     const cap = v.up_to ? `; the API pays ${upTo(v)}, models above it use your plan` : '';
