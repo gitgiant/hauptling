@@ -282,6 +282,15 @@ test('reviewer tier follows the implementer, at least tier 2, at the lowest pric
   assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, alone), ['claude', 'fable-5-2'], 'a different model of tier 3');
 });
 
+test('cheap prefer: a tier-2 implementer gets a tier-1 reviewer', async () => {
+  assert.deepEqual(await reviewerFor({ model: 'sonnet-5-5' }, { prefer: 'cheap' }), ['codex', 'gpt-6-luna'], 'tier 2 implementer → tier 1 when prefer=cheap');
+  assert.deepEqual(await reviewerFor({ model: 'haiku-5-5' }, { prefer: 'cheap' }), ['codex', 'gpt-6-luna'], 'tier 1 implementer → tier 1 when prefer=cheap');
+});
+
+test('balanced prefer: a tier-2 implementer gets a tier-2 reviewer', async () => {
+  assert.deepEqual(await reviewerFor({ model: 'sonnet-5-5' }, { prefer: 'balanced' }), ['codex', 'gpt-6.2-sol'], 'tier 2 implementer → tier 2 when prefer=balanced');
+});
+
 test('--review-vendor and --review-model override the tier rule', async () => {
   assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewModel: 'gpt-6.2-astra' }), ['codex', 'gpt-6.2-astra']);
   assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewVendor: 'codex', reviewModel: 'gpt-6-luna' }), ['codex', 'gpt-6-luna']);

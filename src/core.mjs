@@ -5911,7 +5911,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];
-    const tier = Math.max(2, own.find(m => m.id === a.model)?.tier ?? 0);
+    const floor = cfg.prefer === 'cheap' ? 1 : 2;
+    const cap = PREFER[cfg.prefer] ?? 3;
+    const implTier = own.find(m => m.id === a.model)?.tier ?? 0;
+    const tier = Math.min(cap, Math.max(floor, implTier));
     const hard = tier >= 3;
     const fitting = (v) => reviewModels(cfg.vendors[v]?.models || [], tier);
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
