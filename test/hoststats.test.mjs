@@ -376,6 +376,7 @@ test('satellite batches host stats to hub separately from heartbeat; broker op, 
     await new Promise(r => setTimeout(r, 15));
   }
   assert.equal(hubStats.history('desktop', '5s').length, 2);
+  while (Date.now() < deadline && sat.status().statsQueued !== 0) await new Promise(r => setTimeout(r, 5));
   assert.equal(sat.status().statsQueued, 0);
 
   // Push one more sample while linked and flush

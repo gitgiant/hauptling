@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS mail (
 );
 CREATE INDEX IF NOT EXISTS mail_unseen ON mail (recipient, seen_at);
 CREATE TABLE IF NOT EXISTS delegators (
-  id TEXT PRIMARY KEY, cli TEXT, repo TEXT, max_agents INTEGER NOT NULL DEFAULT 3,
+  id TEXT PRIMARY KEY, cli TEXT, repo TEXT, max_agents INTEGER NOT NULL DEFAULT 3, auto_max_agents INTEGER NOT NULL DEFAULT 0,
   handoff TEXT, handoff_at TEXT, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
   gate INTEGER NOT NULL DEFAULT 1, automerge INTEGER NOT NULL DEFAULT 1
 );
@@ -236,6 +236,8 @@ CREATE INDEX IF NOT EXISTS host_stats_res_bucket ON host_stats (res, bucket);
  * ALTERs below too (SCHEMA keeps the phase-1 tables); an existing one gets the ones it lacks.
  */
 const ADDED_COLUMNS = [
+  ['delegators', ['auto_max_agents INTEGER NOT NULL DEFAULT 0']],
+  ['delegators', ['auto_max_agents INTEGER NOT NULL DEFAULT 0']],
   // usage: latest normalized usage JSON (src/usage.mjs); kept as the final total once the agent ends.
   // billing: 'api' (the vendor's API key) or 'plan' (the slot's sign-in), fixed when the agent starts.
   // usage_start: the vendor's window readings at launch (src/usage.mjs windowSnapshot), for per-task deltas.

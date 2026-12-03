@@ -295,6 +295,25 @@ test('pairing: delegator start and resume record the tmux session; end closes it
   await assert.rejects(c2.call('delegator.launch', { repo: 'me/app' }), /no delegator sessions/);
 });
 
+test('delegator max auto follows joined hosts while fixed max stays fixed', async (t) => {
+  const r = rig();
+  t.after(r.done);
+  const { core } = coreFor(r.db, r.sessions);
+  const { id: automatic } = await core.call('delegator.start', { repo: 'me/auto' });
+  const { id: fixed } = await core.call('delegator.start', { repo: 'me/fixed', max: 7 });
+  const caps = async () => new Map((await core.call('delegator.list')).map(d => [d.id, [d.effective_max_agents, Boolean(d.auto_max_agents)]]));
+  assert.deepEqual((await caps()).get(automatic), [3, true]);
+  assert.deepEqual((await caps()).get(fixed), [7, false]);
+  r.db.prepare("INSERT INTO hosts (name, key_hash, created_at) VALUES ('desktop', 'key', 'now'), ('old', 'key2', 'now')").run();
+  assert.deepEqual((await caps()).get(automatic), [9, true]);
+  r.db.prepare("UPDATE hosts SET key_hash = NULL WHERE name = 'old'").run();
+  assert.deepEqual((await caps()).get(automatic), [6, true]);
+  await core.call('delegator.set', { delegator: fixed, max: 'auto' });
+  assert.deepEqual((await caps()).get(fixed), [6, true]);
+  await core.call('delegator.set', { delegator: automatic, max: 5 });
+  assert.deepEqual((await caps()).get(automatic), [5, false]);
+});
+
 async function dashRig() {
   const r = rig();
   const { core, host } = coreFor(r.db, r.sessions);
@@ -344,6 +363,7 @@ test('dashboard: options, create with progress, board pairing, terminal frames, 
   await r.core.call('delegator.start', { repo: 'me/plain' });
   b = (await r.req('/dash/board')).json;
   assert.deepEqual(b.sessions, []);
+  assert.deepEqual(b.delegators.map(d => [d.effective_max_agents, Boolean(d.auto_max_agents)]), [[3, true], [3, true]]);
   assert.equal(b.delegators.find(d => d.id === id).session.sid, p.sid);
   assert.equal(b.delegators.find(d => d.repo === 'me/plain').session, null);
 

@@ -1331,6 +1331,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   /** The agents counting toward the delegator's `max_agents`, on every host. */
   const activeOf = (d, except = null) => db.prepare(`SELECT id FROM agents WHERE delegator = ? AND ${notIn} AND (${inActive} OR (${A.sql.queued()} AND host != 'hub'))`).all(d, ids(except)).map(r => r.id);
+  /** Auto caps scale by three per joined host, including this hub. */
+  const maxAgentsOf = (drow) => drow.auto_max_agents ? 3 * (1 + db.prepare('SELECT COUNT(*) n FROM hosts WHERE key_hash IS NOT NULL').get().n) : drow.max_agents;
 
   /**
    * Starts queued agents while the delegator is under its limit (agents on every host count; rework unparks skip
@@ -1351,7 +1353,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (;;) {
       const next = tx(db, () => {
         const drow = delegatorRow(d);
-        const atCap = activeOf(d).length >= drow.max_agents;
+        const atCap = activeOf(d).length >= maxAgentsOf(drow);
         let a, place;
         const room = goalEngine.room(d); // a goal's point caps (PRD "Software Factory" part 4, Budget)
         // Unparking agents first: they were reported work that is needed again (PRD "Parking").
@@ -1868,7 +1870,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Could queued agent `a` start if the agents in `gone` held nothing? */
   function fitsWithout(a, drow, hubGpu, gone, bestOnly) {
     if (manualResetWait(a)) return false;
-    if ((!A.reworkUnpark(a) && activeOf(a.delegator, gone).length >= drow.max_agents) || goalEngine.pointsCapped(a)) return false;
+    if ((!A.reworkUnpark(a) && activeOf(a.delegator, gone).length >= maxAgentsOf(drow)) || goalEngine.pointsCapped(a)) return false;
     const rank = queuedRank(a);
     if (rank?.chosen?.resetWait) return false;
     const where = a.want_host || drow.host;
@@ -1942,7 +1944,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const drow = delegatorRow(a.delegator);
     if (!A.reworkUnpark(a)) {
       const active = activeOf(a.delegator);
-      if (active.length >= drow.max_agents) return `waiting: ${a.delegator} is at max_agents ${drow.max_agents} (busy: ${active.join(', ')})`;
+      if (active.length >= maxAgentsOf(drow)) return `waiting: ${a.delegator} is at max_agents ${maxAgentsOf(drow)} (busy: ${active.join(', ')})`;
     }
     const gNote = goalEngine.blockerNote(a);
     if (gNote) return gNote;
@@ -6984,11 +6986,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (fixRounds != null && !(Number.isInteger(Number(fixRounds)) && Number(fixRounds) >= 0 && Number(fixRounds) <= 20)) throw new Error('Fix rounds must be a whole number from 0 to 20');
   }
 
-  function delegatorStart({ cli, repo, max = 3, gate = true, automerge = true, review = false, reviewOrder = 'after-gate', fixRounds = 3, rules = true, host: bind, tmux }) {
+  function delegatorStart({ cli, repo, max = 'auto', gate = true, automerge = true, review = false, reviewOrder = 'after-gate', fixRounds = 3, rules = true, host: bind, tmux }) {
     const h = checkHost(bind, repo);
     checkReview({ reviewOrder, fixRounds });
     const id = `d_${hex(3)}`;
-    db.prepare('INSERT INTO delegators (id, cli, repo, max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds, rules) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, cli || null, repo || null, Number(max), gate ? 1 : 0, automerge ? 1 : 0, now(), h, review ? 1 : 0, reviewOrder, Number(fixRounds), rules ? 1 : 0);
+    const autoMax = max === 'auto' || max == null;
+    const fixedMax = autoMax ? 3 : Number(max);
+    if (!Number.isInteger(fixedMax) || fixedMax < 1) throw new Error('Max agents must be a positive whole number or auto');
+    db.prepare('INSERT INTO delegators (id, cli, repo, max_agents, auto_max_agents, gate, automerge, created_at, host, review, review_order, fix_rounds, rules) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, cli || null, repo || null, fixedMax, autoMax ? 1 : 0, gate ? 1 : 0, automerge ? 1 : 0, now(), h, review ? 1 : 0, reviewOrder, Number(fixRounds), rules ? 1 : 0);
     pairSession(id, tmux);
     return { id, ...(h ? { host: h } : {}) };
   }
@@ -7007,9 +7012,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * Changes a delegator's merge settings. Turning the gate off lands its reported agents whose gate job is
    * still queued or running (the job is cancelled); turning it on affects later reports only.
    */
-  async function delegatorSet({ delegator, gate, automerge, nudge, review, reviewOrder, fixRounds, rules, host: bind }) {
+  async function delegatorSet({ delegator, gate, automerge, nudge, review, reviewOrder, fixRounds, rules, host: bind, max }) {
     const d = delegatorId(delegator);
     checkReview({ reviewOrder, fixRounds });
+    if (max != null) {
+      const autoMax = max === 'auto';
+      const fixedMax = autoMax ? 3 : Number(max);
+      if (!Number.isInteger(fixedMax) || fixedMax < 1) throw new Error('Max agents must be a positive whole number or auto');
+      db.prepare('UPDATE delegators SET max_agents = ?, auto_max_agents = ? WHERE id = ?').run(fixedMax, autoMax ? 1 : 0, d);
+    }
     if (rules != null) db.prepare('UPDATE delegators SET rules = ? WHERE id = ?').run(rules ? 1 : 0, d);
     if (review != null) db.prepare('UPDATE delegators SET review = ? WHERE id = ?').run(review ? 1 : 0, d);
     if (reviewOrder != null) db.prepare('UPDATE delegators SET review_order = ? WHERE id = ?').run(reviewOrder, d);
@@ -7103,7 +7114,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     pairSession(d, tmux);
     const row = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     const pending = db.prepare('SELECT COUNT(*) n FROM events WHERE delegator = ? AND consumed_at IS NULL').get(d).n;
-    return { delegator: row, agents: agentList({ delegator: d }), pendingEvents: pending, state: stateSummary(d) };
+    return { delegator: { ...row, effective_max_agents: maxAgentsOf(row) }, agents: agentList({ delegator: d }), pendingEvents: pending, state: stateSummary(d) };
   }
 
   /** The answer page's view of a question, if the nonce matches. */
@@ -7291,7 +7302,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const live = sid && await s.find(sid);
       if (!live) throw new Error(sid ? `${target}'s session ${sid} is gone (closed, or the host restarted)` : `${target} is not running under Hauptling: start it with \`hauptling delegator run\``);
       return live;
-    }, 'delegator.set': delegatorSet, 'delegator.list': () => db.prepare('SELECT * FROM delegators ORDER BY created_at DESC').all(),
+    }, 'delegator.set': delegatorSet, 'delegator.list': () => db.prepare('SELECT * FROM delegators ORDER BY created_at DESC').all().map(d => ({ ...d, effective_max_agents: maxAgentsOf(d) })),
     handoff, resume,
     'mail.send': ({ from, to, text }, who) => sendMail(who.role === 'agent' ? who.agent : from, to, text, { worker: who.role === 'agent' }),
     'mail.check': ({ identity }, who) => mail.take(db, who.role === 'agent' ? who.agent : identity),

@@ -465,9 +465,9 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const onTmux = sessions ? await sessions.list().catch(() => []) : [];
     const bySid = new Map(onTmux.map(x => [x.sid, x]));
     const delegators = db.prepare(`
-      SELECT id, repo, cli, gate, automerge, review, review_order, fix_rounds, rules, kind, created_at, handoff IS NOT NULL AS handoff_waiting, tmux
+      SELECT id, repo, cli, gate, automerge, review, review_order, fix_rounds, rules, kind, created_at, handoff IS NOT NULL AS handoff_waiting, tmux, max_agents, auto_max_agents
       FROM delegators WHERE active = 1 ORDER BY created_at
-    `).all().map(({ tmux, ...d }) => ({ ...d, gate: Boolean(d.gate), automerge: Boolean(d.automerge), review: Boolean(d.review), rules: d.rules !== 0, handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
+    `).all().map(({ tmux, ...d }) => ({ ...d, effective_max_agents: d.auto_max_agents ? 3 * (1 + db.prepare('SELECT COUNT(*) n FROM hosts WHERE key_hash IS NOT NULL').get().n) : d.max_agents, gate: Boolean(d.gate), automerge: Boolean(d.automerge), review: Boolean(d.review), rules: d.rules !== 0, handoff_waiting: Boolean(d.handoff_waiting), session: (tmux && bySid.get(tmux)) || null }));
     const paired = new Set(delegators.map(d => d.session?.sid).filter(Boolean));
     const loose = onTmux.filter(x => !paired.has(x.sid));
     const { line: _l, ...tests } = tq;

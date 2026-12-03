@@ -1407,3 +1407,5 @@ Seen: plan p_d7b504 step `slots` failed at spawn with `'origin/hl/<dep>' is not 
 User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online at spawn time (the hub plus joined, non-revoked satellites). With the hub, desktop and old, that is 9. The running cap follows host joins and revokes; an explicit `--max` sets a fixed number instead. `hauptling delegator set --max N|auto` changes it (auto = 3 per host), and `delegator start --max` accepts `auto`.
 
 **Decided while building:** Recheck queued stacks in the fresh clone. If any saved head is now in base, start from the refreshed base and merge any remaining heads. Keep the existing failure event for automation and send the plan event with the retry command. If a plan's test writer fails to spawn, fail its waiting implementer too so the command can retry the step.
+
+- **Decided while building:** persist auto mode separately from the fixed integer cap; auto counts joined satellites by non-null host key (including offline hosts), and CLI/status/dashboard show the live effective cap. New delegators default to auto; explicit numeric caps remain fixed.

@@ -174,7 +174,7 @@ test('dashboard board includes idle active delegators and drops them when ended'
   const board = async () => (await s.req('/dash/board')).json;
   const initial = await board();
   assert.ok(!initial.agents.some(a => a.delegator === id));
-  const idle = { id, repo: 'gitgiant/docs', cli: 'codex', gate: true, automerge: true, review: false, review_order: 'after-gate', fix_rounds: 3, rules: true, kind: null, created_at, handoff_waiting: false, session: null };
+  const idle = { id, repo: 'gitgiant/docs', cli: 'codex', gate: true, automerge: true, review: false, review_order: 'after-gate', fix_rounds: 3, rules: true, kind: null, created_at, handoff_waiting: false, max_agents: 3, auto_max_agents: 1, effective_max_agents: 3, session: null };
   assert.deepEqual(initial.delegators.find(d => d.id === id), idle);
 
   await s.core.call('handoff', { delegator: id, text: 'Work can resume later.' });
@@ -603,7 +603,7 @@ test('dashboard: reset_wait on board, waiting/unused on usage, and start.now / w
   assert.equal(codexU.unused[0].pts, 25);
 
   // Queue a task on claude (max_agents = 0) and hold it via POST /dash/do/wait.reset.
-  s.db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(d);
+  s.db.prepare('UPDATE delegators SET max_agents = 0, auto_max_agents = 0 WHERE id = ?').run(d);
   const q = await s.core.call('spawn', { delegator: d, brief: '# Dash wait\nWork', mode: 'rule', vendor: 'claude', model: 'sonnet-5-5' });
   const hold = await s.req('/dash/do/wait.reset', { method: 'POST', headers: { 'x-hauptling': '1' }, body: { agent: q.id } });
   assert.equal(hold.code, 200);
