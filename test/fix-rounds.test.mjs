@@ -19,7 +19,7 @@ function fakeHost() {
   const typed = [];
   const starts = [];
   const restarts = [];
-  const state = { saved: null, brief: null, decisionsFile: null, capture: '', alive: true, onType: null, reuseRestart: true };
+  const state = { saved: null, brief: null, decisionsFile: null, capture: '', alive: true, onType: null, reuseRestart: true, failStart: null };
   return {
     calls, typed, starts, restarts, state,
     workRoot: '/hl/work',
@@ -33,7 +33,14 @@ function fakeHost() {
       if (argv[0] === 'sh') state.brief = opts.input;
       return { stdout: '' };
     },
-    async startWorker(o) { starts.push({ ...o, brief: state.brief, unread: this.unreadAtStart?.(o.id) }); calls.push(['start', o.slot, o.id]); },
+    async startWorker(o) {
+      if (state.failStart) {
+        const err = typeof state.failStart === 'function' ? state.failStart(o) : state.failStart;
+        if (err) { calls.push(['start-failed', o.slot, o.id]); throw err; }
+      }
+      starts.push({ ...o, brief: state.brief, unread: this.unreadAtStart?.(o.id) });
+      calls.push(['start', o.slot, o.id]);
+    },
     async restartWorker(o) {
       restarts.push({ ...o, brief: state.brief });
       calls.push(['restart', o.slot, o.id]);
@@ -466,4 +473,114 @@ test('fresh fix brief excludes stale review findings after approval or after a n
   assert.doesNotMatch(brief2, /already fixed in shaB/);
   assert.doesNotMatch(brief2, /Round 1 bug/);
   assert.match(brief2, /gate failed on shaB/);
+});
+
+test('pausing during detached compaction preserves a retryable wake on unpause without another CLI hook', async () => {
+  const s = await setup({ fixContextK: 50, compactTimeoutMs: 5000, compactPollMs: 10 });
+  const id = await s.spawnReported({ brief: 'pause mid compact', ctxPct: 75, park: false }); // 150k > 50k
+  s.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id);
+
+  let compactCount = 0;
+  s.host.state.onType = async (_agentId, text) => {
+    if (text.startsWith('/compact')) compactCount += 1;
+  };
+
+  await s.core.call('reply', { agent: id, text: 'fix after pause' });
+  await settle(2);
+  assert.equal(compactCount, 1, 'initial /compact was typed');
+  assert.equal(s.host.typed.length, 1);
+
+  // Pause after /compact was typed and let the compaction poll observe the pause.
+  await s.core.call('pause', { agent: id });
+  await settle(3);
+  assert.equal(s.row(id).idle, 1, 'idle restored so unpause can retry wake');
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id).n, 1, 'mail still unread while paused');
+  assert.equal(s.host.typed.length, 1, 'mail not delivered while paused');
+
+  // Unpause: no CLI hook arrives; wake() must retry compaction and deliver the unread mail.
+  await s.core.call('unpause', { agent: id });
+  await settle(2);
+  assert.equal(compactCount, 2, 'unpause retried /compact');
+  await s.reportCtx(id, 14, 200000, 'claude'); // 28k <= 50k
+  await settle(3);
+
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id).n, 0, 'mail delivered after unpause');
+  assert.match(s.host.typed.at(-1)[1], /fix after pause/);
+  const ev = s.events(id).filter(e => e.kind === 'woken').at(-1);
+  assert.match(ev.text, /compacted from 150k → 28k/);
+
+  // If context already dropped under threshold before unpause, unpause delivers directly without compacting again.
+  const s2 = await setup({ fixContextK: 50, compactTimeoutMs: 5000, compactPollMs: 10 });
+  const id2 = await s2.spawnReported({ brief: 'pause after drop', ctxPct: 75, park: false });
+  s2.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id2);
+  await s2.core.call('reply', { agent: id2, text: 'deliver directly on unpause' });
+  await settle(2);
+  await s2.core.call('pause', { agent: id2 });
+  await settle(3);
+  assert.equal(s2.row(id2).idle, 1);
+  // Context dropped to 20k before unpause.
+  await s2.reportCtx(id2, 10, 200000, 'claude');
+  await s2.core.call('unpause', { agent: id2 });
+  await settle(2);
+  assert.equal(s2.db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id2).n, 0);
+  assert.match(s2.host.typed.at(-1)[1], /deliver directly on unpause/);
+  const ev2 = s2.events(id2).filter(e => e.kind === 'woken').at(-1);
+  assert.match(ev2.text, /woken \(resumed\)/);
+});
+
+test('failed fresh fix launch restores its brief mail to unread (direct startWorker and restartWorker=false fallback)', async () => {
+  // Case 1: parked agy fresh launch where startWorker throws.
+  const s1 = await setup({ fixContextK: 100 });
+  const { id: id1 } = await s1.core.call('spawn', { brief: 'fresh failure task', vendor: 'agy', mode: 'cheapest' });
+  await settle();
+  await s1.core.call('hook', { vendor: 'agy', event: 'SessionStart', sessionId: `sess-${id1}` }, s1.who(id1));
+  await s1.core.call('mail.send', { from: 'user', to: id1, text: 'earlier already-seen note' });
+  const consumed = await s1.core.call('hook', { vendor: 'agy', event: 'Stop', sessionId: `sess-${id1}` }, s1.who(id1));
+  assert.match(consumed.block || '', /earlier already-seen note/);
+  await s1.reportCtx(id1, 75, 200000, 'agy');
+  await s1.core.call('report', { text: 'done', decisions: '- Kept state simple' }, s1.who(id1));
+  await settle();
+  await s1.core.call('hook', { vendor: 'agy', event: 'Stop' }, s1.who(id1));
+  await settle();
+  assert.equal(A.shown(s1.row(id1)), 'parked');
+
+  s1.host.state.failStart = new Error('docker start failed');
+  await s1.core.call('reply', { agent: id1, text: 'must remain unread after launch error' });
+  await settle(4);
+
+  assert.equal(A.shown(s1.row(id1)), 'failed');
+  const mail1 = s1.db.prepare('SELECT text, seen_at FROM mail WHERE recipient = ? ORDER BY id').all(id1);
+  const oldRow1 = mail1.find(m => m.text === 'earlier already-seen note');
+  const newRow1 = mail1.find(m => m.text === 'must remain unread after launch error');
+  assert.ok(oldRow1.seen_at, 'previously seen mail stays seen');
+  assert.equal(newRow1.seen_at, null, 'fresh brief mail restored to unread after startWorker threw');
+
+  // Retrying fresh unpark rebuilds the brief with the restored request and marks it seen on success.
+  s1.host.state.failStart = null;
+  s1.db.prepare("UPDATE agents SET state = 'done', container = 'none' WHERE id = ?").run(id1);
+  await s1.core.call('mail.send', { from: 'user', to: id1, text: 'second ping' });
+  await settle(4);
+  const retryStart = s1.host.starts.at(-1);
+  assert.match(retryStart.brief, /must remain unread after launch error/);
+  assert.match(retryStart.brief, /second ping/);
+  assert.equal(s1.db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(id1).n, 0);
+
+  // Case 2: in-place fresh launch after compaction failure where restartWorker returns false and startWorker throws.
+  const s2 = await setup({ fixContextK: 50 });
+  const id2 = await s2.spawnReported({ brief: 'in-place launch failure', ctxPct: 70, decisions: '- Kept retries safe', park: false });
+  s2.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id2);
+  s2.host.state.reuseRestart = false;
+  s2.host.state.onType = async (_agentId, text) => {
+    if (text.startsWith('/compact')) s2.host.state.capture = 'Error: failed to compact conversation';
+  };
+  s2.host.state.failStart = new Error('replacement startWorker boom');
+
+  await s2.core.call('reply', { agent: id2, text: 'preserve me on in-place failure' });
+  await settle(6);
+
+  assert.equal(s2.host.restarts.length, 1, 'restartWorker was tried and returned false');
+  assert.ok(s2.host.calls.some(c => c[0] === 'start-failed' && c[2] === id2), 'startWorker fallback was tried and threw');
+  const unread2 = s2.db.prepare('SELECT text FROM mail WHERE recipient = ? AND seen_at IS NULL').all(id2);
+  assert.deepEqual(unread2.map(m => m.text), ['preserve me on in-place failure']);
+  assert.equal(s2.events(id2).filter(e => e.kind === 'woken').length, 0, 'no woken event emitted when launch failed');
 });

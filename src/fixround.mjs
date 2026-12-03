@@ -183,6 +183,7 @@ export async function compactInTmux({
   }
   const alive = await Promise.resolve(host.tmuxAlive?.(slot, id)).catch(() => false);
   if (alive === false) return { ok: false, why: 'CLI not alive' };
+  if (!isActive()) return { ok: false, why: 'agent ended' };
   const sentAt = Date.now();
   if (state) { state.sentAt = sentAt; state.stoppedAt = null; }
   try { await host.tmuxType(slot, id, command); }

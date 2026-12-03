@@ -2649,10 +2649,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const formatPeek = (rows) => rows.map(m => `[${m.sender}] ${m.text}`);
   const peekMail = (id) => formatPeek(unreadMail(id));
   function markMailSeen(rows) {
-    if (!rows.length) return;
+    if (!rows.length) return [];
     const at = now();
     const mark = db.prepare('UPDATE mail SET seen_at = ? WHERE id = ? AND seen_at IS NULL');
-    for (const r of rows) mark.run(at, r.id);
+    const marked = [];
+    for (const r of rows) if (mark.run(at, r.id).changes) marked.push(r.id);
+    return marked;
+  }
+  function markMailUnread(ids) {
+    if (!ids.length) return;
+    const clear = db.prepare('UPDATE mail SET seen_at = NULL WHERE id = ?');
+    for (const id of ids) clear.run(id);
   }
   /** Active unaddressed 'changes' review for the agent's current round/sha (excludes earlier rounds or approved reviews). */
   function activeChangesReview(a) {
@@ -2687,13 +2694,20 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     await host.tmuxType(a.slot, a.id, msg);
   }
   async function runCompaction(a, { command, before, readyMs, state }) {
-    return compactInTmux({
+    let paused = false;
+    const res = await compactInTmux({
       slot: a.slot, id: a.id, command, before, limit: fixContextK() * 1000, host, state,
       readContext: () => liveContext(agentRow(a.id)),
-      isActive: () => { const cur = agentRow(a.id); return Boolean(cur && !A.finished(cur) && !A.paused(cur)); },
+      isActive: () => {
+        const cur = agentRow(a.id);
+        if (!cur || A.finished(cur)) return false;
+        if (A.paused(cur)) { paused = true; return false; }
+        return true;
+      },
       refreshCodex: () => (a.vendor === 'codex' && host.codexUsage ? host.codexUsage(a.slot, a.created_at, a.session_id).then(p => { if (p) recordUsage(agentRow(a.id), p); }) : Promise.resolve()),
       timeoutMs: compactTimeoutMs, pollMs: compactPollMs, readyMs,
     });
+    return !res.ok && paused ? { ...res, paused: true, why: 'paused' } : res;
   }
   async function launchFreshFix(a, { preamble, why, newClone = false, unpark = null, inPlace = false }) {
     keepTranscript(a);
@@ -2703,17 +2717,23 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     resetLiveContext(a.id);
     const options = await workerOptions(agentRow(a.id), { restart: true, newClone, unpark, fixBrief: text });
     options.resumeArgv = undefined;
-    markMailSeen(mailRows);
-    if (inPlace) {
-      update(a.id, { idle: 0 });
-      const reused = await Promise.resolve(host.restartWorker?.(options)).catch(() => false);
-      if (!reused) { await host.stopWorker(a.slot, a.id).catch(() => {}); await host.startWorker(options); }
-    } else await host.startWorker(options);
+    const marked = markMailSeen(mailRows);
+    try {
+      if (inPlace) {
+        update(a.id, { idle: 0 });
+        const reused = await Promise.resolve(host.restartWorker?.(options)).catch(() => false);
+        if (!reused) { await host.stopWorker(a.slot, a.id).catch(() => {}); await host.startWorker(options); }
+      } else await host.startWorker(options);
+    } catch (e) {
+      markMailUnread(marked);
+      throw e;
+    }
   }
 
   /** Starts an unparked agent on its new slot: the kept clone, its saved session copied in and resumed (or compacted / fresh). */
   async function unparkLaunch(a) {
     await dropOldQuotaSession(a.id);
+    const rawFix = kvGet(db, `fix-wake:${a.id}`);
     kvDel(db, `fix-wake:${a.id}`);
     let newClone = false;
     const there = await clone.presence(a);
@@ -2728,8 +2748,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'plan' && !newClone) await clone.checkout(a, a.base).catch(e => log(`unpark ${a.id}: moving to the latest base failed: ${e.message}`));
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
     const quota = a.unpark?.startsWith(QUOTA_PARK) ? a.unpark.slice(QUOTA_PARK.length) : null;
-    const why = agentRow(a.id).unpark || 'needed again';
-    const leanFix = a.role === 'impl' && a.unpark !== A.UNPAUSED && !quota;
+    let fixWhy = '';
+    if (rawFix) try { fixWhy = JSON.parse(rawFix).why || ''; } catch {}
+    const why = (a.unpark === A.UNPAUSED && fixWhy) || agentRow(a.id).unpark || 'needed again';
+    const leanFix = a.role === 'impl' && !quota && (a.unpark !== A.UNPAUSED || Boolean(rawFix));
     const promoteUnparked = async () => {
       if (await stillStarting(a)) {
         // One paused while it waited for your answer still does; one a peer woke is still reported.
@@ -2888,14 +2910,23 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         if (st) compacting.set(id, st);
         update(id, { idle: 0 });
         later(`fix-wake ${id}`, async () => {
+          let retryWake = false;
+          const restorePending = (cur) => {
+            kvSet(db, `fix-wake:${id}`, rawFix);
+            if (!A.paused(cur) || A.frozen(cur)) update(id, { idle: 1 });
+            if (!A.paused(cur)) retryWake = true;
+          };
           try {
+            const cur0 = agentRow(id);
+            if (!cur0 || A.finished(cur0)) return;
+            if (A.paused(cur0)) { restorePending(cur0); return; }
             if (decision.mode === 'compact') {
               let comp;
-              try { comp = await runCompaction(a, { command: decision.command, before, readyMs: 0, state: st }); }
+              try { comp = await runCompaction(cur0, { command: decision.command, before, readyMs: 0, state: st }); }
               finally { compacting.delete(id); }
               const cur = agentRow(id);
               if (!cur || A.finished(cur)) return;
-              if (A.paused(cur)) { kvSet(db, `fix-wake:${id}`, rawFix); return; }
+              if (A.paused(cur) || comp.paused) { restorePending(cur); return; }
               if (comp.ok) {
                 await deliverAfterCompact(cur);
                 emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'compacted', before: comp.before, after: comp.after, why }), now(), wakeData({ mode: 'compacted', before: comp.before, after: comp.after }));
@@ -2907,16 +2938,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
               emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: 'compact-failed', error: comp.why, before, after: 0 }));
               return;
             }
-            const cur = agentRow(id);
-            if (!cur || A.finished(cur)) return;
-            if (A.paused(cur)) { kvSet(db, `fix-wake:${id}`, rawFix); return; }
-            await launchFreshFix(cur, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true });
+            await launchFreshFix(cur0, { preamble: FIX_FRESH_PREAMBLE, why, inPlace: true });
             const afterLaunch = agentRow(id);
             if (!afterLaunch || A.finished(afterLaunch)) return;
             emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'fresh', reason: decision.reason, before, after: 0, why }), now(), wakeData({ mode: 'fresh', reason: decision.reason, before, after: 0 }));
           } finally {
             compacting.delete(id);
             fixWaking.delete(id);
+            if (retryWake) later(`fix-wake ${id}`, () => wake(id));
           }
         });
         return true;
