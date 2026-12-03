@@ -13,7 +13,7 @@ import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
-import { normalizeUsage, scrub, spendLine, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
+import { normalizeUsage, scrub, spendLine, reportSpendLine, spendMark, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
 import { detectAgyPlan, formatScores, hardListOf, difficultyTier, modelForVendor, neededTier, rankVendors, reserveFor, scorePool } from './balance.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
@@ -1243,7 +1243,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- usage (phase 4b) ----------
-  /** Per-task totals line (token economy): tokens, cost, window points since launch, test rounds. */
+  /** A report's spend line: this worker's own spend since its previous report; this one becomes the new mark. */
+  function reportSpend(a) {
+    const spent = { usage: a.usage ? JSON.parse(a.usage) : null, points: { '5h': a.points_5h, week: a.points_week } };
+    const key = `spend:mark:${a.id}`;
+    const line = reportSpendLine({ ...spent, mark: JSON.parse(kvGet(db, key) || 'null'), rounds: tests.rounds(a.id) });
+    kvSet(db, key, JSON.stringify(spendMark(spent)));
+    return line;
+  }
+  /** The dashboard's per-task totals line (token economy): tokens, cost, window rise since launch, test rounds. */
   function spend(a) {
     const rounds = tests.rounds(a.id);
     return spendLine({ usage: a.usage ? JSON.parse(a.usage) : null, start: a.usage_start ? JSON.parse(a.usage_start) : null, now: windowSnapshot(db, a.vendor, a.model), rounds });
@@ -2834,7 +2842,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!guarded) update(a.id, { protected: null });
     agents.report(a.id, { report: body, sha, idle: 0, gate: !ahead ? 'none' : partial ? 'partial' : null, report_status: fields.status, followups: fields.followups.length ? JSON.stringify(fields.followups) : null, questions: null });
     setStatus(a.id, `${partial ? 'partial' : 'done'}: ${a.title}`.slice(0, STATUS_MAX));
-    const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}: ${body}`, `  spent: ${spend(a)}`];
+    const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}: ${body}`, `  spent: ${reportSpend(agentRow(a.id))}`];
     if (fixNote) lines.push(`  ${fixNote}`);
     if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);

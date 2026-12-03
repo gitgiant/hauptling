@@ -1176,6 +1176,7 @@ Decided by the user, 2026-12-02.
 
 - **Report line:** a report's spend line shows this worker's own share of each window since its previous report (`agents.points_5h` / `points_week`, the token-proportional split `chargePoints` already keeps), e.g. "5h +18 · week +4 (own share)", not the account's rise since launch (which counted every worker running at the same time and every earlier round). Tokens and cost on the line are since the previous report too; the dashboard's cost line keeps the totals.
 - **agy model per difficulty:** normal work on agy runs on tier 2 (`gemini-4-neon-medium`) and easy work on tier 1 (`gemini-3.8-flash-medium`); `gemini-4-neon-high` only for hard work. A spawn or plan task with no difficulty counts as normal. A pinned model moved to agy takes the tier of its difficulty, not its own. One neon-high worker used 30–60 points of agy's Gemini 5 h window over its life, about 8k tokens per point.
+- Decided while building, report line: the previous report's totals are kept in kv `spend:mark:<agent>` (no column). Only lines that show spend move it, so a `--status question` report's spend lands on the next one. A total that shrank (Claude's context after compaction) counts as 0. A worker that reported before this shipped shows its whole life once. The dashboard's line is unchanged, its window figures included (still the account's rise since launch).
 
 ## Quota screens are not permission prompts (2026-12-02)
 

@@ -222,22 +222,48 @@ export function windowSnapshot(db, vendor, model = null) {
 
 const kfmt = (n) => (n == null ? '?' : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 
+const tokenParts = (usage) => {
+  const cached = usage.cache_read_tokens > 0 ? ` (${kfmt(usage.cache_read_tokens)} cached)` : '';
+  const parts = [`${kfmt(usage.tokens_in)} in${cached}/${kfmt(usage.tokens_out)} out tok`];
+  if (usage.cost_usd != null) parts.push(`${usage.cost_estimated ? '~' : ''}$${usage.cost_usd.toFixed(2)}`);
+  return parts;
+};
+const roundsPart = (rounds) => `${rounds} test round${rounds === 1 ? '' : 's'}`;
+
+/** The totals a report line counted up to: the next report shows only what came after. */
+export const spendMark = ({ usage, points }) => ({
+  tokens_in: usage?.tokens_in ?? null, tokens_out: usage?.tokens_out ?? null, cache_read_tokens: usage?.cache_read_tokens ?? null,
+  cost_usd: usage?.cost_usd ?? null, points_5h: points?.['5h'] ?? null, points_week: points?.week ?? null,
+});
+
 /**
- * One line of what a task spent: tokens, cost, points each window rose since launch, test rounds.
+ * A report's spend line: tokens, cost and the worker's own share of each window (`points`: { '5h', week }, null when
+ * never measured) since `mark`, the previous report's spendMark (null: since launch), then test rounds so far.
+ */
+export function reportSpendLine({ usage, points, mark = null, rounds }) {
+  const since = (value, before) => (value == null ? null : Math.max(0, value - (before ?? 0)));
+  const parts = usage ? tokenParts({
+    tokens_in: since(usage.tokens_in, mark?.tokens_in), tokens_out: since(usage.tokens_out, mark?.tokens_out),
+    cache_read_tokens: since(usage.cache_read_tokens, mark?.cache_read_tokens),
+    cost_usd: since(usage.cost_usd, mark?.cost_usd), cost_estimated: usage.cost_estimated,
+  }) : [];
+  const shares = Object.entries(points || {}).filter(([, n]) => n != null)
+    .map(([w, n]) => `${w} +${Math.round(since(n, mark?.[`points_${w}`]))}`);
+  if (shares.length) shares[shares.length - 1] += ' (own share)';
+  return [...parts, ...shares, roundsPart(rounds)].join(' · ');
+}
+
+/**
+ * The dashboard's totals line for a task: tokens, cost, points each window rose since launch, test rounds.
  * A window that had no reading at launch, or whose reset time changed (it reset mid-task), shows no delta.
  */
 export function spendLine({ usage, start, now, rounds }) {
-  const parts = [];
-  if (usage) {
-    const cached = usage.cache_read_tokens > 0 ? ` (${kfmt(usage.cache_read_tokens)} cached)` : '';
-    parts.push(`${kfmt(usage.tokens_in)} in${cached}/${kfmt(usage.tokens_out)} out tok`);
-    if (usage.cost_usd != null) parts.push(`${usage.cost_estimated ? '~' : ''}$${usage.cost_usd.toFixed(2)}`);
-  }
+  const parts = usage ? tokenParts(usage) : [];
   for (const [w, n] of Object.entries(now || {})) {
     const s = start?.[w];
     if (!s || s.resets_at !== n.resets_at) continue;
     parts.push(`${bareWindow(w)} +${Math.max(0, Math.round(n.used_pct - s.used_pct))}`);
   }
-  parts.push(`${rounds} test round${rounds === 1 ? '' : 's'}`);
+  parts.push(roundsPart(rounds));
   return parts.join(' · ');
 }
