@@ -1571,3 +1571,15 @@ Order: 5 first (and the failure check), then 1, 2, 3, 4.
 - **Decided while building, item 4:** the check runs in the background and never blocks. Flags are recorded from every yes answer (advisory too), so the rate can be read before calibration. The warning line goes only on a sure yes, as the other uses do, and names only the sure flags. There are no labels for padding yet, so it stays advisory and sends no line until someone defines one.
 - **Not done (item 4):** no label; the review-verdict path is not covered by a test (it shares `padCheck` with the report path).
 - **Unverified live (item 4):** needs `hauptling broker restart` (broker-side only, no worker image change). Then `local decisions` lists `restates-broker-facts` and `padding` calls, and `usage --messages` shows `flagged` counts.
+
+## Dashboard on phones and any screen size (user, 2026-12-03)
+
+The dashboard adapts to the window: fluid sizing everywhere, plus a few breakpoints that change structure on phones. Every view gets a phone pass.
+
+- **Fluid:** type, spacing and panel widths scale with the window (`clamp()`, auto-fit grids, `min()`), so it looks right at any width, not only at the breakpoints. No horizontal page scroll at 360 px.
+- **Phone breakpoint:** one `--phone` query (≤ 640 px wide, or coarse pointer and ≤ 800 px); keep `STACKED_QUERY` in `layout.js` in step. Touch targets ≥ 44 px there; inputs ≥ 16 px (no iOS zoom).
+- **Usage page:** one column at every width; the panels stack in their current order, each full width, with a readable max width on wide screens. Vendor cards stay an auto-fit grid inside their panel.
+- **Header on phones:** one slim row: logo, the single worst usage chip, connection dot, and a ☰ menu holding the views (Usage, History, DB, …) and the host-load/GPU details. The draggable top handle is hidden on phones.
+- **Board on phones:** list, then detail. The agent list fills the screen; tapping an agent opens its detail full screen with a Back button; browser Back returns to the list (hash route). No splitter on phones. Desktop keeps the split.
+- **Other views (history, db, plans, goals, terminal):** tables become cards or scroll inside their panel, toolbars wrap, graphs fit the width; nothing overflows the page.
+- **Check:** `scripts/dash-preview.mjs --shots` at 360×780, 390×844, 768×1024, 1366×768 and 1920×1080, both themes; the worker reads the PNGs.
