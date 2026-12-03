@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
 import * as mail from '../src/mail.mjs';
 import { githubSlug, identityFor, parseArgs, wslPath, shellLine } from '../src/util.mjs';
+import { cliArgs } from '../src/cliargs.mjs';
 import { checkTier, effortFor, launchArgv, loadModels, nextVendor, pick, setPrefer, table } from '../src/models.mjs';
 import { reportSpendLine, spendLine, spendMark } from '../src/usage.mjs';
 import { detect, fill } from '../src/detect.mjs';
@@ -291,4 +292,21 @@ test('now() is monotonic even when Date.now() steps backwards', async (t) => {
   assert.equal(now(), first, 'wall-clock step-back does not move now() backwards');
   clock += 1505;
   assert.equal(now(), new Date(clock).toISOString(), 'advances once the clock moves ahead');
+});
+
+test('cliArgs accepts --help as a switch (not a flag needing a value)', () => {
+  assert.deepEqual(cliArgs('local', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('satellite', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('spawn', ['--brief', 'b.md', '--help']), { _: [], help: true, brief: 'b.md' });
+  // Other commands also treat --help as a bool
+  assert.deepEqual(cliArgs('plan', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('kill', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('status', ['--help']), { _: [], help: true });
+  assert.deepEqual(cliArgs('wait', ['--help']), { _: [], help: true });
+});
+
+test('local command parseArgs accepts --help', () => {
+  // local parses its own args with parseArgs (not cliArgs), so --help must be in its bool list
+  assert.deepEqual(parseArgs(['--help'], { bool: ['key-stdin', 'no-key', 'json', 'help'] }), { _: [], help: true });
+  assert.deepEqual(parseArgs(['--help', '--json'], { bool: ['key-stdin', 'no-key', 'json', 'help'] }), { _: [], help: true, json: true });
 });
