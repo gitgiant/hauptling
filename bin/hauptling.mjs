@@ -738,7 +738,7 @@ async function main() {
     }
     case 'review': {
       const [sub, agent] = args._;
-      if (args.help) return out('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show [AGENT] | review facts');
+      if (args.help) return out('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review fixup [--summary S] | review show [AGENT] | review facts');
       if (sub === 'show') return out((await call('review.show', { agent: agent && await target(agent) })).text);
       if (sub === 'facts') return out((await call('review.facts', {})).text);
       if (sub === 'approve') return out((await call('review.submit', { verdict: 'approve', summary: args.summary || '' })).note);
@@ -748,7 +748,14 @@ async function main() {
         try { findings = JSON.parse(readFileSync(args.file, 'utf8')); } catch (e) { throw new Error(`${args.file}: not readable JSON (${e.message})`); }
         return out((await call('review.submit', { verdict: 'changes', summary: args.summary || '', findings })).note);
       }
-      throw new Error('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show [AGENT] | review facts');
+      if (sub === 'fixup') {
+        let findings;
+        if (args.file) {
+          try { findings = JSON.parse(readFileSync(args.file, 'utf8')); } catch (e) { throw new Error(`${args.file}: not readable JSON (${e.message})`); }
+        }
+        return out((await call('review.fixup', { summary: args.summary || '', findings })).note);
+      }
+      throw new Error('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review fixup [--file FINDINGS.json] [--summary S] | review show [AGENT] | review facts');
     }
     case 'plan': {
       if (args.help) return out('plan submit PLAN.json | show [PLAN] | retry PLAN TASK [--model M] | map-script PLAN TASK FILE | detach PLAN TASK | cancel PLAN [--all]');

@@ -104,6 +104,7 @@ const AGENT_CALLS = new Set([
   'mail.status',
   'report',
   'review.facts',
+  'review.fixup',
   'review.show',
   'review.submit',
   'test.get',
@@ -122,6 +123,7 @@ const PROOF_CALLS = new Set([
   'mail.check',
   'mail.send',
   'report',
+  'review.fixup',
   'review.submit',
   'test.request',
   'usage.report',
@@ -201,6 +203,8 @@ const QUIET_KINDS = new Set([
   'restacked',
   'review-approved',
   'review-changes',
+  'review-fixup',
+  'review-handoff',
   'review-requested',
   'review-turns',
   'scored',
@@ -433,6 +437,14 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   eventPipe.react('goal', (ev) => {
     // A goal's events go to its engine (PRD "Software Factory" part 4), after the rules engine.
     goalEngine.onEvent({ delegator: ev.delegator, id: ev.id, agent: ev.agent, kind: ev.kind, text: ev.text, data: ev.data, handled: Boolean(ev.ruled) || Boolean(ev.escalation) });
+  });
+  eventPipe.react('review-stuck', (ev) => {
+    // Hand-off: on [review-stuck] for a local implementer, kill it, close its PR, spawn a cheap paid reviewer.
+    const a = agentRow(ev.agent);
+    if (!a || a.vendor !== 'local' || a.role !== 'impl') return;
+    later(`review-stuck handoff ${a.id}`, async () => {
+      try { await handleReviewStuck(a, ev.data); } catch (e) { log(`review-stuck handoff ${a.id}: ${e.message}`); }
+    });
   });
   function emit(delegator, agent, kind, text, at = now(), data = null) {
     return eventPipe({
@@ -798,7 +810,7 @@ You are the adversarial reviewer of another worker's change: ${a.depends_on} on 
 - The change: \`git diff ${range}\` and \`git log ${range.replace('...', '..')}\`${impl?.stack_base ? ' (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)' : ''}${ctx ? ', below' : ''}. Run its tests if that helps you judge it.
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
 - Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] ${FINDINGS_LIMITS}, then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
-${REVIEW_ENDING}
+- **Fix-up** (small mechanical findings only): if the problem is tiny (≤ 30 changed lines, ≤ 3 existing files, no new files), you may fix it yourself and approve: push a small commit to this branch, then \`hauptling review fixup --summary "<what you fixed, ≤300 chars>"\`. The gate runs on the new head; if it passes the PR merges. No design or API changes allowed in a fix-up.
 
 ${DIFF_RULES}
 
@@ -895,6 +907,7 @@ You are the adversarial reviewer of another worker's change: ${impl.id} on branc
 - Judge design and behaviour against the task brief; the review facts below are already checked (\`hauptling review facts\` refreshes them).
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
 - Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] ${FINDINGS_LIMITS}, then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. An earlier finding still unfixed: \`{"still": <its number in the last verdict above>, "text": "optional: what changed, ≤100 chars"}\`, never restated. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
+- **Fix-up** (small mechanical findings only): if the problem is tiny (≤ 30 changed lines, ≤ 3 existing files, no new files), you may fix it yourself and approve: push a small commit to this branch, then \`hauptling review fixup --summary "<what you fixed, ≤300 chars>"\`. The gate runs on the new head; if it passes the PR merges. No design or API changes allowed in a fix-up.
 ${REVIEW_ENDING}
 
 ${DIFF_RULES}
@@ -5981,6 +5994,82 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return { text: text || 'Facts are not ready yet (still running). Review without them, or run `hauptling review facts` again later.' };
   }
 
+  // ---------- review fix-up (PRD "Small fixes from 2026-12-03") ----------
+  /** Maximum changed lines for a reviewer fix-up commit. */
+  const FIXUP_MAX_LINES = 30;
+  /** Maximum changed files for a reviewer fix-up commit. */
+  const FIXUP_MAX_FILES = 3;
+  /** Parse a `--stat` line to extract file, additions, deletions. */
+  function parseDiffLine(line) {
+    const m = line.match(/\s+(.+)\s+\|\s+\+(\d+)\s+-?(\d+)?/);
+    if (!m) return null;
+    return { file: m[1].trim(), add: Number(m[2]), del: Number(m[3] || 0) };
+  }
+
+  /**
+   * A reviewer pushes a small fix-up commit and approves "with fix-ups".
+   * Enforces size limits (≤ lines, ≤ files, no new files). Records the commit and summary;
+   * posts a PR comment; emits `review-fixup` (quiet — no implementer wake). The gate runs on the new head;
+   * if the gate fails, the implementer gets a normal fix round.
+   */
+  async function reviewFixup(who, { commitMsg = 'Review fix-up', summary = '', findings = [] }) {
+    const r = agentRow(who.agent);
+    if (r.role !== 'review') throw new Error('Only a reviewer may fix up; run `hauptling report` when your task is done');
+    const a = agentRow(r.depends_on);
+    if (!a || A.ended(a)) throw new Error(`${r.depends_on} has ended: there is nothing left to fix up`);
+    if (a.reviewer !== r.id || a.review_state !== 'reviewing') throw new Error(`No review of ${a.id} is waiting on you now. End your turn.`);
+    // Validate the fix-up: diff from previous review_sha to HEAD
+    const prevSha = a.review_sha || a.sha;
+    let diffStat;
+    try {
+      diffStat = await clone.stat({ ...r, base: r.base }, '');
+      // Use a custom stat from prevSha..HEAD since clone.stat uses origin/${a.base}...HEAD
+      const fullDiff = await clone.diff(r, `${prevSha}..HEAD`);
+      // Parse --stat from the diff output
+      const statLines = String(fullDiff).split('\n').filter(l => l.includes(' | '));
+      if (!statLines.length) {
+        throw new Error('The fix-up must touch existing files (no new files, no empty diff)');
+      }
+      diffStat = statLines.join('\n');
+    } catch (e) {
+      throw new Error(`Cannot read the fix-up diff (${e.message}); make sure the branch has the commit`);
+    }
+    const statLine = String(diffStat).trim().split('\n').pop();
+    const statMatch = statLine.match(/(\d+) file(s?) changed,\s+\+(\d+)\s+-?(\d+)?/);
+    if (!statMatch) throw new Error('Cannot parse diff stat; the fix-up must touch existing files only (no new files)');
+    const filesChanged = Number(statMatch[1]);
+    const linesChanged = Number(statMatch[3]);
+    if (filesChanged > FIXUP_MAX_FILES) throw new Error(`Fix-up changes ${filesChanged} file(s), but the limit is ${FIXUP_MAX_FILES} files`);
+    if (linesChanged > FIXUP_MAX_LINES) throw new Error(`Fix-up changes ${linesChanged} line(s), but the limit is ${FIXUP_MAX_LINES} lines`);
+    // Check for new files by comparing added files
+    const diffLines = String(diffStat).trim().split('\n').filter(l => l.includes(' | '));
+    const newFiles = diffLines.filter(l => {
+      const parsed = parseDiffLine(l);
+      return parsed && parsed.add > 0 && parsed.del === 0;
+    });
+    if (newFiles.length) {
+      throw new Error(`Fix-up must not add new files; found: ${newFiles.map(f => f.file).join(', ')}`);
+    }
+    // Record the commit and summary
+    const commitSha = await clone.head(r);
+    const text = String(summary || '').trim() ? bounded(String(summary).trim(), MAIL_MAX, 'Summary') : '';
+    // Post PR comment listing changes
+    const slug = githubSlug(a.repo);
+    if (slug && a.pr_number && github.prComment) {
+      const commentBody = `**Hauptling review fix-up, round ${a.review_round}**\n\n${r.id} approved with fix-ups: ${text}\n\nChanges:\n\n\`\`\`\n${diffStat}\n\`\`\`\n\nCommit ${commitSha.slice(0, 8)} on branch ${a.branch}. The gate will run on this new head; if it passes the PR merges.`;
+      Promise.resolve(github.prComment(slug, a.pr_number, commentBody)).catch(e => log(`review fixup comment ${a.id}: ${e.message}`));
+    }
+    // Update the implementer's sha to the fix-up head
+    update(a.id, { sha: commitSha, review_sha: commitSha });
+    // Record the fix-up in the reviews table
+    const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: commitSha, verdict: 'fixup', summary: text, findings: JSON.stringify(findings), at: now() };
+    db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(rev.agent, rev.reviewer, rev.round, rev.sha, rev.verdict, text, rev.findings, rev.at);
+    // Emit quiet event (don't wake the implementer)
+    emit(a.delegator, a.id, 'review-fixup', `${a.id} approved with fix-ups by ${r.id} (round ${a.review_round}): ${text || 'no summary'}`, now(), { reviewer: r.id, round: a.review_round, sha: commitSha, summary: text, commitSha });
+    // The gate will run on the new head via the normal landing.advance flow
+    return { recorded: 'fixup', note: `Approved with fix-ups. The gate runs on the new head (${commitSha.slice(0, 8)}). End your turn.` };
+  }
+
   /**
    * `list`'s models for a reviewer wanting `tier`: those at the nearest tier (at or above it first), cheapest first,
    * unknown prices last.
@@ -6017,6 +6106,72 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const vendor = cfg.vendors[a.vendor];
     const current = vendor && { ...vendor, models: (vendor.models || []).filter(m => m.id === a.model) };
     return rankLocalReview({ ...cfg, vendors: current ? { [a.vendor]: current } : {} }, { only: room?.room || null, ignoreFit });
+  }
+
+  /**
+   * Handle [review-stuck] for a local implementer: kill the stuck reviewer, close its PR,
+   * spawn a cheap paid reviewer (reviewer tier, prefer cap) whose brief says to fetch+merge
+   * the old branch and fix the open findings. Emits [review-handoff].
+   */
+  async function handleReviewStuck(a, eventData = null) {
+    const impl = a;
+    if (impl.vendor !== 'local' || impl.role !== 'impl') return;
+    const drow = delegatorRow(impl.delegator);
+    if (!drow) return;
+    // Kill the stuck reviewer if it exists
+    const stuckReviewer = agentRow(impl.reviewer);
+    if (stuckReviewer && !A.settled(stuckReviewer)) {
+      try { await host.stopWorker(stuckReviewer.slot, stuckReviewer.id); } catch (e) { log(`review-stuck kill ${stuckReviewer.id}: ${e.message}`); }
+      agents.end(stuckReviewer.id, 'ended', { idle: 0, ended_at: now() });
+      later(`review stuck cleanup ${stuckReviewer.id}`, () => cleanup(stuckReviewer, 'ended'));
+    }
+    // Close the implementer's PR with a note
+    const slug = githubSlug(impl.repo);
+    if (slug && impl.pr_number && github.prClose) {
+      const note = `Review stuck after ${impl.review_round} round(s): ${eventData?.text || 'findings left after the last round'}. A new reviewer is being spawned to fix this.`;
+      Promise.resolve(github.prClose(slug, impl.pr_number, note)).catch(e => log(`close PR ${impl.id}: ${e.message}`));
+    }
+    // Build the findings text from the event data
+    const findingsText = eventData?.findings ? `
+
+## Open findings to fix:
+
+${JSON.stringify(eventData.findings, null, 2).slice(0, 4000)}` : '';
+    // Spawn a cheap paid reviewer to fix the findings
+    const cfg = models();
+    const rankedCfg = localReviewModels(cfg);
+    const { ranked } = rankLocalReview(rankedCfg, { exclude: [impl.vendor] });
+    const pick = ranked.find(c => c.available);
+    if (!pick) { log(`review-stuck: no available reviewer model for handoff of ${impl.id}`); return; }
+    // Fetch and merge the old branch, then fix the findings
+    const brief = `You are a reviewer spawned to fix review findings on an implementer's change.
+
+## What to do
+
+1. Fetch the implementer's branch: `git fetch origin ${impl.branch} && git checkout ${impl.branch}`
+2. Merge it into a new branch: `git merge origin/${impl.branch}`
+3. Fix the open findings below.
+4. Commit and push: `git add -A && git commit -m "Fix review findings" && git push`
+5. Report: `hauptling report "<what you fixed, ≤300 chars>"`
+
+## Open findings to fix${findingsText}
+
+## Task brief
+
+${impl.brief.trim()}
+
+---
+Hauptling worker notes: you are the new reviewer for ${impl.id}. You are on a paid model (reviewer tier, prefer cap). Fix the findings and report.
+- Blocked on a decision only the user can make? `hauptling ask "question" --choice "A" --choice "B"`, then end your turn.`;
+
+    // Create a new implementer-style agent (role 'impl' so it can push commits)
+    const id = `${pick.vendor}_${sanitizeModel(pick.entry.id)}_${hex(3).slice(0, 5)}`;
+    const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(impl.delegator).n;
+    agents.create({ id, delegator: impl.delegator, vendor: pick.vendor, model: pick.entry.id, repo: impl.repo, base: impl.base, brief, title: `Handoff: fix review findings for ${impl.id}`, role: 'impl', start_from: impl.branch, want_host: 'hub', priority: front, effort: pick.entry.tier });
+    // Update the implementer's state
+    update(impl.id, { review_state: 'handed-off', review_fixes: 0 });
+    // Emit the handoff event
+    emit(impl.delegator, impl.id, 'review-handoff', `${impl.id} review stuck: killed reviewer ${stuckReviewer?.id || 'unknown'}, spawning ${id} to fix ${eventData?.findings?.length || '?'} finding(s)`, now(), { previousReviewer: stuckReviewer?.id, newAgent: id, round: impl.review_round });
   }
 
   /** Transfers an active round inside the queue's placement transaction. */
@@ -7986,6 +8141,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },
     'review.show': (a, who) => reviewShow(a, who),
     'review.facts': (a, who) => reviewFactsGet(who, a),
+    'review.fixup': (a, who) => { if (who.role !== 'agent') throw new Error('review fixup is for reviewer workers'); return reviewFixup(who, a); },
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
     'local.stats': localStats,
     // Self-improvement loop, part A: metrics and lint hits of ended agents.
@@ -8074,7 +8230,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (who.role === 'agent' && !AGENT_CALLS.has(name)) throw new Error(`${name} is not allowed for workers`);
     if (who.role === 'runner' && !RUNNER_CALLS.has(name)) throw new Error(`${name} is not allowed for the test runner`);
     if (who.role === 'agent' && PROOF_CALLS.has(name)) await proofOfLife(who.agent);
-    if (who.role === 'agent' && ['report', 'ask', 'test.request', 'review.submit', 'improve.submit'].includes(name)) {
+    if (who.role === 'agent' && ['report', 'ask', 'test.request', 'review.fixup', 'review.submit', 'improve.submit'].includes(name)) {
       try {
         const r = await lifecycle(who.agent, a => {
           if (!A.atWork(a)) throw new Error(`Agent is ${A.shown(a)}`);
