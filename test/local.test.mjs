@@ -158,7 +158,7 @@ test('pause: queued and new calls take the fallback at once; job off likewise', 
   local.setJob('triage', true);
   assert.equal((await local.call('triage', { messages: msg('x') })).text, 'OK');
   assert.throws(() => local.setJob('nap', false), /Unknown job/);
-  assert.match(testText(await local.test()), /desk: qwen answered "OK" in \d+ ms/);
+  assert.match(testText(await local.test()), /desk: qwen \(\w+\) answered "OK" in \d+ ms/);
 });
 
 test('proxy: worker token required; JSON and streams pass through; usage per agent; paused → 503', async (t) => {
@@ -208,4 +208,160 @@ test('config: checkEndpoint and the override file', () => {
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).local.endpoints, [{ name: 'desktop', url: 'http://desktop:9932', api: 'openai' }]);
   setLocalEndpoint('desktop', null, file);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).local.endpoints, []);
+});
+
+/** A fake decision model server serving /v1/systemone with real llama.cpp schema validation. */
+async function fakeDecisionServer(models, { delayMs = 0, response = null } = {}) {
+  const seen = [];
+  const s = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const url = new URL(req.url, 'http://x');
+    const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (url.pathname === '/v1/models') return json(200, { data: models.map(m => ({ id: m.id, status: { value: 'loaded', args: ['--ctx-size', '0'] } })) });
+    if (url.pathname === '/props') return json(200, { default_generation_settings: { n_ctx: 32768 } });
+    if (url.pathname === '/v1/systemone') {
+      let body;
+      try { body = JSON.parse(raw); } catch { return json(400, { error: { message: 'invalid JSON' } }); }
+      seen.push({ body, auth: req.headers.authorization });
+      const err = validateSystemOneBody(body);
+      if (err) return json(400, { error: { message: err } });
+      if (delayMs) await wait(delayMs);
+      if (response) return json(200, response(body));
+      const answers = {};
+      for (const [name, q] of Object.entries(body.questions)) {
+        if (q.type === 'noul') answers[name] = { type: 'noul', noul: 0.95, probabilities: [0.95, 0.05], legend: ['yes', 'no'], confidence: 0.95 };
+        if (q.type === 'choice') {
+          const keys = Object.keys(q.criteria);
+          answers[name] = { type: 'choice', choice: keys[0], probabilities: Object.fromEntries(keys.map((k, i) => [k, i === 0 ? 0.9 : 0.1 / (keys.length - 1)])), confidence: 0.9 };
+        }
+        if (q.type === 'score') {
+          const n = q.criteria.length;
+          answers[name] = { type: 'score', score: n - 1, legend: q.criteria, probabilities: q.criteria.map((_, i) => (i === n - 1 ? 0.9 : 0.1 / (n - 1))), confidence: 0.9 };
+        }
+      }
+      return json(200, { model: body.model, answers, usage: { prompt_tokens: 40 } });
+    }
+    json(404, { error: 'nope' });
+  });
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
+}
+
+/** Validates the llama.cpp /v1/systemone request schema (mirrors src/decisions.mjs requestBody). */
+function validateSystemOneBody(body) {
+  if (!body || body.constructor !== Object) return 'body must be an object';
+  const extra = Object.keys(body).filter(k => !['state', 'questions', 'model'].includes(k));
+  if (extra.length) return `unknown field(s): ${extra.join(', ')}`;
+  const validState = (typeof body.state === 'string' && body.state.trim() !== '') || (Array.isArray(body.state) && body.state.length > 0);
+  if (!validState) return 'missing or empty "state"';
+  if (typeof body.model !== 'string' || body.model.trim() === '') return 'missing "model"';
+  if (!body.questions || body.questions.constructor !== Object || !Object.keys(body.questions).length) return 'missing "questions"';
+  for (const [name, q] of Object.entries(body.questions)) {
+    if (!q || q.constructor !== Object) return `questions.${name}: must be an object`;
+    if (!['noul', 'choice', 'score'].includes(q.type)) return `questions.${name}: bad "type"`;
+    if (typeof q.instructions !== 'string' || !q.instructions.trim()) return `questions.${name}: missing "instructions"`;
+    if ('options' in q || 'levels' in q) return `questions.${name}: use "criteria"`;
+    if (q.type === 'noul') {
+      if (q.criteria?.constructor !== Object || typeof q.criteria.yes !== 'string' || !q.criteria.yes.trim()) return `questions.${name}: bad noul "criteria"`;
+    } else if (q.type === 'choice') {
+      const vals = q.criteria?.constructor === Object ? Object.values(q.criteria) : null;
+      if (!vals || vals.length < 2 || vals.some(v => typeof v !== 'string' || !v.trim())) return `questions.${name}: bad choice "criteria"`;
+    } else if (q.type === 'score') {
+      if (!Array.isArray(q.criteria) || q.criteria.length < 2 || q.criteria.some(c => typeof c !== 'string' || !c.trim())) return `questions.${name}: bad score "criteria"`;
+    }
+  }
+  return null;
+}
+
+test('test: an endpoint with only decision job finds and uses it via /v1/systemone', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh();
+  const r = await local.test();
+  assert.equal(f.seen.length, 1);
+  assert.equal(f.seen[0].body.model, 'kev-9b');
+  assert.equal(typeof f.seen[0].body.state, 'string');
+  assert.deepEqual(Object.keys(f.seen[0].body.questions), ['ok']);
+  assert.equal(f.seen[0].body.questions.ok.type, 'noul');
+  assert.equal(typeof f.seen[0].body.questions.ok.criteria.yes, 'string');
+  assert.equal(r[0].endpoint, 'desk');
+  assert.equal(r[0].testJob, 'decision');
+  assert.equal(r[0].model, 'kev-9b');
+  assert.deepEqual(r[0].decision, { answer: 'yes', p: 0.95 });
+  assert.ok(r[0].json); // systemone result, not chat completions
+  assert.ok(r[0].ms >= 0);
+  // Verify testText prints a readable decision answer (not raw JSON).
+  const txt = testText(r);
+  assert.match(txt, /^desk: kev-9b \(decision\) answered yes \(p 0\.95\) in \d+ ms \(40 tokens\)$/);
+  assert.doesNotMatch(txt, /\{/);
+});
+
+test('test: fake decision server rejects invalid /v1/systemone bodies and bad responses fall back', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  // Regression guard: legacy invalid {question:'1+1'} body must get HTTP 400.
+  const badReq = await fetch(`${f.url}/v1/systemone`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question: '1+1', model: 'kev-9b' }) });
+  assert.equal(badReq.status, 400);
+
+  // Unusable 200 payload from /v1/systemone produces a bad answer fallback.
+  const broken = await fakeDecisionServer([{ id: 'kev-9b' }], { response: (b) => ({ model: b.model, answer: 'yes' }) });
+  t.after(broken.close);
+  const { local } = setup(broken.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh();
+  const r = await local.test();
+  assert.equal(r[0].fallback, 'bad answer');
+  assert.match(testText(r), /^desk: no answer \(bad answer: unusable systemone response\)$/);
+
+  // testText formats decision results without tokens and rounds noisy floats.
+  assert.equal(testText([{ endpoint: 'desk', model: 'kev-9b', testJob: 'decision', decision: { answer: 'no', p: 0.9299999999999999 }, ms: 12, tokens: 0 }]),
+    'desk: kev-9b (decision) answered no (p 0.93) in 12 ms');
+});
+
+test('test: respects per-job model preference over discovery order', async (t) => {
+  // Discovery order: jev-70b first (advertised first), kev-9b second.
+  // Preference order: kev-9b first (configured list).
+  // test() should pick kev-9b via preference ordering.
+  const f = await fakeDecisionServer([{ id: 'jev-70b' }, { id: 'kev-9b' }]);
+  t.after(f.close);
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b', 'jev-70b'] } });
+  await local.refresh();
+  const r = await local.test();
+  assert.equal(r[0].testJob, 'decision');
+  assert.equal(r[0].model, 'kev-9b'); // preferred, not discovery-order jev-70b
+});
+
+test('test: reports paused endpoint, not "no model"', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh();
+  local.setPaused('desk', true);
+  const r = await local.test();
+  assert.equal(r[0].fallback, 'paused');
+});
+
+test('test: reports down endpoint, not "no model"', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  // Close server before test so endpoint goes down.
+  await f.close();
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh(); // will fail, setting st.up = false
+  const r = await local.test();
+  assert.equal(r[0].fallback, 'down');
+});
+
+test('test: bypasses job-on check (decision off in config still works)', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh();
+  // Turn decision job off; test() should still work (bypasses jobOn check).
+  local.setJob('decision', false);
+  assert.equal(local.jobOn('decision'), false);
+  const r = await local.test();
+  assert.equal(r[0].testJob, 'decision');
+  assert.deepEqual(r[0].decision, { answer: 'yes', p: 0.95 });
 });

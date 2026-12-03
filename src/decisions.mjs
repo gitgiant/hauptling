@@ -159,7 +159,7 @@ const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v =
 const prob = (v) => { const n = num(v); return n != null && n >= 0 && n <= 1 ? n : null; };
 
 /** The answer for one question name, wherever the response keeps it: `answers`, `results` or `questions`, a map or a list. */
-function entryOf(j, name) {
+export function entryOf(j, name) {
   for (const k of ['answers', 'results', 'questions']) {
     const c = j?.[k];
     if (Array.isArray(c)) { const x = c.find(e => (e?.name ?? e?.id ?? e?.question) === name); if (x) return x; }

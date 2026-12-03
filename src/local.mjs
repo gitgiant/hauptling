@@ -23,6 +23,15 @@ export const JOBS = ['triage', 'summary', 'decide', 'decision', 'digest', 'worke
 /** Extra tokens a call that lets the model think gets on top of its answer's. */
 export const THINK_TOKENS = 4096;
 
+/** Trivial valid noul question for `local test` on decision-only endpoints (`/v1/systemone`). */
+const TEST_DECISION = decisions.normalise({
+  id: 'test-ok',
+  type: 'noul',
+  instructions: 'Does the state say OK?',
+  criteria: 'The state says OK.',
+  version: 1,
+});
+
 const trimUrl = (u) => String(u || '').replace(/\/+$/, '');
 
 /**
@@ -635,10 +644,104 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const out = [];
     for (const ep of eps) {
       await check(ep);
-      const r = await call('test', { endpoint: ep.name, messages: [{ role: 'user', content: 'Reply with the single word OK.' }], maxTokens: 8, timeoutMs: 120e3 });
-      out.push({ endpoint: ep.name, ...r });
+      const st = stateOf(ep.name);
+      // Check paused and down before scanning jobs (avoid 'no model' masquerading).
+      if (paused(ep.name)) {
+        out.push({ endpoint: ep.name, testJob: 'test', fallback: 'paused' });
+        continue;
+      }
+      if (!st.up) {
+        out.push({ endpoint: ep.name, testJob: 'test', fallback: 'down', detail: st.error });
+        continue;
+      }
+      // Iterate jobs in preference order, use usable() which respects ep.jobs[job] and decisionOrder().
+      const jobs = ['decision', ...JOBS.filter(j => j !== 'decision')];
+      let job = null;
+      for (const j of jobs) {
+        if (usable(ep, j).length) { job = j; break; }
+      }
+      if (!job) {
+        out.push({ endpoint: ep.name, testJob: 'test', fallback: 'no model', detail: 'no usable model' });
+        continue;
+      }
+      // testCall: like call() but bypasses jobOn() check; uses systemone for decision jobs.
+      const r = await testCall(job, ep.name);
+      out.push({ endpoint: ep.name, testJob: job, ...r });
     }
     return out;
+  }
+
+  /** Internal test helper: calls the endpoint without job-on check, using systemone for decision jobs. */
+  async function testCall(job, endpoint) {
+    const t0 = now();
+    const fb = (fallback, extra = {}) => { record({ job: 'test', agent: null, outcome: fallback, ms: now() - t0, ...extra }); return { fallback, ...(extra.detail ? { detail: extra.detail } : {}) }; };
+    const pick = await choose(job, endpoint);
+    if (pick.fallback) return fb(pick.fallback, { endpoint });
+    const { ep, model } = pick;
+    const slot = await acquire(ep.name, PRIORITY.test, 120e3);
+    if (!slot.ok) return fb(slot.reason, { endpoint: ep.name, model });
+    try {
+      if (job === 'decision') {
+        // Decision models serve /v1/systemone, not /v1/chat/completions.
+        const unready = await load(ep, model, t0 + 120e3);
+        if (unready) return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail });
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 120e3);
+        try {
+          const sent = now();
+          let r, j;
+          try {
+            const body = { ...decisions.requestBody('OK', [{ name: 'ok', q: TEST_DECISION }]), model };
+            r = await get(`${ep.url}/v1/systemone`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify(body), signal: ctl.signal });
+            j = await r.json();
+          } catch (e) {
+            if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
+            if (r) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: not JSON` });
+            const st = stateOf(ep.name);
+            Object.assign(st, { up: false, error: e.cause?.code || e.message, checkedAt: now() });
+            return fb('down', { endpoint: ep.name, model, detail: st.error });
+          }
+          if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || j?.error || '').slice(0, 200)}` });
+          const ms = now() - sent;
+          const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
+          const got = { endpoint: ep.name, model: j?.model || model, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms };
+          const parsed = decisions.parseAnswer(TEST_DECISION, decisions.entryOf(j, 'ok'));
+          if (!parsed) return fb('bad answer', { ...got, detail: 'unusable systemone response' });
+          const answer = decisions.answerText(TEST_DECISION, parsed.answer);
+          const p = Math.round(parsed.p * 1000) / 1000;
+          record({ job: 'test', agent: null, outcome: 'ok', ms, ...got });
+          return { json: j, decision: { answer, p }, ...got, tokens: (u.tokensIn || 0) + (u.tokensOut || 0), ms, text: `${answer} (p ${p})` };
+        } finally { clearTimeout(timer); }
+      } else {
+        // Non-decision jobs: same flow as call() but without jobOn() check.
+        const unready = await load(ep, model, t0 + 120e3);
+        if (unready) return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail });
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 120e3);
+        try {
+          const sent = now();
+          let r, j;
+          try {
+            const body = adapterFor(ep.type).chatBody({ model, messages: [{ role: 'user', content: 'OK' }], stream: false, max_tokens: 8 }, {});
+            r = await get(`${ep.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify(body), signal: ctl.signal });
+            j = await r.json();
+          } catch (e) {
+            if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
+            if (r) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: not JSON` });
+            const st = stateOf(ep.name);
+            Object.assign(st, { up: false, error: e.cause?.code || e.message, checkedAt: now() });
+            return fb('down', { endpoint: ep.name, model, detail: st.error });
+          }
+          if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || j?.error || '').slice(0, 200)}` });
+          const ms = now() - sent;
+          const text = stripThink(j?.choices?.[0]?.message?.content);
+          const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
+          if (!text) return fb('empty', { endpoint: ep.name, model, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms, detail: 'no text' });
+          record({ job: 'test', agent: null, outcome: 'ok', ms, endpoint: ep.name, model: j?.model || model, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms });
+          return { text, endpoint: ep.name, model: j?.model || model, tokens: (u.tokensIn || 0) + (u.tokensOut || 0), ms };
+        } finally { clearTimeout(timer); }
+      }
+    } finally { slot.release(); }
   }
 
   /** The broker's `local.*` calls (admin only). */
@@ -681,6 +784,12 @@ export function listText(r) {
 }
 
 /** `hauptling local test` as text. */
-export const testText = (rows) => rows.map(r => (r.fallback
-  ? `${r.endpoint}: no answer (${r.fallback}${r.detail ? `: ${r.detail}` : ''})`
-  : `${r.endpoint}: ${r.model} answered "${r.text.slice(0, 40)}" in ${r.ms} ms (${r.tokens} tokens)`)).join('\n');
+export const testText = (rows) => rows.map(r => {
+  if (r.fallback) return `${r.endpoint}: no answer (${r.fallback}${r.detail ? `: ${r.detail}` : ''})`;
+  const job = r.testJob ? ` (${r.testJob})` : '';
+  if (r.decision) {
+    const p = Math.round(Number(r.decision.p) * 1000) / 1000;
+    return `${r.endpoint}: ${r.model}${job} answered ${r.decision.answer} (p ${p}) in ${r.ms} ms${r.tokens ? ` (${r.tokens} tokens)` : ''}`;
+  }
+  return `${r.endpoint}: ${r.model}${job} answered "${String(r.text ?? '').slice(0, 40)}" in ${r.ms} ms (${r.tokens} tokens)`;
+}).join('\n');
