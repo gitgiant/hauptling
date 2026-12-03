@@ -1497,6 +1497,7 @@ Picked 1, 2, 4, 5 of the proposals; over-limit reports stay trimmed with a warni
   - **Decided while building:** 2 KB is 2048 bytes (UTF-8); the handoff limit counts JS string characters. The checks live in `src/concise.mjs`; the CLI prints them beside the result.
 - **Measure it:** the broker records the length (characters) of every brief, report, mail, ask, answer, review round (findings JSON) and handoff note, with agent, vendor, model and kind (new table `message_sizes`). `hauptling usage --messages` and a "Message sizes" card on the dashboard's usage view show, per kind, the median and p90 over the last 7 days and the top 5 models by median; the card links nothing and shows no text.
 - Decided while building (assumed, nothing users see changes): sizes are recorded by `recordMessageSize` in `src/message-sizes.mjs`, which never throws; `mail` is recorded against the agent it goes to or from; a handoff is the delegator's `hauptling handoff` or a worker's decisions note; the dashboard card's screenshot was not taken (no browser on this worker).
+- **Built** (round-1 reviewer brief): it stated the old `high, medium or low` scale with no limits, so every new reviewer was refused twice. It now shares `FINDINGS_LIMITS` (from `SEVERITIES`, `FINDINGS_MAX`, `FINDING_TEXT_MAX`) with the later-round brief; `test/findings-limits.test.mjs` guards drift. Unverified live: a fresh review round's brief passes `review changes` first time.
 
 ## Decision models for agent-to-agent traffic (user, 2026-12-03)
 

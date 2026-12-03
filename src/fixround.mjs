@@ -102,7 +102,7 @@ export function formatFindings(review) {
   for (let i = 0; i < list.length; i++) {
     const f = list[i];
     const loc = f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : '';
-    lines.push(`${i + 1}. [${f.severity || 'medium'}]${loc}: ${f.text}`);
+    lines.push(`${i + 1}. [${f.severity || 'minor'}]${loc}: ${f.text}`);
   }
   return lines.join('\n');
 }
