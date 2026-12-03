@@ -675,29 +675,50 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       if (job === 'decision') {
         // Decision models serve /v1/systemone, not /v1/chat/completions.
         const unready = await load(ep, model, t0 + 120e3);
-        if (unready) { slot.release(); return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail }); }
+        if (unready) return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail });
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), 120e3);
         try {
           const sent = now();
-          const r = await get(`${ep.url}/v1/systemone`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question: '1+1', model }), signal: ctl.signal });
-          const j = await r.json();
-          if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || '').slice(0, 200)}` });
+          let r, j;
+          try {
+            r = await get(`${ep.url}/v1/systemone`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify({ question: '1+1', model }), signal: ctl.signal });
+            j = await r.json();
+          } catch (e) {
+            if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
+            if (r) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: not JSON` });
+            const st = stateOf(ep.name);
+            Object.assign(st, { up: false, error: e.cause?.code || e.message, checkedAt: now() });
+            return fb('down', { endpoint: ep.name, model, detail: st.error });
+          }
+          if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || j?.error || '').slice(0, 200)}` });
           const ms = now() - sent;
-          return { json: j, endpoint: ep.name, model: j?.model || model, ms, text: String(j?.answer ?? j?.text ?? ''), tokens: 0 };
+          const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
+          const got = { endpoint: ep.name, model: j?.model || model, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms };
+          record({ job: 'test', agent: null, outcome: 'ok', ms, ...got });
+          return { json: j, ...got, ms, text: String(j?.answer ?? j?.text ?? '') };
         } finally { clearTimeout(timer); }
       } else {
         // Non-decision jobs: same flow as call() but without jobOn() check.
         const unready = await load(ep, model, t0 + 120e3);
-        if (unready) { slot.release(); return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail }); }
+        if (unready) return fb(unready.reason, { endpoint: ep.name, model, detail: unready.detail });
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), 120e3);
         try {
           const sent = now();
-          const body = adapterFor(ep.type).chatBody({ model, messages: [{ role: 'user', content: 'OK' }], stream: false, max_tokens: 8 }, {});
-          const r = await get(`${ep.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify(body), signal: ctl.signal });
-          const j = await r.json();
-          if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || '').slice(0, 200)}` });
+          let r, j;
+          try {
+            const body = adapterFor(ep.type).chatBody({ model, messages: [{ role: 'user', content: 'OK' }], stream: false, max_tokens: 8 }, {});
+            r = await get(`${ep.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify(body), signal: ctl.signal });
+            j = await r.json();
+          } catch (e) {
+            if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
+            if (r) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: not JSON` });
+            const st = stateOf(ep.name);
+            Object.assign(st, { up: false, error: e.cause?.code || e.message, checkedAt: now() });
+            return fb('down', { endpoint: ep.name, model, detail: st.error });
+          }
+          if (!r.ok) return fb('error', { endpoint: ep.name, model, detail: `HTTP ${r.status}: ${String(j?.error?.message || j?.error || '').slice(0, 200)}` });
           const ms = now() - sent;
           const text = stripThink(j?.choices?.[0]?.message?.content);
           const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
