@@ -1475,6 +1475,17 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
 - **Usage drift check:** a test parses `bin/hauptling.mjs`'s USAGE text. Each command the dispatcher handles has a usage line. Each flag a usage line names is one the command parses, and the reverse: every flag a command parses appears in its usage line. A mismatch fails with the command and flag named.
 - **Event and hint wording:** every `hauptling …` command that an event, error, hint or note text tells you to run names a real command and flags that exist. Commands such as `restart AGENT` and `plan retry` say what they take: for example, `spawn --brief` takes a file path, and `--difficulty` takes easy|normal|hard. A test collects those strings from `src/` and `bin/` and checks them against USAGE.
 
+## Local workers after the 2026-12-03 overnight run (user, 2026-12-03)
+
+Overnight, 22 local tasks: 7 merged alone, 9 escalated at the 80-turn cap (mostly "easy"), 4 killed after 2–5 review rounds, 2 rebases handed off. One worker at a time on desktop; about 1 in 10 tool calls failed.
+
+- **Fit before spawning:** the broker sends a task to the local worker only when it is `easy` and touches ≤ 2 source files (plan `paths`, or the files the brief names); otherwise it picks a paid model as if local were busy. `--vendor local --force-vendor` still forces it. `localTurns` defaults to 120 (was 80).
+- **Hand off sooner:** a local implementer whose review still requests changes after 2 rounds goes to the review-stuck hand-off (#211), whatever the delegator's `fix-rounds`. Setting `localFixRounds`, default 2.
+- **Two workers on desktop:** llama.cpp serves Qwen3.6-35B with `parallel = 2` and the same 256k context, 128k per slot (peak local context so far: 115k). The user restarts the server; then `workers: 2` on the desktop endpoint. No code change.
+- **Tool errors:** `agent_metrics.tools` keeps errors per tool for pi workers (today the error count is only a total). A one-off report from the last 2 days' local transcripts names the failing commands and their causes, with a fix or prompt change for each.
+- **Screenshots in workers:** the worker image has headless Chromium, so `scripts/dash-preview.mjs --shots` and other screenshot checks run inside a worker. A worker reads its PNGs to check them.
+- **dash-preview shots, redo:** PR #210 removed the preview-only inline board (the reviewer refused it) and left the board blank again; it is closed. The board shows the fake data before the shot fires, without preview-only code in `web/dashboard/app.js`, and `--shots` exits when done (it hung after the last shot). Checked by running `--shots` in the worker and looking at the PNGs.
+
 ## Test audit and a leaner gate (user, 2026-12-03)
 
 - Today: 104 test files, about 27k lines. The gate runs the full suite on every report: 3m20s median, 5m20s at p90. Over the last two days, 182 gates ran; 29 failed and 11 were cancelled.
