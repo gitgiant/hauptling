@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -142,20 +143,27 @@ test('execFlow: heartbeats, writes the digest and state, and sends one short mai
   assert.ok(calls.at(-1)[1].text.length <= 300);
 });
 
-test('flow run starts a detached runner that finishes on its own; a rerun skips finished items', async () => {
+test('flow run starts a detached runner that finishes on its own; a rerun skips finished items', { timeout: 30e3 }, async (t) => {
   const cwd = tmp();
   writeFileSync(join(cwd, 'my flow.mjs'), `import { appendFileSync } from 'node:fs';
   export default async ({ map }) => { await map([1, 2, 3], async (n) => { appendFileSync('ran.txt', n + '\\n'); if (n === 2 && !process.env.FIXED) throw new Error('two'); }); };`);
   assert.throws(() => startFlow({ script: 'none.mjs', cwd, bin: BIN }), /No script/);
   assert.throws(() => startFlow({ script: 'my flow.mjs', id: '../x', cwd, bin: BIN }), /flow id/);
   const { HAUPTLING_AGENT: _a, ...env } = process.env;
-  const started = (extra = {}) => (cmd, argv, opts) => spawn(cmd, argv, { ...opts, env: { ...env, ...extra } });
-  const done = async (id) => { for (let i = 0; i < 200 && !existsSync(join(flowDir(cwd, id), 'digest.txt')); i++) await new Promise(r => setTimeout(r, 50)); };
-  assert.match(startFlow({ script: 'my flow.mjs', cwd, bin: BIN, start: started() }), /^Flow my-flow started\. End your turn now/);
-  await done('my-flow');
+  const runDetached = async (expected, extra = {}) => {
+    let child;
+    const start = (cmd, argv, opts) => {
+      child = spawn(cmd, argv, { ...opts, env: { ...env, ...extra }, signal: t.signal });
+      return child;
+    };
+    const message = startFlow({ script: 'my flow.mjs', cwd, bin: BIN, start });
+    child.ref(); // The test observes completion after startFlow detaches the runner.
+    assert.deepEqual(await once(child, 'exit'), [0, null]);
+    assert.match(message, expected);
+  };
+  await runDetached(/^Flow my-flow started\. End your turn now/);
   assert.match(flowStatus({ id: 'my-flow', cwd }), /3 items: 2 ok, 1 failed/);
-  assert.match(startFlow({ script: 'my flow.mjs', cwd, bin: BIN, start: started({ FIXED: '1' }) }), /2 items already ok are skipped/);
-  await done('my-flow');
+  await runDetached(/2 items already ok are skipped/, { FIXED: '1' });
   assert.match(flowStatus({ id: 'my-flow', cwd }), /3 items: 3 ok, 0 failed/);
   assert.equal(readFileSync(join(cwd, 'ran.txt'), 'utf8'), '1\n2\n3\n2\n');
 });
