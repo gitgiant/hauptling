@@ -242,7 +242,7 @@ export function createEmitter() {
   return run;
 }
 
-export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random, now: injectNow = now }) {
   const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
   const later = (what, fn) => Promise.resolve().then(fn).catch(e => log(`${what}: ${e.message}`));
   const changing = new Set();
@@ -286,7 +286,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
       all[a.step] = [...(all[a.step] || []), Math.round((Date.now() - Date.parse(a.step_at)) / 100) / 10].slice(-5);
       kvSet(db, key, JSON.stringify(all));
     }
-    update(id, { step: text, step_at: now(), step_error: null });
+    update(id, { step: text, step_at: injectNow(), step_error: null });
   };
   /** Cleared when a start succeeds. */
   const STARTED = { step: null, step_at: null, step_error: null };
@@ -1360,14 +1360,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         if (!a) return null;
         kvDel(db, `reset-override:${a.id}`);
         if (place.name !== 'hub') {
-          agents.spawn(a.id, { host: place.name, step: null, step_at: now(), step_error: null });
+          agents.spawn(a.id, { host: place.name, step: null, step_at: injectNow(), step_error: null });
           hub.command(place.name, 'spawn', { agent: Object.fromEntries(SPAWN_FIELDS.map(k => [k, a[k] ?? null])), delegator: { id: d, gate: Boolean(drow.gate), automerge: Boolean(drow.automerge), nudge: Boolean(drow.nudge) } });
           return { ...a, remote: place.name };
         }
         const slot = slotsFor(a)[0];
         const dir = a.unpark && a.dir ? a.dir : `${host.workRoot}/${a.id}`;
         const billing = billingFor(a.vendor, a.model);
-        agents.spawn(a.id, { slot, dir, billing, auto: null, step: null, step_at: now(), step_error: null });
+        agents.spawn(a.id, { slot, dir, billing, auto: null, step: null, step_at: injectNow(), step_error: null });
         return { ...a, ...agentRow(a.id), auto: a.auto };
       });
       if (!next) {
@@ -6486,7 +6486,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!A.engaged(a) && workerCount(a.id) >= maxWorkers()) throw new Error(`maxWorkers (${maxWorkers()}) workers are running; free one first`);
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
-    agents.restart(a.id, { slot, idle: 0, step: null, step_at: now(), step_error: null });
+    agents.restart(a.id, { slot, idle: 0, step: null, step_at: injectNow(), step_error: null });
     let newClone = false;
     let attempted = false;
     try {

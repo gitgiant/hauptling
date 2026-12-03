@@ -60,8 +60,9 @@ const github = {
   prMerge: async () => {},
   prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }),
 };
-function broker(db, host, clones) {
-  return createCore({ db, host, clone: clones.clone, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+function broker(db, host, clones, { clock } = {}) {
+  const base = new Date(2024, 0, 1).toISOString();
+  return createCore({ db, host, clone: clones.clone, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', now: clock || (() => base) });
 }
 
 /** A broker that dies mid-launch: the agent's row stays `spawning`; a new core on the same db plays the restarted broker. */
