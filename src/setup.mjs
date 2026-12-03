@@ -36,10 +36,12 @@ export async function setup({ slots = 3, vendors = VENDORS, host = true, login: 
   if (major < 22 || (major === 22 && minor < 5)) throw new Error(`Node ${process.versions.node} is too old; need 22.5+ (install.sh installs it)`);
 
   step('Delegator skill');
-  for (const dir of [join(homedir(), '.claude', 'skills', 'delegator'), join(homedir(), '.agents', 'skills', 'delegator')]) {
-    mkdirSync(dir, { recursive: true });
-    cpSync(join(ROOT, 'skills', 'delegator'), dir, { recursive: true });
-    ok(dir);
+  for (const name of ['delegator', 'delegator-compact']) {
+    for (const dir of [join(homedir(), '.claude', 'skills', name), join(homedir(), '.agents', 'skills', name)]) {
+      mkdirSync(dir, { recursive: true });
+      cpSync(join(ROOT, 'skills', name), dir, { recursive: true });
+      ok(dir);
+    }
   }
   step('Delegator usage (host status lines → hauptling; your previous status line still shows)');
   const { installStatusLines } = await import('./hoststatus.mjs');
