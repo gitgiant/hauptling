@@ -7,7 +7,7 @@ import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
-import { checkTier, disabledMessage, effortFor, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
+import { checkTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
@@ -5493,12 +5493,18 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   /** Eligible paid models for a local implementer's review or a handover. */
   function localReviewModels(cfg, returning = null) {
-    const vendors = Object.fromEntries(Object.entries(cfg.vendors).map(([vendor, v]) => [vendor, {
-      ...v,
-      models: (v.models || []).filter(m => vendor !== 'local' && m.tier === 1
-        && (v.effortArgs?.length || shownEffort(m.id) === 'low')
-        && (!returning || (returning.vendor === vendor && returning.model === m.id))),
-    }]));
+    const vendors = Object.fromEntries(Object.entries(cfg.vendors).map(([vendor, v]) => {
+      const tier1 = vendor === 'local' ? [] : (v.models || []).filter(m => m.tier === 1);
+      let eligible = v.effortArgs?.length ? tier1 : tier1.filter(m => shownEffort(m.id) === 'low');
+      if (!eligible.length && tier1.length) {
+        const best = Math.min(...tier1.map(m => effortRank(shownEffort(m.id))));
+        eligible = tier1.filter(m => effortRank(shownEffort(m.id)) === best);
+      }
+      const models = returning
+        ? eligible.filter(m => returning.vendor === vendor && returning.model === m.id)
+        : eligible;
+      return [vendor, { ...v, models }];
+    }));
     return { ...cfg, vendors };
   }
 
@@ -5550,7 +5556,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (pick) return { vendor: pick.vendor, entry: pick.entry };
       const vendor = Object.keys(paid.vendors).find(v => paid.vendors[v].models.length);
       if (vendor) return { vendor, entry: paid.vendors[vendor].models[0] };
-      throw new Error('No paid tier 1 model supports low effort for local review');
+      throw new Error('No paid tier 1 model available for local review');
     }
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];

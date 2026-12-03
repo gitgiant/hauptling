@@ -10,7 +10,7 @@ import { createCore, isQuietEvent } from '../src/core.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
-import { loadModels, setVendorEnabled } from '../src/models.mjs';
+import { loadModels, setVendorEnabled, shownEffort } from '../src/models.mjs';
 import { BRIEF_GUARD_MAX, guardContent, guardMaxFor, guardText } from '../src/pi/worker.mjs';
 import { git, settle, tempClones, waitFor } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
@@ -69,7 +69,7 @@ function fakeFetch(ep) {
   };
 }
 
-async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, withLocal = true, parkDelayMs } = {}) {
+async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, withLocal = true, parkDelayMs, mutateModels } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
@@ -78,7 +78,12 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
   const local = withLocal ? createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) }) : null;
   await local?.refresh();
   const flags = { localOff: false };
-  const models = () => { const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg }; if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } }; return m; };
+  const models = () => {
+    const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg };
+    if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } };
+    if (mutateModels) mutateModels(m);
+    return m;
+  };
   const settings = staticSettings({ flakyRerun: false });
   const clones = tempClones();
   const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs });
@@ -364,6 +369,7 @@ test('a local reviewer waits for paid headroom and starts when a vendor becomes 
   const reading = db.prepare('INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)');
   reading.run('hl-w1', 'claude', '5h', 95, later, at);
   reading.run('hl-w1', 'codex', '5h', 99, early, at);
+  reading.run('hl-w1', 'agy', '5h', 95, later, at);
   await reportAndGate(s, id);
   await waitFor(() => events('review-requested').length, 'review to be requested');
   await core.startQueued(d);
@@ -405,6 +411,7 @@ for (const [scenario, minutes, alternateUsed, handsOver] of [
       if (!handsOver || round === 2) {
         reading(old.vendor, 95, minutes);
         reading(alternate, alternateUsed, 90);
+        reading('agy', 95, 90);
       }
       await reportAndGate(s, impl, `reply to round ${round}`);
       await waitFor(() => row(impl).review_round === round + 1, 'follow-up review requested');
@@ -441,6 +448,138 @@ for (const [scenario, minutes, alternateUsed, handsOver] of [
     await assert.rejects(core.call('review.submit', { verdict: 'approve' }, asOld), /Agent is handed-off/);
   });
 }
+
+test('returning reviewer hands over to agy flash-medium when only agy has Gemini headroom (never reserve)', async () => {
+  const s = await setup();
+  const { core, db, d, row, reading, clones, host, events } = s;
+  const impl = await running(s);
+  reading('claude', 95, 90);
+  reading('agy', 95, 90);
+  reading('codex', 10, 90);
+  await reportAndGate(s, impl);
+  const old = await waitFor(() => {
+    const r = row(row(impl).reviewer);
+    return r?.state === 'working' && r;
+  }, 'codex first reviewer');
+  assert.equal(old.vendor, 'codex');
+  assert.equal(old.effort, 'low');
+  const codexLaunch = host.calls.find(([kind, , worker]) => kind === 'tmux' && worker === old.id);
+  assert.ok(codexLaunch[3].includes('model_reasoning_effort="low"'), 'vendor with effortArgs still runs at low effort');
+
+  const asOld = core.authenticate(old.token, 'ADMIN');
+  await core.call('review.submit', { verdict: 'changes', summary: 'fix it', findings: [{ severity: 'high', text: 'bug' }] }, asOld);
+  await waitFor(() => row(impl).state === 'working', 'implementer to address findings');
+  clones.commit(impl, { 'reply-1.txt': 'fixed' });
+  // Codex out of quota (>30m), claude in reserve, agy Gemini in reserve (even if agy 3p has headroom): no handover.
+  reading('codex', 100, 60);
+  reading('claude', 95, 90);
+  reading('agy', 95, 90);
+  db.prepare("INSERT OR REPLACE INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', 'agy', '5h:3p', 10, ?, ?)")
+    .run(new Date(Date.now() + 90 * 60e3).toISOString(), new Date().toISOString());
+  await reportAndGate(s, impl, 'reply 1');
+  await waitFor(() => row(impl).review_round === 2, 'round 2 requested');
+  await core.startQueued(d, { rescore: true });
+  assert.equal(row(impl).reviewer, old.id);
+  assert.equal(row(old.id).state, 'queued');
+  assert.equal(events('review-handover').length, 0);
+
+  // Now agy has Gemini headroom while codex is out of quota and claude stays in reserve: handover goes to agy flash-medium.
+  reading('agy', 10, 90);
+  await core.startQueued(d, { rescore: true });
+  const next = await waitFor(() => {
+    const r = row(row(impl).reviewer);
+    return r.id !== old.id && r.state === 'working' && r;
+  }, 'agy handover reviewer');
+  assert.equal(next.vendor, 'agy');
+  assert.equal(next.model, 'gemini-3.8-flash-medium');
+  assert.equal(next.effort, null);
+  assert.equal(shownEffort(next.model, next.effort), 'medium');
+  assert.equal(row(old.id).state, 'handed-off');
+  assert.equal(events('review-handover').length, 1);
+  const agyLaunch = host.calls.find(([kind, , worker]) => kind === 'tmux' && worker === next.id);
+  assert.ok(agyLaunch[3].includes('gemini-3.8-flash-medium'));
+  assert.ok(!agyLaunch[3].includes('--effort'), 'agy takes no --effort flag');
+});
+
+test('local-work review placement uses agy flash-medium when only agy has headroom, and effortArgs vendors still use low', async () => {
+  const s = await setup();
+  const { core, d, row, reading, host } = s;
+  const impl = await running(s);
+  reading('claude', 95, 90);
+  reading('codex', 95, 90);
+  reading('agy', 10, 90);
+  await reportAndGate(s, impl);
+  const r1 = await waitFor(() => {
+    const r = row(row(impl).reviewer);
+    return r?.state === 'working' && r;
+  }, 'agy local-work reviewer');
+  assert.equal(r1.vendor, 'agy');
+  assert.equal(r1.model, 'gemini-3.8-flash-medium');
+  assert.equal(r1.effort, null);
+  await core.call('review.submit', { verdict: 'approve' }, core.authenticate(r1.token, 'ADMIN'));
+  await waitFor(() => row(impl).state === 'merged', 'first local PR merged');
+
+  // With claude available (has effortArgs), placement still runs at low effort.
+  reading('claude', 10, 90);
+  reading('agy', 95, 90);
+  const impl2 = await running(s);
+  await reportAndGate(s, impl2);
+  const r2 = await waitFor(() => {
+    const r = row(row(impl2).reviewer);
+    return r?.state === 'working' && r;
+  }, 'claude local-work reviewer');
+  assert.equal(r2.vendor, 'claude');
+  assert.equal(r2.effort, 'low');
+  const claudeLaunch = host.calls.find(([kind, , worker]) => kind === 'tmux' && worker === r2.id);
+  const effIdx = claudeLaunch[3].indexOf('--effort');
+  assert.ok(effIdx >= 0 && claudeLaunch[3][effIdx + 1] === 'low');
+});
+
+test('fixed-effort vendor admits low when available, otherwise its lowest shownEffort tier 1 model', async () => {
+  // When a -low tier 1 model exists, -medium is not admitted even if cheaper and listed first.
+  const withLow = await setup({
+    mutateModels: (m) => {
+      m.vendors.agy.models = [
+        { id: 'gemini-3.8-flash-medium', model: 'gemini-3.8-flash-medium', tier: 1, usd_in: 0.1, usd_out: 0.2 },
+        { id: 'gemini-3.8-flash-low', model: 'gemini-3.8-flash-low', tier: 1, usd_in: 1, usd_out: 2 },
+      ];
+    },
+  });
+  const implLow = await running(withLow);
+  withLow.reading('claude', 95, 90);
+  withLow.reading('codex', 95, 90);
+  withLow.reading('agy', 10, 90);
+  await reportAndGate(withLow, implLow);
+  const lowReviewer = await waitFor(() => {
+    const r = withLow.row(withLow.row(implLow).reviewer);
+    return r?.state === 'working' && r;
+  }, 'agy low-effort reviewer');
+  assert.equal(lowReviewer.vendor, 'agy');
+  assert.equal(lowReviewer.model, 'gemini-3.8-flash-low');
+  assert.equal(lowReviewer.effort, null);
+
+  // When no -low tier 1 model exists, picks lowest fixed shownEffort (-medium over cheaper -high).
+  const noLow = await setup({
+    mutateModels: (m) => {
+      m.vendors.agy.models = [
+        { id: 'gemini-3.8-flash-high', model: 'gemini-3.8-flash-high', tier: 1, usd_in: 0.1, usd_out: 0.2 },
+        { id: 'gemini-3.8-flash-medium', model: 'gemini-3.8-flash-medium', tier: 1, usd_in: 1, usd_out: 2 },
+      ];
+    },
+  });
+  const implMed = await running(noLow);
+  noLow.reading('claude', 95, 90);
+  noLow.reading('codex', 95, 90);
+  noLow.reading('agy', 10, 90);
+  await reportAndGate(noLow, implMed);
+  const medReviewer = await waitFor(() => {
+    const r = noLow.row(noLow.row(implMed).reviewer);
+    return r?.state === 'working' && r;
+  }, 'agy lowest fixed effort reviewer');
+  assert.equal(medReviewer.vendor, 'agy');
+  assert.equal(medReviewer.model, 'gemini-3.8-flash-medium');
+  assert.equal(medReviewer.effort, null);
+});
 
 function piTranscript(host, sessionId) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-pi-'));
