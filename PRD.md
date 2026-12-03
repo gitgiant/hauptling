@@ -1286,12 +1286,50 @@ Decided by the user, 2026-12-03, from today's eight local workers (items numbere
   - **Unverified live:** After `hauptling image` and `hauptling broker restart`, compare `hauptling local stats` with a real pi worker's Board and History detail.
 ## Shared registry formatting (2026-12-03)
 
-Shared registry sets and arrays in  with repeated append conflicts are listed one entry per line with trailing commas, sorted where order is irrelevant. This is formatting only; membership and runtime behavior are unchanged.
-
-## Shared registry formatting (2026-12-03)
-
 Shared registry sets and arrays in `src/` with repeated append conflicts are listed one entry per line with trailing commas, sorted where order is irrelevant. This is formatting only; membership and runtime behavior are unchanged.
 
 ## Base image build isolation and gate image-build retries (2026-12-03)
 
 - **Decided while building:** `buildBaseImage` stages its context in a fresh `mkdtemp` directory under `~/.hauptling/build/worker-` and removes it in `finally` on both success and failure (removing the in-process `contextFree` queue). Cross-process deduplication uses an exclusive per-tag lock file `~/.hauptling/build/<tag>.lock` holding the builder's PID (dead PIDs are treated as stale and cleared), rechecking `imageExists` once the lock is held so concurrent builds of the same tag do the work once. In `runTestJob`, errors from `ensureNetwork` / `imageFor` (and uncaught throws from `runTestJob` in `test-queue.mjs`) return a `lost` error report so the existing watchdog retry path (`runnerLost`, `testRetries`) requeues the job instead of sending a false gate failure to the worker.
+
+## Local endpoints and local-priority mode (2026-12-03)
+
+Grilled with the user. Goal: run more work on local hardware across several hosts, and manage endpoints without hand-editing `models.json`.
+
+- **Endpoint types:**
+  - `llama.cpp`: today's behaviour, with discovery through `/v1/models` and `/props` and the router's load/unload.
+  - `ollama`: adapter for its own API, covering model list, context and load-on-demand.
+  - `lmstudio`: adapter for its model list and load API.
+  - `openai`: any other OpenAI-compatible server. No discovery of load state and no load control; models and context come from config.
+  - `type` is a field on the endpoint and defaults to `llama.cpp`.
+- **Config:** the CLI covers everything:
+  - `local add NAME URL [--type T] [--workers N] [--key-stdin]`
+  - `local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]`
+  - `local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N]`
+  - `local rm NAME`
+
+  The dashboard gets an Endpoints panel to add, edit and remove endpoints, see up/down state and discovered models, and toggle jobs per model. Both write `~/.hauptling/models.json`.
+- **Keys:** keys are stored outside `models.json`, in `~/.hauptling/secrets.json` (mode 600), keyed by endpoint name.
+  - The CLI reads a key from stdin, never from argv.
+  - The dashboard can set or replace a key but only ever shows "key set".
+  - `local list`, logs and events never print a key.
+  - An existing `key` field in `models.json` moves to the secrets file on first load.
+- **Workers per endpoint:** `workers: N` per endpoint, default 1.
+  - `local add`/`set` refuses N if N × 48k (the worker minimum context) exceeds the server's context, where that is known.
+  - Requests to an endpoint run up to N at a time instead of one.
+- **Choosing an endpoint:**
+  - Each local worker model has a tier, as paid models do.
+  - An easy task goes to the smallest local model that fits; a normal task goes to the strongest free local model.
+  - Ties go to the endpoint with the most free worker slots, then config order.
+  - Non-worker jobs (triage, summary, decide, digest, decision) use their per-model job lists across all endpoints, honouring each endpoint's slots.
+- **`local` in Model preference:** a fourth option after cheap, balanced and best, in the dashboard and `models.prefer`.
+  - **Tasks of tier 1 or lower** (easy, normal) go local only. When every worker endpoint is busy, they queue for the next free one instead of going paid.
+  - **Tier 2+ tasks** go to paid vendors, capped as under `cheap` unless `--allow-tier` is passed.
+  - **Unchanged:** escalation after local fails is paid, and local work is always paid-reviewed (PRD "Local workers run smoother" (6)).
+  - **All worker endpoints down or paused:** a `[local-down]` delegator event and a dashboard banner. After 15 minutes with no worker endpoint up, queued small tasks go to paid vendors with headroom (as under `cheap`). Once an endpoint is back, new small tasks queue for local again.
+- **Build order:**
+  1. Endpoint config and keys (CLI, secrets file).
+  2. Adapters.
+  3. Workers per endpoint and endpoint choice.
+  4. The `local` preference.
+  5. Dashboard Endpoints panel.
