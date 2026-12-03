@@ -79,7 +79,7 @@ export function send(db, from, to, text) {
   const at = now();
   const ins = db.prepare('INSERT INTO mail (recipient, sender, text, at) VALUES (?, ?, ?, ?)');
   tx(db, () => { for (const r of recipients) if (r !== from) ins.run(r, from, body, at); });
-  return recipients.filter(r => r !== from);
+  return { recipients: recipients.filter(r => r !== from), at };
 }
 
 /** Claims up to `limit` unread messages for an identity, formatted. */

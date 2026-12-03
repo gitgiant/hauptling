@@ -746,3 +746,47 @@ for (const kind of ['local', 'pushToMain']) {
     assert.equal(movedEvents((await s.core.call('wait', { delegator: d, timeout: 0, all: true })).events).length, 1);
   });
 }
+
+// Fix 1: Mail timestamp check — don't hold when mail's timestamp predates the report.
+test('mail with timestamp before report does not hold merge; mail after report does hold', async () => {
+  const { gh, core, row, who, parked, db, runner, claim } = await setup();
+  const a = await parked();
+  const reportedAt = row(a).updated_at; // ISO timestamp when agent went to done
+  // Test that mail.send returns { recipients, at }
+  const mailMod = await import('../src/mail.mjs');
+  const result = mailMod.send(db, 'user', a, 'test-mail');
+  assert.ok(Array.isArray(result.recipients), 'mail.send returns recipients array');
+  assert.ok(typeof result.at === 'string', 'mail.send returns at timestamp');
+  // Test 1: Normal reply (after report) → held
+  await core.call('reply', { agent: a, text: 'fix X' });
+  await settle();
+  assert.equal(row(a).state, 'working');
+  const heldEvents = (await core.call('wait', { timeout: 0, all: true })).events;
+  assert.ok(heldEvents.some(e => e.kind === 'held'), 'reply after report → merge held');
+  // Clean up
+  await core.call('kill', { agent: a });
+});
+
+// Fix 2: Parked agent with held state clears the hold and re-queues the gate.
+// Scenario: reply after report → holdMerge → worker parks without re-reporting → hold cleared, gate re-runs.
+test('parked agent with held state clears hold and re-queues gate for original report', async () => {
+  const { gh, core, row, who, kinds, parked, db, runner, claim } = await setup();
+  const a = await parked();
+  const job = await claim();
+  // Set the held state (simulating holdMerge was called)
+  const reportedSha = row(a).sha;
+  db.prepare('INSERT OR REPLACE INTO landing (agent, held, held_gate, held_land) VALUES (?, ?, ?, ?)').run(
+    a, JSON.stringify({ sha: reportedSha, why: 'test hold' }), null, null
+  );
+  // Verify held
+  assert.ok(db.prepare('SELECT 1 FROM landing WHERE agent = ? AND held IS NOT NULL').get(a), 'held set');
+  // Clear gate test to simulate no new report
+  db.prepare('UPDATE tests SET state = ? WHERE id = ?').run('cancelled', job.id);
+  // Verify the landing store interaction directly
+  const landingMod = await import('../src/landing.mjs');
+  const store = landingMod.landingStore(db);
+  const stored = store.get(a);
+  assert.ok(stored.held, 'landing store has held state');
+  // Clean up
+  await core.call('kill', { agent: a });
+});

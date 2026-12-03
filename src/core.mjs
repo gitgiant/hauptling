@@ -3062,6 +3062,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const cur = agentRow(id);
       if (A.ended(cur)) { await Promise.resolve(host.dropSession?.(id)).catch(() => {}); kvDel(db, `screen:${id}`); return false; }
       agents.park(id, { idle: 0 });
+      // A brought-back worker that parks without re-reporting: clear the hold so its earlier report
+      // stands and the gate runs again (once). Otherwise the merge stays stuck.
+      if (A.reported(cur) && landing.held(cur.id)) {
+        landing.store.set(cur.id, { held: null, held_gate: null, held_land: null });
+        tests.cancelFor(cur.id, 'park cleared', { purposes: ['gate', 'rerun'] });
+        landing.advance(cur.id, 'report').catch(e => log(`park cleared advance ${cur.id}: ${e.message}`));
+      }
       setStatus(id, `parked: ${a.title}`.slice(0, STATUS_MAX));
       emit(a.delegator, id, 'parked', `${id} parked: container removed, ${a.slot} free for ${a.vendor}${saved.length ? '' : ' (no session saved: it will start fresh if needed)'}. Mail, a failed gate or CI, or \`hauptling restart ${id}\` bring it back.`);
       if (!A.reportedRunning(cur)) unpark(agentRow(id), 'reworked while parking');
@@ -3483,7 +3490,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         return [to];
       }
     }
-    const sent = mail.send(db, from, to, text);
+    const { recipients: sent, at: mailAt } = mail.send(db, from, to, text);
     for (const r of sent) {
       const a = agentRow(r);
       if (a && a.host !== 'hub' && hub) {
@@ -3499,7 +3506,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           if (a.role === 'impl' && A.reportedRunning(a) && !fixWaking.has(r) && !compacting.has(r) && !kvGet(db, `fix-wake:${r}`)) kvSet(db, `fix-wake:${r}`, JSON.stringify({ why: 'mail arrived' }));
           const why = `mail from ${from}: "${String(text).slice(0, 120)}"`;
           // Another worker has no say over a merge: its mail only wakes (PRD "Brought back after its report").
-          if (!worker && hold) await holdMerge(r, why);
+          // Don't hold when the mail's timestamp predates the report (the reply was drafted before the report).
+          const reportedAt = a.updated_at;
+          if (!worker && hold && A.reported(a) && mailAt >= reportedAt) await holdMerge(r, why);
+          else if (!worker && hold && A.reported(a)) log(`mail to ${r}: report predates mail, no hold`);
           else if (awaitingMerge(a) && !heldMerge(r)) kvSet(db, `peer-woken:${r}`, JSON.stringify({ why }));
         }
         await wake(r).catch(e => log(`wake ${r} failed: ${e.message}`));
