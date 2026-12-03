@@ -5981,8 +5981,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /**
-   * The reviewer's vendor and model: the implementer's tier, at least 2; scored by headroom excluding the implementer's
-   * vendor, else the implementer's vendor with a different model at that tier or higher. `review_with` overrides.
+   * The reviewer's vendor and model: the implementer's tier clamped to [floor, cap] where floor is 1 when
+   * `prefer=cheap` or 2 otherwise, and cap is the prefer tier (1/2/3); scored by headroom excluding the
+   * implementer's vendor, else same vendor. `review_with` overrides. Cap enforced via balance.mjs.
    */
   function reviewerChoice(cfg, a, quotaVendor) {
     if (a.vendor === 'local') {
@@ -5998,12 +5999,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];
-    const tier = Math.max(2, own.find(m => m.id === a.model)?.tier ?? 0);
+    const floor = preferOf(cfg) === 'cheap' ? 1 : 2;
+    const cap = maxTier(cfg);
+    const implTier = own.find(m => m.id === a.model)?.tier ?? 0;
+    const tier = Math.min(cap, Math.max(floor, implTier));
     const hard = tier >= 3;
     const fitting = (v) => reviewModels(cfg.vendors[v]?.models || [], tier);
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
     const rank = (exclude) => rankVendors(balanceOpts({
-      cfg, tier, hard, exclude, review: true, allowTier: true, exactTier: false,
+      cfg, tier, hard, exclude, review: true, exactTier: false,
       tieOrder: vendorsAfter(cfg, a.vendor),
     })).chosen;
     if (quotaVendor) {
@@ -6019,9 +6023,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const other = rank([a.vendor]);
     if (other) return { vendor: other.vendor, entry: findModel(cfg, other.vendor, other.model) };
-    const others = own.filter(m => m.id !== a.model);
-    const entry = reviewModels(others, tier)[0] || own.find(m => m.id === a.model);
-    return { vendor: a.vendor, entry, note: 'same vendor: no other has headroom' };
+    // Never above the prefer cap: same vendor first, then any other enabled vendor with a model under it,
+    // else the lowest-tier model of this vendor (said in the note).
+    const under = own.filter(m => m.tier <= cap);
+    if (!under.length) {
+      const alt = Object.keys(cfg.vendors).filter(v => v !== a.vendor && !isDisabled(cfg, v))
+        .flatMap(v => (cfg.vendors[v]?.models || []).filter(m => m.tier <= cap).map(m => ({ vendor: v, entry: m })))
+        .sort((x, y) => x.entry.tier - y.entry.tier || x.entry.usd_out - y.entry.usd_out)[0];
+      if (alt) return { ...alt, note: `${a.vendor} has no model at or under the prefer cap; ${alt.vendor} used` };
+    }
+    const others = under.filter(m => m.id !== a.model);
+    const entry = reviewModels(others, tier)[0]
+      || under.find(m => m.id === a.model)
+      || under[0]
+      || [...own].sort((x, y) => x.tier - y.tier)[0];
+    const note = under.length ? 'same vendor: no other has headroom' : `${a.vendor} has no model at or under the prefer cap; its lowest tier used`;
+    return { vendor: a.vendor, entry, note };
   }
 
   /** A reviewer row for the implementer, queued ahead of its delegator's new tasks (behind unparking agents), on the hub. */

@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import * as A from '../src/agents.mjs';
 import { createAgents } from '../src/agents.mjs';
-import { loadModels } from '../src/models.mjs';
+import { findModel, loadModels } from '../src/models.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import * as goals from '../src/goals.mjs';
 import { rankVendors as balanceRank } from '../src/balance.mjs';
@@ -840,4 +840,23 @@ test('vendor ranking: taskTargets estimates and final reviewer selection follow 
   const coreSub = await core.call('goal.submit', { plan: unpinnedPlan }, { role: 'agent', agent: gCore.planner });
   assert.equal(coreSub.status, 'started', 'broker estimate uses live headroom rank (codex), admitting the plan');
   assert.match((await core.call('goal.status', { goal: gCore.goal })).estimate, /40 codex 5h points/);
+});
+
+test('goalVerify: the final reviewer stays tier 3 whatever prefer says', async () => {
+  const resets = new Date(Date.now() + 2 * 3600e3).toISOString();
+  const readings = [
+    { vendor: 'codex', window: '5h', used_pct: 70, resets_at: resets },
+    { vendor: 'agy', window: '5h', used_pct: 10, resets_at: resets },
+  ];
+  const settings = { hard: ['claude', 'codex', 'gemini'] };
+  for (const prefer of ['best', 'balanced', 'cheap']) {
+    const models = () => ({ ...loadModels(join(tmpdir(), 'none.json')), prefer });
+    const s = setupEngine({ models, settings, rankVendors: (opts) => balanceRank({ settings, readings, now: Date.now(), ...opts }) });
+    const r = await s.startGoal({}, samplePlan({ requirements: [{ id: 'R1', text: 'The API answers' }], tasks: [samplePlan().tasks[0]] }));
+    s.agents.merge(s.taskOf(r.goal, 'api').id, { sha: 'a'.repeat(40) });
+    await s.feed(r.goal, null, 'plan-done', 'done');
+    await s.engine.jobResult(s.testJobs.at(-1).id, { sha: 'b'.repeat(40), status: 'pass', passed: 1, failed: 0, failures: [] });
+    const verifier = s.row(JSON.parse(s.goal(r.goal).final).verifier);
+    assert.equal(findModel(models(), verifier.vendor, verifier.model).tier, 3, `prefer=${prefer}: ${verifier.vendor} ${verifier.model}`);
+  }
 });
