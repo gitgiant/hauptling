@@ -553,18 +553,23 @@ async function main() {
     }
     case 'report': {
       // Structured part (PRD "Software Factory" part 3): --status done|partial|question, --followup/--question lines,
-      // or --file r.json ({status, summary, followups, questions}).
+      // --decisions/--decisions-file (or .hauptling/decisions.md; PRD "Lean fix rounds"), or --file r.json.
       let body = { status: args.status || 'done', followups: [].concat(args.followup || []), questions: [].concat(args.question || []) };
       let summary = args._.length ? text() : '';
+      let decisions = args.decisionsFile ? readFileSync(args.decisionsFile, 'utf8') : (args.decisions ?? null);
       if (args.file) {
         let f;
         try { f = JSON.parse(readFileSync(args.file, 'utf8')); } catch (e) { throw new Error(`${args.file}: not readable JSON (${e.message})`); }
-        if (!f || typeof f !== 'object' || Array.isArray(f)) throw new Error(`${args.file}: expected {"status", "summary", "followups", "questions"}`);
+        if (!f || typeof f !== 'object' || Array.isArray(f)) throw new Error(`${args.file}: expected {"status", "summary", "followups", "questions", "decisions"}`);
         body = { status: f.status ?? body.status, followups: f.followups ?? body.followups, questions: f.questions ?? body.questions };
         summary = f.summary ?? summary;
+        if (decisions == null && typeof f.decisions === 'string') decisions = f.decisions;
+      }
+      if (decisions == null && existsSync('.hauptling/decisions.md')) {
+        try { decisions = readFileSync('.hauptling/decisions.md', 'utf8'); } catch {}
       }
       if (!summary && body.status === 'question') summary = body.questions[0] || '';
-      const r = await call('report', { text: summary, ...body });
+      const r = await call('report', { text: summary, ...body, ...(decisions != null ? { decisions } : {}) });
       if (r.note) return out(r.note);
       if (r.status === 'partial') return out(`Reported as partial. Pushed ${r.branch} at ${r.sha.slice(0, 8)}; a PR is opened but nothing merges. Your delegator replies with what to do next.`);
       const warn = r.warning ? `\n${r.warning}` : '';

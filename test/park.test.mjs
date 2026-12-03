@@ -163,7 +163,8 @@ test('mail typed into a reported worker before it is parked keeps it running; ma
   await settle();
   assert.equal(row(a).state, 'working'); // parked, then unparked for the mail
   assert.equal(host.starts.filter(s => s.id === a).length, 2);
-  assert.equal(host.starts.at(-1).unread, 1);
+  assert.equal(host.starts.at(-1).unread, 0); // no saved session → fresh fix brief carries the mail and marks it seen
+  assert.match(host.state.brief, /arrived while parking/);
 });
 
 test('gate failure → unparked at the front of the queue, session copied into the new slot, mail delivered after start', async () => {

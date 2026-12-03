@@ -64,6 +64,8 @@ export async function prView(slug, n) {
 }
 /** One comment on a PR (the review's verdict and findings, PRD "Software Factory"); the body goes on stdin. */
 export const prComment = (slug, n, body) => gh(['pr', 'comment', String(n), '-R', slug, '--body-file', '-'], { input: body });
+/** Updates a PR's description (e.g. a refreshed "Decisions and why" note on re-report); the body goes on stdin. */
+export const prEdit = (slug, n, body) => gh(['pr', 'edit', String(n), '-R', slug, '--body-file', '-'], { input: body });
 /** Closes a PR (its branch stays: a follow-up may go on from it). */
 export const prClose = (slug, n, comment) => gh(['pr', 'close', String(n), '-R', slug, '--comment', comment]);
 
