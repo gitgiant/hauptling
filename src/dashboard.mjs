@@ -257,7 +257,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   const localAdmin = createLocalAdmin({ local, log });
   const satellites = () => db.prepare('SELECT name, online, lost_at, paused FROM hosts ORDER BY name').all();
   /** Each joined satellite's effective role by name (`satellite.list`); the hub's role is not reported to the dashboard. */
-  const roleMap = () => core.call('satellite.list').then(list => Object.fromEntries(list.map(x => [x.name, x.role ?? null])), () => ({}));
+  const roleMap = () => core.call('host.roles').then(list => Object.fromEntries(list.map(x => [x.name, x.role ?? null])), () => ({}));
   const offline = (e) => /is offline/.test(e.message);
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
   const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -533,9 +533,10 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         // ignore
       }
     }
+    const roles = await roleMap();
     return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length, dashboard_url,
       ...(update ? { update } : {}),
-      ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false, paused: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at), paused: Boolean(h.paused) }))] } : {}),
+      ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false, paused: false, role: roles.hub ?? null, stats: summarizeSample(hostStats?.latest('hub')) }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at), paused: Boolean(h.paused), role: roles[h.name] ?? null, stats: summarizeSample(hostStats?.latest(h.name)) }))] } : {}),
       ...(localDown ? { localDown } : {}),
     };
   }
@@ -716,7 +717,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       };
     });
     const sats = hub && satellites().length ? hub.list() : [];
-    const roles = sats.length ? await roleMap() : {};
+    const roles = await roleMap();
     // Vendor `local` (pi workers, PRD "Local models" phase 2): its own card, not a paid vendor (no sign-ins or windows).
     const chips = local?.chips() || [];
     const localVendor = chips.length || core.vendorOff('local') ? { vendor: 'local', enabled: !core.vendorOff('local'), endpoints: chips } : null;

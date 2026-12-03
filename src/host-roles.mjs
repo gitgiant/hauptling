@@ -47,7 +47,7 @@ export function endpointLoadOn(host, endpoints = [], { isHub = false, holding = 
     let h;
     try { h = new URL(e?.url).hostname.toLowerCase(); } catch { continue; }
     if (!(h === host || (isHub && LOOPBACK.has(h)))) continue;
-    busy ||= e.busy === true || holding.has(e.name);
+    busy ||= holding.has(e.name); // in-flight requests alone (decision calls) do not make a host local
     loaded ||= (e.models ?? []).some(m => m?.loaded === true);
   }
   return { busy, loaded };

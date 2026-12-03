@@ -104,7 +104,8 @@ test('endpointLoadOn: an endpoint counts for the host its URL names; hub also ta
     { url: 'http://old:9931', busy: false, models: [{ id: 's', loaded: false }] },
     { url: 'not a url' },
   ];
-  assert.deepEqual(endpointLoadOn('desktop', eps), { busy: true, loaded: true });
+  // An in-flight request alone (a decision call) is not work: only a holding worker makes the endpoint busy.
+  assert.deepEqual(endpointLoadOn('desktop', eps), { busy: false, loaded: true });
   assert.deepEqual(endpointLoadOn('old', eps), { busy: false, loaded: false });
   assert.deepEqual(endpointLoadOn('hub', eps), { busy: false, loaded: false });
   assert.deepEqual(endpointLoadOn('hub', eps, { isHub: true }), { busy: false, loaded: true });

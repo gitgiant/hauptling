@@ -1460,7 +1460,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const pin = name === 'hub' ? null : db.prepare('SELECT role_pin FROM hosts WHERE name = ?').get(name)?.role_pin ?? null;
       const llm = hostStats?.latest(name)?.llm ?? null;
       const ep = endpointLoadOn(name, local?.list?.().endpoints ?? [], { isHub: name === 'hub', holding });
-      const busy = (llm?.slotsBusy ?? 0) > 0 || (name === 'hub' && localBusy().size > 0) || ep.busy;
+      // Only a worker makes a host local: a live local worker holding its endpoint (`ep.busy`), or a busy job worker
+      // on the hub. Decision, triage and summary calls (llama.cpp slots, in-flight requests) do not.
+      const busy = (name === 'hub' && localBusy().size > 0) || ep.busy;
       const loaded = busy || Boolean(llm?.model) || ep.loaded;
       const agentsLive = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND vendor != 'local' AND ${A.sql.live()}`).get(name).n;
       const r = roles.observe(name, { pin, paused: name !== 'hub' && Boolean(hub?.isPaused(name)), loaded, busy, agentsLive });
@@ -7899,6 +7901,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'slots.set': ({ slots: s }) => { kvSet(db, 'slots', JSON.stringify(s)); return s; },
     'hub.token': () => mustHub().issueToken(),
     'satellite.list': () => mustHub().list().map(h => ({ ...h, role: hostRole(h.name) })),
+    'host.roles': () => ['hub', ...(hub ? hub.list().map(h => h.name) : [])].map(name => ({ name, role: hostRole(name) })),
     'satellite.role': (a) => setSatelliteRole(a),
     'satellite.pause': (a) => mustHub().pause(a),
     'satellite.resume': (a) => mustHub().resume(a),
@@ -7977,7 +7980,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   hub?.bind({ receive, onState: hostUsageChanged, onResult: commandDone, onPause: hostPauseChanged, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
-  if (hostStats) { const t = setInterval(() => { try { observeRoles(); } catch (e) { log(`host roles: ${e.message}`); } }, 5000); t.unref?.(); }
+  if (hostStats) {
+    // Seed the roles at start, from the held endpoints and workers in the database, so they hold across a restart.
+    try { observeRoles(); } catch (e) { log(`host roles: ${e.message}`); }
+    const t = setInterval(() => { try { observeRoles(); } catch (e) { log(`host roles: ${e.message}`); } }, 5000); t.unref?.();
+  }
   if (satellite) tests.sync();
 
   return { call, placements, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };

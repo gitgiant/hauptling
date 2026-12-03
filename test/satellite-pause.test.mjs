@@ -280,8 +280,8 @@ test('dashboard board/usage/actions and CLI satellite pause/resume/list show pau
   // Board snapshot includes paused on hosts
   const board = (await h.dashReq('/dash/board')).json;
   assert.deepEqual(board.hosts, [
-    { name: 'hub', online: true, lost: false, paused: false },
-    { name: 'sat1', online: true, lost: false, paused: true },
+    { name: 'hub', online: true, lost: false, paused: false, role: 'agents', stats: null },
+    { name: 'sat1', online: true, lost: false, paused: true, role: 'off', stats: null },
   ]);
 
   // Usage snapshot includes paused in hosts panel; shared vendor limits carry sat1's reading without per-host rows
