@@ -26,7 +26,9 @@ export const DECISION_MODEL = /kev|jev/i;
 export const CATALOGUE_DIR = fileURLToPath(new URL('../decisions/', import.meta.url));
 /** Bounded size of the decision input state stored in `decision_calls.state` for benchmark replay. */
 export const STATE_LOG_MAX = 8000;
-/** Opt-out: set `DECISION_STATE_LOG=0` to skip state logging entirely. */
+/** Newest calls whose input is kept; older rows keep their answer and lose `state` (bounded count). */
+export const STATE_KEEP = 5000;
+/** Default for the `decisionStateLog` setting (config.json); the core passes the setting on each call. */
 export const LOG_STATE = process.env.DECISION_STATE_LOG !== '0';
 
 const ID = /^[a-z0-9][\w.-]{0,63}$/;
@@ -240,11 +242,16 @@ export function answerText(q, v) {
 /** Whether a logged answer matches its label: a score is right when it rounds to the labelled level. */
 export const correct = (type, answer, truth) => (type === 'score' ? Math.round(Number(answer)) === Math.round(Number(truth)) : answer === truth);
 
-/** Log a decision call outcome. When `LOG_STATE` is true, stores the first 8000 chars of the input state for replay. */
-export function logCall(db, { question, version, type, model, p, answer, subject = null, agent = null, at, state = null }) {
-  const s = LOG_STATE && state ? String(state).slice(0, STATE_LOG_MAX) : null;
-  return Number(db.prepare('INSERT INTO decision_calls (at, question, version, type, model, p, answer, subject, agent, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+/**
+ * Log a decision call outcome. With `logState` (default `LOG_STATE`), stores the first 8000 chars of the input state
+ * for replay and drops the input of calls more than `STATE_KEEP` older.
+ */
+export function logCall(db, { question, version, type, model, p, answer, subject = null, agent = null, at, state = null, logState = LOG_STATE }) {
+  const s = logState && state ? String(state).slice(0, STATE_LOG_MAX) : null;
+  const id = Number(db.prepare('INSERT INTO decision_calls (at, question, version, type, model, p, answer, subject, agent, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(at, question, version, type, model ?? null, p, answer, subject, agent, s).lastInsertRowid);
+  if (s) db.prepare('UPDATE decision_calls SET state = NULL WHERE state IS NOT NULL AND id <= ?').run(id - STATE_KEEP);
+  return id;
 }
 
 /**
@@ -350,7 +357,7 @@ export const calibrateText = (rows) => (rows.length ? rows.map(r => `${r.questio
  * model, ms, question, version, id, threshold, advisory, sure}} or {<name>: {fallback}} per question.
  * `sure`: p at or over a calibrated threshold (never while advisory).
  */
-export async function ask({ db, post, catalogue = new Map(), state, questions, model = null, subject = null, agent = null, timeoutMs = 60e3, now = Date.now }) {
+export async function ask({ db, post, catalogue = new Map(), state, questions, model = null, subject = null, agent = null, timeoutMs = 60e3, now = Date.now, logState = LOG_STATE }) {
   const items = resolveQuestions(questions, catalogue);
   const out = {};
   const fallAll = (list, fallback, detail) => { for (const { name } of list) out[name] = { fallback, ...(detail ? { detail } : {}) }; };
@@ -369,7 +376,7 @@ export async function ask({ db, post, catalogue = new Map(), state, questions, m
     for (const { name, q } of g) {
       const a = parseAnswer(q, entryOf(r.json, name));
       if (!a) { out[name] = { fallback: 'bad answer' }; continue; }
-      const id = logCall(db, { question: q.id, version: q.version, type: q.type, model: r.model, p: a.p, answer: answerText(q, a.answer), subject, agent, at, state });
+      const id = logCall(db, { question: q.id, version: q.version, type: q.type, model: r.model, p: a.p, answer: answerText(q, a.answer), subject, agent, at, state, logState });
       const t = thresholdFor(db, q.id, q.version, r.model);
       out[name] = { ...a, model: r.model, ms: r.ms, question: q.id, version: q.version, id, threshold: t.threshold, advisory: t.advisory, sure: !t.advisory && t.threshold != null && a.p >= t.threshold };
     }

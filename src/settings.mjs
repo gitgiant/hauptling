@@ -117,6 +117,7 @@ export const SCHEMA = {
   reviewTurns: { default: 15, check: integer(1), doc: 'A reviewer is mailed for its verdict after this many turns of a round' },
   reviewContextK: { default: 100, check: number(0, Infinity, { above: true }), doc: '…and once its context passes this many thousand tokens' },
   fixContextK: { default: 100, check: number(0, Infinity, { above: true }), doc: 'A reported worker woken above this many thousand tokens compacts first' },
+  decisionStateLog: { default: true, check: bool, doc: 'Keep the input of each decision call (bounded, the newest 5000 calls) for benchmark replay; false logs no input' },
   smallFixUsd: { default: 0.2, check: number(0), doc: 'A goal amendment under this estimate ($) is a small fix' },
   smallFixPoints: { default: 2, check: number(0), doc: 'The same in 5h window points, for a points budget' },
   // other
