@@ -24,13 +24,13 @@ function fakeHost() {
 }
 const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async () => ({ url: 'u', number: 1 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }) };
 
-async function setup({ now } = {}) {
+async function setup({ now, tailnet } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-dash-'));
   const dbPath = join(dir, 'hauptling.db');
   const db = openDb(dbPath);
   const host = fakeHost();
   const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
-  const dash = createDashboard({ db, dbPath, core, host, ...(now ? { now } : {}) });
+  const dash = createDashboard({ db, dbPath, core, host, ...(now ? { now } : {}), ...(tailnet ? { tailnet } : {}) });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task brief', vendor: 'claude', mode: 'cheapest' });
   await new Promise(r => setTimeout(r, 20));
@@ -626,4 +626,41 @@ test('dashboard: reset_wait on board, waiting/unused on usage, and start.now / w
   assert.equal(go.json.result.started, true);
   await new Promise(r => setTimeout(r, 50));
   s.done();
+});
+
+test('dashboard board reports dashboard_url: prefers tailscale serve URL (cached), falls back to loopback, never includes token', async (t) => {
+  let clock = 1_000_000;
+  let remote = 'https://box.tail1.ts.net';
+  const ports = [];
+  const s = await setup({
+    now: () => clock,
+    tailnet: async (port) => { ports.push(port); return remote; },
+  });
+  t.after(s.done);
+
+  const b1 = (await s.req('/dash/board')).json;
+  assert.equal(b1.dashboard_url, 'https://box.tail1.ts.net');
+  assert.ok(!b1.dashboard_url.includes(s.tok), 'never leaks dashboard token');
+  assert.deepEqual(ports, [47800]);
+
+  // Cached within 60 s: does not probe tailscale again.
+  clock += 30e3;
+  const b2 = (await s.req('/dash/board')).json;
+  assert.equal(b2.dashboard_url, 'https://box.tail1.ts.net');
+  assert.equal(ports.length, 1);
+
+  // After 60 s, refreshes and falls back to loopback when no tailnet URL exists.
+  clock += 31e3;
+  remote = null;
+  const b3 = (await s.req('/dash/board')).json;
+  assert.equal(b3.dashboard_url, 'http://127.0.0.1:47800');
+  assert.ok(!b3.dashboard_url.includes(s.tok));
+  assert.equal(ports.length, 2);
+
+  // Without a tailnet resolver (or when it throws), uses the broker's loopback URL.
+  clock += 61e3;
+  const s2 = await setup({ tailnet: async () => { throw new Error('boom'); } });
+  t.after(s2.done);
+  const b4 = (await s2.req('/dash/board')).json;
+  assert.equal(b4.dashboard_url, 'http://127.0.0.1:47800');
 });

@@ -185,6 +185,8 @@ export type Cell = {
 export type Tab = { id: string; label: string }
 
 export type BandModel = {
+  /** Dashboard URL for the leading "H" Link (tailnet URL when reported, else loopback; never holds a token). */
+  href: string
   tabs: Tab[]
   /** The delegator whose agents are shown. */
   tab: string
@@ -196,6 +198,28 @@ export type BandModel = {
   /** Agents merged in the last 30 minutes (`✓ N`, the band's last Button; none when 0). */
   merged: number
 }
+
+/** Default loopback dashboard origin when the board does not report `dashboard_url`. */
+export const DEFAULT_DASHBOARD_URL = 'http://127.0.0.1:47800'
+/** The clickable brand glyph at the start of the band (stays even when the row collapses). */
+export const BRAND_TEXT = 'H'
+/** Tooltip / label text for the dashboard Link. */
+export const DASHBOARD_LABEL = 'Hauptling dashboard'
+
+/**
+ * The dashboard URL for the band's H link: the origin from `url` (usually `board.dashboard_url`, which prefers the
+ * hub's `tailscale serve` HTTPS URL), falling back to `fallback` (loopback). Strips any path, query (token) or hash.
+ */
+export function dashboardHref(url: string | null | undefined, fallback = DEFAULT_DASHBOARD_URL): string {
+  for (const raw of [url, fallback, DEFAULT_DASHBOARD_URL]) {
+    const m = /^(https?:\/\/[^\s/?#]+)/i.exec(String(raw ?? '').trim())
+    if (m) return m[1]!
+  }
+  return DEFAULT_DASHBOARD_URL
+}
+
+/** Cells the leading H takes, plus the gap after it when anything follows. */
+export const brandWidth = (hasAfter: boolean): number => cellWidth(BRAND_TEXT) + (hasAfter ? GAP.length : 0)
 
 /** The `key` of the band's merged-count Button (an agent's Button has its id). */
 export const COUNT_KEY = 'completed'
@@ -241,7 +265,7 @@ export function fit(cells: readonly Cell[], columns: number, reserved = 0): { mo
  * The band to draw: null when this session's repo has no active delegator (no band). `tab` picks the delegator
  * (the first when unset or gone).
  */
-export function bandModel(board: Board | null, here: Here, opts: { now: number; columns: number; tab?: string | null }): BandModel | null {
+export function bandModel(board: Board | null, here: Here, opts: { now: number; columns: number; tab?: string | null; fallbackUrl?: string }): BandModel | null {
   const ds = delegatorsHere(board, here)
   if (!ds.length) return null
   const d = ds.find(x => x.id === opts.tab) ?? ds[0]!
@@ -254,8 +278,12 @@ export function bandModel(board: Board | null, here: Here, opts: { now: number; 
   }))
   const merged = all.filter(a => a.state === 'merged').length
   const count = merged ? (cells.length ? GAP.length : 0) + cellWidth(countText(merged)) : 0
-  const { mode, shown } = fit(cells, opts.columns, tabsWidth(tabs) + count)
-  return { tabs: tabs.length > 1 ? tabs : [], tab: d.id, mode, cells: cells.slice(0, shown), more: cells.length - shown, merged }
+  const brand = brandWidth(tabs.length > 1 || cells.length > 0 || merged > 0)
+  const { mode, shown } = fit(cells, opts.columns, brand + tabsWidth(tabs) + count)
+  return {
+    href: dashboardHref(board?.dashboard_url, opts.fallbackUrl),
+    tabs: tabs.length > 1 ? tabs : [], tab: d.id, mode, cells: cells.slice(0, shown), more: cells.length - shown, merged,
+  }
 }
 
 // ---------------------------------------------------------------- toasts

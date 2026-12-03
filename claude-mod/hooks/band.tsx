@@ -7,8 +7,9 @@
 import { atom, read, update } from 'claude-code'
 import type { On } from 'claude-code'
 
-import { COUNT_KEY, bandModel, countText, tabText } from './board'
+import { BRAND_TEXT, COUNT_KEY, DASHBOARD_LABEL, bandModel, countText, tabText } from './board'
 import type { BandModel } from './board'
+import { brokerOrigin } from './client'
 import { openAgent, openCompleted } from './pane'
 
 // This file's `$.state` atoms (contract: types/index.d.ts). The scan reads an atom only from a const of the
@@ -30,15 +31,18 @@ export function registerBand(on: On): void {
     const here = await read($, hereState)
     if (!here) return next(e)
     const m: BandModel | null = bandModel(await read($, boardState), here, {
-      now: await $.clock.now(), columns: e.props.bodyColumns, tab: await read($, tabState),
+      now: await $.clock.now(), columns: e.props.bodyColumns, tab: await read($, tabState), fallbackUrl: brokerOrigin(),
     })
     if (!m) return next(e)
     // Only a band with a blinking circle subscribes to the blink phase.
     const isLit = m.cells.some(c => c.circle.blink) ? await read($, blinkState) : true
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const { Box, Button, Link, Text } = $.ui.resolve(e)
 
     return (
       <Box flexDirection="row" columnGap={2}>
+        <Link href={m.href} label={DASHBOARD_LABEL}>
+          <Text bold>{BRAND_TEXT}</Text>
+        </Link>
         {m.tabs.map(t => (
           <Button key={`${TAB}${t.id}`} label={t.label} plain onPress={() => update($, tabState, () => t.id)}>
             <Text bold={t.id === m.tab} dimColor={t.id !== m.tab}>{tabText(t, t.id === m.tab)}</Text>

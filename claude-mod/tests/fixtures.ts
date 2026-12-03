@@ -41,4 +41,4 @@ export const merged = (n: number): Agent[] => Array.from({ length: n }, (_, i) =
   created_at: iso(7000e3 - i * 1000), updated_at: iso((n - i) * 60e3),
 }))
 
-export const board = (agents: Agent[], delegators: Delegator[] = [delegator()]): Board => ({ agents, delegators })
+export const board = (agents: Agent[], delegators: Delegator[] = [delegator()], extra: Partial<Board> = {}): Board => ({ agents, delegators, ...extra })

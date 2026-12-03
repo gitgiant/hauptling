@@ -239,7 +239,7 @@ export function joinLine(headers, tok) {
  * `hub`: on the hub, its satellites (src/hub.mjs), for the Hosts panel and the relayed terminal, diff and timeline.
  * `termSpawn`: starts a terminal channel's process (tests pass a fake tmux).
  */
-export function createDashboard({ db, dbPath, core, host, hub = null, local = null, hostStats = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn }) {
+export function createDashboard({ db, dbPath, core, host, hub = null, local = null, hostStats = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn, publicUrl = core?.publicUrl || 'http://127.0.0.1:47800', tailnet = null }) {
   const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
   const satellites = () => db.prepare('SELECT name, online, lost_at, paused FROM hosts ORDER BY name').all();
   const offline = (e) => /is offline/.test(e.message);
@@ -267,6 +267,27 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   async function gpu() {
     if (Date.now() - gpuCache.at > 10e3) gpuCache = { at: Date.now(), value: await core.call('gpu.status').catch(() => null) };
     return gpuCache.value;
+  }
+  const DASH_URL_TTL_MS = 60e3;
+  let dashUrlCache = { at: -Infinity, value: null, pending: null };
+  /**
+   * The dashboard's remote URL (the `tailscale serve` HTTPS URL proxying to this broker, matching
+   * `hauptling dashboard`), or the broker's loopback `publicUrl` when none exists. Cached for 60 s; never carries
+   * the dashboard token.
+   */
+  async function dashboardUrl() {
+    if (!tailnet) return publicUrl;
+    if (now() - dashUrlCache.at < DASH_URL_TTL_MS) return dashUrlCache.value || publicUrl;
+    if (!dashUrlCache.pending) {
+      let port = 80;
+      try { const u = new URL(publicUrl); port = Number(u.port || (u.protocol === 'https:' ? 443 : 80)); } catch {}
+      dashUrlCache.pending = Promise.resolve().then(() => tailnet(port)).then(v => (typeof v === 'string' && v ? v : null), () => null).then((v) => {
+        dashUrlCache = { at: now(), value: v, pending: null };
+        return v;
+      });
+    }
+    const v = await dashUrlCache.pending;
+    return v || publicUrl;
   }
 
   // Host name and load: CPU % since the previous sample (summed over cores), memory % in use, GPU utilization %.
@@ -482,7 +503,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     // GPU status is cached for 10 s; the running job's progress is read fresh.
     const gpuNow = g?.running ? { ...g, running: g.running.map(r => { const t = queue.row(r.id); return { ...r, ...live({ ...r, repo: t?.repo, selector: t?.selector, gpu: 1 }) }; }) } : g;
     const update = updater?.available();
-    return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length,
+    const dashboard_url = await dashboardUrl();
+    return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length, dashboard_url,
       ...(update ? { update } : {}),
       ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false, paused: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at), paused: Boolean(h.paused) }))] } : {}) };
   }

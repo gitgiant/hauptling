@@ -1,4 +1,4 @@
-/** The dashboard's sign-in link (PRD "Dashboard link for other hosts"). Used by the CLI only, never by the broker. */
+/** The dashboard's sign-in link (PRD "Dashboard link for other hosts"); `tailnetUrl` is also cached by the broker for `/dash/board`. */
 import { execFile } from 'node:child_process';
 
 const LOOPBACK = ['127.0.0.1', 'localhost', '[::1]'];
