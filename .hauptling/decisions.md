@@ -1,5 +1,4 @@
-- Over-300 report text is trimmed (boundedTrim, with "...") and warned on every path via a wrapper around `reportInner` in src/core.mjs, not only the done path.
-- Followups and questions over 300 chars are still refused ("say less"); the brief covers report text only.
-- Root cause of the push-failure followup bug: `clone.lsRemote` was never on the clone API, so the check threw and was swallowed. Added `clone.remoteSha(a, branch)`.
-- Tests: core `report:` (question-path warning; push-failed followup dropped now that the branch is pushed in the fixture).
-- The pi worker test asserted the old 301-char refusal in test/structured-report.test.mjs; removed it, since over-long reports are now trimmed and warned (core test covers that). It was the gate's one failure.
+- Test imports the real scripts/dash-preview.mjs (createPreviewServer, route, FAKE); checks every view returns data.
+- app.js: removed the __DASH_INITIAL_BOARD__ early render and its test hook; no top-level render() now, so no TDZ.
+- Screenshot NOT taken: no Edge/Chromium on this host. Only node --check and node --test (8 pass).
+- Stub delivers the board in a microtask, so the page should still render before load; unverified in a browser.
