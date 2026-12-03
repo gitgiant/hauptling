@@ -18,13 +18,17 @@ Object.assign(process.env, { GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@lo
 const roots = [];
 const realTimeout = setTimeout;
 const sleep = (ms) => new Promise(r => realTimeout(r, ms));
+/** Clone operations in flight, and the `settle` calls waiting for them to finish (resolved on the last one's end). */
 let inflight = 0;
+const idleWaiters = [];
+const finishOp = () => { if (--inflight === 0) for (const r of idleWaiters.splice(0)) r(); };
+const idle = () => new Promise(r => { if (inflight === 0) r(); else idleWaiters.push(r); });
 /**
- * The tests' wait for core's background work: `n` rounds of 25 ms, each also waiting out any git still running in a
- * clone (real git is slower than the fakes it replaced).
+ * The tests' wait for core's background work: `n` event-loop turns, each followed by an idle signal from the clone
+ * operations (real git is slower than the fakes it replaced), with no timer polling.
  */
 export async function settle(n = 3) {
-  for (let i = 0; i < n; i++) { await sleep(25); while (inflight) await sleep(2); }
+  for (let i = 0; i < n; i++) { await sleep(25); await idle(); }
 }
 
 /** Waits for an observable result of background work, returning the first truthy value. */
@@ -94,7 +98,7 @@ export function tempClones({ work = (a) => a.role === 'impl' || a.role === 'test
       const r = await f(a, ...rest);
       if (k === 'checkout' && rest[1]?.fetch === false && rest[0] !== a.branch && work(a)) pending.add(path(a));
       return r;
-    } finally { inflight--; }
+    } finally { finishOp(); }
   }]));
   const seedDir = join(root, 'seed');
   return {
