@@ -26,10 +26,21 @@ test('sign-in line: a count only when some sign-ins are missing', () => {
 });
 
 test('usage windows: agy shows its two pools, own pool first and 5h before week', async () => {
-  const { windowLabel, sortWindows } = await import('../web/dashboard/windows.js');
+  const { windowLabel, sortWindows, countdown, nextResetAt, waitHeading } = await import('../web/dashboard/windows.js');
   assert.deepEqual(sortWindows([{ window: '3p-week' }, { window: 'week' }, { window: '3p-5h' }, { window: '5h' }]).map(l => windowLabel(l.window, 'agy')),
     ['Gemini 5h', 'Gemini week', 'Claude/GPT 5h', 'Claude/GPT week']);
   assert.deepEqual(sortWindows([{ window: 'week' }, { window: '5h' }]).map(l => windowLabel(l.window, 'codex')), ['5h', 'week']);
+  const base = Date.UTC(2026, 11, 3, 12, 0, 0);
+  assert.equal(countdown(base + 96 * 60e3, base), '1h 36m');
+  assert.equal(countdown(base + 40 * 60e3, base), '40m');
+  assert.equal(countdown(base + 30e3, base), '30s');
+  assert.equal(countdown(base - 1000, base), '0m');
+  assert.equal(nextResetAt([
+    { window: 'week', resets_at: new Date(base + 3 * 86400e3).toISOString() },
+    { window: '5h', resets_at: new Date(base + 40 * 60e3).toISOString() },
+  ], base), new Date(base + 40 * 60e3).toISOString());
+  assert.deepEqual(waitHeading({ waiting: true, vendor: 'codex', window: '5h', window_label: '5h', resets_at: new Date(base + 96 * 60e3).toISOString() }),
+    { prefix: 'Waits for codex 5h reset · ', resets_at: new Date(base + 96 * 60e3).toISOString() });
 });
 
 test('host info: gauges, facts and per-repo cost rows', async () => {

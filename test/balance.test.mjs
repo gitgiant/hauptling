@@ -11,9 +11,11 @@ import { loadModels } from '../src/models.mjs';
 import { slotPlan } from '../src/docker.mjs';
 import { cliArgs } from '../src/cliargs.mjs';
 import {
-  detectAgyPlan, detectClaudePlan, detectCodexPlan, formatScores, formatUsageSummary,
-  hardAllowed, hardFamily, rankVendors, scorePool, scoreWindow, WINDOW_MS,
+  detectAgyPlan, detectClaudePlan, detectCodexPlan, estimateTaskCost, evaluatePoolFit,
+  findUnusedHeadroom, formatCountdown, formatResetWait, formatScores, formatUsageSummary,
+  formatUseIt, hardAllowed, hardFamily, rankVendors, scorePool, scoreWindow, WINDOW_MS,
 } from '../src/balance.mjs';
+import { headline } from '../src/dashboard.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
 
 const cfg = loadModels(join(tmpdir(), 'none.json'));
@@ -419,12 +421,14 @@ test('core: a winning near reset keeps a task queued, names the window, and wake
   const q = await core.call('spawn', { delegator: d, brief: 'wait for Gemini', mode: 'rule' });
   assert.equal(q.vendor, 'agy');
   assert.equal(q.state, 'queued');
-  assert.match(q.waiting, /^waits for agy Gemini 5h reset at /);
+  assert.equal(q.waiting, 'waits for agy Gemini 5h reset · 15m');
   assert.equal(core.headroomNote(row(q.id)), q.waiting);
   const summary = core.usageSummary();
   assert.deepEqual(summary.resetWaits, [{ id: q.id, vendor: 'agy', window: '5h', resets_at: isoAfter(15 * 60e3) }]);
+  assert.equal(summary.vendors.find(v => v.vendor === 'agy').waiting, 1);
   const usage = formatUsageSummary(summary);
   assert.ok(usage.includes(`${q.id} ${q.waiting}`));
+  assert.match(usage, /agy.*waiting: 1/);
   assert.match(usage, /Next resets\n  agy Gemini 5h at /);
   t.mock.timers.tick(15 * 60e3);
   await settle();
@@ -588,4 +592,253 @@ test('agy tiers: a pinned tier-3 model moved to agy gets the tier its difficulty
   await settle();
   assert.equal(hard.vendor, 'agy');
   assert.equal(hard.model, 'gemini-4-neon-high');
+});
+
+
+// ---------- Scheduling around resets: fits-until-reset (PRD 2026-12-03) ----------
+
+const MIN = 60e3;
+
+test('fits-until-reset: headroom used before a reset, wait when nothing fits, no-history fallback', () => {
+  // History: codex gpt-6.2-sol normal = 18 pts in 36 min (0.5 pts/min); claude sonnet-5-5 normal = 20 pts in 40 min; agy gemini-4-neon-medium normal = 20 pts in 40 min.
+  const history = [
+    { vendor: 'codex', model: 'gpt-6.2-sol', difficulty: 'normal', points_5h: 18, duration_min: 36 },
+    { vendor: 'codex', model: 'gpt-6.2-sol', difficulty: 'normal', points_5h: 18, duration_min: 36 },
+    { vendor: 'claude', model: 'sonnet-5-5', difficulty: 'normal', points_5h: 20, duration_min: 40 },
+    { vendor: 'agy', model: 'gemini-4-neon-medium', difficulty: 'normal', points_5h: 20, duration_min: 40 },
+  ];
+
+  // estimateTaskCost matches exact (vendor, model, difficulty) and returns null otherwise.
+  const est = estimateTaskCost(history, { vendor: 'codex', model: 'gpt-6.2-sol', difficulty: 'normal' });
+  assert.equal(est['5h'].cost, 18);
+  assert.equal(est['5h'].ppm, 0.5);
+  assert.equal(estimateTaskCost(history, { vendor: 'codex', model: 'gpt-6.2-sol', difficulty: 'hard' }), null);
+
+  // 1) Headroom used before a reset: codex has 8 pts left above 30% reserve (used 62%, cap 70%), resets in 10 min.
+  //    Burn before reset = min(18, 0.5 * 10) = 5 <= 8 → fits! And expiring headroom beats claude (4h left).
+  const usedBeforeReset = rankVendors({
+    cfg, now: NOW, history, difficulty: 'normal',
+    readings: [
+      { vendor: 'codex', window: '5h', used_pct: 62, resets_at: isoAfter(10 * MIN) },
+      { vendor: 'claude', window: '5h', used_pct: 40, resets_at: isoAfter(4 * H) },
+      { vendor: 'agy', window: '5h', used_pct: 40, resets_at: isoAfter(4 * H) },
+    ],
+  });
+  assert.equal(usedBeforeReset.chosen.vendor, 'codex');
+  assert.equal(usedBeforeReset.chosen.resetWait, undefined);
+  assert.equal(usedBeforeReset.chosen.fits, true);
+
+  // 2) Starts on best fitting vendor when another doesn't fit (does not wait for codex's reset).
+  //    codex has 8 pts left (used 62%) and resets in 96 min → burn = min(18, 48) = 18 > 8 → does NOT fit.
+  //    agy has 40 pts left (used 30%, cap 70%) → fits!
+  const bestFitting = rankVendors({
+    cfg, now: NOW, history, difficulty: 'normal',
+    readings: [
+      { vendor: 'codex', window: '5h', used_pct: 62, resets_at: isoAfter(96 * MIN) },
+      { vendor: 'claude', window: '5h', used_pct: 75, resets_at: isoAfter(2 * H) }, // 5 left < 20
+      { vendor: 'agy', window: '5h', used_pct: 30, resets_at: isoAfter(4 * H) },   // 40 left >= 20
+    ],
+  });
+  assert.equal(bestFitting.chosen.vendor, 'agy');
+  assert.equal(bestFitting.chosen.resetWait, undefined);
+  assert.match(bestFitting.scoresText, /codex .* \(no fit\)/);
+
+  // 3) Wait only when NOTHING fits, for the earliest reset that makes one fit (with no time cap).
+  //    codex: 8 pts left above 30% reserve, needs 18, resets in 1h 36m (96 min).
+  //    claude: 5 pts left above 20% reserve, needs 20, resets in 2h 30m.
+  //    agy: in 30% reserve (85%), resets in 3h.
+  const waitRes = rankVendors({
+    cfg, now: NOW, history, difficulty: 'normal',
+    readings: [
+      { vendor: 'codex', window: '5h', used_pct: 62, resets_at: isoAfter(96 * MIN) },
+      { vendor: 'claude', window: '5h', used_pct: 75, resets_at: isoAfter(150 * MIN) },
+      { vendor: 'agy', window: '5h', used_pct: 85, resets_at: isoAfter(180 * MIN) },
+    ],
+  });
+  assert.equal(waitRes.chosen.vendor, 'codex');
+  assert.ok(waitRes.chosen.resetWait);
+  assert.equal(waitRes.chosen.resetWait.window, '5h');
+  assert.equal(waitRes.chosen.resetWait.resets_at, isoAfter(96 * MIN));
+  assert.equal(waitRes.chosen.resetWait.reason, 'needs ~18 pts, 8 left above reserve');
+  assert.equal(formatResetWait(waitRes.chosen.resetWait, NOW), 'waits for codex 5h reset · 1h 36m (needs ~18 pts, 8 left above reserve)');
+
+  // 4) Earliest reset that ACTUALLY makes a vendor fit: if codex's week window is also blocking for 3 days,
+  //    codex won't fit at its 5h reset, so we wait for claude's 5h reset instead.
+  const multiWin = rankVendors({
+    cfg, now: NOW, history: [
+      ...history,
+      { vendor: 'codex', model: 'gpt-6.2-sol', difficulty: 'normal', points_5h: 18, points_week: 5, duration_min: 36 },
+    ],
+    difficulty: 'normal',
+    readings: [
+      { vendor: 'codex', window: '5h', used_pct: 62, resets_at: isoAfter(60 * MIN) },
+      { vendor: 'codex', window: 'week', used_pct: 75, resets_at: isoAfter(3 * D) }, // in reserve!
+      { vendor: 'claude', window: '5h', used_pct: 75, resets_at: isoAfter(120 * MIN) },
+      { vendor: 'agy', window: '5h', used_pct: 85, resets_at: isoAfter(180 * MIN) },
+    ],
+  });
+  assert.equal(multiWin.chosen.vendor, 'claude');
+  assert.equal(multiWin.chosen.resetWait.resets_at, isoAfter(120 * MIN));
+
+  // 5) No-history fallback: with no history for difficulty 'hard', today's resetSoonMin rule applies.
+  const noHistory = rankVendors({
+    cfg, now: NOW, history, difficulty: 'hard', resetSoonMin: 15,
+    readings: [
+      { vendor: 'claude', window: '5h', used_pct: 60, resets_at: isoAfter(4 * H) },
+      { vendor: 'codex', window: '5h', used_pct: 60, resets_at: isoAfter(4 * H) },
+      { vendor: 'agy', window: '5h', used_pct: 90, resets_at: isoAfter(10 * MIN) }, // within 15m -> projected to 0
+    ],
+  });
+  assert.equal(noHistory.chosen.vendor, 'agy');
+  assert.ok(noHistory.chosen.resetWait);
+  assert.equal(noHistory.chosen.resetWait.resets_at, isoAfter(10 * MIN));
+
+  // evaluatePoolFit: a completely fresh window (0% used) always fits even if expected cost > cap.
+  const freshFit = evaluatePoolFit([{ window: '5h', used_pct: 0, resets_at: isoAfter(5 * H) }], { '5h': { cost: 90, ppm: 2 } }, { reserve: 30, now: NOW });
+  assert.equal(freshFit.fits, true);
+});
+
+test('core: fits-until-reset waits with reason/countdown, wakes at reset, and start-now / wait-reset overrides work', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  const { db, core, d, reading, row } = await setupCore({
+    usageProbe: async () => ({ rateLimits: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: (Date.now() + 5 * H) / 1000 } } }),
+  });
+
+  // Seed finished (merged) agent history with own-share points and 36 min run time (0.5 pts/min).
+  const seedMerged = (id, vendor, model, p5, mins = 36, difficulty = 'normal') => {
+    const start = new Date(NOW - (mins + 60) * MIN).toISOString();
+    const end = new Date(NOW - 60 * MIN).toISOString();
+    db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, container, token, created_at, updated_at, role, difficulty, billing, points_5h)
+      VALUES (?, ?, ?, ?, 'gitgiant/demo', 'main', ?, 'b', 't', 'merged', 'none', ?, ?, ?, 'impl', ?, 'plan', ?)`).run(
+      id, d, vendor, model, `hl/${id}`, `tok_${id}`, start, end, difficulty, p5,
+    );
+  };
+  seedMerged('h_codex', 'codex', 'gpt-6.2-sol', 18, 36);
+  seedMerged('h_claude', 'claude', 'sonnet-5-5', 20, 40);
+  seedMerged('h_agy', 'agy', 'gemini-4-neon-medium', 20, 40);
+
+  // None fits: codex has 8 left (62% of 70% cap), resets in 1h 36m; agy has 12 left (58% of 70%), resets in 2h 30m; claude in reserve (85%, resets in 3h).
+  reading('codex', 62, { resets: 96 * MIN });
+  reading('agy', 58, { resets: 150 * MIN });
+  reading('claude', 85, { resets: 180 * MIN });
+  await core.recover();
+
+  const q = await core.call('spawn', { delegator: d, brief: '# Task\nWork', mode: 'rule', difficulty: 'normal' });
+  assert.equal(q.vendor, 'codex');
+  assert.equal(q.state, 'queued');
+  assert.equal(q.waiting, 'waits for codex 5h reset · 1h 36m (needs ~18 pts, 8 left above reserve)');
+
+  // Status (agents) & dashboard headline + resetWaitInfo + usageSummary reflect countdown, reason, and waiting count.
+  const list = await core.call('agents', { delegator: d });
+  const item = list.find(x => x.id === q.id);
+  assert.equal(item.headroom, q.waiting);
+  assert.equal(item.reset_wait.waiting, true);
+  assert.equal(item.reset_wait.reason, 'needs ~18 pts, 8 left above reserve');
+  assert.equal(item.reset_wait.start_now.vendor, 'codex', 'codex has higher pace among non-reserve vendors');
+  assert.equal(headline(item, NOW), 'Waits for codex 5h reset · 1h 36m');
+
+  const summary = core.usageSummary();
+  assert.equal(summary.vendors.find(v => v.vendor === 'codex').waiting, 1);
+  assert.match(formatUsageSummary(summary, { now: NOW }), /codex.*waiting: 1/);
+  assert.match(formatUsageSummary(summary, { now: NOW }), /waits for codex 5h reset · 1h 36m \(needs ~18 pts, 8 left above reserve\)/);
+
+  // Start-now: make agy have better headroom pace than codex (both non-reserve, neither fits 20/18 pts).
+  reading('codex', 68, { resets: 96 * MIN }); // 2 left above reserve
+  reading('agy', 52, { resets: 120 * MIN });  // 18 left (< 20, doesn't fit), much higher pace than codex!
+  assert.equal(core.resetWaitInfo(row(q.id)).start_now.vendor, 'agy');
+  const started = await core.call('start.now', { agent: q.id });
+  await settle();
+  assert.equal(started.vendor, 'agy');
+  assert.equal(started.started, true);
+  assert.equal(row(started.id).state, 'working');
+
+  // Start-now NEVER spends a reserve: when all eligible vendors are in reserve, start.now refuses.
+  reading('codex', 85, { resets: 96 * MIN });
+  reading('agy', 85, { resets: 120 * MIN });
+  reading('claude', 85, { resets: 180 * MIN });
+  const q2 = await core.call('spawn', { delegator: d, brief: '# Reserve\nWork', mode: 'rule', difficulty: 'normal' });
+  assert.equal(q2.state, 'queued');
+  assert.equal(core.resetWaitInfo(row(q2.id)).start_now, null);
+  await assert.rejects(() => core.call('start.now', { agent: q2.id }), /in reserve/);
+  assert.equal(row(q2.id).state, 'queued');
+
+  // Wait-reset: holds a queued task for its vendor's next reset even when it would fit now.
+  db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(d);
+  reading('claude', 10, { resets: 30 * MIN }); // plenty of headroom, fits easily
+  const q3 = await core.call('spawn', { delegator: d, brief: '# Hold\nWork', mode: 'rule', difficulty: 'normal' });
+  assert.equal(q3.vendor, 'claude');
+  assert.equal(q3.state, 'queued');
+  const held = await core.call('wait.reset', { agent: q3.id });
+  assert.equal(held.wait.vendor, 'claude');
+  assert.equal(held.wait.manual, true);
+  assert.match(core.headroomNote(row(q3.id)), /waits for claude 5h reset · 30m \(held for reset\)/);
+  assert.equal(core.usageSummary().vendors.find(v => v.vendor === 'claude').waiting, 1);
+
+  // Even after max_agents is raised, q3 stays queued until claude's reset fires.
+  db.prepare('UPDATE delegators SET max_agents = 6 WHERE id = ?').run(d);
+  await core.startAll();
+  await settle();
+  assert.equal(row(q3.id).state, 'queued');
+
+  // Tick to claude's reset (30 min): q3 wakes and starts!
+  t.mock.timers.tick(30 * MIN);
+  await settle();
+  assert.equal(row(q3.id).state, 'working');
+});
+
+test('core: unused headroom emits waking [use-it] once per window and shows on usage summary', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  const { db, core, d, reading } = await setupCore();
+
+  // History: codex gpt-6.2-sol normal costs 18 pts.
+  const start = new Date(NOW - 90 * MIN).toISOString();
+  const end = new Date(NOW - 60 * MIN).toISOString();
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, container, token, created_at, updated_at, role, difficulty, billing, points_5h)
+    VALUES ('h_c1', ?, 'codex', 'gpt-6.2-sol', 'gitgiant/demo', 'main', 'hl/h_c1', 'b', 't', 'merged', 'none', 'tok_c1', ?, ?, 'impl', 'normal', 'plan', 18)`).run(d, start, end);
+
+  // Pure helper check: >60m away does not trigger; <=60m with 25 pts unused (>= 18 typical) triggers.
+  assert.deepEqual(findUnusedHeadroom({
+    cfg, now: NOW,
+    history: [{ vendor: 'codex', model: 'gpt-6.2-sol', difficulty: 'normal', points_5h: 18, duration_min: 30 }],
+    readings: [{ vendor: 'codex', window: '5h', used_pct: 45, resets_at: isoAfter(90 * MIN) }],
+  }), []);
+  const pureUnused = findUnusedHeadroom({
+    cfg, now: NOW,
+    history: [{ vendor: 'codex', model: 'gpt-6.2-sol', difficulty: 'normal', points_5h: 18, duration_min: 30 }],
+    readings: [{ vendor: 'codex', window: '5h', used_pct: 45, resets_at: isoAfter(40 * MIN) }], // cap 70 - 45 = 25 pts
+  });
+  assert.equal(pureUnused.length, 1);
+  assert.equal(formatUseIt(pureUnused[0], NOW), 'codex 25 pts unused, resets in 40m');
+
+  // Record codex at 45% (25 pts above 30% reserve), resetting in 40m -> poll fires waking [use-it].
+  reading('codex', 45, { resets: 40 * MIN });
+  reading('claude', 85, { resets: 3 * H });
+  reading('agy', 85, { resets: 3 * H });
+
+  const summary = core.usageSummary();
+  const codex = summary.vendors.find(v => v.vendor === 'codex');
+  assert.equal(codex.unused.length, 1);
+  assert.equal(codex.unused[0].pts, 25);
+  assert.match(formatUsageSummary(summary, { now: NOW }), /unused 25 · 40m/);
+
+  // Nothing starts by itself; poll emits one waking [use-it] event.
+  await core.poll();
+  const events1 = db.prepare("SELECT kind, text, quiet FROM events WHERE delegator = ? AND kind = 'use-it'").all(d);
+  assert.equal(events1.length, 1);
+  assert.equal(events1[0].quiet, 0, '[use-it] wakes the delegator');
+  assert.equal(events1[0].text, 'codex 25 pts unused, resets in 40m');
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM agents WHERE delegator = ? AND state != 'merged'").get(d).n, 0, 'nothing starts by itself');
+
+  // Polling again in the same window does NOT emit a second [use-it].
+  t.mock.timers.tick(5 * MIN);
+  await core.poll();
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE delegator = ? AND kind = 'use-it'").get(d).n, 1);
+
+  // Next window (new resets_at): if a queued task will use codex, unused is suppressed and no [use-it] fires.
+  db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(d);
+  reading('codex', 40, { resets: 35 * MIN });
+  await core.call('spawn', { delegator: d, brief: '# Will use codex\nWork', mode: 'rule', difficulty: 'normal' });
+  assert.equal(core.usageSummary().vendors.find(v => v.vendor === 'codex').unused.length, 0);
+  await core.poll();
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE delegator = ? AND kind = 'use-it'").get(d).n, 1);
 });

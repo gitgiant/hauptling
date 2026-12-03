@@ -1,7 +1,7 @@
 // Hauptling dashboard (phase 4). Vanilla ES module; all data comes from the broker's /dash routes.
 import { ansiFragment } from './ansi.js';
 import { vendorBadge, signinText } from './vendors.js';
-import { windowLabel, sortWindows } from './windows.js';
+import { windowLabel, sortWindows, countdown, nextResetAt, waitHeading } from './windows.js';
 import { gauges, facts, repoRows, containerRows, dockerDisk, logLines } from './hostinfo.js';
 import { openReport, shouldOpenReport, terminalInputFocused } from './report.js';
 import { keyFor, TOUCH_KEYS } from './termkeys.js';
@@ -74,6 +74,50 @@ const ago = (iso) => {
   return `${Math.floor(s / 86400)}d`;
 };
 const clock = (iso) => new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+function cdSpan(resetsAt) {
+  return h('span', { class: 'cd', 'data-countdown': resetsAt, text: countdown(resetsAt) });
+}
+function tickCountdowns(root = document) {
+  for (const el of root.querySelectorAll('[data-countdown]')) {
+    el.textContent = countdown(el.dataset.countdown);
+  }
+}
+/** Buttons for a queued agent's reset scheduling overrides ("Start now on <v>" and "Wait for reset"). */
+function resetWaitButtons(a) {
+  const rw = a.reset_wait;
+  if (!rw) return [];
+  const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
+  if (rw.waiting) {
+    const startBtn = rw.start_now
+      ? h('button', { type: 'button', onclick: stop(() => act('start.now', { agent: a.id }, r => `${r.id} starting on ${r.vendor}`)) }, `Start now on ${rw.start_now.vendor}`)
+      : h('button', { type: 'button', disabled: true, title: 'No eligible vendor has headroom above its reserve (start-now never spends a reserve)' }, 'Start now');
+    const waitBtn = h('button', {
+      type: 'button',
+      disabled: Boolean(rw.manual),
+      title: rw.manual ? 'Held for reset' : `Hold for ${rw.vendor} ${rw.window_label || windowLabel(rw.window, rw.vendor)} reset`,
+      onclick: stop(() => act('wait.reset', { agent: a.id }, `${a.id} held for reset`)),
+    }, 'Wait for reset');
+    return [startBtn, waitBtn];
+  }
+  if (rw.can_wait) {
+    return [h('button', {
+      type: 'button',
+      title: `Hold for ${rw.vendor} ${rw.window_label || windowLabel(rw.window, rw.vendor)} reset`,
+      onclick: stop(() => act('wait.reset', { agent: a.id }, `${a.id} held for reset`)),
+    }, 'Wait for reset')];
+  }
+  return [];
+}
+/** Strip/card sub-row showing reset wait reason and override buttons. */
+function resetWaitBlock(a) {
+  const rw = a.reset_wait;
+  if (!rw || (!rw.waiting && !rw.can_wait)) return null;
+  const btns = resetWaitButtons(a);
+  if (!rw.reason && !btns.length) return null;
+  return h('div', { class: 'reset-wait' },
+    rw.reason ? h('span', { class: 'reset-reason', text: rw.reason }) : null,
+    btns.length ? h('span', { class: 'reset-btns' }, btns) : null);
+}
 /** Small vendor badge for before an agent id. */
 function vbadge(vendor) {
   const b = vendorBadge(vendor);
@@ -617,12 +661,16 @@ function card(a) {
     a.ended || a.is.paused || a.is.restarting ? null : runNow(a.test),
     usageChips(a.usage),
   ];
+  const wh = waitHeading(a.reset_wait);
+  const titleEl = wh
+    ? h('span', { class: 'title', title: a.headline || a.title }, wh.prefix, wh.resets_at ? cdSpan(wh.resets_at) : null)
+    : h('span', { class: 'title', title: a.headline || a.title, text: a.headline || a.title });
   const el = h('div', { class: `card ${dotState(a)}${state.selected === a.id ? ' selected' : ''}`, 'data-id': a.id, role: 'button', tabindex: '0', onclick: () => select(a.id), onkeydown: (e) => e.key === 'Enter' && select(a.id) },
     h('span', { class: `dot ${dotState(a)}`, title: a.host_state ? `host ${a.host_state}` : a.shown }),
-    h('span', { class: 'title', title: a.headline || a.title, text: a.headline || a.title }),
+    titleEl,
     h('span', { class: 'elapsed', title: `started ${clock(a.created_at)}`, text: ago(a.created_at) }),
     a.headline ? h('div', { class: 'prompt', title: `Prompt: ${a.title}`, text: a.title }) : null,
-    wheel(h, a), startFailure(h, a), stuckLines(h, a),
+    wheel(h, a), startFailure(h, a), stuckLines(h, a), resetWaitBlock(a),
     h('div', { class: 'meta' }, movable(a) ? queueBadge(a, () => el) : null, meta),
   );
   if (movable(a)) dragSource(el, a);
@@ -916,9 +964,11 @@ function renderDetailHead(a, el) {
   // Local repos always merge by hand; GitHub PRs only when the delegator turned auto-merge off.
   const canMerge = a.is.reported && (isLocal(a) || (dg && !dg.automerge)) && (passed || a.gate === 'ci' || (dg && !dg.gate));
   const me = modelEffort(a), br = branchLabel(a), bill = billingLabel(a), cost = costLine(a);
+  const wh = waitHeading(a.reset_wait);
   put(head,
-    h('h2', { text: a.headline || a.title }),
+    wh ? h('h2', {}, wh.prefix, wh.resets_at ? cdSpan(wh.resets_at) : null) : h('h2', { text: a.headline || a.title }),
     a.headline ? h('p', { class: 'prompt', title: 'Prompt (spawn title)', text: a.title }) : null,
+    a.reset_wait?.waiting && a.reset_wait.reason ? h('p', { class: 'reset-reason', text: a.reset_wait.reason }) : null,
     wheel(h, a), startFailure(h, a), stuckLines(h, a),
     h('div', { class: 'meta' },
       h('span', { class: 'aid', title: a.id }, vbadge(a.vendor), h('span', { class: 'mono', text: shortId(a.id) })),
@@ -942,6 +992,7 @@ function renderDetailHead(a, el) {
       canMerge ? h('button', { class: 'primary', onclick: () => act('merge', { agent: a.id }, `${a.id} merged into ${a.base}`) }, `Merge into ${a.base}`) : null,
       // Held for protected paths or its size (PRD "Software Factory" part 3): your OK merges this head.
       a.is.reported && a.status?.startsWith('held:') ? h('button', { class: 'primary', title: a.status, onclick: () => act('allow', { agent: a.id }, `${a.id} allowed`) }, 'Allow merge') : null,
+      ...resetWaitButtons(a),
       a.is.paused || a.is.restarting ? null : runNow(a.test),
       a.is.paused
         ? h('button', { onclick: () => act('unpause', { agent: a.id }, `${a.id} resumed`) }, 'Resume')
@@ -1265,10 +1316,13 @@ function freshness(v) {
 function meter(l, vendor) {
   const cls = l.used_pct >= 100 ? 'full' : l.used_pct >= 90 ? 'warn' : '';
   const label = windowLabel(l.window, vendor);
+  const future = l.resets_at && Date.parse(l.resets_at) > Date.now();
   return h('div', { class: 'acct' },
     h('div', { class: `meter ${cls}${vendor === 'agy' ? ' wide' : ''}`, role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(l.used_pct), 'aria-label': `${label} window used` },
       h('span', { text: label }), h('span', { class: 'track' }, h('span', { class: 'fill', style: `width:${Math.min(100, l.used_pct)}%` })), h('span', { class: 'val', text: `${Math.round(l.used_pct)}%` })),
-    h('span', { class: 'resets', text: l.resets_at ? `resets ${clock(l.resets_at)}` : l.used_pct === 0 ? 'not started' : 'no reset time' }));
+    future
+      ? h('span', { class: 'resets', title: `resets ${clock(l.resets_at)}` }, 'resets in ', cdSpan(l.resets_at), ` · ${clock(l.resets_at)}`)
+      : h('span', { class: 'resets', text: l.resets_at ? `resets ${clock(l.resets_at)}` : l.used_pct === 0 ? 'not started' : 'no reset time' }));
 }
 /** One account's meters in display order; from 4 windows on (agy's two pools), two per row. */
 function meters(limits, vendor) {
@@ -1300,6 +1354,9 @@ async function loadUsage() {
         v.key && !v.budget && !v.up_to ? null
           : h('div', { class: signed === v.slots.length ? 'ok' : 'no', text: `${signinText(signed, v.slots.length)}${v.budget ? ' (after the API budget)' : ''}` }),
         v.limits.length ? meters(v.limits, v.vendor) : h('p', { class: 'resets', text: 'No usage reported yet; workers report it while they run.' }),
+        (v.waiting > 0 || v.unused?.length) ? h('div', { class: 'vbadges' },
+          v.waiting > 0 ? h('span', { class: 'chip vwait', text: `waiting: ${v.waiting}` }) : null,
+          ...(v.unused || []).map(u => h('span', { class: 'chip vunused', title: `Unused headroom above reserve resets soon (${u.pts} pts)` }, `unused ${u.pts} · `, cdSpan(u.resets_at)))) : null,
         freshness(v),
         (v.hosts || []).map(x => h('div', { class: 'hostusage' }, h('span', { class: 'chip host', title: x.online ? 'online' : 'offline: last reading', text: x.host }),
           meters(x.limits, v.vendor))),
@@ -1357,11 +1414,18 @@ function renderUsageBar(u) {
   const off = (v) => (v.enabled === false ? ' off' : ''), disabled = (v) => (v.enabled === false ? ' (disabled)' : '');
   const chips = u.vendors.map(v => {
     const ls = sortWindows(v.limits);
-    const tip = ls.length ? ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%${l.resets_at ? ` (resets ${clock(l.resets_at)})` : ''}`).join(' · ') : 'no usage reported yet';
-    return h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)}${v.key ? ' (API key)' : ''}: ${tip}` },
+    const nextAt = nextResetAt(ls);
+    const u0 = v.unused?.[0] || null;
+    const tipParts = [ls.length ? ls.map(l => `${windowLabel(l.window, v.vendor)} ${Math.round(l.used_pct)}%${l.resets_at ? ` (resets in ${countdown(l.resets_at)} · ${clock(l.resets_at)})` : ''}`).join(' · ') : 'no usage reported yet'];
+    if (v.waiting > 0) tipParts.push(`waiting: ${v.waiting}`);
+    if (u0) tipParts.push(`unused ${u0.pts} · ${countdown(u0.resets_at)}`);
+    return h('span', { class: `uchip ${level(Math.max(0, ...ls.map(l => l.used_pct)))}${off(v)}`, title: `${v.vendor}${disabled(v)}${v.key ? ' (API key)' : ''}: ${tipParts.join(' · ')}` },
       h('span', { class: 'vname', text: v.vendor }),
       ls.length ? minis(ls)
-        : h('span', { class: 'vnone', text: '–' }));
+        : h('span', { class: 'vnone', text: '–' }),
+      nextAt && !u0 ? h('span', { class: 'vcd' }, cdSpan(nextAt)) : null,
+      v.waiting > 0 ? h('span', { class: 'vwait', text: `waiting: ${v.waiting}` }) : null,
+      u0 ? h('span', { class: 'vunused' }, `unused ${u0.pts} · `, cdSpan(u0.resets_at)) : null);
   });
   // Satellites' accounts (part 3): one chip per vendor and host, `vendor@host`.
   for (const v of u.vendors) for (const x of v.hosts || []) {
@@ -1623,7 +1687,7 @@ $('#db-query textarea').addEventListener('keydown', (e) => { if (e.key === 'Ente
 renderUpdate();
 if (!state.board) renderGpu(); // ⋯ holds theme and report: there before the first board arrives
 setInterval(() => { if (state.board && state.view === 'board') renderBoard(state.board); }, 30e3); // elapsed times
-setInterval(() => tickWheels(document), 1000); // seconds in a start step
+setInterval(() => { tickWheels(document); tickCountdowns(document); }, 1000); // seconds in a start step & live reset countdowns
 const hash = location.hash.slice(1);
 connect();
 loadUsage();

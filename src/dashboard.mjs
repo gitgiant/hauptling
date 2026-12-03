@@ -14,6 +14,7 @@ import * as triage from './triage.mjs';
 import { trends } from './trends.mjs';
 import { createTerminals, HISTORY_MAX, SCREEN_MAX } from './terminal.mjs';
 import { token as newToken, testTiming, timingText } from './util.mjs';
+import { formatCountdown } from './balance.mjs';
 import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, scrubText } from './report.mjs';
 
 /*
@@ -91,6 +92,10 @@ export function headline(a, at = Date.now()) {
     return `Stuck${why ? `: ${why}` : ''}; attach or message it`;
   }
   if (A.queued(a)) {
+    if (a.reset_wait?.waiting) {
+      const cd = a.reset_wait.resets_at ? ` · ${formatCountdown(a.reset_wait.resets_at, at)}` : '';
+      return `Waits for ${a.reset_wait.vendor} ${a.reset_wait.window_label} reset${cd}`;
+    }
     if (a.headroom) return cap(a.headroom);
     if (A.unparking(a)) return `Unparking (${a.unpark}): ${a.blocker || `waiting for a free ${a.vendor} slot`}`;
     return `Queued: ${a.blocker || 'waiting for a free worker slot'}`;
@@ -137,7 +142,7 @@ export function headline(a, at = Date.now()) {
   return A.shown(a);
 }
 
-const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.set', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'plan.retry', 'plan.detach', 'plan.cancel', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke', 'improve.approve', 'improve.reject']);
+const ACTIONS = new Set(['answer', 'reply', 'pause', 'unpause', 'restart', 'unstick', 'kill', 'merge', 'allow', 'start.now', 'wait.reset', 'delegator.set', 'goal.approve', 'goal.revise', 'goal.ask', 'goal.pause', 'goal.set', 'goal.raise', 'goal.adopt', 'goal.release', 'goal.kill', 'goal.spec', 'goal.task', 'goal.again', 'plan.retry', 'plan.detach', 'plan.cancel', 'gpu.pause', 'gpu.resume', 'test.run', 'models.prefer', 'satellite.revoke', 'improve.approve', 'improve.reject']);
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -398,6 +403,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         stuck: a.stuck ? JSON.parse(a.stuck) : null, // open [stuck] causes (PRD "No stuck agents, part 2")
         spend: a.usage_start != null && core.spend ? core.spend(a) : null,
         headroom: core.headroomNote?.(a) ?? null,
+        reset_wait: core.resetWaitInfo?.(a) ?? null,
         blocker: core.blockerNote?.(a) ?? null,
         waits_on: core.planWaits?.(a) ?? null, // a plan task's open dependencies (PRD "Software Factory" part 2)
         map: a.plan ? core.mapPanel?.(a) ?? null : null, // a map task's progress, digest and ledger (part 5)
@@ -591,6 +597,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         enabled: !core.vendorOff(vendor), // off: no new workers (PRD "Disabling a vendor")
         plan: sv?.plan || null,
         reserve: sv?.reserve ?? null,
+        waiting: sv?.waiting ?? 0,
+        unused: sv?.unused || [],
         pools: sv?.pools || [],
         key: keyOf.get(vendor) || null,
         budget: core.budgetState?.(vendor) || null, // API first, then the plan: { usd, spent, stop_at, until, … }

@@ -73,6 +73,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   local label ID yes|no|OPTION|LEVEL       ground truth for a logged decision answer (its id from decide's output)
   vendor disable VENDOR | vendor enable VENDOR   no new workers on that vendor (running and explicitly queued ones keep going)
   pause AGENT | unpause AGENT | restart AGENT   (a queued agent too: it is skipped until unpaused)
+  start-now AGENT | wait-reset AGENT       start a waiting task on the best vendor with headroom (never spends a reserve), or hold a queued task for its vendor's next reset
   queue [--delegator ID]                   queued agents in the order they start
   queue move AGENT --before OTHER | --after OTHER | --top | --bottom
   attach AGENT | reply AGENT <≤300 chars> | kill AGENT | merge AGENT   (merge: local repos, or when automerge is off)
@@ -461,6 +462,15 @@ async function main() {
     }
     case 'reply': { const [agent, ...t] = args._; return out(await call('reply', { agent: await target(agent), text: t.join(' ') })); }
     case 'pause': case 'unpause': case 'restart': case 'kill': case 'merge': return out(await call(cmd, { agent: await target(args._[0]) }));
+    case 'start-now': {
+      const r = await call('start.now', { agent: await target(args._[0]) });
+      return out(args.json ? r : `${r.id}: ${r.started ? `starting on ${r.vendor} ${r.model}` : `queued to start now on ${r.vendor} ${r.model}`}`);
+    }
+    case 'wait-reset': {
+      const r = await call('wait.reset', { agent: await target(args._[0]) });
+      const { formatResetWait } = await import('../src/balance.mjs');
+      return out(args.json ? r : `${r.id}: ${formatResetWait(r.wait)}`);
+    }
     case 'unstick': {
       const r = await call('unstick', { agent: await target(args._[0]) });
       return out([`${r.agent}: ${r.state}`, ...r.found.map(f => `  found: ${f}`), ...r.did.map(d => `  ${d}`)].join('\n'));

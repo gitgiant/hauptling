@@ -551,3 +551,48 @@ test('Recent: the board sends ended goals and completed plans only from the last
   assert.deepEqual(endedPlans(board.plans).map(p => p.plan), ['p_cancelled', 'p_gone_done', 'p_done']);
   s.done();
 });
+
+test('dashboard: reset_wait on board, waiting/unused on usage, and start.now / wait.reset actions', async () => {
+  const s = await setup();
+  const d = s.db.prepare('SELECT id FROM delegators').get().id;
+  const now = Date.now();
+  const iso = (ms) => new Date(now + ms).toISOString();
+  // Seed finished codex history (18 pts in 36 min) so unused headroom and fit checks activate.
+  s.db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, container, token, created_at, updated_at, role, difficulty, billing, points_5h)
+    VALUES ('h_dash_c', ?, 'codex', 'gpt-6.2-sol', 'gitgiant/demo', 'main', 'hl/h_dash_c', 'b', 't', 'merged', 'none', 'tok_dc', ?, ?, 'impl', 'normal', 'plan', 18)`).run(d, iso(-90 * 60e3), iso(-54 * 60e3));
+  s.db.prepare('INSERT OR REPLACE INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('hl-w1', 'codex', '5h', 45, iso(40 * 60e3), iso(-1000)); // 25 pts unused above 30% reserve
+  s.db.prepare('INSERT OR REPLACE INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('hl-w1', 'claude', '5h', 10, iso(50 * 60e3), iso(-1000));
+
+  const u1 = (await s.req('/dash/usage')).json;
+  const codexU = u1.vendors.find(v => v.vendor === 'codex');
+  assert.equal(codexU.waiting, 0);
+  assert.equal(codexU.unused.length, 1);
+  assert.equal(codexU.unused[0].pts, 25);
+
+  // Queue a task on claude (max_agents = 0) and hold it via POST /dash/do/wait.reset.
+  s.db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(d);
+  const q = await s.core.call('spawn', { delegator: d, brief: '# Dash wait\nWork', mode: 'rule', vendor: 'claude', model: 'sonnet-5-5' });
+  const hold = await s.req('/dash/do/wait.reset', { method: 'POST', headers: { 'x-hauptling': '1' }, body: { agent: q.id } });
+  assert.equal(hold.code, 200);
+  assert.equal(hold.json.ok, true);
+
+  const b1 = (await s.req('/dash/board')).json;
+  const qa = b1.agents.find(x => x.id === q.id);
+  assert.equal(qa.reset_wait.waiting, true);
+  assert.equal(qa.reset_wait.manual, true);
+  assert.equal(qa.reset_wait.start_now.vendor, 'claude');
+  assert.match(qa.headline, /^Waits for claude 5h reset · /);
+
+  const u2 = (await s.req('/dash/usage')).json;
+  assert.equal(u2.vendors.find(v => v.vendor === 'claude').waiting, 1);
+
+  // POST /dash/do/start.now starts it once max_agents allows.
+  s.db.prepare('UPDATE delegators SET max_agents = 6 WHERE id = ?').run(d);
+  const go = await s.req('/dash/do/start.now', { method: 'POST', headers: { 'x-hauptling': '1' }, body: { agent: q.id } });
+  assert.equal(go.code, 200);
+  assert.equal(go.json.result.started, true);
+  await new Promise(r => setTimeout(r, 50));
+  s.done();
+});
