@@ -1255,10 +1255,11 @@ Decided by the user, 2026-12-03. `localTurns` (default 80) counted every turn of
 
 ## Local workers run smoother (2026-12-03)
 
-Decided by the user, 2026-12-03, from today's eight local workers (items numbered as proposed; 6 and 7 not taken for now).
+Decided by the user, 2026-12-03, from today's eight local workers (items numbered as proposed; 7 not taken for now).
 
 - **(2) Native report and ask for pi:** pi workers ran `hauptling report "…"` through bash, so backticks in the summary ran as command substitution and vanished ("Filter  and  windows …"). The pi extension gets native `report` and `ask` tools (same fields as the CLI: summary, status, followups; question, choices) that call the broker directly; `APPEND_SYSTEM.md` points at them and says to use single quotes or `--file` if it ever uses the CLI.
 - **(3) Rework first on the endpoint:** a local agent coming back for rework (mail, failed gate, merge-failed, review) gets the endpoint before queued new tasks, as rework skips `max_agents`.
 - **(4) Escalate only to headroom:** an escalation picks a paid vendor that fits now (fits-until-reset); with none, the task stays local and starts fresh with a handoff note from its branch (one such retry; then it waits for the earliest reset as any queued task). It never moves back to local by placement after being escalated from it (seen: escalated to codex in reserve, then renamed straight back to local).
 - **(5) `start-now` counts local:** a free local endpoint is an eligible target for tasks local may take (tier ≤ 1, as placement does), named on the button.
+- **(6) Local work is always reviewed:** every local worker's report gets a review by a cheap paid reviewer (tier 1, effort low, a vendor with headroom), whatever the delegator's review setting; the usual fix rounds apply. Seen: a local fix wrote a stack-trace parser that captures one character, caught only by reading the diff. With no paid vendor fitting, the review waits for the earliest reset like any queued reviewer.
 - **(8) Measure local workers:** per local task: turns per round, tool calls, re-reads, serial-read streaks, input tokens (cached/uncached), peak context tokens, wall time, gate rounds, escalated or merged. `hauptling local stats` lists them with medians (before/after the pi harness, #127), and the dashboard's detail pane shows the task's line. Peak context informs whether `--parallel 2` (half context per slot) would fit.
