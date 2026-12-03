@@ -412,7 +412,7 @@ async function main() {
       const { localConfig, listText } = await import('../src/local.mjs');
       if (!localConfig(cfg).endpoints.length) return;
       const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
-      return out(`local (pi workers: Qwen tier 1, others tier 0, $0, no usage windows; tier ≤ 1 tasks go here first while an endpoint is free, one worker per endpoint):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
+      return out(`local (pi workers: Qwen tier 1, others tier 0, $0, no usage windows; tier ≤ 1 tasks go here first while an endpoint has free worker slots):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
     }
     case 'local': {
       const [sub, a, b] = args._;

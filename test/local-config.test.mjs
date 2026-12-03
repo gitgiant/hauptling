@@ -193,7 +193,7 @@ test('broker auth reads from secrets.json without restart and list never leaks t
   assert.equal(r.endpoints[0].type, 'llama.cpp');
   const text = listText({ ...r, usage: { jobs: [] } });
   assert.match(text, /key set/);
-  assert.match(text, /workers: 2/);
+  assert.match(text, /workers: 0\/2/);
   assert.ok(!text.includes(fakeKey), 'listText must never include the key');
   assert.ok(!JSON.stringify(r).includes(fakeKey), 'list() JSON must never include the key');
 
