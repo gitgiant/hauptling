@@ -1175,3 +1175,11 @@ Decided by the user, 2026-12-02.
 
 - **Report line:** a report's spend line shows this worker's own share of each window since its previous report (`agents.points_5h` / `points_week`, the token-proportional split `chargePoints` already keeps), e.g. "5h +18 · week +4 (own share)", not the account's rise since launch (which counted every worker running at the same time and every earlier round). Tokens and cost on the line are since the previous report too; the dashboard's cost line keeps the totals.
 - **agy model per difficulty:** normal work on agy runs on tier 2 (`gemini-4-neon-medium`) and easy work on tier 1 (`gemini-3.8-flash-medium`); `gemini-4-neon-high` only for hard work. A spawn or plan task with no difficulty counts as normal. A pinned model moved to agy takes the tier of its difficulty, not its own. One neon-high worker used 30–60 points of agy's Gemini 5 h window over its life, about 8k tokens per point.
+
+## Quota screens are not permission prompts (2026-12-02)
+
+Decided 2026-12-02 after an agy reviewer sat 40 min on "⚠ Third-party quota reached … Resets in 46h51m" while the watchdog called it a "permission prompt"; rules ran `unstick` once, nothing changed, and no event woke the delegator; the user found it on the dashboard.
+
+- **Detect quota screens** for every CLI (agy "quota reached … Resets in …", Claude/Codex usage-limit notices) as a usage limit, not a prompt. Parse the reset time where shown; record that pool as at 100% until then, so the balancer stops sending work to it.
+- **Act:** a blocked reviewer is replaced by one on the best other vendor (as a kill does today); a blocked worker is parked and re-queued to wait for the reset or move (reset-aware balancing), like other usage-limit stops.
+- **Escalate when rules fail:** when a rules action (`unstick`, restart) leaves the same cause in place on its next check, the delegator is woken with `[stuck] … rules: unstick did not clear it`, and the item joins Needs you once overdue.
