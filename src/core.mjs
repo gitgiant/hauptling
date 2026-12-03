@@ -30,6 +30,7 @@ import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
 import { DONE_WORDS, classifyFailure, ruleFor } from './rules.mjs';
 import * as bd from './broker-decisions.mjs';
+import * as wf from './wake.mjs';
 import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
 import { localStatsSummary, localTaskStats } from './local-stats.mjs';
@@ -385,11 +386,42 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   eventPipe.react('toast', (ev) => {
     if (ev.rule?.action === 'wake') toast(ev.agent, { title: `${ev.agent}: ${ev.kind}`, body: ev.line.slice(0, 300), choices: [], links: null, dashboard: `${publicUrl}/` });
   });
+  // ---------- wake filter (PRD "Decision models for agent-to-agent traffic", item 1) ----------
+  /** The delegators' commands, for the wake labels: {at (ms), text}, kept for the last WAKE_LABEL_MS. */
+  const wakeTouches = [];
+  function noteTouch(name, args) {
+    const at = Date.now();
+    wakeTouches.push({ at, text: `${name} ${JSON.stringify(args ?? {})}` });
+    while (wakeTouches.length && wakeTouches[0].at < at - wf.WAKE_LABEL_MS - 60e3) wakeTouches.shift();
+  }
+  /** The question for a waking event, asked of the local model with its state; the answer or null (never throws). */
+  const askWake = (ev, q) => brokerDecide({ state: wf.wakeState({ kind: ev.kind, agent: ev.agent, text: ev.text }), questions: { [q]: q }, subject: ev.agent, agent: ev.agent, timeoutMs: wf.WAKE_TIMEOUT_MS }).then(r => r?.[q] ?? null);
+  /** Asked kinds of a worker: advisory (logged only) until the question is calibrated, then held as quiet when the answer says no. */
+  eventPipe.react('wake', (ev) => {
+    const q = wf.askedQuestion(ev.kind);
+    if (ev.data?.wakeAsked) { ev.quiet = Boolean(ev.data.wakeQuiet); ev.wakeCall = ev.data.wakeCall ?? null; return; } // the calibrated answer came back
+    if (!q || !ev.agent || ev.quiet || ev.data?.wake || ev.escalation || ev.lostFollowup || (ev.rule && ev.rule.action !== 'wake') || typeof local?.decide !== 'function' || satellite) return;
+    if (!bd.calibrated(db, q)) { ev.wakeAsk = q; return; } // advisory: sent as it is, asked after the insert
+    ev.stop = true; // calibrated: the event waits for the answer (at most WAKE_TIMEOUT_MS), then goes on
+    later(`wake ${ev.agent}`, async () => {
+      const a = await askWake(ev, q);
+      emit(ev.delegator, ev.agent, ev.kind, ev.text, ev.at, { ...ev.data, wakeAsked: true, wakeQuiet: wf.quietByAnswer(a), wakeCall: a?.id ?? null });
+    });
+  });
   eventPipe.react('insert', (ev) => {
     if (ev.delegator === judge.DELEGATOR) ev.quiet = true; // the self-improvement loop's workers: for the dashboard, no CLI to wake
     const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(ev.delegator, ev.agent, ev.kind, ev.line.slice(0, ev.kind === 'failure-digest' ? 1200 : 600), ev.at, ev.quiet ? 1 : 0, ev.data == null ? null : JSON.stringify(ev.data).slice(0, 4000));
     ev.id = Number(ins.lastInsertRowid);
+  });
+  eventPipe.react('wake-log', (ev) => {
+    // The call's id is kept per event, so the label of the read event finds it (kv wake-call:<event>).
+    if (ev.wakeCall) kvSet(db, `wake-call:${ev.id}`, String(ev.wakeCall));
+    if (!ev.wakeAsk || ev.id == null) return;
+    later(`wake ${ev.agent}`, async () => {
+      const a = await askWake(ev, ev.wakeAsk);
+      if (a?.id) kvSet(db, `wake-call:${ev.id}`, String(a.id));
+    });
   });
   eventPipe.react('bus', (ev) => {
     if (!ev.quiet) bus.emit(`ev:${ev.delegator}`);
@@ -472,6 +504,16 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   }
   /** Labels a logged answer; a bad label is logged, never thrown. */
   const label = (id, truth) => { try { if (id) labelDecision(db, id, truth); } catch (e) { log(`label ${id}: ${e.message}`); } };
+  /** A read asked event is labelled WAKE_LABEL_MS later: yes when the delegator ran a command naming its worker by then. */
+  function labelWakeLater(row) {
+    const readAt = Date.now();
+    const t = setTimeout(() => {
+      const call = kvGet(db, `wake-call:${row.id}`);
+      const truth = wf.wakeTruth({ agent: row.agent, readAt, touches: wakeTouches, now: Date.now() });
+      if (call && truth) label(Number(call), truth);
+    }, wf.WAKE_LABEL_MS);
+    t.unref?.();
+  }
 
   /**
    * A `[failed]` whose error no rules.mjs pattern classifies: a `choice` over the classes picks one. Calibrated, the event
@@ -6735,6 +6777,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const rows = db.prepare(`SELECT * FROM events WHERE ${unread} ORDER BY id LIMIT 20`).all(d);
       const woke = (rows.find(r => r.id === waking?.id) || rows[0])?.id;
       for (const r of rows) db.prepare('UPDATE events SET consumed_at = ?, woke = ? WHERE id = ?').run(now(), r.id === woke ? 1 : 0, r.id);
+      for (const r of rows) if (wf.askedQuestion(r.kind)) labelWakeLater(r);
       return rows;
     });
     const end = Date.now() + timeout * 1000;
@@ -7854,6 +7897,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (who.role === 'satellite' && !SATELLITE_CALLS.has(name)) throw new Error(`${name} is not allowed for satellite ${who.host}`);
     const fn = handlers[name];
     if (!fn) throw new Error(`Unknown call ${name}`);
+    if (!['agent', 'runner', 'satellite'].includes(who.role)) noteTouch(name, args); // a delegator's command, for the wake labels
     if (who.role === 'agent' && !AGENT_CALLS.has(name)) throw new Error(`${name} is not allowed for workers`);
     if (who.role === 'runner' && !RUNNER_CALLS.has(name)) throw new Error(`${name} is not allowed for the test runner`);
     if (who.role === 'agent' && PROOF_CALLS.has(name)) await proofOfLife(who.agent);
