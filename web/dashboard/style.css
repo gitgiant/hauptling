@@ -229,6 +229,7 @@ body.resizing { user-select: none; }
 .spinner { width: .8rem; height: .8rem; border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; flex: none; animation: spin 1s linear infinite; }
 .startfail { color: var(--bad); font-size: 12.5px; overflow-wrap: anywhere; }
 .stuck { color: var(--warn); font-size: 12.5px; overflow-wrap: anywhere; }
+.waiting { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 .card .stuck { grid-column: 2 / 4; }
 .card .reset-wait { grid-column: 2 / 4; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; font-size: 12px; color: var(--muted); }
 .card .reset-wait .reset-btns { display: inline-flex; gap: .35rem; flex-wrap: wrap; }
