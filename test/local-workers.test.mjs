@@ -18,10 +18,13 @@ import * as A from '../src/agents.mjs';
 
 function fakeHost() {
   const calls = [];
+  const briefs = new Map();
   return {
-    calls, slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
-    async run(user, argv) {
+    calls, briefs, slotList: ['hl-w1', 'hl-w2', 'hl-w3'],
+    async run(user, argv, { input } = {}) {
       calls.push([user, ...argv]);
+      const path = argv.find(arg => arg.endsWith('/.hauptling/brief.md'));
+      if (path && input) briefs.set(path, input);
       return { stdout: '' };
     },
     workRoot: '/hl/work',
@@ -71,12 +74,15 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
   const models = () => { const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg }; if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } }; return m; };
   const settings = staticSettings({ flakyRerun: false });
   const clones = tempClones();
-  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 0 });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const events = (kind) => db.prepare('SELECT * FROM events WHERE kind = ? ORDER BY id').all(kind);
   const easy = (brief = '# Small\nDo it.') => core.call('spawn', { delegator: d, brief, mode: 'rule', difficulty: 'easy' });
-  return { db, host, gh, clones, ep, local, core, d, row, events, easy, flags, settings };
+  const reading = (vendor, used, minutes) => db.prepare(
+    "INSERT OR REPLACE INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', ?, '5h', ?, ?, ?)",
+  ).run(vendor, used, new Date(Date.now() + minutes * 60e3).toISOString(), new Date().toISOString());
+  return { db, host, gh, clones, ep, local, core, d, row, events, easy, flags, settings, reading };
 }
 
 test('rotation: easy work goes to a local worker first while its endpoint can take one; other work never', async () => {
@@ -186,11 +192,111 @@ async function running(s) {
 }
 const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
 
+test('local rework taking mail during parking gets the endpoint ahead of another delegator’s queued task', async () => {
+  const s = await setup();
+  const id = await running(s);
+  const { id: other } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 6, label: 'other' });
+  const fresh = await s.core.call('spawn', { delegator: other, brief: 'new work', vendor: 'local' });
+  assert.equal(s.row(fresh.id).state, 'queued');
+  s.clones.started(id);
+  s.clones.commit(id);
+  const who = s.core.authenticate(s.row(id).token, 'ADMIN');
+  await s.core.call('report', { text: 'done' }, who);
+  // Mail arrives after parking has begun. Both delegators have queued work when the endpoint is freed.
+  s.local.setPaused('desk', true);
+  const stop = s.host.stopWorker;
+  s.host.stopWorker = async (slot, parkedId, options) => {
+    if (parkedId === id) await s.core.call('reply', { agent: id, text: 'Please fix the edge case' });
+    return stop(slot, parkedId, options);
+  };
+  await s.core.call('hook', { vendor: 'local', event: 'Stop' }, who);
+  await settle();
+  assert.ok(s.events('parked').some(e => e.agent === id));
+  assert.equal(s.row(id).state, 'queued');
+  s.local.setPaused('desk', false);
+  await s.core.startQueued(other);
+  assert.equal(s.row(fresh.id).state, 'queued', 'the other delegator cannot take the reserved endpoint');
+  await s.core.startQueued(s.d);
+  await settle();
+  assert.equal(s.row(id).state, 'working', 'the mailed worker is back');
+  assert.equal(s.row(fresh.id).state, 'queued', 'the new worker still waits for the endpoint');
+});
+
+test('escalation retries local once with its branch, then waits for a paid fit and never bounces back', async () => {
+  const s = await setup();
+  const id = await running(s);
+  s.clones.started(id);
+  s.clones.dirty(id, 'a.txt');
+  // Codex is above reserve but the task's predicted burn won't fit. The other vendors are in reserve.
+  s.db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, container,
+    token, created_at, updated_at, role, difficulty, billing, points_5h)
+    VALUES ('history', ?, 'codex', 'gpt-6-luna', 'gitgiant/demo', 'main', 'hl/history', 'b', 't', 'merged', 'none',
+    'history-token', ?, ?, 'impl', 'easy', 'plan', 18)`).run(s.d, new Date(Date.now() - 36 * 60e3).toISOString(), new Date().toISOString());
+  s.reading('codex', 65, 96);
+  s.reading('claude', 89, 120);
+  s.reading('agy', 89, 150);
+  s.local.setPaused('desk', true);
+
+  const retry = await s.core.escalate(id, 'passed its turn budget');
+  assert.equal(retry.vendor, 'local');
+  assert.equal(s.row(retry.to).state, 'queued', 'the retry can queue while its endpoint is paused');
+  s.local.setPaused('desk', false);
+  await s.core.startQueued(s.d);
+  await settle();
+  assert.equal(s.row(retry.to).state, 'working');
+  assert.equal(s.row(retry.to).start_from, s.row(id).branch);
+  const brief = s.host.briefs.get(`${s.row(retry.to).dir}/.hauptling/brief.md`);
+  assert.match(brief, /Handoff from the previous local worker[\s\S]*passed its turn budget/);
+  assert.ok(brief.includes(s.row(id).branch));
+  assert.equal(git(s.clones.origin, 'show', `${s.row(id).branch}:a.txt`), 'dirty');
+
+  const waiting = await s.core.escalate(retry.to, 'passed its turn budget again');
+  await settle();
+  assert.equal(waiting.vendor, 'local');
+  const queued = s.row(waiting.to);
+  assert.equal(queued.state, 'queued');
+  assert.equal(s.core.resetWaitInfo(queued).vendor, 'codex');
+  assert.equal(s.host.calls.filter(([kind, , worker]) => kind === 'tmux' && worker?.startsWith('local_')).length, 2);
+
+  // Paid headroom becomes available, but another limit still holds the queue.
+  s.db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(s.d);
+  s.reading('agy', 0, 150);
+  await s.core.startQueued(s.d, { rescore: true });
+  assert.equal(s.row(queued.id).state, 'queued');
+  s.db.prepare('UPDATE delegators SET max_agents = 6 WHERE id = ?').run(s.d);
+  await s.core.startQueued(s.d);
+  await settle();
+  const paid = s.db.prepare('SELECT new FROM aliases WHERE old = ?').get(id).new;
+  assert.equal(s.row(paid).vendor, 'agy', 'starts on a fitting vendor even though the local endpoint is free');
+  assert.equal(s.row(paid).state, 'working');
+  assert.equal(s.db.prepare('SELECT new FROM aliases WHERE old = ?').get(retry.to).new, paid);
+});
+
+test('start-now names and starts a free local endpoint for an eligible task held for reset', async () => {
+  const s = await setup();
+  s.local.setPaused('desk', true);
+  s.reading('claude', 30, 90);
+  s.db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(s.d);
+  const q = await s.core.call('spawn', { delegator: s.d, brief: 'small pinned task', vendor: 'claude', model: 'haiku-5-5', difficulty: 'easy' });
+  assert.equal(q.vendor, 'claude');
+  await s.core.call('wait.reset', { agent: q.id });
+  s.local.setPaused('desk', false);
+  assert.equal(s.core.resetWaitInfo(s.row(q.id)).start_now.vendor, 'local');
+  for (const vendor of ['claude', 'codex', 'agy']) s.reading(vendor, 90, 90);
+  s.db.prepare('UPDATE delegators SET max_agents = 6 WHERE id = ?').run(s.d);
+  const started = await s.core.call('start.now', { agent: q.id });
+  await settle();
+  assert.equal(started.target, 'local');
+  assert.equal(s.row(started.id).vendor, 'local');
+  assert.equal(s.row(started.id).state, 'working');
+});
+
 test('escalation: a failed local worker is killed and respawned on the next paid vendor at tier 1, from its branch', async () => {
   const s = await setup();
   const id = await running(s);
   s.clones.started(id);
   s.clones.dirty(id, 'a.txt');
+  s.db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(s.d);
   s.core.emit(s.d, id, 'failed', `${id} failed: pi crashed`, undefined, { error: 'pi crashed' });
   await settle(); await settle();
   const to = escalatedTo(s, id);
@@ -198,6 +304,7 @@ test('escalation: a failed local worker is killed and respawned on the next paid
   assert.equal(s.row(id).state, 'handed-off');
   const n = s.row(to);
   assert.notEqual(n.vendor, 'local');
+  assert.equal(n.state, 'queued');
   const cfg = loadModels(join(tmpdir(), 'none.json'));
   assert.equal(cfg.vendors[n.vendor].models.find(m => m.id === n.model).tier, 1);
   assert.equal(n.start_from, s.row(id).branch, 'goes on from the local branch');
@@ -208,9 +315,12 @@ test('escalation: a failed local worker is killed and respawned on the next paid
   const ev = s.events('escalated').at(-1);
   assert.match(ev.text, /escalated: failed: pi crashed/);
   assert.equal(ev.quiet, 1, 'quiet: it only wakes when the respawn fails');
-  assert.match(s.events('failed').at(-1).text, /escalating to a paid vendor/);
+  assert.match(s.events('failed').at(-1).text, /escalating local worker/);
   assert.equal(s.db.prepare('SELECT new FROM aliases WHERE old = ?').get(id).new, to, 'mail to the old id reaches the new one');
+  s.db.prepare('UPDATE delegators SET max_agents = 6 WHERE id = ?').run(s.d);
+  await s.core.startQueued(s.d);
   await settle();
+  assert.equal(s.row(to).state, 'working', 'the fresh local endpoint cannot take an escalated paid row');
   assert.equal(s.db.prepare('SELECT state FROM agent_metrics WHERE agent = ?').get(id)?.state, 'escalated', 'a local failure for the loop');
   // Respawned once: the paid one is never escalated.
   s.core.emit(s.d, to, 'failed', `${to} failed: x`, undefined, { error: 'x' });
