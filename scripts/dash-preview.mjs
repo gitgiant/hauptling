@@ -200,6 +200,12 @@ const server = createServer((req, res) => {
   res.writeHead(404); res.end();
 });
 
+// A bare command name must be on PATH (execFile does the same lookup); anything with a slash is a path.
+function onPath(cmd) {
+  if (cmd.includes('/')) return existsSync(cmd);
+  return (process.env.PATH || '').split(':').some(dir => dir && existsSync(join(dir, cmd)));
+}
+
 const args = process.argv.slice(2);
 const shots = args.includes('--shots') ? resolve(args[args.indexOf('--shots') + 1] || 'shots') : null;
 const port = shots ? 0 : Number(process.env.PORT || 8411);
@@ -208,6 +214,11 @@ server.listen(port, '127.0.0.1', async () => {
   if (!shots) { console.log(`Dashboard preview on ${base}`); return; }
   const edge = '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
   const browser = process.env.BROWSER || (existsSync(edge) ? edge : 'chromium');
+  if (!onPath(browser)) { // a missing binary otherwise fails once per view with ENOENT
+    console.error(`dash-preview: browser "${browser}" not found; put chromium on PATH (the worker image does) or set BROWSER`);
+    process.exitCode = 1;
+    return server.close();
+  }
   const win = browser.endsWith('.exe'); // Windows Edge from WSL: paths must be Windows paths
   const winPath = (f) => (win ? execFileSync('wslpath', ['-w', f]).toString().trim() : f);
   mkdirSync(shots, { recursive: true });
