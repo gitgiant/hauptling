@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openDb } from '../src/db.mjs';
+import { openDb, kvSet } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import { createHub } from '../src/hub.mjs';
@@ -105,3 +105,35 @@ test('an in-flight decision call on a hub endpoint leaves the hub taking Docker 
   assert.equal(h.core.placements({ ...claudeAgent }, { host: null }, false).some(p => p.name === 'hub'), true, 'no worker holds it: the hub takes agents');
 });
 
+
+/** A live local worker in a hub container, holding the endpoint `endpoint` (between requests too). */
+const localWorker = (h, id, endpoint) => {
+  const now = new Date().toISOString();
+  h.db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, container, token, created_at, updated_at, role, host)
+    VALUES (?, 'd', 'local', 'q', 'gitgiant/demo', 'main', ?, 'b', 't', 'working', 'c', ?, ?, ?, 'impl', 'hub')`).run(id, `hl/${id}`, `tok_${id}`, now, now);
+  kvSet(h.db, `local-worker:${id}`, JSON.stringify({ endpoint }));
+};
+const rolesOf = async (h) => Object.fromEntries((await h.api('host.roles')).result.map(r => [r.name, r.role]));
+
+test('role: a local worker in a hub container on a satellite endpoint makes that satellite local, not the hub', async (t) => {
+  const h = await startHub(t, [{ name: 'desktop', url: 'http://sat1:9931', busy: false, models: [{ id: 'q', loaded: true }] }]);
+  await joinOnlineSat(h, 'sat1');
+  localWorker(h, 'local_qwen_w1', 'desktop');
+  await h.api('satellite.role', { host: 'sat1', role: 'auto' });
+  const roles = await rolesOf(h);
+  assert.equal(roles.sat1, 'local', 'the worker holds the satellite endpoint');
+  assert.equal(roles.hub, 'agents', 'its container on the hub does not make the hub local');
+  assert.ok(landsOn(h).includes('hub'), 'the hub still takes Docker agents');
+});
+
+test('role: hub-pinned role work starts on the hub while the hub is local; other Docker work waits', async (t) => {
+  const h = await startHub(t, [{ name: 'hub-llm', url: 'http://127.0.0.1:9931', busy: false, models: [{ id: 'q', loaded: true }] }]);
+  await joinOnlineSat(h, 'sat1');
+  localWorker(h, 'local_qwen_w2', 'hub-llm');
+  await h.api('satellite.role', { host: 'sat1', role: 'agents' });
+  assert.equal((await rolesOf(h)).hub, 'local', 'a worker holds the hub endpoint');
+  assert.ok(!landsOn(h).includes('hub'), 'an impl waits for the hub to be in role agents');
+  for (const role of ['review', 'rebaser', 'plan', 'score', 'verify']) {
+    assert.ok(landsOn(h, { ...claudeAgent, role, depends_on: null }).includes('hub'), `${role} runs on the hub whatever its role`);
+  }
+});
