@@ -2,3 +2,7 @@
 - Race fix (1): a dependent waits while a dependency's merge is in flight (`landing.merging`); it starts once the merge is recorded. Stacked dependents on unmerged heads are unchanged (they start on `cleared` when no merge is running).
 - Test choice: spawn takes no start_from, so the tests set it in the DB and kill a blocker to start the queued dependent through the real clone path.
 - The in-flight guard has no direct test; a failed merge leaves dependents waiting until the next start pass.
+- Race: test "two concurrent base image builds" asserted peak concurrency 2 with a fixed 25 ms sleep in the fake docker. Each build copies the source tree before `docker build`; under load the first build left before the second arrived (peak 1). Reproduced with 8 parallel runs.
+- Fix is in the test only: a barrier (both builds inside `docker build` together) with a 10 s safety timeout. The `peak === 2` and cleanup assertions are unchanged.
+- Implementation (src/docker.mjs buildBaseImage/withBuildLock) was not changed; it is correct under the test's scenario.
+- Verification: 20 rounds of 8 parallel runs of test/images.test.mjs, all passing (stress before fix: 1 of 24 failed).
