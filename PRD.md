@@ -1253,6 +1253,8 @@ Decided by the user, 2026-12-03 (design interview). Replaces the fixed `resetSoo
 
 Decided by the user, 2026-12-03. `localTurns` (default 80) counted every turn of the worker's pi session since launch; a fix round resumes the same session, so two local workers that finished their first round inside the budget were escalated minutes into a small fix round (81 turns). Now the budget is per round: turns are counted from the worker's last report (or launch), and each report starts a new count. Whole-task cost stays bounded by the 3-failed-gate rounds and the lost-twice rule.
 
+**Decided while building (2026-12-03):** The broker stores the report's turn count with the pi session ID in the local worker's existing state. A different session ID starts at zero. If the transcript is unreadable at report time, the watchdog uses the report time once the transcript is readable. Workers without a recorded mark count from the start of their session.
+
 ## Local workers run smoother (2026-12-03)
 
 Decided by the user, 2026-12-03, from today's eight local workers (items numbered as proposed; 7 not taken for now).
@@ -1267,3 +1269,8 @@ Decided by the user, 2026-12-03, from today's eight local workers (items numbere
 **Decided while building (3–5).** Queued local rework claims its endpoint across delegators. Readiness and launch use the same owner for a model listed on several endpoints. A fresh local retry carries its predecessor's branch and the reason for the handoff. After that retry, the queued replacement considers paid vendors only and stays on its local row until paid placement can start. Start now gives a free local endpoint priority for eligible tasks whose vendor choice can change.
 
 **Unverified live (3–5).** On the hub after a broker restart, send mail during a local worker's park while another delegator has local work queued. Check that the rework launches first. With paid pools unable to fit an escalation, verify the branch handoff in the local retry and that a second escalation waits for paid headroom. Check the dashboard's “Start now on local” button with a free endpoint.
+### Timing-sensitive gate tests (2026-12-03)
+
+- Decided while building: map and review tests wait for the specific start, gate job or completion they rely on, with a bounded timeout. The shared fixed-delay fixture stays available to other suites.
+- The turn-budget fixture dates synthetic turns against the recorded review-round boundary. The busy-broker fixture forces the first health probe to fail after the stall so success proves the client retried.
+- Watchdog tests take the simulated poll time from the recorded step or last-seen timestamp, so minute counts are exact under load and clock adjustments.

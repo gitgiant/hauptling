@@ -62,7 +62,7 @@ function fakeFetch(ep) {
   };
 }
 
-async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, withLocal = true } = {}) {
+async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, withLocal = true, parkDelayMs } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
@@ -74,7 +74,7 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
   const models = () => { const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg }; if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } }; return m; };
   const settings = staticSettings({ flakyRerun: false });
   const clones = tempClones();
-  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs: 0 });
+  const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models, local, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', parkDelayMs });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 6 });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const events = (kind) => db.prepare('SELECT * FROM events WHERE kind = ? ORDER BY id').all(kind);
@@ -211,7 +211,7 @@ async function running(s) {
 const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
 
 test('local rework taking mail during parking gets the endpoint ahead of another delegator’s queued task', async () => {
-  const s = await setup();
+  const s = await setup({ parkDelayMs: 0 });
   const id = await running(s);
   const { id: other } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 6, label: 'other' });
   const fresh = await s.core.call('spawn', { delegator: other, brief: 'new work', vendor: 'local' });
@@ -309,6 +309,21 @@ test('start-now names and starts a free local endpoint for an eligible task held
   assert.equal(s.row(started.id).state, 'working');
 });
 
+function piTranscript(host, sessionId) {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-pi-'));
+  host.transcriptSources = () => [{ dir }];
+  const file = join(dir, `2026-12-02_${sessionId}.jsonl`);
+  const timestamp = '2026-12-02T10:00:00Z';
+  return (n, timestampFor = () => timestamp) => {
+    const session = { type: 'session', version: 3, id: sessionId, timestamp, cwd: '/w' };
+    const messages = Array.from({ length: n }, (_, i) => ({
+      type: 'message', id: `m${i}`, timestamp: timestampFor(i),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input: 1, output: 1 } },
+    }));
+    writeFileSync(file, [session, ...messages].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  };
+}
+
 test('escalation: a failed local worker is killed and respawned on the next paid vendor at tier 1, from its branch', async () => {
   const s = await setup();
   const id = await running(s);
@@ -373,21 +388,70 @@ test('escalation triggers: lost twice, its gate failed 3 rounds, past localTurns
   assert.match(JSON.parse(gate.row(b).escalated).why, /gate 3 rounds/);
 
   const turns = await setup();
-  const dir = mkdtempSync(join(tmpdir(), 'hl-pi-'));
-  turns.host.transcriptSources = () => [{ dir }];
+  const write = piTranscript(turns.host, 'sess-9');
   turns.settings.set({ localTurns: 3 });
   const c = await running(turns);
   turns.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run('sess-9', c);
-  const line = (j) => JSON.stringify(j);
-  const write = (n) => writeFileSync(join(dir, `2026-12-02_sess-9.jsonl`), [line({ type: 'session', version: 3, id: 'sess-9', timestamp: '2026-12-02T10:00:00Z', cwd: '/w' }),
-    ...Array.from({ length: n }, (_, i) => line({ type: 'message', id: `m${i}`, timestamp: `2026-12-02T10:00:0${i}Z`, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input: 1, output: 1 } } }))].join('\n') + '\n');
   write(3);
   await turns.core.localWatch();
   assert.equal(escalatedTo(turns, c), undefined, '3 turns: not past the budget');
   write(4);
   await turns.core.localWatch();
   await settle();
-  assert.match(JSON.parse(turns.row(c).escalated).why, /passed 3 turns \(4\)/);
+  assert.match(JSON.parse(turns.row(c).escalated).why, /passed 3 turns this round \(4\)/);
+});
+
+test('a resumed local fix round has its own 80-turn budget after reporting', async () => {
+  const s = await setup({ parkDelayMs: 0 });
+  const id = await running(s);
+  const who = s.core.authenticate(s.row(id).token);
+  const sessionId = 'sess-fix';
+  const write = piTranscript(s.host, sessionId);
+  s.host.saveSession = s.host.restoreSession = async () => ['saved.jsonl'];
+  await s.core.call('hook', { vendor: 'local', event: 'SessionStart', sessionId }, who);
+  write(75);
+  await s.core.call('report', { text: 'first round done' }, who);
+  await s.core.call('hook', { vendor: 'local', event: 'Stop' }, who);
+  await settle();
+  assert.equal(A.shown(s.row(id)), 'parked');
+  await s.core.call('reply', { agent: id, text: 'one more fix' });
+  await settle();
+  assert.equal(s.row(id).state, 'working');
+  assert.equal(s.row(id).session_id, sessionId);
+  assert.match(s.events('unparked').at(-1).text, /resumed/);
+
+  write(81);
+  await s.core.localWatch();
+  assert.equal(escalatedTo(s, id), undefined);
+  write(155);
+  await s.core.localWatch();
+  assert.equal(escalatedTo(s, id), undefined, 'exactly 80 turns since reporting');
+  write(156);
+  await s.core.localWatch();
+  assert.match(JSON.parse(s.row(id).escalated).why, /passed 80 turns this round \(81\)/);
+});
+
+test('a local report with no transcript yet marks the round by time for that session', async () => {
+  const s = await setup();
+  s.settings.set({ localTurns: 3 });
+  const id = await running(s);
+  const who = s.core.authenticate(s.row(id).token);
+  const sessionId = 'sess-question';
+  const write = piTranscript(s.host, sessionId);
+  await s.core.call('hook', { vendor: 'local', event: 'SessionStart', sessionId }, who);
+  await s.core.call('report', { text: 'waiting', status: 'question', questions: ['Which case?'] }, who);
+  await s.core.call('reply', { agent: id, text: 'The first case' });
+  assert.equal(s.row(id).state, 'working');
+  const afterReport = new Date().toISOString();
+  write(7, i => i < 4 ? '2026-12-02T10:00:00Z' : afterReport);
+  await s.core.localWatch();
+  assert.equal(escalatedTo(s, id), undefined, 'only three turns came after the report');
+
+  const freshId = 'sess-fresh';
+  piTranscript(s.host, freshId)(4);
+  await s.core.call('hook', { vendor: 'local', event: 'SessionStart', sessionId: freshId }, who);
+  await s.core.localWatch();
+  assert.match(JSON.parse(s.row(id).escalated).why, /passed 3 turns this round \(4\)/);
 });
 
 test('escalation keeps a plan task its task: the new worker is the task\'s agent', async () => {
