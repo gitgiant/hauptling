@@ -269,6 +269,7 @@ describe('host lines (PRD "Where it shows")', () => {
     expect(hostLines(b)[0]).toBe('hub · local · CPU 42% · GPU 88% · Mem 61% · VRAM 75% · 71 °C')
     expect(hostLines(board([], [delegator()], { hosts: [{ name: 'hub', online: true, stats: null }] }))[0]).toBe('hub · – · CPU – · GPU – · Mem – · VRAM –')
   })
+  const agents = [agent({ title: 'x' })]
   test('the band carries one line per host, from the board', async () => {
     const hosts = [{ name: 'hub', role: 'agents', online: true, stats }, { name: 'desktop', role: 'local', online: true, stats }]
     expect(bandModel(board(agents, [delegator()], { hosts }), HERE, { now: NOW, columns: 200 })!.hosts).toEqual(hostLines(board([], [delegator()], { hosts })))
