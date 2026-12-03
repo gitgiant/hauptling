@@ -1099,3 +1099,34 @@ test('local worker fresh fix wake: skips beforeLaunch so fix-round context in br
   assert.match(wakeBrief, /Preserved existing API/);
   assert.match(wakeBrief, /fix the edge case/);
 });
+
+test('local implementer stuck after its fix rounds: killed, its PR closed, a paid worker takes its branch with the open findings', async () => {
+  const s = await setup();
+  const { core, d, row, events, gh, clones } = s;
+  await core.call('delegator.set', { delegator: d, fixRounds: 1 });
+  const impl = await running(s);
+  await reportAndGate(s, impl);
+  const first = await waitFor(() => { const r = row(row(impl).reviewer); return r?.state === 'working' && r; }, 'first reviewer');
+  await core.call('review.submit', { verdict: 'changes', summary: 'one', findings: [{ severity: 'blocking', text: 'finding one' }] }, core.authenticate(first.token, 'ADMIN'));
+  await waitFor(() => row(impl).state === 'working', 'implementer to fix round one');
+  clones.commit(impl, { 'reply-1.txt': 'fix one' });
+  await reportAndGate(s, impl, 'reply one');
+  await waitFor(() => row(impl).review_round === 2, 'second review round');
+  const second = await waitFor(() => { const r = row(row(impl).reviewer); return r.state === 'working' && r; }, 'second round reviewer');
+  await core.call('review.submit', { verdict: 'changes', summary: 'still off', findings: [{ severity: 'blocking', text: 'finding two' }] }, core.authenticate(second.token, 'ADMIN'));
+  const handoff = await waitFor(() => events('review-handoff')[0], 'hand-off');
+  assert.equal(row(impl).state, 'handed-off', 'the local implementer is killed');
+  assert.match(handoff.text, new RegExp(`^${impl} handed off to \\S+ \\(\\w+ .*\\): its review still requests changes; 1 finding\\(s\\) to fix$`));
+  const newId = handoff.text.match(/handed off to (\S+) /)[1];
+  const next = row(newId);
+  assert.equal(next.role, 'impl');
+  assert.notEqual(next.vendor, 'local', 'a paid worker');
+  assert.equal(next.start_from, `hl/${impl}`, 'its clone starts from the old branch');
+  assert.match(next.brief, /## Open findings\n\n- \*\*blocking\*\*.*finding two/);
+  assert.match(next.brief, /## Task brief/);
+  const closed = gh.log.filter(l => l[0] === 'close');
+  assert.equal(closed.length, 1);
+  assert.match(closed[0][2], /Closed for a hand-off/);
+  // A stuck event is handled once: the old worker is ended, so a repeat finds nothing to hand over.
+  assert.equal(events('review-handoff').length, 1);
+});

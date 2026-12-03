@@ -1,5 +1,6 @@
-- Over-300 report text is trimmed (boundedTrim, with "...") and warned on every path via a wrapper around `reportInner` in src/core.mjs, not only the done path.
-- Followups and questions over 300 chars are still refused ("say less"); the brief covers report text only.
-- Root cause of the push-failure followup bug: `clone.lsRemote` was never on the clone API, so the check threw and was swallowed. Added `clone.remoteSha(a, branch)`.
-- Tests: core `report:` (question-path warning; push-failed followup dropped now that the branch is pushed in the fixture).
-- The pi worker test asserted the old 301-char refusal in test/structured-report.test.mjs; removed it, since over-long reports are now trimmed and warned (core test covers that). It was the gate's one failure.
+- Reviewer fix-up (`review fixup --summary`): the broker, not the reviewer, checks the limits on the commits since the reviewed head (no added files, ≤3 files, ≤30 changed lines); refused fix-ups stay unpushed local commits.
+- Approved fix-up: pushed to the implementer's branch, implementer sha moves to the new head, review approved, landing.advance runs; the merge waits for the gate on that head. Implementer not woken (quiet `review-fixup` event). Stored as verdict `approve` with summary "Fix-up: …".
+- Hand-off on [review-stuck] for a local implementer: a free paid model is picked first; only then the local worker is ended and its PR closed; new paid `impl` starts from the old branch (start_from), with open findings from the last `changes` round in its brief.
+- Hand-off is a direct call after `reviewSubmit` emits review-stuck, not an event reactor (the goal-engine test pins the reactor list).
+- Worker CLI changed (bin/hauptling.mjs `review fixup`): rebuild the worker image (`hauptling image`), then `hauptling broker restart`.
+- Tests: `review fix-up` (review.test.mjs: accept+gate, limits/refusals/undo), `stuck after its fix rounds` (local-workers.test.mjs).

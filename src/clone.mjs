@@ -207,6 +207,8 @@ export function createClone(io) {
     },
     /** Files changed in `range` (default: the agent's own change). */
     async files(a, range = changeRange(a)) { return lines(await git(a, ['diff', '--name-only', range])); },
+    /** The files `range` adds (new in it, not changed). */
+    async added(a, range = changeRange(a)) { return lines(await git(a, ['diff', '--name-only', '--diff-filter=A', range])); },
     /** All tracked files in the clone. */
     async lsFiles(a) { return lines(await git(a, ['ls-files'])); },
     /** Lines inserted plus deleted in `range`. */
