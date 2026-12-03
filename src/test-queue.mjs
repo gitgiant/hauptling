@@ -599,7 +599,7 @@ export function createTestQueue(ctx) {
   /** The oldest queued CPU job whose repo runs fewer CPU jobs than its limit. */
   function nextCpuJob() {
     const running = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0 AND repo = ?");
-    const queue = db.prepare(`SELECT q.*, a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND q.on_host = 0 AND ${ELIGIBLE} ORDER BY q.created_at, q.rowid`).all();
+    const queue = db.prepare(`SELECT q.*, a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND q.on_host = 0 AND ${ELIGIBLE} ORDER BY (q.purpose = 'main'), q.created_at, q.rowid`).all();  // a full run on main waits behind the gates
     const at = Date.now();
     for (const t of queue) {
       if (running.get(t.repo).n >= repoLimit(t)) continue;
@@ -675,7 +675,9 @@ export function createTestQueue(ctx) {
   function jobFor(t) {
     const a = t.agent ? agentRow(t.agent) : null;
     // A worker's own CPU request without a selector runs the tests for what it changed (stage 3).
-    const select = a && t.requester === t.agent && t.purpose !== 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base } : null;
+    // A gate's selection is the import graph, with the broad modules from the broker's gateFullOn (PRD "Test audit and a leaner gate").
+    const gate = a && t.purpose === 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base, gateFullOn: cfg().gateFullOn } : null;
+    const select = a && t.requester === t.agent && t.purpose !== 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base } : gate;
     const shards = shardsFor(t);
     const checks = t.purpose === 'gate' ? json(kvGet(db, `checks:${t.id}`), null) : null;
     return { id: t.id, repo: t.repo, url: ctx.cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), ...(select ? { select } : {}), ...(shards > 1 ? { shards } : {}), ...(checks ? { checks: checks.checks, checkFrom: checks.from } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };

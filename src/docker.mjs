@@ -796,8 +796,10 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
         const ref = await run(null, ['git', '-C', dir, 'rev-parse', '--verify', '--quiet', `origin/${job.select.base}`]).then(() => `origin/${job.select.base}`, () => job.select.base);
         const { stdout } = await run(null, ['git', '-C', dir, 'diff', '--name-only', `${ref}...${job.sha}`]);
         writeFileSync(join(art, 'changed.txt'), stdout);
-        if (!cfg.related && job.repo) await codegraph.seed(codegraph.cacheDir(job.repo), dir);
+        // A gate's selection is the import graph (PRD "Test audit and a leaner gate"): no CodeGraph index needed.
+        if (!job.select.gateFullOn && !cfg.related && job.repo) await codegraph.seed(codegraph.cacheDir(job.repo), dir);
         exec.push('--changed', '/artifacts/changed.txt');
+        if (job.select.gateFullOn) exec.push('--gate-full-on', JSON.stringify(job.select.gateFullOn));
       } catch (e) { log(`test selection ${job.id}: ${e.message}`); }
     }
     const shards = Array.isArray(cfg.shard) && !job.selector && !job.host && job.shards > 1 ? Math.floor(job.shards) : 1;

@@ -61,7 +61,15 @@ async function setup(settings = { automerge: false }) {
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
   const runner = core.authenticate('RUN', 'ADMIN');
   const passGate = async (id) => {
-    const job = await waitFor(async () => (await core.call('test.claim', { wait: 0 }, runner)).job, `gate for ${id}`);
+    const job = await waitFor(async () => {
+      const j = (await core.call('test.claim', { wait: 0 }, runner)).job;
+      // An earlier merge's full run on main, queued before this gate: passed off here.
+      if (j && j.sha !== row(id).sha) {
+        await core.call('test.report', { id: j.id, report: { sha: j.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
+        return null;
+      }
+      return j;
+    }, `gate for ${id}`);
     assert.equal(job.sha, row(id).sha);
     await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
   };

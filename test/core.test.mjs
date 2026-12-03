@@ -252,6 +252,15 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   assert.equal(after.state, 'merged');
   const kinds = (await core.call('wait', { timeout: 1 })).events.map(e => e.kind);
   assert.deepEqual(kinds, ['gate-passed', 'merged']);
+  await settle();
+  assert.deepEqual(db.prepare("SELECT requester, state FROM tests WHERE purpose = 'main'").all().map(r => ({ ...r })), [{ requester: 'hauptling', state: 'queued' }], 'a merge into main queues the full run on it');
+  const mainJob = (await core.call('test.claim', { wait: 0 }, runner)).job;
+  assert.equal(mainJob.id, db.prepare("SELECT id FROM tests WHERE purpose = 'main'").get().id);
+  assert.equal(mainJob.select, undefined, 'the full suite on main');
+  await core.call('test.report', { id: mainJob.id, report: { sha: mainJob.sha, status: 'fail', passed: 2, failed: 1, skipped: 0, failures: [{ test_id: 'x', loc: '', message: 'm', excerpt: '' }], duration_s: 1 } }, runner);
+  await settle();
+  const red = (await core.call('wait', { timeout: 1 })).events.find(e => e.kind === 'main-red');
+  assert.match(red?.text ?? '', /^\[main-red\] gitgiant\/demo main at [0-9a-f]{8}: full suite fail: 2 passed, 1 failed .*`hauptling test get t_/, red?.text);
   assert.equal(core.authenticate(a.token, 'ADMIN'), null, 'token dies with the agent');
   assert.ok(d);
 });
@@ -596,8 +605,9 @@ test('gate: a full-suite pass on the same commit is reused; a selected run or an
   await settle();
   await g.core.call('report', { text: 'done' }, g.who);
   await settle();
-  assert.equal(g.host.gpu.runs.length, 2, 'no third job ran');
-  const gate = tests().at(-1);
+  const main = tests().find(t => t.purpose === 'main');
+  assert.equal(g.host.gpu.runs.filter(r => r.job.id !== main?.id).length, 2, 'no third gate or test job ran');
+  const gate = tests().filter(t => t.purpose === 'gate').at(-1);
   assert.equal(gate.purpose, 'gate');
   assert.equal(gate.state, 'done');
   assert.equal(JSON.parse(gate.report).reused, tests()[1].id);
