@@ -1,8 +1,5 @@
-- toolSummary lives in src/improve.mjs next to toolCounts; the dashboard and other readers don't read agent_metrics.tools, so nothing else changed.
-- Old rows (bare counts) print the count with no failure suffix; rows with errors 0 print no suffix.
-- Fit = easy and ≤2 source files: plan `paths` when given (a glob is not a fit), else source files (.mjs/.js/.ts/... etc.) named in the brief. No named file counts as a fit.
-- Gate is `localOpt` in spawnRows; a paid pick stores `localFit: false` in `auto`, which rankForAgent honours at queued start. `--vendor local --force-vendor` unaffected.
-- Test writers follow the main task's fit. Rebaser local pick left ungated (not a task spawn).
-- localTurns default 80→120. localFixRounds (default 2): review-stuck for local implementers uses it, not delegator fix-rounds; same `fixes > limit` rule.
-- Tests changed for new premises: normal work never local; plan/goal fixtures with globs now use plain paths; the local hand-off test sets localFixRounds 1.
-- Tests: local-workers, local-flow, review, plus the 21 test files mentioning local (all pass). Full suite left to the gate.
+- Cause: a clone the old broker was still running could be cut mid-way by the new broker's fresh clone (rm -rf, then clone in place).
+- Fix: `fresh` (localAdapter and hostAdapter) clones into a sibling `<dir>.cloning-<rand>`, then rm the place and rename in; the temp dir is removed in `finally`.
+- A recovered start at step `cloning` (no work yet) clones again; one retry is made if that clone fails (core.mjs continueStart).
+- Tests: clone.test.mjs (fresh over a half-made clone leaves no temp dir; hostAdapter call sequence updated), spawn-recover.test.mjs (recovery at cloning step clones once and the start goes on).
+- Not covered: the retry branch itself (failing clone) — no test injects a clone failure.

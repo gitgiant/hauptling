@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { changeRange, createClone, hostAdapter } from '../src/clone.mjs';
 import { git, tempClones } from './clone-fixture.mjs';
@@ -191,12 +191,16 @@ test('hostAdapter: git in the slot\'s container with the repo\'s auth env; fresh
   assert.equal(await io.exists(a), false);
   await io.remove(a);
   assert.equal(await createClone(io).remoteHead(a, 'main'), 'a'.repeat(40));
-  assert.deepEqual(calls, [
+  // fresh clones beside the place, renames it in and removes what is left of the temp dir
+  const tidy = calls.map(c => c.map(x => (typeof x === 'string' ? x.replace(/\/hl\/work\/w1\.cloning-\w+/g, 'TMP') : x)));
+  assert.deepEqual(tidy, [
     ['w1', 'git -C /hl/work/w1 rev-parse HEAD', 't'],
     ['w1', 'git -C /hl/work/w1 status', 't', 'true', 5],
-    ['w1', 'rm -rf /hl/work/w1', undefined],
     ['w1', 'mkdir -p /hl/work', undefined],
-    ['w1', 'git clone --quiet https://github.com/gitgiant/demo.git /hl/work/w1', 't'],
+    ['w1', 'git clone --quiet https://github.com/gitgiant/demo.git TMP', 't'],
+    ['w1', 'rm -rf /hl/work/w1', undefined],
+    ['w1', 'mv TMP /hl/work/w1', undefined],
+    ['w1', 'rm -rf TMP', undefined],
     ['w1', 'test -e /hl/work/w1', undefined],
     ['w1', 'rm -rf /hl/work/w1', undefined],
     ['w1', 'git ls-remote https://github.com/gitgiant/demo.git refs/heads/main', 't'],
@@ -234,4 +238,15 @@ test('rebase: resolve callback finishes union hunks; onConflict captures hunks b
   assert.equal(commits.length, 1);
   assert.equal(commits[0].subject, 'edit v=2 (#10)');
   assert.equal(commits[0].body, 'Why: needed 2.');
+});
+
+test('fresh over a half-made clone: the place becomes a whole clone, no temp dir is left beside it', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('w3');
+  mkdirSync(join(c.path(a), '.git'), { recursive: true }); // what a clone cut short leaves: no config
+  await c.clone.make(a);
+  assert.equal(await c.clone.presence(a), 'clone');
+  assert.equal(await c.clone.defaultBranch(a), 'main');
+  const parent = join(c.path(a), '..');
+  assert.deepEqual(readdirSync(parent).filter(n => n.includes('.cloning-')), []);
 });

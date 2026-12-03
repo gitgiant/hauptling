@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore, startLimit } from '../src/core.mjs';
@@ -268,4 +269,19 @@ test('restart on a stuck spawn re-runs recovery; kill mid-start removes the cont
   await settle();
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state, 'killed');
   assert.equal(host.containers.has(id), false);
+});
+
+test('broker restart at the cloning step: the half-made clone is discarded and cloned again (once), the start goes on', async () => {
+  const env = await cutShort();
+  env.db.prepare("UPDATE agents SET step = 'cloning' WHERE id = ?").run(env.id);
+  const dir = env.clones.path(env.row().dir);
+  env.clones.started(env.id); // the fixture's pending work commit would land in the half-made clone otherwise
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(join(dir, '.git'), { recursive: true }); // what the cut-short clone left: no config
+  const core = env.fresh();
+  const r = await core.recover();
+  await r.starts[0].run;
+  assert.equal(env.made(), 1, 'cloned again from scratch');
+  assert.equal(env.row().state, 'working');
+  assert.equal(env.host.containers.get(env.id).cli, 'up');
 });

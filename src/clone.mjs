@@ -7,7 +7,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, rmSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { extractConflictHunks } from './rebasebrief.mjs';
 
@@ -301,9 +301,14 @@ export function hostAdapter({ host, url, env }) {
     async read(a, file) { return (await host.run(a.slot, ['cat', `${a.dir}/${file}`])).stdout; },
     async write(a, file, content) { await host.run(a.slot, ['sh', '-c', 'cat > "$0"', `${a.dir}/${file}`], { input: content }); },
     async fresh(a) {
-      await host.run(a.slot, ['rm', '-rf', a.dir]);
+      // Cloned beside the place and renamed in (see localAdapter): a clone still running elsewhere can't leave half a dir.
+      const tmp = `${a.dir}.cloning-${Math.random().toString(36).slice(2, 10)}`;
       await host.run(a.slot, ['mkdir', '-p', host.workRoot]);
-      await host.run(a.slot, ['git', 'clone', '--quiet', url(a), a.dir], { env: await env(a) });
+      try {
+        await host.run(a.slot, ['git', 'clone', '--quiet', url(a), tmp], { env: await env(a) });
+        await host.run(a.slot, ['rm', '-rf', a.dir]);
+        await host.run(a.slot, ['mv', tmp, a.dir]);
+      } finally { await host.run(a.slot, ['rm', '-rf', tmp]).catch(() => {}); }
     },
     exists: (a) => host.run(a.slot, ['test', '-e', a.dir]).then(() => true, () => false),
     async remove(a) { await host.run(a.slot, ['rm', '-rf', a.dir]); },
@@ -336,9 +341,14 @@ export function localAdapter({ root, origin }) {
     read: async (a, file) => readFileSync(join(path(a), file), 'utf8'),
     write: async (a, file, content) => writeFileSync(join(path(a), file), content),
     async fresh(a) {
-      rmSync(path(a), { recursive: true, force: true });
+      // Cloned beside the place and renamed in, so a clone still running in the old broker never leaves half a dir there.
+      const tmp = `${path(a)}.cloning-${Math.random().toString(36).slice(2, 10)}`;
       mkdirSync(dirname(path(a)), { recursive: true });
-      await runGit(null, ['clone', '--quiet', origin, path(a)]);
+      try {
+        await runGit(null, ['clone', '--quiet', origin, tmp]);
+        rmSync(path(a), { recursive: true, force: true });
+        renameSync(tmp, path(a));
+      } finally { rmSync(tmp, { recursive: true, force: true }); }
     },
     exists: async (a) => existsSync(path(a)),
     remove: async (a) => rmSync(path(a), { recursive: true, force: true }),
