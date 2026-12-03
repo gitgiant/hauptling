@@ -611,7 +611,6 @@ async function main() {
     case 'start-now': {
       if (args.help) return out('start-now AGENT');
       const r = await call('start.now', { agent: await target(args._[0]) });
-      const r = await call('start.now', { agent: await target(args._[0]) });
       return out(args.json ? r : `${r.id}: ${r.started ? `starting on ${r.vendor} ${r.model}` : `queued to start now on ${r.vendor} ${r.model}`}`);
     }
     case 'wait-reset': {
