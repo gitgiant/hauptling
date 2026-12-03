@@ -578,6 +578,7 @@ Order: counters and quiet events, delegator rotation, worker rotation.
 
 ## Open
 
+- **Split `src/core.mjs` further** (todo, 2026-12-02): every task lands in it (~6000 lines), so parallel PRs conflict there; the next architecture review should target its queue/spawn and rules/watcher parts (see "Cheap rebases").
 - **agy session on unpark**: where agy keeps conversations (and whether `agy --conversation <id>` resumes one copied into another slot) is unknown, so a parked agy worker unparks fresh (PRD "Parking").
 - Refresh token rotation (a refresh returns a new refresh token and invalidates the old one, so a second copy of a credential file gets silently signed out):
   - **Claude: yes** (reported 2026-11-24, not yet observed on a slot). Refreshes on a 401 and proactively up to 5 min before expiry; reusing an old refresh token fails with `invalid_grant`.
@@ -1203,3 +1204,11 @@ Decided by the user, 2026-12-02. A worker blocked mid-task keeps its container, 
 - **Back when answered:** an answer, reply or mail to it, a sign-in, or the window's reset (reset-aware balancing) unparks it with its session, ahead of new tasks; a reset may move it to another vendor only if it hadn't started editing (no commits, clean tree), otherwise it waits for its own vendor.
 - **Shown:** it joins Needs you when the block is the user's (login, trust, question to the user, permission); a delegator's unanswered question follows the 20-minute escalation.
 - Not parked: stalled, quiet or background-work causes (the worker may still be busy), and paused workers (they already give way).
+
+## Cheap rebases (2026-12-02)
+
+Decided by the user, 2026-12-02. A conflicting merge woke the implementer, which resumed its whole session to fix a few lines: codex rebases cost 34–76 points of its 5 h window each (4–7.5M input tokens, mostly cached). Today's conflicts were mechanical: PRD.md sections appended by both sides, and import lists in `src/core.mjs` edited by both.
+
+1. **Mechanical resolution by the broker (no tokens):** `PRD.md merge=union` in `.gitattributes` (PRD sections are only appended); in the broker's own rebase, a conflict hunk where both sides only added lines to an import list (or another append-only block, listed per repo as `unionGlobs` in hauptling.json) keeps both sides' lines. The result is pushed and gated as today; a failing gate goes to step 2.
+2. **A fresh rebaser instead of the implementer:** a conflict the broker can't resolve goes to a fresh, cheap worker on the task's branch: local first (free), else tier 1 by the balancer. Its brief: the conflict hunks, both PRs' descriptions with their "Decisions and why" notes, and how to test; it resolves, runs the touched tests and reports. It counts as rework (skips `max_agents`). The implementer is woken only if the rebaser reports it can't resolve, or the gate fails twice after its resolution.
+- Shown: the merge line says which resolved it (union, rebaser `<id>`, implementer); spend lines count the rebaser to the task.
