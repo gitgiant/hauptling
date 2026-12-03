@@ -4,6 +4,7 @@
 - Last recorded image `3b30f2bef404` and broker restart at `e0eee70` (2026-12-01). Satellites did not restart.
 - Skill changes wait for `setup --no-host --no-login`. Never run live: Flows v1, test loop 1, Leaner sessions A, C, Factory 1–4.
 - Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
+- CLI papercuts: done — `plan retry` on waiting task replaces agent, `--help` on all commands, difficulty test fixed.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Start progress, favicon.
