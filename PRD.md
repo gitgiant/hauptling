@@ -1262,3 +1262,8 @@ Decided by the user, 2026-12-03, from today's eight local workers (items numbere
 - **(4) Escalate only to headroom:** an escalation picks a paid vendor that fits now (fits-until-reset); with none, the task stays local and starts fresh with a handoff note from its branch (one such retry; then it waits for the earliest reset as any queued task). It never moves back to local by placement after being escalated from it (seen: escalated to codex in reserve, then renamed straight back to local).
 - **(5) `start-now` counts local:** a free local endpoint is an eligible target for tasks local may take (tier ≤ 1, as placement does), named on the button.
 - **(8) Measure local workers:** per local task: turns per round, tool calls, re-reads, serial-read streaks, input tokens (cached/uncached), peak context tokens, wall time, gate rounds, escalated or merged. `hauptling local stats` lists them with medians (before/after the pi harness, #127), and the dashboard's detail pane shows the task's line. Peak context informs whether `--parallel 2` (half context per slot) would fit.
+
+### Timing-sensitive gate tests (2026-12-03)
+
+- Decided while building: map and review tests wait for the specific start, gate job or completion they rely on, with a bounded timeout. The shared fixed-delay fixture stays available to other suites.
+- The turn-budget fixture dates synthetic turns against the recorded review-round boundary. The busy-broker fixture forces the first health probe to fail after the stall so success proves the client retried.
