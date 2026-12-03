@@ -629,7 +629,13 @@ function markCurrent(b) {
 
 /** With satellites joined (the board has `hosts`): a small muted chip naming the agent's host; none otherwise. */
 function hostChip(a) {
-  return state.board?.hosts ? h('span', { class: 'chip host', title: a.host_state ? `host ${a.host_state}` : `runs on ${a.host}`, text: a.host }) : null;
+  if (!state.board?.hosts) return null;
+  const info = state.board.hosts.find(x => x.name === a.host);
+  const paused = Boolean(info?.paused);
+  const title = a.host_state
+    ? `host ${a.host_state}${paused ? ' (paused)' : ''}`
+    : paused ? `${a.host} is paused: no new placements` : `runs on ${a.host}`;
+  return h('span', { class: `chip host${paused ? ' paused' : ''}`, title, text: paused ? `${a.host} · paused` : a.host });
 }
 function copyIdButton(id) {
   return h('button', {
@@ -1378,7 +1384,8 @@ async function loadUsage() {
           v.waiting > 0 ? h('span', { class: 'chip vwait', text: `waiting: ${v.waiting}` }) : null,
           ...(v.unused || []).map(u => h('span', { class: 'chip vunused', title: `Unused headroom above reserve resets soon (${u.pts} pts)` }, `unused ${u.pts} · `, cdSpan(u.resets_at)))) : null,
         freshness(v),
-        (v.hosts || []).map(x => h('div', { class: 'hostusage' }, h('span', { class: 'chip host', title: x.online ? 'online' : 'offline: last reading', text: x.host }),
+        (v.hosts || []).map(x => h('div', { class: 'hostusage' },
+          h('span', { class: `chip host${x.paused ? ' paused' : ''}`, title: x.paused ? (x.online ? 'paused: no new placements' : 'offline · paused: last reading') : (x.online ? 'online' : 'offline: last reading'), text: x.paused ? `${x.host} · paused` : x.host }),
           meters(x.limits, v.vendor))),
         v.key && !v.budget && !v.up_to ? null : h('details', { class: 'slots', open: signed < v.slots.length },
           h('summary', { text: 'Sign-ins' }),
@@ -1500,14 +1507,24 @@ function renderHosts(hosts) {
       h('thead', {}, h('tr', {}, ['host', 'state', 'last seen', 'signed in', 'free slots', 'GPU', 'workers', ''].map(t => h('th', { text: t })))),
       h('tbody', {}, hosts.map(x => h('tr', {},
         h('td', { class: 'mono', text: x.name }),
-        h('td', { class: x.revoked ? 'no' : x.online ? 'ok' : 'no', text: x.revoked ? 'revoked' : x.online ? 'online' : x.lost ? 'lost' : 'offline' }),
+        h('td', {
+          class: x.revoked ? 'no' : !x.online ? 'no' : x.paused ? 'warn' : 'ok',
+          text: x.revoked ? 'revoked' : !x.online ? (x.lost ? 'lost' : x.paused ? 'offline · paused' : 'offline') : x.paused ? 'paused' : 'online',
+        }),
         h('td', { title: x.lastSeen ? clock(x.lastSeen) : '', text: x.lastSeen ? `${ago(x.lastSeen)} ago` : 'never' }),
         h('td', { class: 'mono', text: list(x.vendors) }),
         h('td', { class: 'mono', text: list(x.free) }),
         h('td', { text: x.gpu == null ? '?' : x.gpu ? 'yes' : 'no' }),
         h('td', { class: 'num', title: x.pendingCommands ? `${x.pendingCommands} command(s) waiting for it` : '', text: `${x.workers}/${x.maxWorkers ?? '?'}${x.pendingCommands ? ` · ${x.pendingCommands} queued` : ''}` }),
-        h('td', {}, x.revoked ? null : h('button', { class: 'danger', title: x.revoke,
-          onclick: () => confirm(`Revoke ${x.name}? Its key stops working at once; to come back it must join again with a new token.`) && act('satellite.revoke', { host: x.name }, `${x.name} revoked`).then(loadUsage) }, 'Revoke')))))),
+        h('td', {}, x.revoked ? null : [
+          h('button', {
+            title: x.paused ? `hauptling satellite resume ${x.name}` : `hauptling satellite pause ${x.name}`,
+            onclick: () => act(x.paused ? 'satellite.resume' : 'satellite.pause', { host: x.name }, `${x.name} ${x.paused ? 'resumed' : 'paused'}`).then(loadUsage),
+          }, x.paused ? 'Resume' : 'Pause'),
+          ' ',
+          h('button', { class: 'danger', title: x.revoke,
+            onclick: () => confirm(`Revoke ${x.name}? Its key stops working at once; to come back it must join again with a new token.`) && act('satellite.revoke', { host: x.name }, `${x.name} revoked`).then(loadUsage) }, 'Revoke'),
+        ]))))),
     h('div', { class: 'addhost' }, h('button', { onclick: addHost }, 'Add host'), h('div', { id: 'joinline' })));
 }
 async function addHost() {

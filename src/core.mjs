@@ -165,6 +165,8 @@ const QUIET_KINDS = new Set([
   'gate-cpu-passed',
   'gate-failed',
   'held',
+  'host-paused',
+  'host-resumed',
   'killed',
   'map-leftovers',
   'map-started',
@@ -1271,6 +1273,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (repo && !githubSlug(repo)) throw new Error(`${repo} is a local path: local repos run on the hub only (satellites clone from GitHub)`);
     return h;
   }
+  /** Single gate for every placement path: whether `hostName` accepts new work (agents, gates, host tests, unparks). */
+  const hostAcceptsWork = (hostName) => !hostName || hostName === 'hub' || Boolean(hub?.acceptsWork(hostName));
   /** Agents the hub has placed on a satellite that still hold (or wait there for) a worker. */
   const liveOn = (name, vendor = null, except = null) => db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND (? IS NULL OR vendor = ?) AND ${notIn} AND (${inActive} OR ${A.sql.queued()})`).get(name, vendor, vendor, ids(except)).n;
   /**
@@ -1282,7 +1286,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const pin = a.unpark ? 'hub' : a.want_host || drow.host; // an unparking agent stays on this host (its clone is here)
     const fits = [];
     if (stranded(a)) return fits;
-    if ((!pin || pin === 'hub') && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers()) {
+    if ((!pin || pin === 'hub') && hostAcceptsWork('hub') && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers()) {
       const ready = a.vendor === 'local'
         ? !autoOpts(a)?.paidOnly && localFree(a.model, except, !A.reworkUnpark(a))
         : headroomGated(a) ? roomy(a.vendor, a.model) : startable(a.vendor, a.model);
@@ -1291,6 +1295,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (hub && pin !== 'hub' && githubSlug(a.repo)) {
       for (const h of db.prepare('SELECT name, capabilities FROM hosts WHERE online = 1 AND key_hash IS NOT NULL ORDER BY name').all()) {
         if (pin && pin !== h.name) continue;
+        if (!hostAcceptsWork(h.name)) continue;
         let c = {};
         try { c = JSON.parse(h.capabilities || '{}') || {}; } catch {}
         if (a.gpu && !c.gpu) continue;
@@ -1949,7 +1954,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const gNote = goalEngine.blockerNote(a);
     if (gNote) return gNote;
     const pin = a.unpark ? 'hub' : a.want_host || drow.host;
-    if ((pin && pin !== 'hub') || headroomNote(a)) return null;
+    if (pin && pin !== 'hub') return !hostAcceptsWork(pin) && hub?.isPaused(pin) ? `waiting: ${pin} is paused` : null;
+    if (headroomNote(a)) return null;
     if (stranded(a)) return `waiting: ${a.vendor} is disabled; it moves when an enabled vendor can take it`;
     const holders = (vendor) => db.prepare(`SELECT id, slot FROM agents WHERE slot IS NOT NULL AND host = 'hub' AND (? IS NULL OR vendor = ?) AND ${inActive} ORDER BY slot, id`).all(vendor, vendor);
     if (workerCount() >= maxWorkers()) return `waiting for a free worker (maxWorkers ${maxWorkers()}, busy: ${holders(null).map(w => w.id).join(', ')})`;
@@ -2866,6 +2872,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** The test-job queue (src/test-queue.mjs): core requests and cancels jobs and hears each finished one in `testDone`. */
   const tests = createTestQueue({
     db, host, log, bus, cfg, agentRow, github, satellite, hub,
+    hostAcceptsWork,
     cloneUrl: (a) => cloneUrl(a), baseConfig: (repo, base) => baseConfig(repo, base), remote: (a, type, body) => remote(a, type, body),
     result: (t, report) => testDone(t, report),
     roundDue: (a, round) => {
@@ -3284,7 +3291,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvDel(db, `watch:${id}`);
     kvDel(db, `peer-woken:${id}`);
     if (cur?.role === 'impl' && (A.reportedRunning(cur) || A.pausedReported(cur)) && !fixWaking.has(id) && !compacting.has(id)) kvSet(db, `fix-wake:${id}`, JSON.stringify({ why }));
-    if (A.parked(cur)) { if (Object.keys(fields).length) update(id, fields); unpark(cur, why); return; }
+    if (A.parked(cur)) {
+      if (Object.keys(fields).length) update(id, fields);
+      if (cur.host !== 'hub' && hub && !hostAcceptsWork(cur.host) && hub.isPaused(cur.host)) return;
+      unpark(cur, why);
+      return;
+    }
     if (A.unparking(cur)) { if (Object.keys(fields).length) update(id, fields); return; } // already coming back
     if (A.restarting(cur) || A.pausedQueued(cur)) { if (Object.keys(fields).length) update(id, fields); return; }
     // Paused: back at work, still paused. Paused while parked, it is unparked when unpaused.
@@ -3451,6 +3463,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const r of sent) {
       const a = agentRow(r);
       if (a && a.host !== 'hub' && hub) {
+        if (!hostAcceptsWork(a.host) && hub.isPaused(a.host) && (A.parked(a) || A.parkedBlocked(a))) {
+          log(`hub ${a.host} paused: deferred mail for parked ${r}`);
+          continue;
+        }
         db.prepare('UPDATE mail SET seen_at = ? WHERE recipient = ? AND seen_at IS NULL').run(now(), r);
         hub.command(a.host, 'mail', { agent: r, from, text, worker });
       } else {
@@ -5734,8 +5750,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (q.answered_at) return { already: q.answer };
     const value = text ?? JSON.parse(q.choices)[Number(choice)];
     if (value == null) throw new Error('No such choice');
-    db.prepare('UPDATE asks SET answer = ?, answered_at = ? WHERE id = ?').run(String(value), now(), q.id);
     const a = agentRow(q.agent);
+    if (a.host !== 'hub' && hub && !hostAcceptsWork(a.host) && hub.isPaused(a.host) && (A.parked(a) || A.parkedBlocked(a))) {
+      throw new Error(`${a.host} is paused: cannot unpark ${a.id} while ${a.host} is paused`);
+    }
+    db.prepare('UPDATE asks SET answer = ?, answered_at = ? WHERE id = ?').run(String(value), now(), q.id);
     if (a.host !== 'hub' && hub) return { answered: value, ...(await remote(a, 'answer', { agent: a.id, ask: q.remote_id, text: String(value) })) };
     if (A.blockedRunning(a)) {
       agents.work(a.id);
@@ -5753,7 +5772,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const a = mustAgent(agent);
     const open = db.prepare('SELECT id FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1').get(a.id);
     if (open) return answer({ ask: open.id, text: bounded(text, 250, 'Reply') });
-    if (a.host !== 'hub' && hub) return remote(a, 'reply', { agent: a.id, text });
+    if (a.host !== 'hub' && hub) {
+      if (!hostAcceptsWork(a.host) && hub.isPaused(a.host) && (A.parked(a) || A.parkedBlocked(a))) {
+        throw new Error(`${a.host} is paused: cannot unpark ${a.id} while ${a.host} is paused`);
+      }
+      return remote(a, 'reply', { agent: a.id, text });
+    }
     return { sent: await sendMail('user', a.id, text) };
   }
 
@@ -7145,6 +7169,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const onItsHost = (name, local) => async (args, who) => {
     const a = args?.agent ? mustAgent(args.agent) : null;
     if (!a || a.host === 'hub' || !hub) return local(args, who);
+    const needsLaunch = name === 'restart'
+      || (name === 'unpause' && A.paused(a) && !A.frozen(a) && !A.pausedReported(a) && !A.pausedBlocked(a));
+    if (needsLaunch && !hostAcceptsWork(a.host) && hub.isPaused(a.host)) {
+      throw new Error(`${a.host} is paused: cannot ${name === 'restart' ? 'restart' : 'unpark'} ${a.id} while ${a.host} is paused`);
+    }
     const r = await remote(a, HOST_CMDS[name], { agent: a.id });
     if (name === 'kill' && r?.queued && !A.ended(agentRow(a.id))) {
       // Frees the delegator's place now; the satellite stops the worker when it is back.
@@ -7383,6 +7412,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'slots.set': ({ slots: s }) => { kvSet(db, 'slots', JSON.stringify(s)); return s; },
     'hub.token': () => mustHub().issueToken(),
     'satellite.list': () => mustHub().list(),
+    'satellite.pause': (a) => mustHub().pause(a),
+    'satellite.resume': (a) => mustHub().resume(a),
     'satellite.revoke': (a) => mustHub().revoke(a),
     'host.stats': ({ host: h = null, res = '5s', limit = null } = {}) => {
       if (!hostStats) return h ? { host: String(h).toLowerCase(), res, latest: null, history: [] } : { res, hosts: {} };
@@ -7428,7 +7459,27 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return hub?.authenticate(tok, hostHeader) || null;
   }
 
-  hub?.bind({ receive, onState: placeSoon, onResult: commandDone, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
+  /** Delivers mail deferred for parked agents on a satellite while that host was paused. */
+  function flushPausedHostMail(hostName) {
+    const rows = db.prepare(`SELECT m.id, m.recipient, m.sender, m.text FROM mail m JOIN agents a ON a.id = m.recipient
+      WHERE a.host = ? AND NOT ${A.sql.ended('a')} AND m.seen_at IS NULL ORDER BY m.id`).all(hostName);
+    if (!rows.length) return;
+    const at = now();
+    const mark = db.prepare('UPDATE mail SET seen_at = ? WHERE id = ?');
+    for (const m of rows) {
+      mark.run(at, m.id);
+      hub.command(hostName, 'mail', { agent: m.recipient, from: m.sender, text: m.text, worker: Boolean(agentRow(m.sender)) });
+    }
+  }
+  function hostPauseChanged(hostName, paused) {
+    bus.emit('agents');
+    if (!paused) {
+      flushPausedHostMail(hostName);
+      placeSoon();
+    }
+  }
+
+  hub?.bind({ receive, onState: placeSoon, onResult: commandDone, onPause: hostPauseChanged, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
   if (satellite) tests.sync();
 
   return { call, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels };

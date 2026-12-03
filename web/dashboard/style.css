@@ -321,7 +321,7 @@ details.slots > summary { cursor: pointer; font-size: 12px; color: var(--muted);
 .acct { display: grid; gap: .3rem; }
 /* Two meters per row: the label takes its own line, so the bar keeps its width in a narrow card. */
 .metergrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem .75rem; }
-.ok { color: var(--ok); } .no { color: var(--bad); }
+.ok { color: var(--ok); } .no { color: var(--bad); } .warn { color: var(--warn); }
 .meter { display: grid; grid-template-columns: 2.6rem 1fr 3.2rem; gap: .4rem; align-items: center; font-size: 12px; color: var(--muted); }
 .meter.wide { grid-template-columns: 7.2rem 1fr 3.2rem; }
 .metergrid .meter { grid-template-columns: 1fr auto; }
@@ -399,6 +399,7 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
 
 /* Several hosts (part 3): host chips, agents on an offline host, the Hosts panel. */
 .chip.host { color: var(--muted); font-size: 11px; border-color: color-mix(in srgb, var(--muted) 40%, transparent); }
+.chip.host.paused { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
 .dot.host-offline, .dot.host-lost { background: var(--muted); opacity: .45; border: none; animation: none; }
 .dhead .hosthint { margin: .4rem 0 0; }
 .hostusage { display: grid; gap: .3rem; border-top: 1px dashed var(--line); padding-top: .4rem; }

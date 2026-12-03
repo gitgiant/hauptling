@@ -145,6 +145,7 @@ Setup:
   hub token                                one-time join token for a satellite (15 min)
   satellite join HUB_URL TOKEN [--name H]  make this host a satellite of the hub (then \`broker restart\`)
   satellite list | satellite revoke HOST   on the hub: joined satellites; cut one off
+  satellite pause|resume HOST              on the hub: stop/resume new placements on a satellite (running work finishes)
   satellite status                         on a satellite: which hub it is joined to
 Internal: hook VENDOR EVENT, prepare VENDOR DIR, usage VENDOR (status line), egress, test-exec`;
 
@@ -254,17 +255,27 @@ async function main() {
         return out(s ? `satellite ${s.host} of ${s.hub} (joined ${s.joinedAt}); the link's state is in ~/.hauptling/broker.log` : 'Not a satellite (this host is a hub).');
       }
       if (sub === 'revoke') { const r = await call('satellite.revoke', { host: args._[1] }); return out(`${r.host}: key revoked; it can join again with a new \`hauptling hub token\`.`); }
+      if (sub === 'pause') {
+        const r = await call('satellite.pause', { host: args._[1] });
+        return out(r.changed ? `${r.host}: paused (no new placements; running work finishes).` : `${r.host}: already paused.`);
+      }
+      if (sub === 'resume') {
+        const r = await call('satellite.resume', { host: args._[1] });
+        return out(r.changed ? `${r.host}: resumed (accepting new placements).` : `${r.host}: already accepting placements.`);
+      }
       if (sub === 'list' || !sub) {
         const hosts = await call('satellite.list');
         if (!hosts.length) return out('No satellites. `hauptling hub token` starts a join.');
         return out(hosts.map(h => {
           const c = h.capabilities || {};
           const vendors = Object.entries(c.vendors || {}).map(([v, s]) => `${v} ${c.free?.[v] ?? '?'}/${s.length} free`).join(', ') || 'no sign-ins';
-          const state = h.revoked ? 'revoked' : h.online ? 'online' : `offline${h.offlineSince ? ` since ${h.offlineSince}` : ''}`;
+          const state = h.revoked ? 'revoked'
+            : !h.online ? `offline${h.paused ? ', paused' : ''}${h.offlineSince ? ` since ${h.offlineSince}` : ''}`
+            : h.paused ? 'paused' : 'online';
           return `${h.name.padEnd(16)} ${state.padEnd(10)} ${vendors}${c.gpu ? ', GPU' : ''}; ${h.agents} agents; last seen ${h.lastSeen || 'never'}`;
         }).join('\n'));
       }
-      throw new Error('satellite join|list|revoke|status');
+      throw new Error('satellite join|list|pause|resume|revoke|status');
     }
     case 'delegator': {
       if (args._[0] === 'end') { const r = await call('delegator.end', { delegator: args.delegator }); return out(`Delegator ${r.delegator} ended.`); }

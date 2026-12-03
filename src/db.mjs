@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS host_usage (
 CREATE TABLE IF NOT EXISTS hosts (
   name TEXT PRIMARY KEY, key_hash TEXT UNIQUE, created_at TEXT NOT NULL, last_seen INTEGER,
   online INTEGER NOT NULL DEFAULT 0, offline_since INTEGER, lost_at INTEGER, capabilities TEXT,
-  last_seq INTEGER NOT NULL DEFAULT 0
+  last_seq INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS join_tokens (hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, used_at INTEGER);
 -- On a satellite: events the hub hasn't acknowledged yet. AUTOINCREMENT so an id is never reused.
@@ -329,6 +329,8 @@ const ADDED_COLUMNS = [
   ['agents', ['container TEXT']],
   // Lean fix rounds (PRD "Lean fix rounds"): fix-round wakes recorded on ended agents, JSON [{at, mode, reason?, context_before?, context_after?}].
   ['agent_metrics', ["fix_wakes TEXT NOT NULL DEFAULT '[]'"]],
+  // Paused host (PRD "Host stats and satellite roles" → "Paused host"): no new placements on a paused satellite.
+  ['hosts', ['paused INTEGER NOT NULL DEFAULT 0']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
