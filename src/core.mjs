@@ -22,7 +22,7 @@ import { detectAgyPlan, difficultyTier, findUnusedHeadroom, formatCountdown, for
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
-import { mainRedNote } from './affected.mjs';
+import { mainRedNote, mainRunOutcome } from './affected.mjs';
 import { SESSION_RE } from './delegators.mjs';
 import { WORKER_MIN_CTX, withLocalVendor, workerLocalEnv } from './local.mjs';
 import { localRelevantContext } from './pi/brief-context.mjs';
@@ -3000,12 +3000,16 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     else update(a.id, { ...STARTED, base: cur.base || a.base });
     return false;
   }
-  /** A merge into the repo's default branch queues a full run on it at low priority (PRD "[main-red]"). */
-  async function mainRun(a) {
+  /**
+   * A merge into the repo's default branch queues a full run on it at low priority (PRD "[main-red]"). `sha` is the
+   * commit that landed on the base branch (a squash merge's or a merge commit's), never the PR head: that may be gone.
+   */
+  async function mainRun(a, sha) {
     // A stacked merge into another branch is not main; an unknown default branch (no origin/HEAD) counts as main.
     const trunk = await clone.defaultBranch(a).catch(() => null);
     if (trunk && trunk !== a.base) return;
-    tests.request({ agent: a.id, requester: 'hauptling', sha: a.sha, branch: a.base, purpose: 'main' });
+    if (!sha) { log(`main run ${a.id}: no merge commit to test on ${a.base}`); return; }
+    tests.request({ agent: a.id, requester: 'hauptling', sha, branch: a.base, purpose: 'main' });
   }
   /** The base branch: the row's, else the clone's default branch (a start cut short before it was recorded). */
   async function baseOf(a) {
@@ -3151,7 +3155,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (t.purpose === 'main') {
       // A full run on main after a merge (PRD "Test audit and a leaner gate"): a failure is raised to the delegator.
       const a = t.agent ? agentRow(t.agent) : null;
-      if (a && report.status !== 'pass') emit(a.delegator, a.id, 'main-red', mainRedNote({ repo: t.repo, branch: t.branch, sha: t.sha, job: id, summary: gateSummary(report) }), now(), { wake: true, sha: t.sha, job: id });
+      const outcome = mainRunOutcome(report);
+      if (a && outcome === 'error') log(`main run ${id} on ${String(t.sha).slice(0, 8)} did not test: ${report.notes || report.status}`);
+      if (a && outcome === 'red') emit(a.delegator, a.id, 'main-red', mainRedNote({ repo: t.repo, branch: t.branch, sha: t.sha, job: id, summary: gateSummary(report) }), now(), { wake: true, sha: t.sha, job: id });
     }
     if (t.purpose === 'gate' && t.agent) {
       // The job is done and can't be reported again: a gate that breaks here would leave the worker waiting with no one told.
@@ -3998,7 +4004,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     reportHeld: (a) => reportHeld(a), headMoved: (a, head) => headMoved(a, head), unreadNote: (a) => unreadNote(a),
     emitUnread: (a, note) => emitUnread(a, note), cleanup: (a, state) => cleanup(a, state), reworkAgent: (id, why) => reworkAgent(id, why),
     rebaseReported: (a) => rebaseReported(a), conflictResolvedBy: (id) => conflictResolvedBy(id), conflictBy: (id, by) => conflictBy(id, by),
-    gateResult: (a, t, r) => gateResult(a, t, r), testGet: (x) => tests.get(x), poll: () => poll(), mainRun: (a) => mainRun(a).catch(e => log(`main run ${a.id}: ${e.message}`)),
+    gateResult: (a, t, r) => gateResult(a, t, r), testGet: (x) => tests.get(x), poll: () => poll(), mainRun: (a, sha) => mainRun(a, sha).catch(e => log(`main run ${a.id}: ${e.message}`)),
     targets: mergeTargets({ clone, repoClone, github, slug: (a) => githubSlug(a.repo) }),
   });
 
@@ -7583,7 +7589,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           await lifecycle(a.id, async current => {
             const note = state === 'merged' ? unreadNote(current) : null;
             const resolvedBy = state === 'merged' ? conflictResolvedBy(a.id) : null;
-            if (state === 'merged') mainRun(current).catch(e => log(`main run ${current.id}: ${e.message}`));
+            if (state === 'merged') mainRun(current, pr.mergeCommit?.oid).catch(e => log(`main run ${current.id}: ${e.message}`));
             await cleanup(current, state, { resumeQueue: false });
             const message = state === 'merged' ? `merged: ${a.pr_url}${resolvedBy ? ` (conflict resolved by ${resolvedBy})` : ''}` : 'PR closed without merge';
             emit(a.delegator, a.id, state, `${a.id} ${message}`, now(), { ...(resolvedBy ? { resolvedBy } : {}) });

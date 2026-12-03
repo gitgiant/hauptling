@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GATE_FULL_ON, buildGraph, listCode, mainRedNote, resolveSpec, selectTests } from '../src/affected.mjs';
+import { GATE_FULL_ON, buildGraph, listCode, mainRedNote, mainRunOutcome, resolveSpec, selectTests } from '../src/affected.mjs';
 import { gateSelect } from '../src/runner.mjs';
 
 /** A graph from a { file: source } map. */
@@ -90,6 +90,14 @@ test('gateFullOn: a configured file or directory (trailing /) runs the full suit
   assert.equal(selectTests({ changed: ['src/leaf.mjs'], graph: g, gateFullOn: ['src/'] }).full, true);
   assert.equal(selectTests({ changed: ['src/a.mjs'], graph: g, gateFullOn: [] }).full, false, 'an empty list leaves a to the import graph');
   assert.equal(selectTests({ changed: ['src/a.mjs'], graph: g }).full, false, 'the default list does not name a');
+});
+
+test('a full run on main: red only when tests ran and some failed; a checkout error or no tests is an error to log', () => {
+  assert.equal(mainRunOutcome({ status: 'pass', passed: 3, failed: 0, skipped: 0 }), 'pass');
+  assert.equal(mainRunOutcome({ status: 'fail', passed: 2, failed: 1, skipped: 0 }), 'red');
+  assert.equal(mainRunOutcome({ status: 'error', passed: 0, failed: 0, skipped: 0, notes: 'checkout failed: reference is not a tree' }), 'error');
+  assert.equal(mainRunOutcome({ status: 'fail', passed: 0, failed: 0, skipped: 0 }), 'error', 'a run with no tests is not red');
+  assert.equal(mainRunOutcome({ status: 'pass', passed: 0, failed: 0, skipped: 0 }), 'error');
 });
 
 test('[main-red] note: the repo, branch, commit, what ran and the job to read', () => {

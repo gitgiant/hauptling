@@ -106,6 +106,15 @@ export function selectTests({ changed, graph, gateFullOn = GATE_FULL_ON }) {
   return { full: false, tests: [...tests].sort(), selected: `gate: ${tests.size} of ${all} files` };
 }
 
+/**
+ * What a full run on main came to: 'pass'; 'red' (tests ran and some failed); 'error' (it did not check out, or ran
+ * no tests, so nothing was learned about main: logged, not raised as `[main-red]`).
+ */
+export function mainRunOutcome(report) {
+  if (report.status === 'error' || (report.passed || 0) + (report.failed || 0) + (report.skipped || 0) === 0) return 'error';
+  return report.status === 'pass' ? 'pass' : 'red';
+}
+
 /** The `[main-red]` note for a failed full run on main: what failed, and the job to read. */
 export function mainRedNote({ repo, branch, sha, job, summary }) {
   return `[main-red] ${repo} ${branch || 'main'} at ${String(sha).slice(0, 8)}: full suite ${summary}; \`hauptling test get ${job}\``;
