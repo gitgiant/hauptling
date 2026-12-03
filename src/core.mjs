@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, reportSpendLine, spendMark, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
-import { detectAgyPlan, difficultyTier, findUnusedHeadroom, formatResetWait, formatScores, formatUseIt, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, resetClock as clock, scorePool } from './balance.mjs';
+import { detectAgyPlan, difficultyTier, findUnusedHeadroom, formatCountdown, formatResetWait, formatScores, formatUseIt, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, resetClock as clock, scorePool } from './balance.mjs';
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
@@ -768,20 +768,41 @@ ${common} Keep the session open afterwards: CI failures and review notes arrive 
 
   /** The verdict before the round `impl` is in now, or null in its first judged round. */
   const previousReview = (impl) => db.prepare('SELECT * FROM reviews WHERE agent = ? AND round < ? ORDER BY id DESC LIMIT 1').get(impl.id, impl.review_round || 1);
+  const handedOverRound = (a, impl) => kvGet(db, `review-handover:${a.id}`) === String(impl.review_round);
+
+  function roundVerdict(review) {
+    const findings = JSON.parse(review.findings || '[]').map((f, i) => `${i + 1}. ${f.severity}${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}`);
+    return `## Round ${review.round} verdict (on ${review.sha.slice(0, 8)}): ${review.verdict === 'approve' ? 'approved' : 'changes requested'}
+
+${review.summary || '(no summary)'}${findings.length ? `\n\n${findings.join('\n')}` : ''}`;
+  }
+
+  function reviewHistory(impl) {
+    const rounds = db.prepare('SELECT * FROM reviews WHERE agent = ? AND round < ? ORDER BY id').all(impl.id, impl.review_round);
+    const report = db.prepare(`SELECT text FROM events WHERE agent = ? AND kind = 'report' AND at >= ? AND at <= ?
+      ORDER BY id DESC LIMIT 1`);
+    return rounds.map((review, i) => {
+      const next = rounds[i + 1];
+      const reply = next
+        ? report.get(impl.id, review.at, next.at)?.text.split('\n  spent:')[0].replace(/^[^\n]*?: /, '')
+        : impl.report;
+      return `${roundVerdict(review)}\n\n### Implementer's reply to round ${review.round}\n\n${reply?.trim() || '(none stored)'}`;
+    }).join('\n\n');
+  }
   /**
    * The brief of a later round, for a reviewer started fresh (PRD "Lean review rounds"): the task, the last verdict,
    * the implementer's report since, and only the change since the reviewed commit. `full`: the whole change's range.
    */
   function roundBrief(a, impl, prev, full) {
     const ctx = a.ctx;
+    const handover = handedOverRound(a, impl);
     const last = prev.sha.slice(0, 12);
-    const range = ctx?.range || `${last}..HEAD`;
+    const range = ctx?.range || (handover ? full : `${last}..HEAD`);
     const since = !ctx || ctx.since;
-    const findings = JSON.parse(prev.findings || '[]').map((f, i) => `${i + 1}. ${f.severity}${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}`);
     return `# Review round ${impl.review_round}: ${a.title.replace(/^Review: /, '')}
 
 You are the adversarial reviewer of another worker's change: ${impl.id} on branch ${impl.branch}, base ${a.base}. Your clone is checked out at its new head ${String(impl.sha).slice(0, 8)}. Earlier rounds ran in other sessions; this brief carries what they left. Don't fix anything: don't edit files, commit or push.
-- ${since ? `Review only \`git diff ${last}..HEAD\` (the change since the last reviewed commit ${last})` : `The last reviewed commit ${last} is not behind this head (rebased, or nothing new): review \`git diff ${range}\``}, then confirm that each earlier finding below is fixed. Don't review the rest again (the whole change: \`git diff ${full}\`).
+- ${handover ? `Verify that the earlier findings below were addressed, using the implementer's replies, then review the new head with \`git diff ${full}\`.` : `${since ? `Review only \`git diff ${last}..HEAD\` (the change since the last reviewed commit ${last})` : `The last reviewed commit ${last} is not behind this head (rebased, or nothing new): review \`git diff ${range}\``}, then confirm that each earlier finding below is fixed. Don't review the rest again (the whole change: \`git diff ${full}\`).`}
 - Judge design and behaviour against the task brief; the review facts below are already checked (\`hauptling review facts\` refreshes them).
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
 - Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "high", "text": "what is wrong and why"}] (severity high, medium or low), then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for problems worth a fix round, not for taste.
@@ -795,13 +816,7 @@ ${BATCH_RULES}
 
 ${a.brief.trim()}
 
-## Round ${prev.round} verdict (on ${prev.sha.slice(0, 8)}): ${prev.verdict === 'approve' ? 'approved' : 'changes requested'}
-
-${prev.summary || '(no summary)'}${findings.length ? `\n\n${findings.join('\n')}` : ''}
-
-## The implementer's report since
-
-${String(impl.report || '').trim() || '(none)'}
+${handover ? reviewHistory(impl) : `${roundVerdict(prev)}\n\n## The implementer's report since\n\n${String(impl.report || '').trim() || '(none)'}`}
 
 ## Review facts
 
@@ -1343,6 +1358,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         for (const q of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' ORDER BY ${A.sql.queueOrder()}`).all(d)) {
           if (manualResetWait(q)) continue;
           if (atCap && !A.reworkUnpark(q)) continue;
+          const handover = handoverReview(q, room, drow, hubGpu);
+          if (handover) { ({ a, place } = handover); break; }
           if (goalEngine.pointsCapped(q, room)) {
             const moved = !rescore || headroomGated(q) ? pointsRevendor(q, room, drow, hubGpu) : null;
             if (moved) { ({ a, place } = moved); break; }
@@ -1440,10 +1457,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** May a worker of this vendor (running `model`) start now? API billing ignores the plan windows. */
   const roomy = (vendor, model) => (vendor === 'local' ? localFree(model) : !refused(vendor, model) && (billingFor(vendor, model) === 'api' || (headroom(vendor, model) && planSignedIn(vendor, model))));
   const localReviewer = (a) => a?.role === 'review' && agentRow(a.depends_on)?.vendor === 'local';
+  function returningReviewer(a) {
+    if (a?.role !== 'review' || !a.dir) return null;
+    const impl = agentRow(a.depends_on);
+    return impl?.reviewer === a.id && impl.review_round >= 2 && impl.review_state === 'reviewing' ? impl : null;
+  }
   const localReviewOpts = { tier: 1, allowTier: true, effort: 'low' };
-  const autoOpts = (a) => json(a?.auto, null) || (localReviewer(a) ? localReviewOpts : null);
+  const autoOpts = (a) => json(a?.auto, null) || (localReviewer(a) || returningReviewer(a) ? localReviewOpts : null);
   /** True for unpinned and non-forced pinned spawns (both are held by reserve / re-scored at start); false for forced or unparking. */
-  const headroomGated = (a) => localReviewer(a) || (Boolean(a.auto) && (!a.unpark || autoOpts(a)?.quota));
+  const headroomGated = (a) => localReviewer(a) || Boolean(returningReviewer(a)) || (Boolean(a.auto) && (!a.unpark || autoOpts(a)?.quota));
   /** True only for unpinned spawns (not explicit pins or forced spawns). */
   const isUnpinned = (a) => headroomGated(a) && !autoOpts(a)?.pinned;
   /** Safe effort computation when moving a task to another vendor (e.g. claude --effort high → agy which has no effortArgs). */
@@ -1509,6 +1531,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Evaluates `rankVendors` for a queued agent `a`, returning its ranked candidates and availability. */
   function rankForAgent(a, { room = goalEngine.room(a.delegator), allowLocal = false, except = null, ignoreFit = false, ignoreWait = false } = {}) {
     const cfg = models();
+    if (returningReviewer(a)) return rankReturningReviewer(cfg, a, room, ignoreFit || isStartNow(a));
     if (localReviewer(a)) {
       return rankLocalReview(localReviewModels(cfg, a.dir ? a : null), {
         only: room?.room || null,
@@ -5200,7 +5223,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const full = impl.stack_base ? `${impl.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`;
       // A later round's diff starts at the last reviewed commit, while that is still behind the head.
       const prev = previousReview(impl);
-      const since = Boolean(prev && prev.sha !== impl.sha) && await clone.contains(a, prev.sha);
+      const since = !handedOverRound(a, impl) && Boolean(prev && prev.sha !== impl.sha) && await clone.contains(a, prev.sha);
       const range = since ? `${prev.sha.slice(0, 12)}..HEAD` : full;
       return { diff: await diffFor(a, range), facts: factsNow(a), range, since };
     }
@@ -5466,7 +5489,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return list.filter(m => rank(m) === best).sort((x, y) => price(x) - price(y));
   }
 
-  /** Eligible paid models for a local implementer's review. A returning reviewer keeps its model. */
+  /** Eligible paid models for a local implementer's review or a handover. */
   function localReviewModels(cfg, returning = null) {
     const vendors = Object.fromEntries(Object.entries(cfg.vendors).map(([vendor, v]) => [vendor, {
       ...v,
@@ -5479,6 +5502,36 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   function rankLocalReview(cfg, opts = {}) {
     return rankVendors(balanceOpts({ cfg, ...localReviewOpts, review: true, waitForReserve: true, ...opts }));
+  }
+
+  function rankReturningReviewer(cfg, a, room, ignoreFit = false) {
+    const vendor = cfg.vendors[a.vendor];
+    const current = vendor && { ...vendor, models: (vendor.models || []).filter(m => m.id === a.model) };
+    return rankLocalReview({ ...cfg, vendors: current ? { [a.vendor]: current } : {} }, { only: room?.room || null, ignoreFit });
+  }
+
+  /** Transfers an active round inside the queue's placement transaction. */
+  function handoverReview(a, room, drow, hubGpu) {
+    const impl = returningReviewer(a);
+    if (!impl || changing.has(a.id) || isStartNow(a)) return null;
+    const cfg = models();
+    const nowMs = Date.now();
+    const readyAt = rankReturningReviewer(cfg, a, null).chosen?.fit?.readyAt;
+    if (readyAt == null || readyAt - nowMs <= 30 * 60e3) return null;
+    const { ranked } = rankLocalReview(localReviewModels(cfg), { exclude: [a.vendor], only: room?.room || null });
+    for (const pick of ranked.filter(c => c.available)) {
+      const [place] = placements({ ...a, vendor: pick.vendor, model: pick.model }, drow, hubGpu);
+      if (!place) continue;
+      const next = spawnReviewer(impl, null, pick);
+      kvSet(db, `review-handover:${next.id}`, String(impl.review_round));
+      kvSet(db, `review-turns:${next.id}`, JSON.stringify({ round: impl.review_round, since: null }));
+      kvSet(db, 'rr_vendor', next.vendor);
+      agents.end(a.id, 'handed-off', { idle: 0 });
+      later(`review handover ${a.id}`, () => cleanup(a, 'handed-off'));
+      emit(impl.delegator, impl.id, 'review-handover', `${a.id} → ${next.id} for review round ${impl.review_round}; avoided ${formatCountdown(readyAt, nowMs)} of waiting`, now(), { wake: true, previousReviewer: a.id, reviewer: next.id, round: impl.review_round, waitMs: readyAt - nowMs });
+      return { a: agentRow(next.id), place };
+    }
+    return null;
   }
 
   /**
@@ -5526,11 +5579,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /** A reviewer row for the implementer, queued ahead of its delegator's new tasks (behind unparking agents), on the hub. */
-  function spawnReviewer(a, quotaVendor) {
+  function spawnReviewer(a, quotaVendor, handover = null) {
     const cfg = models();
-    const { vendor, entry, note } = reviewerChoice(cfg, a, quotaVendor);
+    const { vendor, entry, note } = handover || reviewerChoice(cfg, a, quotaVendor);
     // A successor taking over after a verdict is a follow-up round too.
-    const requested = a.vendor === 'local' ? localReviewOpts.effort : undefined;
+    const requested = handover || a.vendor === 'local' ? localReviewOpts.effort : undefined;
     const { model, effort } = roundEffort(cfg, a, { vendor, model: entry.id, effort: effortForMoved(cfg, vendor, entry, requested) });
     const id = `${vendor}_${sanitizeModel(model)}_${hex(3).slice(0, 5)}`;
     const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(a.delegator).n;
@@ -5582,7 +5635,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (verdict === 'changes' && !list.length) throw new Error('Requesting changes needs at least one finding (--file findings.json)');
     const a = agentRow(r.depends_on);
     if (!a || A.ended(a)) throw new Error(`${r.depends_on} has ended: there is nothing left to review. End your turn.`);
-    if (a.review_state !== 'reviewing') throw new Error(`No review of ${a.id} is waiting on you now (it is being fixed, or your verdict is in). End your turn; a new round comes as a message.`);
+    if (a.reviewer !== r.id || a.review_state !== 'reviewing') throw new Error(`No review of ${a.id} is waiting on you now (it is being fixed, or your verdict is in). End your turn; a new round comes as a message.`);
     const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: a.review_sha, verdict, summary: text };
     db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(rev.agent, rev.reviewer, rev.round, rev.sha, verdict, text, JSON.stringify(list), now());

@@ -1392,6 +1392,8 @@ User: "have reviewer give up and give someone else". Revises "Local workers run 
 - With no other vendor fitting, it waits for the earliest reset, as now.
 - The handover is one `[review-handover]` delegator event naming both reviewers and the wait avoided.
 
+**Decided while building.** Use the balancer's projected fit time for the incumbent model. A handover takes the same round and head, and commits only when the successor can take a hub slot. Its brief pairs stored verdicts with the implementer's follow-up reports and uses the full PR diff.
+
 ## Plan dependents after a dependency merged (2026-12-03)
 
 Seen: plan p_d7b504 step `slots` failed at spawn with `'origin/hl/<dep>' is not a commit`. Its dependency had merged and its branch was deleted, and no event reached the delegator.

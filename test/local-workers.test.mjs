@@ -316,12 +316,13 @@ test('start-now names and starts a free local endpoint for an eligible task held
   assert.equal(s.row(started.id).state, 'working');
 });
 
-async function reportAndGate({ core, row }, id) {
+async function reportAndGate({ core, row }, id, text = 'done') {
   const runner = core.authenticate('RUN', 'ADMIN');
-  await core.call('report', { text: 'done' }, core.authenticate(row(id).token, 'ADMIN'));
+  const round = row(id).review_round;
+  await core.call('report', { text }, core.authenticate(row(id).token, 'ADMIN'));
   const job = await waitFor(async () => (await core.call('test.claim', { wait: 0 }, runner)).job, 'report gate');
   assert.equal(job.sha, row(id).sha);
-  assert.equal(row(id).reviewer, null, 'default order runs the gate first');
+  assert.equal(row(id).review_round, round, 'default order runs the gate before the next review round');
   await core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1 } }, runner);
 }
 
@@ -380,6 +381,66 @@ test('a local reviewer waits for paid headroom and starts when a vendor becomes 
   assert.equal(started.vendor, 'claude');
   assert.equal(started.effort, 'low');
 });
+
+for (const [scenario, minutes, alternateUsed, handsOver] of [
+  ['hands over when the wait exceeds 30 minutes', 60, 10, true],
+  ['keeps the reviewer when the wait is within 30 minutes', 30, 10, false],
+  ['keeps the reviewer when every alternate is in reserve', 60, 95, false],
+]) {
+  test(`returning reviewer ${scenario}`, async () => {
+    const s = await setup();
+    const { core, d, row, reading, clones, host, events } = s;
+    const impl = await running(s);
+    await reportAndGate(s, impl);
+    const old = await waitFor(() => {
+      const r = row(row(impl).reviewer);
+      return r?.state === 'working' && r;
+    }, 'first reviewer');
+    const alternate = old.vendor === 'claude' ? 'codex' : 'claude';
+    const asOld = core.authenticate(old.token, 'ADMIN');
+    for (const round of handsOver ? [1, 2] : [1]) {
+      await core.call('review.submit', { verdict: 'changes', summary: `summary ${round}`, findings: [{ severity: 'high', text: `finding ${round}` }] }, asOld);
+      await waitFor(() => row(impl).state === 'working', 'implementer to address findings');
+      clones.commit(impl, { [`reply-${round}.txt`]: `fix for round ${round}` });
+      if (!handsOver || round === 2) {
+        reading(old.vendor, 95, minutes);
+        reading(alternate, alternateUsed, 90);
+      }
+      await reportAndGate(s, impl, `reply to round ${round}`);
+      await waitFor(() => row(impl).review_round === round + 1, 'follow-up review requested');
+      if (handsOver && round === 1) await waitFor(() => row(old.id).state === 'working', 'incumbent to review round two');
+    }
+    await core.startQueued(d, { rescore: true });
+    if (!handsOver) {
+      assert.equal(row(impl).reviewer, old.id);
+      assert.equal(row(old.id).state, 'queued');
+      assert.equal(events('review-handover').length, 0);
+      reading(old.vendor, 10, minutes);
+      await core.startQueued(d);
+      await waitFor(() => row(old.id).state === 'working', 'incumbent to start once it fits');
+      assert.equal(row(impl).reviewer, old.id);
+      return;
+    }
+    const next = await waitFor(() => {
+      const r = row(row(impl).reviewer);
+      return r.id !== old.id && r.state === 'working' && r;
+    }, 'alternate reviewer');
+    assert.equal(next.vendor, alternate);
+    assert.equal(next.effort, 'low');
+    assert.equal(row(impl).review_round, 3);
+    assert.equal(row(old.id).state, 'handed-off');
+    const brief = host.briefs.get(`${next.dir}/.hauptling/brief.md`);
+    assert.match(brief, /Verify that the earlier findings below were addressed.*then review the new head/);
+    assert.match(brief, /## Round 1 verdict[\s\S]*summary 1[\s\S]*finding 1[\s\S]*reply to round 1[\s\S]*## Round 2 verdict[\s\S]*summary 2[\s\S]*finding 2[\s\S]*reply to round 2/);
+    assert.match(brief, /## The change \(`git diff origin\/main\.\.\.HEAD`\)/);
+    assert.equal(events('review-handover').length, 1);
+    const event = events('review-handover')[0];
+    assert.equal(event.quiet, 0);
+    assert.ok(event.text.includes(`${old.id} → ${next.id}`));
+    assert.match(event.text, /avoided 1h of waiting/);
+    await assert.rejects(core.call('review.submit', { verdict: 'approve' }, asOld), /Agent is handed-off/);
+  });
+}
 
 function piTranscript(host, sessionId) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-pi-'));

@@ -413,6 +413,7 @@ export const AGENT_KV_PREFIXES = [
   'report-stat',
   'rerun-of',
   'review-facts',
+  'review-handover',
   'rotate-worker',
   'rules',
   'screen',
