@@ -459,3 +459,51 @@ test('repeated findings, calibrated: a sure match is recorded as still (matched 
   await s.core.call('review.submit', { verdict: 'changes', findings: [{ still: 1 }] }, s.as(rid)); await settle();
   assert.equal(s.db.prepare('SELECT truth FROM decision_calls WHERE id = ?').get(call.call).truth, 'f1', 'the next verdict repeats it: the match is labelled right');
 });
+
+// Reviewer fix-ups (PRD "Small fixes from 2026-12-03"): a reviewer pushes a small fix and approves with fix-ups.
+test('review fix-up: the reviewer pushes a small fix and approves; the merge waits for the gate on the new head', async () => {
+  const { clones, gh, core, row, as, claim, pass, kinds, spawnImpl } = await setup();
+  const id = await spawnImpl();
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const rid = row(id).reviewer;
+  await assert.rejects(core.call('review.fixup', { summary: 'x' }, as(id)), /Only a reviewer may fix up/);
+  const file = clones.git(rid, 'ls-files').split('\n')[0];
+  clones.commit(rid, { [file]: 'fixed\n' }, 'Fix the typo');
+  await core.call('review.fixup', { summary: 'Fixed the typo in the loop bound' }, as(rid)); await settle();
+  assert.equal(row(id).review_state, 'approved');
+  assert.equal(row(id).sha, clones.head(rid), 'the implementer\'s head is the fix-up');
+  assert.equal(clones.tip(`hl/${id}`), row(id).sha, 'pushed to the implementer\'s branch');
+  assert.ok(kinds().includes('review-fixup'));
+  assert.equal(gh.log.filter(l => l[0] === 'merge').length, 0, 'the merge waits for the gate on the new head');
+  await pass(await claim()); await settle();
+  assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
+  assert.match(gh.log.find(l => l[0] === 'comment' && /fix-up/.test(l[2]))[2], /Fixed the typo/);
+});
+
+test('review fix-up limits: more than 3 files, a new file, more than 30 lines or no commit is refused; the reviewer undoes it and goes on', async () => {
+  const { clones, core, row, as, claim, pass, spawnImpl } = await setup();
+  const id = await spawnImpl();
+  clones.commit(id, { 'a.txt': 'a\n', 'b.txt': 'b\n', 'c.txt': 'c\n', 'd.txt': 'd\n' }, 'four files');
+  await core.call('report', { text: 'done' }, as(id)); await settle();
+  await pass(await claim()); await settle();
+  const rid = row(id).reviewer;
+  const prev = row(id).review_sha;
+  const undo = () => clones.git(rid, 'reset', '--hard', prev);
+  await assert.rejects(core.call('review.fixup', { summary: 'nothing' }, as(rid)), /needs a commit/);
+  clones.commit(rid, { 'a.txt': 'A\n', 'b.txt': 'B\n', 'c.txt': 'C\n', 'd.txt': 'D\n' }, 'four');
+  await assert.rejects(core.call('review.fixup', { summary: 'x' }, as(rid)), /at most 3 files \(this one changes 4\)/);
+  undo();
+  clones.commit(rid, { 'new/file.txt': 'new\n' }, 'new file');
+  await assert.rejects(core.call('review.fixup', { summary: 'x' }, as(rid)), /must not add files \(found: new\/file.txt\)/);
+  undo();
+  clones.commit(rid, { 'a.txt': Array.from({ length: 40 }, (_, i) => `line ${i}`).join('\n') + '\n' }, 'rewrite');
+  await assert.rejects(core.call('review.fixup', { summary: 'big' }, as(rid)), /at most 30 lines \(this one changes 41\)/);
+  assert.equal(row(id).review_state, 'reviewing');
+  assert.equal(row(id).sha, prev, 'nothing recorded');
+  assert.equal(clones.tip(`hl/${id}`), prev, 'nothing pushed');
+  undo();
+  clones.commit(rid, { 'a.txt': 'A\n' }, 'small');
+  await core.call('review.fixup', { summary: 'small fix' }, as(rid)); await settle();
+  assert.equal(row(id).review_state, 'approved');
+});
