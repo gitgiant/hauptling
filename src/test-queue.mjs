@@ -305,7 +305,7 @@ export function createTestQueue(ctx) {
     try {
       const start = collect || (async () => host.runTestJob(job, { env: job.url.startsWith('https://github.com/') ? await github.gitAuthEnv() : {} }));
       report = await Promise.race([start(), abandoned]);
-    } catch (e) { report = errorReport(job, e.message); }
+    } catch (e) { report = { ...errorReport(job, e.message), lost: String(e.message).slice(0, 200) }; }
     finally { if (localRuns.get(job.id) === run) localRuns.delete(job.id); }
     if (run.lost) { await run.lost; report = null; } // the watchdog took it: wait until it is requeued or failed
     const row = db.prepare('SELECT state, claimed_at FROM tests WHERE id = ?').get(job.id);

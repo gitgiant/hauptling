@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync, realpathSync } from 'node:fs';
@@ -380,32 +380,79 @@ async function buildOnce(tag, exists, build, onBuild) {
   return tag;
 }
 
-export async function ensureBaseImage({ log = () => {}, stdio, onBuild } = {}) {
-  const tag = await baseImageTagAsync();
-  return buildOnce(tag, imageExists, () => (contextFree = contextFree.catch(() => {}).then(() => buildBaseImage(tag, { log, stdio }))), onBuild);
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+/**
+ * Cross-process per-tag build lock (`~/.hauptling/build/<tag>.lock`): two processes building the same tag wait
+ * on each other instead of duplicating the build; a lock held by a dead PID is cleared as stale.
+ */
+export async function withBuildLock(tag, fn, { pollMs = 200 } = {}) {
+  const buildRoot = join(home(), 'build');
+  await mkdir(buildRoot, { recursive: true });
+  const lockPath = join(buildRoot, `${String(tag).replace(/[^a-zA-Z0-9._-]/g, '_')}.lock`);
+  for (;;) {
+    try {
+      await writeFile(lockPath, `${process.pid}\n`, { flag: 'wx' });
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let text = '';
+      try { text = await readFile(lockPath, 'utf8'); } catch (r) { if (r.code === 'ENOENT') continue; throw r; }
+      const holder = Number.parseInt(text, 10);
+      if (Number.isInteger(holder) && holder > 0 && holder !== process.pid && !pidAlive(holder)) {
+        await rm(lockPath, { force: true });
+        continue;
+      }
+      if (!holder) {
+        const st = await stat(lockPath).catch(() => null);
+        if (!st) continue;
+        if (Date.now() - st.mtimeMs > 5000) { await rm(lockPath, { force: true }); continue; }
+      }
+      await new Promise(r => setTimeout(r, pollMs));
+    }
+  }
+  try { return await fn(); } finally { await rm(lockPath, { force: true }); }
 }
 
-/** Base image builds share one context dir: one at a time. */
-let contextFree = Promise.resolve();
+export async function ensureBaseImage({ log = () => {}, stdio, onBuild, dk, tag: forcedTag, agyBinary = agyBinaryAsync, lockPollMs } = {}) {
+  const tag = forcedTag || await baseImageTagAsync();
+  const exists = dk ? (t) => dk(['image', 'inspect', t], { timeout: 30e3 }).then(() => true, () => false) : imageExists;
+  return buildOnce(tag, exists, () => withBuildLock(tag, async () => {
+    if (await exists(tag)) return;
+    await buildBaseImage(tag, { log, stdio, dk, agyBinary });
+  }, { pollMs: lockPollMs }), onBuild);
+}
 
-async function buildBaseImage(tag, { log, stdio }) {
-  const ctx = join(home(), 'build', 'worker');
-  // All async: the agy binary alone is hundreds of MB (seconds of blocked event loop if copied synchronously).
-  await rm(ctx, { recursive: true, force: true });
-  await mkdir(join(ctx, 'hauptling'), { recursive: true });
-  for (const p of ['bin', 'src', 'skills', 'models.json', 'package.json']) await cp(join(ROOT, p), join(ctx, 'hauptling', p), { recursive: true });
-  const agy = await agyBinaryAsync();
-  if (agy) await cp(agy, join(ctx, 'agy'));
-  else await writeFile(join(ctx, 'agy'), '#!/bin/sh\necho "agy is not installed in this image (install the Antigravity CLI on the host and rerun setup)" >&2\nexit 127\n');
-  await cp(join(ROOT, 'docker', 'worker.Dockerfile'), join(ctx, 'Dockerfile'));
-  log(`building ${tag} (first time takes a few minutes)`);
-  const argv = dockerArgv(['build', '-t', tag, '-t', 'hauptling-worker:latest', ctx]);
-  await new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { stdio: stdio || ['ignore', 'ignore', 'pipe'] });
-    let err = '';
-    child.stderr?.on('data', d => { err = (err + d).slice(-4000); });
-    child.on('exit', code => (code === 0 ? resolve() : reject(new Error(`image build failed: ${err.trim().split('\n').slice(-5).join(' | ')}`))));
-  });
+/** Stages a fresh temp build context under `~/.hauptling/build/worker-`, runs `docker build`, and removes it. */
+export async function buildBaseImage(tag, { log = () => {}, stdio, dk, agyBinary = agyBinaryAsync } = {}) {
+  const buildRoot = join(home(), 'build');
+  await mkdir(buildRoot, { recursive: true });
+  const ctx = await mkdtemp(join(buildRoot, 'worker-'));
+  try {
+    // All async: the agy binary alone is hundreds of MB (seconds of blocked event loop if copied synchronously).
+    await mkdir(join(ctx, 'hauptling'), { recursive: true });
+    for (const p of ['bin', 'src', 'skills', 'models.json', 'package.json']) await cp(join(ROOT, p), join(ctx, 'hauptling', p), { recursive: true });
+    const agy = await agyBinary();
+    if (agy) await cp(agy, join(ctx, 'agy'));
+    else await writeFile(join(ctx, 'agy'), '#!/bin/sh\necho "agy is not installed in this image (install the Antigravity CLI on the host and rerun setup)" >&2\nexit 127\n');
+    await cp(join(ROOT, 'docker', 'worker.Dockerfile'), join(ctx, 'Dockerfile'));
+    log(`building ${tag} (first time takes a few minutes)`);
+    const args = ['build', '-t', tag, '-t', 'hauptling-worker:latest', ctx];
+    if (dk) {
+      await dk(args);
+    } else {
+      const argv = dockerArgv(args);
+      await new Promise((resolve, reject) => {
+        const child = spawn(argv[0], argv.slice(1), { stdio: stdio || ['ignore', 'ignore', 'pipe'] });
+        let err = '';
+        child.stderr?.on('data', d => { err = (err + d).slice(-4000); });
+        child.on('error', reject);
+        child.on('exit', code => (code === 0 ? resolve() : reject(new Error(`image build failed: ${err.trim().split('\n').slice(-5).join(' | ')}`))));
+      });
+    }
+  } finally {
+    await rm(ctx, { recursive: true, force: true });
+  }
 }
 
 /** Image for a checkout: its hauptling.Dockerfile (FROM ${BASE}) built on the golden image, else the golden image. */
@@ -949,8 +996,14 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
         await run(null, ['git', 'clone', '--quiet', '--no-checkout', job.url, dir], { env });
         await run(null, ['git', '-C', dir, 'checkout', '--quiet', '--detach', job.sha]);
       } catch (e) { return failed(job, `checkout failed: ${e.message}`); }
-      await ensureNetwork({ log });
-      const image = await imageFor(dir, { log });
+      let image;
+      try {
+        await ensureNetwork({ log });
+        image = await imageFor(dir, { log });
+      } catch (e) {
+        rmSync(dir, { recursive: true, force: true });
+        return failed(job, `image build failed: ${e.message}`, { lost: `image build failed: ${e.message}`.slice(0, 200) });
+      }
       const c = config();
       let cfg = {};
       try { cfg = detect(dir); } catch { /* unreadable hauptling.json: the runner reports it */ }

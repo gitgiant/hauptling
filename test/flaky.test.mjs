@@ -161,6 +161,7 @@ test('flakyRerun: zero-tests rerun falls back to another whole-suite rerun', asy
   assert.equal(rerun2.selector, '', 'second rerun is whole suite');
 });
 
+
 test('flakyRerun: file-level after-test-end async failure selects that file, not the whole suite', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hl-flaky-async-'));
   let parsed;
@@ -188,4 +189,48 @@ test('flakyRerun: file-level after-test-end async failure selects that file, not
   await s.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', ...parsed } });
   const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
   assert.equal(rerun.selector, 'test/quiet-events.test.mjs');
+});
+
+test('a gate job whose image build errors is requeued and not sent to the worker as a failure', async () => {
+  const db = openDb(':memory:');
+  const clones = tempClones();
+  const merged = [];
+  const attempts = [];
+  let releaseRetry;
+  const retryReady = new Promise(r => { releaseRetry = r; });
+  const host = {
+    ...fakeHost(),
+    runTestJob: async (job) => {
+      attempts.push(job.attempt);
+      if (job.attempt === 1) {
+        return { id: job.id, sha: job.sha, status: 'error', passed: 0, failed: 0, skipped: 0, failures: [], duration_s: 0, notes: 'image build failed: ENOTEMPTY', lost: 'image build failed: ENOTEMPTY' };
+      }
+      await retryReady;
+      return { id: job.id, sha: job.sha, status: 'pass', passed: 5, failed: 0, skipped: 0, failures: [], duration_s: 1 };
+    },
+    killTestJob: async () => {},
+  };
+  const gh = {
+    gitAuthEnv: async () => ({}), prFind: async () => null,
+    prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/9`, number: 9 }),
+    requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async (s, n) => merged.push(n),
+    prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }),
+  };
+  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(row().token, 'ADMIN');
+  await core.call('report', { text: 'done' }, who);
+  await settle(8);
+  assert.deepEqual(attempts, [1, 2], 'requeued after image build error');
+  assert.equal(row().state, 'done', 'worker is NOT sent back to working');
+  const events = db.prepare('SELECT kind FROM events ORDER BY id').all().map(e => e.kind);
+  assert.ok(!events.includes('gate-failed'), 'no gate-failed event emitted');
+  const mail = db.prepare('SELECT text FROM mail WHERE recipient = ?').all(id);
+  assert.equal(mail.length, 0, 'no gate failure mail sent to worker');
+  releaseRetry();
+  await settle(8);
+  assert.deepEqual(merged, [9], 'retry passes and merges');
 });
