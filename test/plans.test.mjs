@@ -6,7 +6,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { git, settle, tempClones, waitFor } from './clone-fixture.mjs';
 
 /** Plans and stacking (PRD "Software Factory", part 2) on fakes like test/review.test.mjs's; git runs in real clones. */
 function fakeHost() {
@@ -147,6 +147,76 @@ test('stacking: a dependent starts from its cleared dependency, merges after it,
   assert.match(events('plan-done')[0], /Feature.*every task merged/);
   assert.equal(db.prepare('SELECT state FROM plans').get().state, 'done');
 });
+
+for (const mergeRecorded of [true, false]) {
+  test(`a queued dependent starts at current base after a squash merge ${mergeRecorded ? 'recorded by the broker' : 'known only to GitHub'}`, async () => {
+    const { clones, contains, core, gh, row, passAll, submit, ids, report } = await setup();
+    const { api, ui } = ids(await submit([task('api'), task('ui', { dependsOn: ['api'] })]));
+    await report(api);
+    const make = clones.clone.make;
+    let base;
+    clones.clone.make = async (a) => {
+      if (a.id === ui) {
+        assert.equal(a.start_from, row(api).branch, 'queued before the dependency merged');
+        const squash = clones.land({ 'src/api/index.mjs': 'api\n' });
+        base = clones.land({ 'another.txt': 'later change\n' });
+        if (mergeRecorded) await core.call('merge', { agent: api });
+        else gh.prView = async () => ({ state: 'MERGED', mergeCommit: { oid: squash } });
+        git(clones.origin, 'branch', '-D', row(api).branch);
+      }
+      return make(a);
+    };
+    await passAll();
+    await waitFor(() => row(ui).state === 'working', 'dependent starts on base');
+    assert.equal(row(api).state, mergeRecorded ? 'merged' : 'done');
+    assert.equal(clones.head(ui), base);
+    assert.equal(contains(ui, row(api).sha), false, 'the original commit was squashed');
+    assert.equal(row(ui).start_from, null);
+    assert.equal(row(ui).stack_base, null);
+  });
+}
+
+test('a missing branch already in base falls back to base and keeps the other dependency head', async () => {
+  const { clones, contains, row, passAll, submit, ids, report } = await setup();
+  const { api, schema, ui } = ids(await submit([task('api'), task('schema'), task('ui', { dependsOn: ['api', 'schema'] })]));
+  await report(api);
+  await report(schema);
+  git(clones.origin, 'update-ref', 'refs/heads/main', row(api).sha);
+  git(clones.origin, 'branch', '-D', row(api).branch);
+  const base = clones.land({ 'another.txt': 'later change\n' });
+  await passAll();
+  await waitFor(() => row(ui).state === 'working', 'dependent starts on base');
+  assert.equal(row(api).state, 'done', 'the broker still sees the dependency as cleared');
+  assert.ok(contains(ui, base) && contains(ui, row(schema).sha));
+  assert.deepEqual(JSON.parse(row(ui).stack), { schema: row(schema).sha });
+  assert.equal(row(ui).start_from, null);
+});
+
+for (const testWriter of [false, true]) {
+  test(`a missing dependency fails the ${testWriter ? 'test writer' : 'implementer'} spawn and sends a waking event with a working retry command`, async () => {
+    const { clones, core, d, db, row, passAll, submit, ids, report } = await setup();
+    const r = await submit([task('api'), task('ui', { dependsOn: ['api'], ...(testWriter ? { testWriter } : {}) })]);
+    const { api, ui } = ids(r);
+    const spawning = r.tasks.find(t => t.task === 'ui').testWriter || ui;
+    await report(api);
+    const branch = row(api).branch;
+    git(clones.origin, 'branch', '-D', branch);
+    await passAll();
+    await waitFor(() => row(ui).state === 'failed', 'spawn failure');
+    assert.match(row(spawning).report, /Dependency api's branch hl\/.* is missing.*could not be found on main/);
+    const event = db.prepare("SELECT id, quiet FROM events WHERE agent = ? AND kind = 'plan-step-failed'").get(spawning);
+    assert.equal(event?.quiet, 0);
+    db.prepare('UPDATE events SET consumed_at = at WHERE id <> ?').run(event.id);
+    const { events } = await core.call('wait', { delegator: d, timeout: 0 });
+    assert.equal(events[0]?.kind, 'plan-step-failed');
+    assert.match(events[0].text, /Dependency api's branch hl\/.* is missing/);
+    assert.ok(events[0].text.includes(`hauptling plan retry ${r.plan} ui`));
+    git(clones.origin, 'update-ref', `refs/heads/${branch}`, row(api).sha);
+    const retry = await core.call('plan.retry', { plan: r.plan, task: 'ui' });
+    const restarted = row(retry.id).depends_on || retry.id;
+    await waitFor(() => row(restarted).state === 'working', 'dependent starts on retry');
+  });
+}
 
 test('a restack conflict sends the dependent back to rebase itself; at its next report it is moved onto base before the gate', async () => {
   const { db, clones, contains, core, row, passAll, events, submit, ids, report } = await setup();

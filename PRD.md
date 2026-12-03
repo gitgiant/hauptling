@@ -1353,6 +1353,7 @@ Grilled with the user. Goal: run more work on local hardware across several host
 Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (WSL), plus `desktop` and `old`, which also serve llama.cpp. They join as satellites (`hub token`, `satellite join`).
 
 - **Collection:** each satellite samples its stats every 5 s and sends them to the hub in a batch, separate from the 30 s heartbeat. The hub samples itself the same way.
+  - **Decided while building:** the batch test waits for the hub to store the samples and for the satellite to receive the HTTP response and clear its buffer.
   - **Stats:**
     - CPU %, GPU %, memory %, VRAM %.
     - CPU and GPU temperatures. CPU temperature shows as n/a where it can't be read, e.g. inside WSL.
@@ -1382,3 +1383,27 @@ Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (
   - `src/hoststats.mjs` keeps 1 h of 5 s samples in memory per host (deduped by timestamp) and folds each sample into `1m` (24 h) and `5m` (7 d) rows in a new `host_stats` SQLite table with per-metric non-null counts in `extra._n` so sparse nulls don't skew averages; `nvidia-smi` throttle bitmask ignores `gpu_idle` (`0x1`) and `applications_clocks_setting` (`0x2`); Tailscale status/ping is cached for 30 s per host; optional `dockerDir` and `modelsDir` keys in `config.json` configure the Docker and models drive paths.
   - Query API: broker op `host.stats` and dashboard route `GET /dash/host-stats` (`?host=&res=5s|1m|5m&limit=`); `dashboard.hostLoad()` reads from `hostStats.latest('hub')` when wired (falling back to the old OS probe otherwise) so the existing hub CPU/Mem/GPU chip keeps working without duplicate `nvidia-smi` calls.
 - **Unverified live:** `src/hoststats.mjs` live probes on `shittylappy` (WSL: `cpuTempC` null, `/usr/lib/wsl/lib/nvidia-smi`), `desktop` and `old` (real `nvidia-smi` power/clocks/throttle, Linux hwmon/Windows WMI CPU temp, llama.cpp `/slots` + `/props`, `tailscale status --json` / `tailscale ping` RTT, sleep/wake gap detection), and satellite → hub `/hub/stats` batching + `GET /dash/host-stats` across a real hub/satellite link.
+
+## Returning reviewers hand over instead of waiting (2026-12-03)
+
+User: "have reviewer give up and give someone else". Revises "Local workers run smoother" (6), where returning reviewers keep their model and wait for its headroom. Seen: a round-2 codex reviewer waited 4 h 36 m for a 5h reset, and the local PR sat idle.
+
+- A returning reviewer (round 2+) keeps its model only if it can start within 30 min.
+  - If it can't, and another vendor fits a tier 1, low-effort review with headroom (never spending reserve), a fresh reviewer on that vendor takes the round.
+  - The fresh reviewer gets the earlier rounds' findings and the worker's replies, and checks they were addressed before reviewing the new head.
+- With no other vendor fitting, it waits for the earliest reset, as now.
+- The handover is one `[review-handover]` delegator event naming both reviewers and the wait avoided.
+
+## Plan dependents after a dependency merged (2026-12-03)
+
+Seen: plan p_d7b504 step `slots` failed at spawn with `'origin/hl/<dep>' is not a commit`. Its dependency had merged and its branch was deleted, and no event reached the delegator.
+
+- When every dependency has merged, a dependent starts from the base branch (main) at its current head, not from a dependency's branch.
+- If a dependency branch disappears before the dependent starts, use the base if it contains the dependency's reported commit. If GitHub already recorded a squash merge, use its merge commit for the ancestry check. If the work is missing from base, the spawn fails with the dependency and branch named.
+- A plan step that fails at spawn emits a waking `[plan-step-failed]` event with the error and `hauptling plan retry PLAN TASK`.
+
+## max_agents: 3 per host (2026-12-03)
+
+User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online at spawn time (the hub plus joined, non-revoked satellites). With the hub, desktop and old, that is 9. The running cap follows host joins and revokes; an explicit `--max` sets a fixed number instead. `hauptling delegator set --max N|auto` changes it (auto = 3 per host), and `delegator start --max` accepts `auto`.
+
+**Decided while building:** Recheck queued stacks in the fresh clone. If any saved head is now in base, start from the refreshed base and merge any remaining heads. Keep the existing failure event for automation and send the plan event with the retry command. If a plan's test writer fails to spawn, fail its waiting implementer too so the command can retry the step.
