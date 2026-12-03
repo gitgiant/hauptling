@@ -266,6 +266,14 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
   const pause = ({ host } = {}) => setPaused(host, true);
   const resume = ({ host } = {}) => setPaused(host, false);
 
+  /** A role pin (`local|agents|mixed`), or null for auto: stored on the hub, read by core's role tracker. */
+  function setRolePin({ host, pin = null } = {}) {
+    const name = String(host || '').toLowerCase();
+    if (!row(name)) throw new Error(`No satellite ${host}`);
+    db.prepare('UPDATE hosts SET role_pin = ? WHERE name = ?').run(pin || null, name);
+    return { host: name, pin: pin || null };
+  }
+
   function revoke({ host } = {}) {
     const name = String(host || '').toLowerCase();
     const h = row(name);
@@ -279,7 +287,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
 
   function list() {
     return db.prepare('SELECT * FROM hosts ORDER BY name').all().map(h => ({
-      name: h.name, online: Boolean(h.online), revoked: !h.key_hash, linked: links.has(h.name), paused: Boolean(h.paused),
+      name: h.name, online: Boolean(h.online), revoked: !h.key_hash, linked: links.has(h.name), paused: Boolean(h.paused), rolePin: h.role_pin || null,
       lastSeen: iso(h.last_seen), offlineSince: iso(h.offline_since), lost: Boolean(h.lost_at), joinedAt: h.created_at,
       capabilities: h.capabilities ? JSON.parse(h.capabilities) : null,
       agents: db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND ${A.sql.live()}`).get(h.name).n,
@@ -337,5 +345,5 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
 
   const close = () => { for (const name of [...links.keys()]) { const r = links.get(name); links.delete(name); r.end(); } };
 
-  return { handle, authenticate, issueToken, join, revoke, pause, resume, acceptsWork, isPaused, list, tick, command, ack, result, linked, rpc, bind, close };
+  return { handle, authenticate, issueToken, join, revoke, pause, resume, setRolePin, acceptsWork, isPaused, list, tick, command, ack, result, linked, rpc, bind, close };
 }
