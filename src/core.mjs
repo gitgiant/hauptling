@@ -6262,7 +6262,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       r = { ...r, status: 'pass', flaky: ids, notes: `failed, then passed when rerun (${t.id}): ${ids.length ? ids.slice(0, 5).join('; ') : 'whole suite'}`.slice(0, 300) };
       tests.amend(orig.id, r);
       const a = agentRow(orig.agent);
-      if (a) emit(a.delegator, a.id, 'flaky', `${a.id}: ${ids.length || 'the'} test(s) failed, then passed when rerun: ${ids.slice(0, 5).join('; ') || 'whole suite'}${known.length ? ` (known flaky: ${known.slice(0, 5).join('; ')})` : ''}`, now(), { job: orig.id, rerun: t.id, tests: ids, known });
+      if (a) emit(a.delegator, a.id, 'flaky', `${a.id}: ${ids.length || 'the'} test(s) failed, then passed when rerun: ${t.selector || 'whole suite'}${known.length ? ` (known flaky: ${known.slice(0, 5).join('; ')})` : ''}`, now(), { job: orig.id, rerun: t.id, tests: ids, known });
     }
     const a = agentRow(orig.agent);
     if (a) await gateResult(a, orig, r);

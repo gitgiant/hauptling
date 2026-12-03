@@ -62,10 +62,36 @@ test('a failed gate job reruns its failing test files once; a pass there passes 
   const orig = JSON.parse(s.db.prepare('SELECT report FROM tests WHERE id = ?').get(job.id).report);
   assert.equal(orig.status, 'pass');
   assert.deepEqual(orig.flaky, ['net › retries']);
-  assert.ok(s.events().some(e => e.kind === 'flaky' && /failed, then passed when rerun: net › retries/.test(e.text)));
+  assert.ok(s.events().some(e => e.kind === 'flaky' && /failed, then passed when rerun: test\/net\.test\.mjs/.test(e.text)));
   const list = await s.core.call('flaky.list', {});
   assert.deepEqual(list.map(r => [r.repo, r.test, r.hits, r.known]), [['gitgiant/demo', 'net › retries', 1, false]]);
   assert.ok(!s.events().some(e => e.kind === 'gate-failed'));
+});
+
+test('flaky rerun event text shows selector for targeted reruns and whole suite for empty selectors', async () => {
+  const s = await setup();
+  // Targeted rerun: selector is a file, event should show the selector
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...s.fail } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  assert.equal(rerun.selector, 'test/net.test.mjs');
+  await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, status: 'pass', passed: 3, failed: 0 } });
+  await settle();
+  const targetedEvent = s.events().find(e => e.kind === 'flaky');
+  assert.ok(targetedEvent, 'flaky event for targeted rerun exists');
+  assert.ok(targetedEvent.text.includes('test/net.test.mjs'), `targeted event shows selector: ${targetedEvent.text}`);
+  assert.ok(!targetedEvent.text.includes('whole suite'), `targeted event does NOT say whole suite: ${targetedEvent.text}`);
+  // Whole-suite rerun: selector is empty, event should say "whole suite"
+  const s2 = await setup();
+  const { job: job2 } = await s2.core.call('test.claim', { wait: 0 });
+  await s2.core.call('test.report', { id: job2.id, report: { sha: job2.sha, status: 'fail', passed: 0, failed: 1, failures: [{ test_id: 'x', message: 'boom' }] } });
+  const { job: rerun2 } = await s2.core.call('test.claim', { wait: 0 });
+  assert.equal(rerun2.selector, '', 'rerun is whole suite');
+  await s2.core.call('test.report', { id: rerun2.id, report: { sha: rerun2.sha, status: 'pass', passed: 1, failed: 0 } });
+  await settle();
+  const suiteEvent = s2.events().find(e => e.kind === 'flaky');
+  assert.ok(suiteEvent, 'flaky event exists');
+  assert.ok(suiteEvent.text.includes('whole suite'), `whole-suite event says whole suite: ${suiteEvent.text}`);
 });
 
 test('a rerun that fails too fails the gate as before; no second rerun', async () => {
