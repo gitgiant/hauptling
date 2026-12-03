@@ -140,10 +140,10 @@ export function queueMove(agents: readonly Agent[], agent: Agent, to: MoveDirect
   return to === 'up' ? { before: other.id } : { after: other.id }
 }
 
-/** `/h status`: a heading, then a row per agent (the band's order, then finished ones), an open question under its agent. */
-export function statusText(d: { id: string; repo: string | null; gate: boolean; automerge: boolean; review?: boolean }, agents: readonly Agent[], names: ReadonlyMap<string, Name>): string {
+/** `/h status`: a heading, one line per host (when satellites have joined), then a row per agent (the band's order, then finished ones), an open question under its agent. */
+export function statusText(d: { id: string; repo: string | null; gate: boolean; automerge: boolean; review?: boolean }, agents: readonly Agent[], names: ReadonlyMap<string, Name>, hosts: readonly string[] = []): string {
   const head = `${d.id} · ${d.repo} · gate ${d.gate ? 'on' : 'off'}${d.review ? ' · review on' : ''} · automerge ${d.automerge ? 'on' : 'off'}`
-  if (!agents.length) return `${head}\nNo agents.`
+  if (!agents.length) return [head, ...hosts, 'No agents.'].join('\n')
   const rows = agents.map((a, i) => {
     const c = circleOf(a)
     return [String(i + 1), c.glyph, names.get(a.id)?.name ?? a.id, shortModel(a), ctxText(a), a.queue != null && !a.ended ? `${c.label} #${a.queue}` : c.label]
@@ -156,5 +156,5 @@ export function statusText(d: { id: string; repo: string | null; gate: boolean; 
     const choices = ask.choices.map((c, n) => `${n + 1}) ${c}`).join('  ')
     return [line, `    asks: ${ask.question.replace(/\s+/g, ' ')}${choices ? `  ${choices}` : ''}`]
   })
-  return [head, ...lines].join('\n')
+  return [head, ...hosts, ...lines].join('\n')
 }

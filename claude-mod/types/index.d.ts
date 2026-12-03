@@ -78,7 +78,17 @@ export type Board = {
   tests?: unknown
   gpu?: unknown
   blocked?: number
+  /** The hub's headline stats (PRD "Where it shows"); absent until the hub has a sample. */
+  hub_stats?: HostStats | null
+  /** The joined satellites, when there are any. */
+  hosts?: HostRow[]
 }
+
+/** A host's headline numbers: percentages and the hottest temperature (°C); null where unread. */
+export type HostStats = { at?: number | null; cpu: number | null; mem: number | null; gpu: number | null; vram: number | null; temp: number | null }
+
+/** One joined satellite on the board: its effective role (`off` = paused) and its latest stats. */
+export type HostRow = { name: string; online?: boolean; revoked?: boolean; paused?: boolean; role?: string | null; pin?: string | null; stats?: HostStats | null }
 
 /** One toast-worthy event: an ask, a block, a report, a failed gate. */
 export type Alert = { key: string; text: string }

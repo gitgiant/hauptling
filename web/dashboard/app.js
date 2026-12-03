@@ -2,12 +2,13 @@
 import { ansiFragment } from './ansi.js';
 import { vendorBadge, signinText } from './vendors.js';
 import { windowLabel, sortWindows, countdown, nextResetAt, waitHeading } from './windows.js';
-import { gauges, facts, repoRows, containerRows, dockerDisk, logLines } from './hostinfo.js';
+import { gauges, facts, repoRows, containerRows, dockerDisk, logLines, secs } from './hostinfo.js';
 import { openReport, shouldOpenReport, terminalInputFocused } from './report.js';
 import { keyFor, TOUCH_KEYS } from './termkeys.js';
 import { createEndpoints } from './endpoints.js';
 import { testProgress } from './progress.js';
 import { updateView, afterHello } from './update.js';
+import { ROLE_PINS, HOST_METRICS, roleLabel, roleClass, pinButtons, pctText, tempText, historyPoints, hostGauges, switcherRows } from './hostmenu.js';
 import { movable, canDrop, dropSide, keyMove } from './queue.js';
 import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
 import { newStuck, stuckLines } from './stuck.js';
@@ -466,11 +467,10 @@ function render() {
 }
 
 /** A 0–100 % history as a small line graph; null samples break the line. */
-function spark(values, label) {
-  const W = 60, H = 16, n = 120;
+function spark(values, label, { W = 60, H = 16, n = 120, cls = 'spark' } = {}) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('class', 'spark'); svg.setAttribute('width', W); svg.setAttribute('height', H); svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('class', cls); svg.setAttribute('width', W); svg.setAttribute('height', H); svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', label);
   const x = (i) => ((i + n - values.length) / (n - 1)) * W;
   const y = (v) => H - 1 - (Math.min(100, Math.max(0, v)) / 100) * (H - 2);
@@ -487,12 +487,12 @@ function metric(name, v, values, title) {
   return h('span', { class: `metric${name ? ` m-${name.toLowerCase()}` : ''}`, title: `${title}; graph: last ${mins} min` }, name ? `${name} ` : null, h('b', { text: v == null ? '?' : `${v}%` }), spark(values, `${name} over the last ${mins} minutes`));
 }
 
-const hostInfoOpener = () => ({ type: 'button', class: 'sysbtn', 'aria-haspopup': 'dialog', 'aria-label': 'Host info: load, disks, GPU and what work costs per repo', onclick: openHostInfo });
-const sysButton = h('button', hostInfoOpener());
+const hostMenuOpener = () => ({ type: 'button', class: 'sysbtn', 'aria-haspopup': 'dialog', 'aria-label': 'Hosts: load and role of each host; opens the host switcher', onclick: () => openHostMenu() });
+const sysButton = h('button', hostMenuOpener());
 function renderSys() {
   const l = state.host;
   if (!l) return;
-  // The load figures are one chip: it opens the host info panel. The button stays, so it keeps keyboard focus.
+  // The load figures are one chip: it opens the host switcher. The button stays, so it keeps keyboard focus.
   if (!sysButton.isConnected) put($('#sys'), sysButton);
   put(sysButton, l.name ? h('span', { class: 'hostname', title: `Host: ${l.name}`, text: l.name }) : null, metric('CPU', l.cpu, l.hist.cpu, 'Host CPU in use, all cores'), metric('Mem', l.mem, l.hist.mem, 'Host memory in use'));
   renderGpuUtil();
@@ -500,7 +500,7 @@ function renderSys() {
 /** The popover's GPU utilization: it opens the host info panel too. */
 function renderGpuUtil() {
   const l = state.host, g = $('#gpu .gpu-util');
-  if (l && g) put(g, h('button', hostInfoOpener(), metric('', l.gpu, l.hist.gpu, 'GPU utilization')));
+  if (l && g) put(g, h('button', { ...hostMenuOpener(), 'aria-label': 'Host info: load, disks, GPU and what work costs per repo', onclick: () => openHostInfo('hub') }, metric('', l.gpu, l.hist.gpu, 'GPU utilization')));
 }
 
 // ---------- host info panel ----------
@@ -510,11 +510,13 @@ function closeHostInfo() {
   hostInfoTimer = null;
   $('#hostinfo')?.remove();
 }
-async function openHostInfo() {
+/** Host info (PRD "Where it shows"): the hub's full panel, or a satellite's gauges, graphs and role. `host` is `hub` or a satellite's name. */
+async function openHostInfo(host = 'hub') {
   if ($('#hostinfo')) return closeHostInfo();
+  const name = host || 'hub', q = encodeURIComponent(name);
   const body = h('div', { class: 'hi-body' }, h('p', { class: 'empty', text: 'Loading…' }));
   const close = h('button', { type: 'button', onclick: closeHostInfo }, 'Close');
-  const box = h('div', { class: 'rp-box hi-box' }, h('div', { class: 'panelhead' }, h('h2', { id: 'hi-h', text: 'Host info' }), close), body);
+  const box = h('div', { class: 'rp-box hi-box' }, h('div', { class: 'panelhead' }, h('h2', { id: 'hi-h', text: name === 'hub' ? 'Host info' : `Host info: ${name}` }), close), body);
   const back = h('div', { id: 'hostinfo', class: 'rp-back', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'hi-h' }, box);
   back.addEventListener('click', (e) => { if (e.target === back) closeHostInfo(); });
   back.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeHostInfo(); });
@@ -524,34 +526,114 @@ async function openHostInfo() {
     if (!$('#hostinfo')) return;
     let next = 5000;
     try {
-      const i = await api.get('/dash/hostinfo');
+      const hub = name === 'hub';
+      const [i, live, day] = await Promise.all([
+        hub ? api.get('/dash/hostinfo') : null,
+        api.get(`/dash/host-stats?host=${q}&res=5s&limit=720`),
+        api.get(`/dash/host-stats?host=${q}&res=1m&limit=1440`),
+      ]);
       if (!$('#hostinfo')) return;
-      if (i.pending) next = 1000;
-      const rows = repoRows(i);
-      const table = (heads, lines) => h('table', { class: 'grid' },
-        h('thead', {}, h('tr', {}, heads.map(t => h('th', { text: t })))),
-        h('tbody', {}, lines.map(r => h('tr', {}, r.map(c => h('td', { title: c, text: c }))))));
-      const boxes = containerRows(i), disk = dockerDisk(i), log = logLines(i);
-      const logBox = log.length ? h('pre', { class: 'hi-log', tabindex: '0', 'aria-label': 'Broker log, last lines' }, log.map(l => h('span', { class: l.bad ? 'bad' : '', text: `${l.text}\n` }))) : null;
-      const was = $('.hi-log'), logAt = was ? [was.scrollLeft, was.scrollTop] : null;
-      put(body,
-        h('div', { class: 'hi-gauges' }, gauges(i).map(g => h('div', { class: 'acct' },
-          h('div', { class: `meter wide ${g.level}`, role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(g.pct ?? 0)), 'aria-label': g.label },
-            h('span', { text: g.label }), h('span', { class: 'track' }, h('span', { class: 'fill', style: `width:${Math.min(100, g.pct ?? 0)}%` })), h('span', { class: 'val', text: g.text })),
-          h('span', { class: 'resets', text: g.detail })))),
-        h('dl', { class: 'hi-facts' }, facts(i).flatMap(([k, v]) => [h('dt', { text: k }), h('dd', { text: v })])),
-        h('h3', { text: 'What work costs, per repo' }),
-        h('p', { class: 'empty', text: 'Medians of recent runs. Tests: run time, peak RAM, cores (what the queue counts a job as). Implementation: spawn to first report. Start: each step of bringing a worker up.' }),
-        rows.length ? h('table', { class: 'grid' },
-          h('thead', {}, h('tr', {}, ['Repo', 'Tests', 'GPU tests', 'Implementation', 'Start'].map(t => h('th', { text: t })))),
-          h('tbody', {}, rows.map(r => h('tr', {}, r.map(c => h('td', { title: c, text: c }))))))
-          : h('p', { class: 'empty', text: 'Nothing measured yet.' }),
-        i.containers ? [h('h3', { text: 'Containers' }), boxes.length ? table(['Container', 'What', 'CPU now', 'Memory now'], boxes) : h('p', { class: 'empty', text: 'No Hauptling container is running.' })] : null,
-        disk.rows.length ? [h('h3', { text: 'Docker disk' }), table(['Kind', 'Count', 'Size', 'Reclaimable'], disk.rows), disk.hint ? h('p', { class: 'empty', text: disk.hint }) : null] : null,
-        logBox ? [h('h3', { text: 'Broker log' }), logBox] : null);
-      if (logBox) [logBox.scrollLeft, logBox.scrollTop] = logAt || [0, logBox.scrollHeight]; // opens at the newest line
+      if (i?.pending) next = 1000;
+      const role = live.roles?.[name] ?? null;
+      const row = state.board?.hosts?.find(x => x.name === name) ?? null;
+      const graphs = h('div', { class: 'hi-graphs' }, trendGraph('Last hour', live.history), trendGraph('Last 24 hours', day.history));
+      const roles = rolePanel(name, role, row);
+      if (hub) {
+        const rows = repoRows(i);
+        const table = (heads, lines) => h('table', { class: 'grid' },
+          h('thead', {}, h('tr', {}, heads.map(t => h('th', { text: t })))),
+          h('tbody', {}, lines.map(r => h('tr', {}, r.map(c => h('td', { title: c, text: c }))))));
+        const boxes = containerRows(i), disk = dockerDisk(i), log = logLines(i);
+        const logBox = log.length ? h('pre', { class: 'hi-log', tabindex: '0', 'aria-label': 'Broker log, last lines' }, log.map(l => h('span', { class: l.bad ? 'bad' : '', text: `${l.text}\n` }))) : null;
+        const was = $('.hi-log'), logAt = was ? [was.scrollLeft, was.scrollTop] : null;
+        put(body,
+          h('div', { class: 'hi-gauges' }, gauges(i).map(g => h('div', { class: 'acct' },
+            h('div', { class: `meter wide ${g.level}`, role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(g.pct ?? 0)), 'aria-label': g.label },
+              h('span', { text: g.label }), h('span', { class: 'track' }, h('span', { class: 'fill', style: `width:${Math.min(100, g.pct ?? 0)}%` })), h('span', { class: 'val', text: g.text })),
+            h('span', { class: 'resets', text: g.detail })))),
+          graphs, roles,
+          h('dl', { class: 'hi-facts' }, facts(i).flatMap(([k, v]) => [h('dt', { text: k }), h('dd', { text: v })])),
+          h('h3', { text: 'What work costs, per repo' }),
+          h('p', { class: 'empty', text: 'Medians of recent runs. Tests: run time, peak RAM, cores (what the queue counts a job as). Implementation: spawn to first report. Start: each step of bringing a worker up.' }),
+          rows.length ? h('table', { class: 'grid' },
+            h('thead', {}, h('tr', {}, ['Repo', 'Tests', 'GPU tests', 'Implementation', 'Start'].map(t => h('th', { text: t })))),
+            h('tbody', {}, rows.map(r => h('tr', {}, r.map(c => h('td', { title: c, text: c }))))))
+            : h('p', { class: 'empty', text: 'Nothing measured yet.' }),
+          i.containers ? [h('h3', { text: 'Containers' }), boxes.length ? table(['Container', 'What', 'CPU now', 'Memory now'], boxes) : h('p', { class: 'empty', text: 'No Hauptling container is running.' })] : null,
+          disk.rows.length ? [h('h3', { text: 'Docker disk' }), table(['Kind', 'Count', 'Size', 'Reclaimable'], disk.rows), disk.hint ? h('p', { class: 'empty', text: disk.hint }) : null] : null,
+          logBox ? [h('h3', { text: 'Broker log' }), logBox] : null);
+        if (logBox) [logBox.scrollLeft, logBox.scrollTop] = logAt || [0, logBox.scrollHeight]; // opens at the newest line
+      } else {
+        const l = live.latest;
+        const facts = [['Role', roleLabel(role)], ['Uptime', l?.uptimeSec != null ? secs(l.uptimeSec) : '–'], ['Last wake', l?.lastWakeAt ? clock(l.lastWakeAt) : '–'], ['Model', l?.llm?.model ?? '–']];
+        put(body,
+          h('div', { class: 'hi-gauges' }, hostGauges(live.summary).map(g => h('div', { class: 'acct' },
+            h('div', { class: `meter wide ${g.level}`, role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(g.pct ?? 0)), 'aria-label': g.label },
+              h('span', { text: g.label }), h('span', { class: 'track' }, h('span', { class: 'fill', style: `width:${Math.min(100, g.pct ?? 0)}%` })), h('span', { class: 'val', text: g.text }))))),
+          graphs, roles,
+          h('dl', { class: 'hi-facts' }, facts.flatMap(([k, v]) => [h('dt', { text: k }), h('dd', { text: v })])));
+      }
     } catch (e) { put(body, h('p', { class: 'no', text: e.message })); }
     if ($('#hostinfo')) hostInfoTimer = setTimeout(load, next);
+  };
+  load();
+}
+
+/** One window of host history: a wide line per metric (the Host info graphs). */
+function trendGraph(title, history) {
+  const n = history?.length ?? 0;
+  return h('div', { class: 'hi-graph' }, h('h3', { text: title }), n
+    ? HOST_METRICS.map(m => h('div', { class: 'hi-trend' }, h('span', { text: m.label }),
+      spark(historyPoints(history, m.key), `${m.label}, ${title.toLowerCase()}`, { W: 600, H: 48, n: Math.max(n, 2), cls: 'spark big' })))
+    : h('p', { class: 'empty', text: 'No samples yet.' }));
+}
+
+/** A host's role and, for a satellite, its pin buttons (`satellite role`); the hub's role is shown, not pinned. */
+function rolePanel(name, role, row) {
+  const badge = h('span', { class: `hm-role ${roleClass(role)}`, text: `Role: ${roleLabel(role)}${row?.pin ? ` (pinned ${row.pin})` : ''}` });
+  if (name === 'hub') return h('div', { class: 'hi-roles' }, badge, h('span', { class: 'empty', text: 'The hub takes its own work; its role is shown, not pinned.' }));
+  return h('div', { class: 'hi-roles' }, badge, h('span', { class: 'hm-pins', role: 'group', 'aria-label': `Role pin for ${name}` }, pinButtons(row?.pin ?? null).map(p => h('button', {
+    type: 'button', 'aria-pressed': String(p.current), class: p.current ? 'on' : '', title: `hauptling satellite role ${name} ${p.pin}`,
+    onclick: () => act('satellite.role', { host: name, role: p.pin }, `${name} role ${p.pin}`).then(loadUsage),
+  }, p.label))));
+}
+
+// ---------- host switcher ----------
+let hostMenuTimer = null;
+function closeHostMenu() {
+  clearTimeout(hostMenuTimer);
+  hostMenuTimer = null;
+  $('#hostmenu')?.remove();
+}
+/** One compact row per host: name, role, CPU/GPU/Mem/VRAM % with sparklines, and the hottest temperature. */
+function hostRow(x) {
+  const s = x.summary || {};
+  return h('div', { class: 'hm-row' },
+    h('button', { type: 'button', class: 'hm-name', 'aria-label': `Host info: ${x.name}`, onclick: () => { closeHostMenu(); openHostInfo(x.name); } }, h('span', { class: 'mono', text: x.name })),
+    h('span', { class: `hm-role ${roleClass(x.role)}`, text: roleLabel(x.role) }),
+    h('span', { class: 'hm-metrics' }, HOST_METRICS.map(m => h('span', { class: `metric m-${m.key}`, title: `${m.label} now: ${pctText(s[m.key])}` },
+      `${m.label} `, h('b', { text: pctText(s[m.key]) }), spark(historyPoints(x.history, m.key), `${m.label} over the last 5 minutes`)))),
+    h('span', { class: 'hm-temp', title: 'Hottest temperature now', text: tempText(s.temp) }));
+}
+/** The host switcher (PRD "Where it shows"): opened from the header chip; polls the stats every 5 s while open. */
+async function openHostMenu() {
+  if ($('#hostmenu')) return closeHostMenu();
+  const body = h('div', { class: 'hm-rows' }, h('p', { class: 'empty', text: 'Loading…' }));
+  const close = h('button', { type: 'button', onclick: closeHostMenu }, 'Close');
+  const box = h('div', { class: 'rp-box hm-box' }, h('div', { class: 'panelhead' }, h('h2', { id: 'hm-h', text: 'Hosts' }), close), body);
+  const back = h('div', { id: 'hostmenu', class: 'rp-back', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'hm-h' }, box);
+  back.addEventListener('click', (e) => { if (e.target === back) closeHostMenu(); });
+  back.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeHostMenu(); });
+  document.body.append(back);
+  close.focus();
+  const load = async () => {
+    if (!$('#hostmenu')) return;
+    try {
+      const rows = switcherRows(await api.get('/dash/host-stats?res=5s&limit=60'));
+      if (!$('#hostmenu')) return;
+      put(body, rows.length ? rows.map(hostRow) : h('p', { class: 'empty', text: 'No host has reported stats yet.' }));
+    } catch (e) { put(body, h('p', { class: 'no', text: e.message })); }
+    if ($('#hostmenu')) hostMenuTimer = setTimeout(load, 5000);
   };
   load();
 }
@@ -1541,18 +1623,20 @@ function renderHosts(hosts) {
   const list = (o) => Object.entries(o || {}).map(([v, x]) => `${v} ${Array.isArray(x) ? x.join(', ') || '–' : x}`).join(' · ') || '–';
   put($('#hosts'),
     h('table', { class: 'grid hosts' },
-      h('thead', {}, h('tr', {}, ['host', 'state', 'last seen', 'signed in', 'free slots', 'GPU', 'workers', ''].map(t => h('th', { text: t })))),
+      h('thead', {}, h('tr', {}, ['host', 'state', 'role', 'last seen', 'signed in', 'free slots', 'GPU', 'workers', 'CPU', 'GPU %', 'Mem', 'VRAM', ''].map(t => h('th', { text: t })))),
       h('tbody', {}, hosts.map(x => h('tr', {},
         h('td', { class: 'mono', text: x.name }),
         h('td', {
           class: x.revoked ? 'no' : !x.online ? 'no' : x.paused ? 'warn' : 'ok',
           text: x.revoked ? 'revoked' : !x.online ? (x.lost ? 'lost' : x.paused ? 'offline · paused' : 'offline') : x.paused ? 'paused' : 'online',
         }),
+        h('td', { title: x.pin ? `Pinned ${x.pin}` : 'Automatic', text: x.revoked ? '–' : roleLabel(x.role) }),
         h('td', { title: x.lastSeen ? clock(x.lastSeen) : '', text: x.lastSeen ? `${ago(x.lastSeen)} ago` : 'never' }),
         h('td', { class: 'mono', text: list(x.vendors) }),
         h('td', { class: 'mono', text: list(x.free) }),
         h('td', { text: x.gpu == null ? '?' : x.gpu ? 'yes' : 'no' }),
         h('td', { class: 'num', title: x.pendingCommands ? `${x.pendingCommands} command(s) waiting for it` : '', text: `${x.workers}/${x.maxWorkers ?? '?'}${x.pendingCommands ? ` · ${x.pendingCommands} queued` : ''}` }),
+        ...[['cpu', 'CPU'], ['gpu', 'GPU'], ['mem', 'Mem'], ['vram', 'VRAM']].map(([k, t]) => h('td', { class: 'num', title: `${t} now (last 5 s sample)`, text: pctText(x.stats?.[k]) })),
         h('td', {}, x.revoked ? null : [
           h('button', {
             title: x.paused ? `hauptling satellite resume ${x.name}` : `hauptling satellite pause ${x.name}`,

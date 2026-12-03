@@ -1,6 +1,6 @@
 // Pure logic for the Claude CLI mod (PRD "Claude CLI mod"): no `$`, no clock, so every rule here is tested
 // directly (test/board.test.ts). The band, pane, commands and toasts all derive what they show from these.
-import type { Agent, Alert, Board, Delegator } from '../types'
+import type { Agent, Alert, Board, Delegator, HostRow } from '../types'
 
 /** Finished agents stay in Completed (and the band's count) this long after their last update. */
 export const FINISHED_MS = 30 * 60e3
@@ -289,6 +289,23 @@ export function bandModel(board: Board | null, here: Here, opts: { now: number; 
 // ---------------------------------------------------------------- toasts
 
 /** A small stable hash, to tell one report text from the next. */
+/** One host's line for `/h status` and the band (PRD "Where it shows"): name, role, CPU, GPU, Mem and VRAM %, hottest °C. */
+export function hostLine(h: HostRow): string {
+  if (h.revoked) return `${h.name} · revoked`
+  if (h.online === false) return `${h.name} · offline`
+  if (h.paused || h.role === 'off') return `${h.name} · paused`
+  const pct = (v: number | null | undefined): string => (v == null ? '–' : `${Math.round(v)}%`)
+  const s = h.stats
+  const temp = s?.temp == null ? '' : ` · ${Math.round(s.temp)} °C`
+  return [h.name, h.role || '–', `CPU ${pct(s?.cpu)}`, `GPU ${pct(s?.gpu)}`, `Mem ${pct(s?.mem)}`, `VRAM ${pct(s?.vram)}`].join(' · ') + temp
+}
+
+/** The hub and every joined satellite, one line each; nothing until a satellite has joined (a single host needs no list). */
+export function hostLines(board: Board | null): string[] {
+  if (!board?.hosts?.length) return []
+  return [hostLine({ name: 'hub', stats: board.hub_stats ?? null }), ...board.hosts.map(hostLine)]
+}
+
 export function hash(s: string): string {
   let h = 5381
   for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import {
   BRAND_TEXT, alertsOf, bandModel, brandWidth, cellSize, circleOf, ctxText, dashboardHref, fit, isEnded, isListed, listed, newAlerts, parseSignIn,
-  repoMatches, repoSlug, shortNames, sseParser, titleWord,
+  hostLine, hostLines, repoMatches, repoSlug, shortNames, sseParser, titleWord,
 } from '../hooks/board'
 import { NOW, agent, board, delegator, iso, merged } from './fixtures'
 
@@ -244,5 +244,28 @@ describe('wire formats', () => {
     expect(parseSignIn('http://127.0.0.1:47800/?k=abc123_-x\n')).toEqual({ origin: 'http://127.0.0.1:47800', token: 'abc123_-x' })
     expect(parseSignIn('https://box.tail1.ts.net/?k=abc\non this machine: http://127.0.0.1:47801/?k=abc\n')).toEqual({ origin: 'http://127.0.0.1:47801', token: 'abc' })
     expect(parseSignIn('Error: broker not running')).toBe(null)
+  })
+})
+
+describe('host lines (PRD "Where it shows")', () => {
+  const stats = { cpu: 42.4, gpu: 88, mem: 61, vram: 75, temp: 71 }
+  test('one line per host: name, role, CPU, GPU, Mem, VRAM and the hottest temperature', async () => {
+    expect(hostLine({ name: 'desktop', role: 'local', online: true, stats })).toBe('desktop · local · CPU 42% · GPU 88% · Mem 61% · VRAM 75% · 71 °C')
+  })
+  test('a missing reading is a dash, and no temperature is left out, not zero', async () => {
+    expect(hostLine({ name: 'old', role: 'agents', stats: { cpu: 3, gpu: null, mem: 4, vram: null, temp: null } })).toBe('old · agents · CPU 3% · GPU – · Mem 4% · VRAM –')
+    expect(hostLine({ name: 'old', role: null, online: true, stats: null })).toBe('old · – · CPU – · GPU – · Mem – · VRAM –')
+  })
+  test('offline, revoked and paused hosts say so instead of showing stale numbers', async () => {
+    expect(hostLine({ name: 'a', online: false, stats })).toBe('a · offline')
+    expect(hostLine({ name: 'a', revoked: true, online: false })).toBe('a · revoked')
+    expect(hostLine({ name: 'a', role: 'off', online: true, stats })).toBe('a · paused')
+    expect(hostLine({ name: 'a', paused: true, online: true, stats })).toBe('a · paused')
+  })
+  test('the list is empty until a satellite has joined; then the hub comes first', async () => {
+    expect(hostLines(board([]))).toEqual([])
+    const b = board([], [delegator()], { hub_stats: stats, hosts: [{ name: 'desktop', role: 'agents', online: true, stats }] })
+    expect(hostLines(b).map(l => l.split(' · ')[0])).toEqual(['hub', 'desktop'])
+    expect(hostLines(b)[0]).toBe('hub · – · CPU 42% · GPU 88% · Mem 61% · VRAM 75% · 71 °C')
   })
 })

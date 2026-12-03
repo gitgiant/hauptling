@@ -180,6 +180,7 @@ const ACTIONS = new Set([
   'reply',
   'restart',
   'satellite.pause',
+  'satellite.role',
   'satellite.resume',
   'satellite.revoke',
   'start.now',
@@ -188,6 +189,16 @@ const ACTIONS = new Set([
   'wait.reset',
   'unstick',
 ]);
+/**
+ * A host's headline numbers for the host switcher, the hosts panel and the band (PRD "Where it shows"): CPU, GPU and
+ * memory %, VRAM % and the hottest temperature. Missing readings stay null. Takes a live or a stored sample.
+ */
+export function summarizeSample(s) {
+  if (!s) return null;
+  const temps = [s.cpuTempC, s.gpu?.tempC].filter(t => t != null);
+  const vram = s.gpu?.vramPct ?? (s.gpu?.memUsedMB != null && s.gpu?.memTotalMB > 0 ? Math.round((100 * s.gpu.memUsedMB) / s.gpu.memTotalMB) : null);
+  return { at: s.at ?? null, cpu: s.cpu ?? null, mem: s.mem ?? null, gpu: s.gpu?.util ?? null, vram, temp: temps.length ? Math.max(...temps) : null };
+}
 const COOKIE = 'hl_dash';
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
@@ -245,6 +256,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
   const localAdmin = createLocalAdmin({ local, log });
   const satellites = () => db.prepare('SELECT name, online, lost_at, paused FROM hosts ORDER BY name').all();
+  /** Each joined satellite's effective role by name (`satellite.list`); the hub's role is not reported to the dashboard. */
+  const roleMap = () => core.call('satellite.list').then(list => Object.fromEntries(list.map(x => [x.name, x.role ?? null])), () => ({}));
   const offline = (e) => /is offline/.test(e.message);
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
   const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -703,19 +716,21 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       };
     });
     const sats = hub && satellites().length ? hub.list() : [];
+    const roles = sats.length ? await roleMap() : {};
     // Vendor `local` (pi workers, PRD "Local models" phase 2): its own card, not a paid vendor (no sign-ins or windows).
     const chips = local?.chips() || [];
     const localVendor = chips.length || core.vendorOff('local') ? { vendor: 'local', enabled: !core.vendorOff('local'), endpoints: chips } : null;
-    return { vendors, local: chips, decisions: local?.decisionChips?.() || [], localVendor, localEndpoints: local ? local.list().endpoints : null, spend: spend(), messages: messageSizeStats(db), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
+    return { vendors, local: chips, decisions: local?.decisionChips?.() || [], localVendor, localEndpoints: local ? local.list().endpoints : null, spend: spend(), messages: messageSizeStats(db), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats, roles), hub_stats: summarizeSample(hostStats?.latest('hub')) } : {}) };
   }
 
   /** The Hosts panel: each satellite's link state, sign-ins, free slots, GPU and live workers against its cap. */
-  function hostsPanel(sats) {
+  function hostsPanel(sats, roles = {}) {
     const live = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND slot IS NOT NULL AND ${A.sql.active()}`);
     return sats.map(h => {
       const c = h.capabilities || {};
       return {
         name: h.name, online: h.online, revoked: h.revoked, lost: h.lost, paused: Boolean(h.paused), lastSeen: h.lastSeen, offlineSince: h.offlineSince, joinedAt: h.joinedAt,
+        role: roles[h.name] ?? null, pin: h.rolePin ?? null, stats: summarizeSample(hostStats?.latest(h.name)),
         vendors: c.vendors && typeof c.vendors === 'object' ? c.vendors : {}, free: c.free && typeof c.free === 'object' ? c.free : {},
         gpu: c.gpu ?? null, maxWorkers: c.maxWorkers ?? null, workers: live.get(h.name).n, pendingCommands: h.pendingCommands,
         revoke: `hauptling satellite revoke ${h.name}`,
@@ -897,7 +912,13 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
           const h = url.searchParams.get('host') || null;
           const r = url.searchParams.get('res') || '5s';
           const lim = url.searchParams.get('limit');
-          json(res, 200, await core.call('host.stats', { host: h, res: r, limit: lim != null ? Number(lim) : null }));
+          const [stats, roles] = await Promise.all([core.call('host.stats', { host: h, res: r, limit: lim != null ? Number(lim) : null }), roleMap()]);
+          // Each host carries its headline numbers (`summary`) and role; a single host's reply has them at top level.
+          const withSummary = (o) => ({ ...o, summary: summarizeSample(o.latest) });
+          const body = stats.hosts
+            ? { ...stats, hosts: Object.fromEntries(Object.entries(stats.hosts).map(([k, v]) => [k, withSummary(v)])) }
+            : withSummary(stats);
+          json(res, 200, { ...body, roles });
           return true;
         }
         const ts = /^\/dash\/term\/([\w.-]+)\/stream$/.exec(p);
