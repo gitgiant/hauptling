@@ -10,6 +10,7 @@ import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
 import * as D from '../src/decisions.mjs';
+import * as BD from '../src/broker-decisions.mjs';
 import * as bd from '../src/broker-decisions.mjs';
 import * as judge from '../src/judge.mjs';
 import { ruleFor } from '../src/rules.mjs';
@@ -560,4 +561,43 @@ test('no-new-tests report check: hauptling merge overrides; partial reports do n
   await s.core.call('merge', { agent: id });
   await settle();
   assert.deepEqual(s.merged, [5], 'manual merge overrides');
+});
+
+// ---------- brief answers the question (PRD "Decision models for agent-to-agent traffic", item 3) ----------
+
+const BRIEF_Q = 'brief-answers-question';
+const askedRows = (db, id) => db.prepare('SELECT question FROM asks WHERE agent = ?').all(id);
+
+test('brief answers: a brief over the size limit is not asked about (the question goes on as it is)', () => {
+  assert.equal(BD.briefState('x'.repeat(BD.BRIEF_MAX + 1), 'q'), null);
+  assert.equal(BD.briefState('  ', 'q'), null);
+  assert.match(BD.briefState('Use src/a.mjs', 'Which file?'), /Brief:\nUse src\/a\.mjs\n\nQuestion:\nWhich file\?/);
+});
+
+test('brief answers, advisory: the question goes to the user as before, and the call is kept for its label', async () => {
+  const s = await setup({ answers: { [BRIEF_Q]: 'yes' } });
+  await s.core.call('ask', { question: 'Which file?', choices: ['a', 'b'] }, s.who); await settle();
+  assert.equal(calls(s.db, BRIEF_Q).length, 1, 'asked, logged');
+  assert.equal(askedRows(s.db, s.id).length, 1, 'advisory: sent to the user');
+  assert.ok(s.db.prepare('SELECT 1 FROM kv WHERE key = ?').get(`brief-call:${s.id}`));
+});
+
+test('brief answers, calibrated: a sure yes keeps the question from the user; a --still re-ask sends it and labels the call no', async () => {
+  const s = await setup({ answers: { [BRIEF_Q]: 'yes' }, sure: [BRIEF_Q] });
+  const r = await s.core.call('ask', { question: 'Which file?', choices: ['a', 'b'] }, s.who); await settle();
+  assert.match(r.note, /brief covers this\. Reread it/);
+  assert.equal(askedRows(s.db, s.id).length, 0, 'not sent to the user');
+  assert.equal(s.events().filter(e => e.kind === 'question').length, 0, 'the delegator is not woken');
+  assert.equal(s.row().state, 'working', 'not blocked');
+  await s.core.call('ask', { question: 'Which file?', choices: ['a', 'b'], still: true }, s.who); await settle();
+  assert.equal(askedRows(s.db, s.id).length, 1, 'the --still re-ask goes through');
+  assert.equal(calls(s.db, BRIEF_Q).length, 1, 'the re-ask itself asks no model');
+  assert.equal(calls(s.db, BRIEF_Q)[0].truth, 'no');
+});
+
+test('brief answers, calibrated: a sure yes and no re-ask, then a report, labels the call yes', async () => {
+  const s = await setup({ answers: { [BRIEF_Q]: 'yes' }, sure: [BRIEF_Q] });
+  await s.core.call('ask', { question: 'Which file?', choices: ['a', 'b'] }, s.who); await settle();
+  await s.core.call('report', { text: 'done' }, s.who); await settle();
+  assert.equal(calls(s.db, BRIEF_Q)[0].truth, 'yes');
 });
