@@ -1461,6 +1461,10 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
   - no re-gate after a clean rebase onto a base that touches none of the PR's files;
   - dropping redundant rerun or host-test steps.
 - Nothing changes until the user picks.
+- **Picked (user, 2026-12-03, from `docs/test-audit.md`):** no test cuts (the audit found none safe). Keep the failed-file rerun and the host suite. Do, in order:
+  1. **Test concurrency:** `npm test` and the gate run files with `--test-concurrency` (benchmark 2/4/8 in the gate container, pick the fastest stable one). Fix shared resources first: fixed ports, shared HOME/config, global files.
+  2. **Slow files:** the five slowest (`hosts`, `park`, `broker-busy`, `core`, `dashboard`): fixed sleeps and polling become event or predicate waits, setup is shared within a file. No assertions are dropped.
+  3. **Affected-tests gate:** a PR's gate runs the test files reachable from its changed files through the static import graph (`src/`, `bin/`, `web/`, `scripts/`, tests' imports). The full suite runs instead when the PR touches a broad module (list in config `gateFullOn`, default `src/core.mjs`, `src/db.mjs`, `src/server.mjs`, `package.json`, test helpers/fixtures), a file nothing imports (templates, prompts, migrations), or `bin/`. A full run on `main` after each merge (in the test queue, at low priority) raises `[main-red]` to the delegator on failure. The gate event names the selection ("gate: 14 of 104 files").
 
 ## Concise agent-to-agent text (user, 2026-12-03)
 
