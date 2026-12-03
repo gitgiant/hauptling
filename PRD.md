@@ -1391,7 +1391,7 @@ Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (
   - **Disk and swap:** free space on the model and Docker drives, and swap/pagefile in use.
   - **Network:** Tailscale direct vs relay, round-trip time to the hub, uptime, and the last sleep/wake.
   - **History:** 1 h at 5 s resolution in memory, 24 h at 1 min in SQLite, and 7 days at 5 min. Older samples are pruned.
-- **Roles:** `local`, `agents`, `mixed`, `idle`, decided automatically unless pinned.
+- **Roles:** `local`, `agents`, `mixed`, `idle`, decided automatically unless pinned. Rules (2026-12-03, urgent): the hub's role reads only endpoints its own URL names, so a local worker's container on the hub does not make it `local`; the satellite whose endpoint the worker holds does. Hub-pinned role work (`review`, `rebaser`, `plan`, `score`, `verify`) starts on the hub whatever the hub's role, so it is never stranded behind `busy`.
   - **When local is busy:** a host serving a loaded worker model that is busy is `local` and takes no Docker workers.
   - **When local goes idle:** after 10 min with no local work queued or running on it, it is available for agents.
   - **When local work returns:** the host stops taking new agents, and returns to `local` once its agents finish.

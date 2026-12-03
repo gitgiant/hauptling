@@ -1439,8 +1439,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (n !== 'hub' && hub?.isPaused(n)) return 'off';
     return roles.get(n) ?? 'agents';
   };
-  /** New Docker agents land on a host (the hub included) only in role `agents`. */
+  /** New Docker agents land on a host (the hub included) only in role `agents`, except hub-pinned role work (below). */
   const hostTakesAgents = (name) => hostRole(name) === 'agents';
+  /** Roles whose rows are pinned to the hub by their role (review, rebase, plan, score, final verify): the hub runs them whatever its role. */
+  const HUB_ROLE_WORK = new Set(['review', 'rebaser', 'plan', 'score', 'verify']);
   function announceRole({ host, role, from }) {
     log(`host ${host} role ${from} → ${role}`);
     for (const d of db.prepare('SELECT id FROM delegators WHERE active = 1').all()) {
@@ -1460,9 +1462,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const pin = name === 'hub' ? null : db.prepare('SELECT role_pin FROM hosts WHERE name = ?').get(name)?.role_pin ?? null;
       const llm = hostStats?.latest(name)?.llm ?? null;
       const ep = endpointLoadOn(name, local?.list?.().endpoints ?? [], { isHub: name === 'hub', holding });
-      // Only a worker makes a host local: a live local worker holding its endpoint (`ep.busy`), or a busy job worker
-      // on the hub. Decision, triage and summary calls (llama.cpp slots, in-flight requests) do not.
-      const busy = (name === 'hub' && localBusy().size > 0) || ep.busy;
+      // Only a worker makes a host local: a live local worker holding one of the host's own endpoints (`ep.busy`).
+      // A local worker runs in a hub container whatever endpoint it uses, so the hub's container work does not count
+      // (a satellite's endpoint stays with its satellite). Decision, triage and summary calls (in-flight requests) do not.
+      const busy = ep.busy;
       const loaded = busy || Boolean(llm?.model) || ep.loaded;
       const agentsLive = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND vendor != 'local' AND ${A.sql.live()}`).get(name).n;
       const r = roles.observe(name, { pin, paused: name !== 'hub' && Boolean(hub?.isPaused(name)), loaded, busy, agentsLive });
@@ -1495,8 +1498,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const pin = a.unpark ? 'hub' : a.want_host || drow.host; // an unparking agent stays on this host (its clone is here)
     const fits = [];
     if (stranded(a)) return fits;
-    // The hub's Docker workers obey its role too; local-model slots are gated by their endpoint, not by role.
-    const hubTakesDocker = a.vendor === 'local' || hostTakesAgents('hub');
+    // The hub's Docker workers obey its role too, but hub-pinned role work (HUB_ROLE_WORK) never waits on it; local-model
+    // slots are gated by their endpoint, not by role.
+    const hubTakesDocker = a.vendor === 'local' || HUB_ROLE_WORK.has(a.role) || hostTakesAgents('hub');
     if ((!pin || pin === 'hub') && hostAcceptsWork('hub') && hubTakesDocker && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers()) {
       const localPlace = a.vendor === 'local' ? roomForLocalAgent(a, except) : null;
       const ready = localPlace
