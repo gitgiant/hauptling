@@ -308,3 +308,17 @@ export function table(cfg) {
   }
   return lines.join('\n');
 }
+
+const SOURCE_FILE = /(?:^|[^\w/.-])((?:\.?\/)?(?:[\w.-]+\/)*[\w-][\w.-]*\.(?:mjs|cjs|js|jsx|ts|tsx|py|go|rs|java|kt|rb|php|cs|swift|c|h|cc|cpp|hpp|sh))(?![\w/-])/g;
+
+/**
+ * Whether a local worker fits a task (PRD "Local workers after the 2026-12-03 overnight run", fit): an easy task that
+ * touches at most two source files. A plan task's `paths` are its files (a glob is not a fit: it may touch many); else
+ * the source files its brief names.
+ */
+export function localFits({ difficulty = 'normal', paths = null, brief = '' } = {}) {
+  if (difficulty !== 'easy') return false;
+  if (paths?.length) return paths.length <= 2 && !paths.some(p => /[*?[\]{}]/.test(p));
+  const named = new Set([...String(brief).matchAll(SOURCE_FILE)].map(m => m[1].replace(/^\.\//, '')));
+  return named.size <= 2;
+}

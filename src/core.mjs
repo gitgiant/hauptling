@@ -11,7 +11,7 @@ import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
-import { checkTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, maxTier, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
+import { checkTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, localFits, maxTier, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
@@ -978,7 +978,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * first and starts the queue after. `plan`/`task`: a plan task (PRD "Software Factory" part 2); `hold`: it waits for
    * its dependencies (`waiting`; with a test writer, the test writer waits and the implementer waits for it).
    */
-  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, hold = false, forceVendor = false }, { localHandoff = null } = {}) {
+  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, paths = null, hold = false, forceVendor = false }, { localHandoff = null } = {}) {
     const d = delegatorId(delegator);
     const drow = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     repo ||= drow.repo;
@@ -1002,7 +1002,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const where = wantHost ?? drow.host;
     const allowLocal = !where || where === 'hub';
     const resetSoonMin = allowLocal ? resetSoonMinutes() : 0;
-    const localOpt = (taskDifficulty = difficulty, uncapped = allowTier) => allowLocal
+    // Local only for a task that fits one (PRD "Local workers after the 2026-12-03 overnight run"); a paid pick says so in its `auto`.
+    const fits = localFits({ difficulty, paths, brief });
+    const fitOff = fits ? {} : { localFit: false };
+    const localOpt = (taskDifficulty = difficulty, uncapped = allowTier) => allowLocal && fits
       ? localCandidate({ queued: true, difficulty: taskDifficulty, maxTier: uncapped ? Infinity : maxTier(cfg) }) : null;
     let entry, eff, auto, scores = null, moved = null;
     if (explicitVendor) {
@@ -1037,11 +1040,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         eff = effortForMoved(cfg, vendor, entry, effort);
         moved = res.moved.reason;
         if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
-        auto = JSON.stringify({ mode, difficulty, tier: moveTier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: res.moved.from.vendor, pinModel: res.moved.from.model });
+        auto = JSON.stringify({ ...fitOff, mode, difficulty, tier: moveTier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: res.moved.from.vendor, pinModel: res.moved.from.model });
       } else {
         entry = pinEntry;
         eff = pinEff;
-        auto = forceVendor || vendor === 'local' ? null : JSON.stringify({ mode, difficulty, tier: pinEntry.tier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: vendor, pinModel: pinEntry.id });
+        auto = forceVendor || vendor === 'local' ? null : JSON.stringify({ ...fitOff, mode, difficulty, tier: pinEntry.tier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: vendor, pinModel: pinEntry.id });
       }
     } else {
       const wantTier = neededTier(cfg, { mode, difficulty, allowTier: Boolean(allowTier) });
@@ -1067,7 +1070,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       entry = checkTier(cfg, vendor, queuedModel ? placementModel(cfg, 'local', queuedModel.model, queuedModel.endpoint) : placementModel(cfg, vendor, picked.model, picked.endpoint), allowTier);
       eff = effortForMoved(cfg, vendor, entry, effort);
       if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
-      auto = JSON.stringify({ mode, difficulty, tier: wantTier, allowTier: Boolean(allowTier), effort: effort ?? null });
+      auto = JSON.stringify({ ...fitOff, mode, difficulty, tier: wantTier, allowTier: Boolean(allowTier), effort: effort ?? null });
     }
     if (vendor === 'local' && entry.ctx != null && entry.ctx < WORKER_MIN_CTX) throw new Error(`local ${entry.id} has ${entry.ctx} tokens of context; a worker needs at least ${WORKER_MIN_CTX} (raise --ctx-size on ${entry.endpoint})`);
     if (!brief?.trim()) throw new Error('Brief is empty');
@@ -1114,10 +1117,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           twEntry = placementModel(cfg, twVendor, twRes.chosen.model, twRes.chosen.endpoint);
           twMoved = twRes.moved.reason;
           if (twVendor !== 'local') kvSet(db, 'rr_vendor', twVendor);
-          twAuto = JSON.stringify({ mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twRes.moved.from.vendor, pinModel: twRes.moved.from.model });
+          twAuto = JSON.stringify({ ...fitOff, mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twRes.moved.from.vendor, pinModel: twRes.moved.from.model });
         } else {
           twEntry = pinTw;
-          twAuto = forceVendor || twVendor === 'local' ? null : JSON.stringify({ mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twVendor, pinModel: pinTw.id });
+          twAuto = forceVendor || twVendor === 'local' ? null : JSON.stringify({ ...fitOff, mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twVendor, pinModel: pinTw.id });
         }
       } else {
         const twRes = rankVendors(balanceOpts({ cfg, resetSoonMin, tier: 1, hard: false, mode: 'cheapest', allowTier: true, local: localOpt('easy', true) }));
@@ -1126,7 +1129,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         twVendor = twPicked.vendor;
         twEntry = placementModel(cfg, twVendor, twPicked.model, twPicked.endpoint);
         if (twVendor !== 'local') kvSet(db, 'rr_vendor', twVendor);
-        twAuto = JSON.stringify({ mode: 'cheapest', tier: 1, allowTier: true });
+        twAuto = JSON.stringify({ ...fitOff, mode: 'cheapest', tier: 1, allowTier: true });
       }
       twEndpoint = twEntry.endpoint;
       checkCredit(twVendor, twEntry.id);
@@ -1797,7 +1800,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       ?? cfg.vendors[a.vendor]?.models.find(m => m.id === a.model)?.tier ?? null;
     const hard = !o.paidOnly && (o.difficulty === 'hard' || (tier != null && tier >= 3));
     const where = a.unpark ? 'hub' : a.want_host || delegatorRow(a.delegator)?.host;
-    const localOpt = allowLocal && !o.paidOnly && (!where || where === 'hub')
+    const localOpt = allowLocal && !o.paidOnly && o.localFit !== false && (!where || where === 'hub')
       ? localCandidate({ queued: false, except, reserveRework: !A.reworkUnpark(a),
         difficulty: o.difficulty ?? a.difficulty ?? (o.mode === 'cheapest' ? 'easy' : 'normal'),
         maxTier: o.allowTier ? Infinity : maxTier(cfg) }) : null;
@@ -4284,7 +4287,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** A plan task as `spawnRows` options; its brief rendered from its goal fields (a `difficulty` alone picks by `--mode rule`). */
   function taskSpawn(d, plan, t, hold, requirements = []) {
     // A map task's own row never runs: it waits, and fans out into batch tasks when it starts (fanOut).
-    const opts = { delegator: d, brief: t.map ? mapBrief(t, requirements) : goals.renderBrief(t, requirements), host: 'hub', plan, task: t.name, hold: hold || Boolean(t.map) };
+    const opts = { delegator: d, brief: t.map ? mapBrief(t, requirements) : goals.renderBrief(t, requirements), host: 'hub', plan, task: t.name, hold: hold || Boolean(t.map), paths: t.paths };
     for (const k of TASK_SPAWN_KEYS) if (t[k] != null && k !== 'testWriter') opts[k] = t[k];
     if (t.map && !t.title) opts.title = `${t.name} (map)`;
     if (t.difficulty && !t.model && !t.mode) opts.mode = 'rule';
@@ -6345,15 +6348,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const fixes = (a.review_fixes || 0) + 1;
     const gist = findingsSummary(list);
-    if (rv && fixes > rv.rounds) {
+    // A local implementer gets `localFixRounds` whatever the delegator's fix-rounds: it is handed to a paid worker after those.
+    const limit = a.vendor === 'local' ? cfg().localFixRounds : rv?.rounds;
+    if (rv && fixes > limit) {
       update(a.id, { review_state: 'stuck', review_fixes: 0 });
-      setStatus(a.id, `blocked: review still requests changes after ${rv.rounds} fix round(s)`.slice(0, STATUS_MAX));
-      emit(a.delegator, a.id, 'review-stuck', `${a.id} stuck: review: ${r.id} still requests changes after ${rv.rounds} fix round(s): ${gist}. Not merging. Reply to ${a.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${a.id}\` to merge it as it is, or kill it.`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fixes: rv.rounds, findings: list.length });
+      setStatus(a.id, `blocked: review still requests changes after ${limit} fix round(s)`.slice(0, STATUS_MAX));
+      emit(a.delegator, a.id, 'review-stuck', `${a.id} stuck: review: ${r.id} still requests changes after ${limit} fix round(s): ${gist}. Not merging. Reply to ${a.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${a.id}\` to merge it as it is, or kill it.`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fixes: limit, findings: list.length });
       if (a.vendor === 'local') later(`review-stuck handoff ${a.id}`, () => handleReviewStuck(agentRow(a.id)));
       return { recorded: 'changes', note: 'Recorded. The fix rounds are used up, so the delegator decides now. End your turn.' };
     }
     update(a.id, { review_state: 'changes', review_fixes: fixes });
-    emit(a.delegator, a.id, 'review-changes', `${a.id} changes requested by ${r.id} (round ${rev.round}, fix ${fixes}/${rv?.rounds ?? '?'}): ${gist}`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fix: fixes, findings: list.length });
+    emit(a.delegator, a.id, 'review-changes', `${a.id} changes requested by ${r.id} (round ${rev.round}, fix ${fixes}/${limit ?? '?'}): ${gist}`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fix: fixes, findings: list.length });
     if (awaitingMerge(a) && !heldMerge(a.id)) {
       reworkAgent(a.id, 'review requested changes');
       await sendMail('hauptling', a.id, `Review round ${rev.round} requested changes: ${gist}`.slice(0, MAIL_MAX - 90) + ` \`hauptling review show\` lists them. Fix, commit, then report again.`);

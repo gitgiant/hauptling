@@ -1487,6 +1487,8 @@ Overnight, 22 local tasks: 7 merged alone, 9 escalated at the 80-turn cap (mostl
 - **Screenshots in workers:** the worker image has headless Chromium, so `scripts/dash-preview.mjs --shots` and other screenshot checks run inside a worker. A worker reads its PNGs to check them.
 - **dash-preview shots, redo:** PR #210 removed the preview-only inline board (the reviewer refused it) and left the board blank again; it is closed. The board shows the fake data before the shot fires, without preview-only code in `web/dashboard/app.js`, and `--shots` exits when done (it hung after the last shot). Checked by running `--shots` in the worker and looking at the PNGs.
 
+- **Built** (2026-12-03, fit and hand-off): `localFits({difficulty, paths, brief})` in `models.mjs`: easy, and ≤ 2 source files (plan `paths`, a glob is no fit; else the source files the brief names). `spawnRows` gates every local candidate on it and stores `localFit: false` in `auto`, which the queued re-pick honours. `localTurns` default 120; `localFixRounds` (default 2) replaces the delegator's fix-rounds for a local implementer in `review-stuck`. Decided while building: no named file counts as a fit (brief names none); test writers follow the main task's fit; the rebaser's local pick is not gated. Tests: `test/local-workers.test.mjs` (fit, defaults, hand-off on the third changes verdict); the plan and goal fixtures there now use plain paths.
+
 ## Test audit and a leaner gate (user, 2026-12-03)
 
 - Today: 104 test files, about 27k lines. The gate runs the full suite on every report: 3m20s median, 5m20s at p90. Over the last two days, 182 gates ran; 29 failed and 11 were cancelled.

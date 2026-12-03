@@ -7,10 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
 import { createCore, isQuietEvent } from '../src/core.mjs';
-import { staticSettings } from '../src/settings.mjs';
+import { defaults, staticSettings } from '../src/settings.mjs';
 import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
-import { loadModels, setVendorEnabled, shownEffort } from '../src/models.mjs';
+import { localFits, loadModels, setVendorEnabled, shownEffort } from '../src/models.mjs';
 import { BRIEF_GUARD_MAX, guardContent, guardMaxFor, guardText } from '../src/pi/worker.mjs';
 import { git, settle, tempClones, waitFor } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
@@ -212,16 +212,14 @@ test('a pinned paid vendor moving to a shared local model records and launches o
   assert.deepEqual(s.local.list().endpoints.map(e => e.worker_ids), [[first.id], [moved.id]]);
 });
 
-test('easy and normal placements rank eligible models by tier before spare capacity', async () => {
+test('easy placements rank eligible models by tier before spare capacity; normal work is never local', async () => {
   const found = ['small', 'strong', 'too-short', 'disabled'].map(id => ({ id, loaded: true, ctx: id === 'too-short' ? 4096 : 65536 }));
   const s = await setup({ models: found, rules: { easy: 1, normal: 1 }, endpoint: { workers: 2, models: {
     strong: { tier: 2 }, small: { tier: 1 }, 'too-short': { tier: 0 }, disabled: { tier: 3, jobs: ['digest'] },
   } } });
   assert.equal((await s.easy()).model, 'small');
   const normal = await s.core.call('spawn', { delegator: s.d, brief: 'normal task', mode: 'rule', difficulty: 'normal' });
-  assert.equal(normal.model, 'strong');
-  await settle();
-  assert.equal(s.row(normal.id).state, 'working');
+  assert.notEqual(normal.vendor, 'local', 'normal work is paid (fit before spawning)');
 });
 
 test('tier takes precedence over spare slots, with configured model order breaking the final tie', async () => {
@@ -284,7 +282,7 @@ test('no local worker when the endpoint is down, paused, the worker job off, or 
 
 test('a plan task with difficulty easy runs locally; usage costs nothing and charges no window', async () => {
   const { core, d, row, db } = await setup();
-  const r = await core.call('plan.submit', { delegator: d, plan: { tasks: [{ name: 'tidy', brief: '# Tidy\nTidy up.', difficulty: 'easy', paths: ['src/**'] }] } });
+  const r = await core.call('plan.submit', { delegator: d, plan: { tasks: [{ name: 'tidy', brief: '# Tidy\nTidy up.', difficulty: 'easy', paths: ['src/tidy.mjs'] }] } });
   const id = r.tasks[0].id;
   assert.equal(row(id).vendor, 'local');
   await settle();
@@ -769,6 +767,7 @@ test('escalation triggers: lost twice, its gate failed 3 rounds, past localTurns
 
 test('a resumed local fix round has its own 80-turn budget after reporting', async () => {
   const s = await setup({ parkDelayMs: 0 });
+  s.settings.set({ localTurns: 80 });
   const id = await running(s);
   const who = s.core.authenticate(s.row(id).token);
   const sessionId = 'sess-fix';
@@ -822,7 +821,7 @@ test('a local report with no transcript yet marks the round by time for that ses
 
 test('escalation keeps a plan task its task: the new worker is the task\'s agent', async () => {
   const s = await setup();
-  const r = await s.core.call('plan.submit', { delegator: s.d, plan: { tasks: [{ name: 'tidy', brief: '# Tidy\nTidy up.', difficulty: 'easy', paths: ['src/**'] }, { name: 'next', brief: '# Next', difficulty: 'normal', dependsOn: ['tidy'], paths: ['lib/**'] }] } });
+  const r = await s.core.call('plan.submit', { delegator: s.d, plan: { tasks: [{ name: 'tidy', brief: '# Tidy\nTidy up.', difficulty: 'easy', paths: ['src/tidy.mjs'] }, { name: 'next', brief: '# Next', difficulty: 'normal', dependsOn: ['tidy'], paths: ['lib/**'] }] } });
   const id = r.tasks.find(t => t.task === 'tidy').id;
   await settle();
   s.core.emit(s.d, id, 'failed', `${id} failed: boom`, undefined, { error: 'boom' });
@@ -889,6 +888,7 @@ test('a goal task with difficulty easy runs locally; escalated, it stays the goa
   const t = await gf.setup({ local, models: () => ({ ...loadModels(join(tmpdir(), 'none.json')), ...cfg }) });
   const p = gf.plan();
   const { vendor: _v, model: _m, ...api } = p.tasks[0];
+  api.paths = ['src/api/endpoint.mjs']; // two plain files at most: a local fit
   const r = await gf.planned(t, { ...p, tasks: [api, p.tasks[1]] }, { budget: 'claude:30pt/total' }); // local charges no points
   const g = t.goal(r.goal);
   const id = t.db.prepare("SELECT id FROM agents WHERE plan = ? AND task = 'api'").get(g.plan).id;
@@ -1104,6 +1104,7 @@ test('local implementer stuck after its fix rounds: killed, its PR closed, a pai
   const s = await setup();
   const { core, d, row, events, gh, clones } = s;
   await core.call('delegator.set', { delegator: d, fixRounds: 1 });
+  s.settings.set({ localFixRounds: 1 });
   const impl = await running(s);
   await reportAndGate(s, impl);
   const first = await waitFor(() => { const r = row(row(impl).reviewer); return r?.state === 'working' && r; }, 'first reviewer');
@@ -1129,4 +1130,62 @@ test('local implementer stuck after its fix rounds: killed, its PR closed, a pai
   assert.match(closed[0][2], /Closed for a hand-off/);
   // A stuck event is handled once: the old worker is ended, so a repeat finds nothing to hand over.
   assert.equal(events('review-handoff').length, 1);
+});
+
+test('localFits: easy, and at most two source files named by the brief or listed as plan paths (a glob is not a fit)', () => {
+  assert.equal(localFits({ difficulty: 'easy', brief: 'Edit src/a.mjs and README.md.' }), true);
+  assert.equal(localFits({ difficulty: 'easy', brief: 'Fix the README typo.' }), true);
+  assert.equal(localFits({ difficulty: 'easy', brief: 'Touch ./src/a.mjs, src/b.mjs, src/c.mjs' }), false);
+  assert.equal(localFits({ difficulty: 'normal', brief: 'Edit src/a.mjs.' }), false);
+  assert.equal(localFits({ difficulty: 'easy', paths: ['src/a.mjs', 'test/a.test.mjs'] }), true);
+  assert.equal(localFits({ difficulty: 'easy', paths: ['src/a.mjs', 'src/b.mjs', 'src/c.mjs'] }), false);
+  assert.equal(localFits({ difficulty: 'easy', paths: ['src/**'] }), false);
+  assert.equal(localFits({ difficulty: 'easy', paths: ['src/a.mjs'], brief: 'Also src/b.mjs and src/c.mjs.' }), true, 'the plan paths decide when given');
+});
+
+test('fit before spawning: an easy task naming at most two source files goes local; more, or not easy, goes paid; force still pins local', async () => {
+  const { core, d } = await setup();
+  const task = (brief, o = {}) => core.call('spawn', { delegator: d, brief, mode: 'rule', difficulty: 'easy', ...o });
+  assert.equal((await task('# Two\nEdit src/a.mjs and test/a.test.mjs.')).vendor, 'local');
+  assert.notEqual((await task('# Three\nEdit src/a.mjs, src/b.mjs and src/c.mjs.')).vendor, 'local');
+  assert.notEqual((await task('# Normal\nEdit src/a.mjs.', { difficulty: 'normal' })).vendor, 'local');
+  assert.equal((await task('# Three\nEdit src/a.mjs, src/b.mjs and src/c.mjs.', { vendor: 'local', forceVendor: true })).vendor, 'local');
+});
+
+test('fit before spawning: a plan task runs locally with at most two plain paths', async () => {
+  const { core, d, row } = await setup();
+  const plan = async (name, paths) => {
+    const r = await core.call('plan.submit', { delegator: d, plan: { tasks: [{ name, brief: '# T\nTidy.', difficulty: 'easy', paths }] } });
+    return row(r.tasks[0].id);
+  };
+  assert.equal((await plan('two', ['src/a.mjs', 'test/a.test.mjs'])).vendor, 'local');
+  assert.notEqual((await plan('three', ['src/a.mjs', 'src/b.mjs', 'src/c.mjs'])).vendor, 'local');
+  assert.notEqual((await plan('glob', ['src/**'])).vendor, 'local');
+});
+
+test('defaults: localTurns 120, localFixRounds 2', () => {
+  assert.equal(defaults().localTurns, 120);
+  assert.equal(defaults().localFixRounds, 2);
+});
+
+test('local implementer handed off after localFixRounds (2) whatever the delegator fix-rounds (5): on the third changes verdict', async () => {
+  const s = await setup();
+  const { core, d, row, events, clones } = s;
+  await core.call('delegator.set', { delegator: d, fixRounds: 5 });
+  const impl = await running(s);
+  await reportAndGate(s, impl);
+  for (const round of [1, 2]) {
+    const rev = await waitFor(() => { const r = row(row(impl).reviewer); return r?.state === 'working' && r; }, `reviewer round ${round}`);
+    await core.call('review.submit', { verdict: 'changes', summary: `round ${round}`, findings: [{ severity: 'blocking', text: `finding ${round}` }] }, core.authenticate(rev.token, 'ADMIN'));
+    await waitFor(() => row(impl).state === 'working', `implementer to fix round ${round}`);
+    assert.equal(events('review-stuck').length, 0, `after fix round ${round} it is still with its implementer`);
+    clones.commit(impl, { [`reply-${round}.txt`]: `fix ${round}` });
+    await reportAndGate(s, impl, `reply ${round}`);
+    await waitFor(() => row(impl).review_round === round + 1, `review round ${round + 1}`);
+  }
+  const last = await waitFor(() => { const r = row(row(impl).reviewer); return r?.state === 'working' && r; }, 'third reviewer');
+  await core.call('review.submit', { verdict: 'changes', summary: 'still off', findings: [{ severity: 'blocking', text: 'finding three' }] }, core.authenticate(last.token, 'ADMIN'));
+  await waitFor(() => events('review-handoff')[0], 'hand-off');
+  assert.equal(row(impl).state, 'handed-off');
+  assert.equal(events('review-stuck').length, 1);
 });
