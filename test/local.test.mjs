@@ -167,7 +167,8 @@ test('timeouts: queued past the timeout → busy; no answer in time → timeout'
   t.after(f.close);
   const { local, db } = setup(f.url);
   await local.refresh();
-  const long = local.call('triage', { messages: msg('long', 300), timeoutMs: 100 });
+  // Wide margins: under a loaded host (parallel test files) a 100 ms timer can fire before the queued call is made.
+  const long = local.call('triage', { messages: msg('long', 2000), timeoutMs: 500 });
   await wait(20);
   assert.deepEqual(await local.call('decide', { messages: msg('x'), timeoutMs: 50 }), { fallback: 'busy' });
   assert.deepEqual(await long, { fallback: 'timeout' });
