@@ -24,7 +24,7 @@ export const REPLY_MAX = 4 << 20;
 const HOST_NAME = /^[a-z0-9][a-z0-9.-]{0,62}$/;
 const KIND = /^[a-z][a-z0-9-]{0,39}$/;
 /** Kinds only the hub raises. */
-const HUB_KINDS = new Set(['host-lost']);
+const HUB_KINDS = new Set(['host-lost', 'host-paused', 'host-resumed']);
 
 const sha = (s) => createHash('sha256').update(String(s)).digest('hex');
 const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
@@ -55,6 +55,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
   let onState = () => {};
   let onResult = () => {}; // (host, command, result) once a command is acknowledged
   let onStats = () => ({ accepted: 0 }); // (host, samples) batched 5 s host stats
+  let onPause = () => {}; // (host, paused) when a satellite's paused state changes
   const row = (name) => db.prepare('SELECT * FROM hosts WHERE name = ?').get(name);
 
   function issueToken() {
@@ -231,8 +232,39 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
     return { ok: true, accepted: r?.accepted ?? samples.length };
   }
 
-  /** Core's hooks; see `receive`, `onState`, `onResult`, `onStats` above. */
-  function bind(hooks = {}) { ({ receive = receive, onState = onState, onResult = onResult, onStats = onStats } = hooks); }
+  /** Core's hooks; see `receive`, `onState`, `onResult`, `onStats`, `onPause` above. */
+  function bind(hooks = {}) { ({ receive = receive, onState = onState, onResult = onResult, onStats = onStats, onPause = onPause } = hooks); }
+
+  /** Single check for whether a host accepts new work placements (online, not revoked, not paused). */
+  function acceptsWork(name) {
+    if (!name || name === 'hub') return true;
+    const h = row(String(name).toLowerCase());
+    return Boolean(h && h.key_hash && h.online && !h.paused);
+  }
+  const isPaused = (name) => Boolean(name && name !== 'hub' && row(String(name).toLowerCase())?.paused);
+
+  function setPaused(host, paused) {
+    const name = String(host || '').toLowerCase();
+    const h = row(name);
+    if (!h) throw new Error(`No satellite ${host}`);
+    const flag = paused ? 1 : 0;
+    const changed = Boolean(h.paused) !== paused;
+    if (changed) {
+      db.prepare('UPDATE hosts SET paused = ? WHERE name = ?').run(flag, name);
+      log(`hub ${name} ${paused ? 'paused' : 'resumed'}`);
+      const kind = paused ? 'host-paused' : 'host-resumed';
+      const text = paused
+        ? `${name} paused: no new placements; running work finishes there`
+        : `${name} resumed: accepting new placements`;
+      for (const d of db.prepare('SELECT id FROM delegators WHERE active = 1').all()) {
+        emit(d.id, null, kind, text, iso(clock()), { host: name, paused });
+      }
+      try { onPause(name, paused); } catch (e) { log(`hub ${name} pause hook: ${e.message}`); }
+    }
+    return { host: name, paused, changed };
+  }
+  const pause = ({ host } = {}) => setPaused(host, true);
+  const resume = ({ host } = {}) => setPaused(host, false);
 
   function revoke({ host } = {}) {
     const name = String(host || '').toLowerCase();
@@ -247,7 +279,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
 
   function list() {
     return db.prepare('SELECT * FROM hosts ORDER BY name').all().map(h => ({
-      name: h.name, online: Boolean(h.online), revoked: !h.key_hash, linked: links.has(h.name),
+      name: h.name, online: Boolean(h.online), revoked: !h.key_hash, linked: links.has(h.name), paused: Boolean(h.paused),
       lastSeen: iso(h.last_seen), offlineSince: iso(h.offline_since), lost: Boolean(h.lost_at), joinedAt: h.created_at,
       capabilities: h.capabilities ? JSON.parse(h.capabilities) : null,
       agents: db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND ${A.sql.live()}`).get(h.name).n,
@@ -305,5 +337,5 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
 
   const close = () => { for (const name of [...links.keys()]) { const r = links.get(name); links.delete(name); r.end(); } };
 
-  return { handle, authenticate, issueToken, join, revoke, list, tick, command, ack, result, linked, rpc, bind, close };
+  return { handle, authenticate, issueToken, join, revoke, pause, resume, acceptsWork, isPaused, list, tick, command, ack, result, linked, rpc, bind, close };
 }

@@ -422,7 +422,12 @@ export function createTestQueue(ctx) {
   function testRunNow({ id }) {
     const t = db.prepare('SELECT * FROM tests WHERE id = ?').get(id);
     if (!t) throw new Error(`No test ${id}`);
-    if (t.host !== 'hub' && hub) return ctx.remote(agentRow(t.agent) || { host: t.host }, 'test-run', { agent: t.agent, test: id });
+    if (t.host !== 'hub' && hub) {
+      if (ctx.hostAcceptsWork && !ctx.hostAcceptsWork(t.host) && hub.isPaused?.(t.host)) {
+        throw new Error(`${t.host} is paused: cannot start test ${id} on ${t.host}`);
+      }
+      return ctx.remote(agentRow(t.agent) || { host: t.host }, 'test-run', { agent: t.agent, test: id });
+    }
     if (t.state !== 'queued') throw new Error(`Test ${id} is ${t.state}, not queued`);
     if (t.agent && A.pausedOrRestarting(agentRow(t.agent))) throw new Error(`Agent ${t.agent} is paused or restarting`);
     if (t.gpu) throw new Error('GPU jobs run one at a time; use the GPU queue controls');

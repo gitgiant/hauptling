@@ -177,6 +177,8 @@ const ACTIONS = new Set([
   'plan.retry',
   'reply',
   'restart',
+  'satellite.pause',
+  'satellite.resume',
   'satellite.revoke',
   'start.now',
   'test.run',
@@ -239,7 +241,7 @@ export function joinLine(headers, tok) {
  */
 export function createDashboard({ db, dbPath, core, host, hub = null, local = null, hostStats = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn }) {
   const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
-  const satellites = () => db.prepare('SELECT name, online, lost_at FROM hosts ORDER BY name').all();
+  const satellites = () => db.prepare('SELECT name, online, lost_at, paused FROM hosts ORDER BY name').all();
   const offline = (e) => /is offline/.test(e.message);
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
   const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -482,7 +484,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const update = updater?.available();
     return { agents, delegators, goals, plans, sessions: loose, gpu: gpuNow, tests, blocked: agents.filter(a => A.blocked(a)).length,
       ...(update ? { update } : {}),
-      ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at) }))] } : {}) };
+      ...(sats.length ? { hosts: [{ name: 'hub', online: true, lost: false, paused: false }, ...sats.map(h => ({ name: h.name, online: Boolean(h.online), lost: Boolean(h.lost_at), paused: Boolean(h.paused) }))] } : {}) };
   }
 
   // One ticker for all open streams; it only runs while someone is watching.
@@ -668,7 +670,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const sats = hub && satellites().length ? hub.list() : [];
     if (sats.length) {
       for (const v of vendors) {
-        v.hosts = sats.map(h => ({ host: h.name, online: h.online, limits: (Array.isArray(h.capabilities?.usage) ? h.capabilities.usage : [])
+        v.hosts = sats.map(h => ({ host: h.name, online: h.online, paused: Boolean(h.paused), limits: (Array.isArray(h.capabilities?.usage) ? h.capabilities.usage : [])
           .filter(l => l?.vendor === v.vendor && typeof l.used_pct === 'number').map(({ window, used_pct, resets_at, at }) => ({ window, used_pct, resets_at, at })) }))
           .filter(x => x.limits.length);
       }
@@ -685,7 +687,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     return sats.map(h => {
       const c = h.capabilities || {};
       return {
-        name: h.name, online: h.online, revoked: h.revoked, lost: h.lost, lastSeen: h.lastSeen, offlineSince: h.offlineSince, joinedAt: h.joinedAt,
+        name: h.name, online: h.online, revoked: h.revoked, lost: h.lost, paused: Boolean(h.paused), lastSeen: h.lastSeen, offlineSince: h.offlineSince, joinedAt: h.joinedAt,
         vendors: c.vendors && typeof c.vendors === 'object' ? c.vendors : {}, free: c.free && typeof c.free === 'object' ? c.free : {},
         gpu: c.gpu ?? null, maxWorkers: c.maxWorkers ?? null, workers: live.get(h.name).n, pendingCommands: h.pendingCommands,
         revoke: `hauptling satellite revoke ${h.name}`,
