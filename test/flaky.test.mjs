@@ -102,3 +102,30 @@ test('known flaky after 3 reruns in 14 days; flaky clear', async () => {
   assert.match(s.events().find(e => e.kind === 'flaky').text, /known flaky: net › retries/);
   assert.deepEqual(await s.core.call('flaky.clear', { repo: 'gitgiant/demo' }), { cleared: 1 });
 });
+
+test('flakyRerun: selector with node: path falls back to whole suite', async () => {
+  const s = await setup();
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 0, failed: 1, failures: [{ test_id: 'x', loc: 'node:internal/process/task_queues:100', message: 'boom' }] } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  assert.equal(rerun.selector, '', 'whole suite for node: selector');
+});
+
+test('flakyRerun: zero-tests rerun falls back to another whole-suite rerun', async () => {
+  const s = await setup();
+  // First failure: has a valid loc so selector is set
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 0, failed: 1, failures: [{ test_id: 'x', loc: 'test/foo.test.mjs:10', message: 'boom' }] } });
+  // First rerun: selector from valid loc
+  const { job: rerun1 } = await s.core.call('test.claim', { wait: 0 });
+  assert.equal(rerun1.selector, 'test/foo.test.mjs');
+  // First rerun runs 0 tests → should NOT fail gate, should trigger another rerun
+  await s.core.call('test.report', { id: rerun1.id, report: { sha: rerun1.sha, status: 'fail', passed: 0, failed: 0, failures: [], notes: 'could not find tests' } });
+  await settle();
+  // Agent stays done (gate not yet re-evaluated for zero-tests rerun)
+  assert.equal(s.row().state, 'done');
+  // A second whole-suite rerun should be queued
+  const { job: rerun2 } = await s.core.call('test.claim', { wait: 0 });
+  assert.ok(rerun2, 'second rerun queued');
+  assert.equal(rerun2.selector, '', 'second rerun is whole suite');
+});
