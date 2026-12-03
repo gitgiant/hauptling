@@ -360,15 +360,6 @@ $('#history-expand').addEventListener('click', () => { splitters.history.expand(
 /** [stuck] texts on the last board, so each is toasted once (PRD "Standing checks"). */
 const stuckSeen = { primed: false, texts: new Set() };
 const state = { board: null, selected: null, sub: 'terminal', view: 'board', histSelected: null, hello: null, update: null };
-// Inline snapshot (from dash-preview): skip SSE and render immediately.
-const __INLINE = typeof window.__DASH_INITIAL_BOARD__ === 'object' ? window.__DASH_INITIAL_BOARD__ : null;
-if (__INLINE) {
-  state.board = __INLINE;
-  render();
-  // Signal that the preview already rendered so the EventSource stub won't re-render.
-  window.__DASH_RENDERED = true;
-}
-
 // ---------- views ----------
 $('#home').addEventListener('click', (e) => {
   if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return; // open in a new tab or window

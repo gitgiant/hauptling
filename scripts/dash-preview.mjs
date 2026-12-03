@@ -148,12 +148,23 @@ if (process.argv.includes('--hosts')) {
     { name: 'laptop', online: false, revoked: false, lost: false, lastSeen: ago(25), vendors: { claude: ['hl-w1'] }, free: { claude: 0 }, gpu: false, maxWorkers: 2, workers: 1, pendingCommands: 2, revoke: 'hauptling satellite revoke laptop' },
   ];
 }
-const FAKE = { board, host, usage, tables, screen,
+export const FAKE = { board, host, usage, tables, screen,
   history: agents.map(a => ({ ...a, state: 'merged', report: 'Merged after review.' })),
   table: { offset: 0, total: 3, columns: ['id', 'state', 'repo', 'title'], rows: agents.slice(0, 3).map(a => [a.id, a.state, a.repo, a.title]) } };
+// The page's fetch answers: what each /dash/* route returns. Injected into the page with toString(), so tests run this same code.
+export function route(u) {
+  const p = u.pathname;
+  if (p === '/dash/board') return FAKE.board;
+  if (p === '/dash/usage') return FAKE.usage;
+  if (p === '/dash/history') return FAKE.history;
+  if (p === '/dash/db/tables') return FAKE.tables;
+  if (p === '/dash/db/table') return { name: u.searchParams.get('name'), ...FAKE.table };
+  const m = /^\/dash\/agent\/[\w.-]+\/(screen|diff|events)$/.exec(p);
+  if (m) return m[1] === 'screen' ? FAKE.screen : m[1] === 'diff' ? { stat: '', patch: '' } : { events: [] };
+  return null;
+}
 const STUB = `<script>
 const FAKE = ${JSON.stringify(FAKE).replace(/</g, '\\u003c')};
-window.__DASH_INITIAL_BOARD__ = FAKE.board; // inline snapshot so the page renders before load
 window.EventSource = class {
   constructor(url) {
     this.l = {};
@@ -162,7 +173,6 @@ window.EventSource = class {
       this.onopen?.();
       for (const k of ['board', 'host'])
         for (const f of this.l[k] || []) {
-          if (k === 'board' && window.__DASH_RENDERED) continue;
           f({ data: JSON.stringify(FAKE[k]) });
         }
     });
@@ -170,17 +180,7 @@ window.EventSource = class {
   addEventListener(k, f) { (this.l[k] ||= []).push(f); }
   close() {}
 };
-function route(u) {
-  const p = u.pathname;
-  if (p === '/dash/board') return FAKE.board;
-  if (p === '/dash/usage') return FAKE.usage;
-  if (p === '/dash/history') return FAKE.history;
-  if (p === '/dash/db/tables') return FAKE.tables;
-  if (p === '/dash/db/table') return { name: u.searchParams.get('name'), ...FAKE.table };
-  const m = /^\\/dash\\/agent\\/[\\w.-]+\\/(screen|diff|events)$/.exec(p);
-  if (m) return m[1] === 'screen' ? FAKE.screen : m[1] === 'diff' ? { stat: '', patch: '' } : { events: [] };
-  return null;
-}
+${route}
 window.fetch = async (url) => {
   const d = route(new URL(url, location.href));
   return { ok: d != null, statusText: 'not in the preview', json: async () => d ?? { error: 'not in the preview' } };
@@ -197,7 +197,7 @@ function probe() {
 addEventListener('DOMContentLoaded', probe); addEventListener('load', probe); addEventListener('resize', probe);
 </script>`;
 
-const server = createServer((req, res) => {
+export function createPreviewServer() { return createServer((req, res) => {
   const p = new URL(req.url, 'http://x').pathname;
   if (p === '/' || p.startsWith('/web/')) {
     const f = normalize(join(WEB, p === '/' ? 'index.html' : p.slice(5)));
@@ -206,12 +206,14 @@ const server = createServer((req, res) => {
     return res.end(p === '/' ? readFileSync(f, 'utf8').replace('<head>', `<head>\n${STUB}`) : readFileSync(f));
   }
   res.writeHead(404); res.end();
-});
+}); }
 
+const server = createPreviewServer();
 const args = process.argv.slice(2);
 const shots = args.includes('--shots') ? resolve(args[args.indexOf('--shots') + 1] || 'shots') : null;
 const port = shots ? 0 : Number(process.env.PORT || 8411);
-server.listen(port, '127.0.0.1', async () => {
+const isMain = resolve(process.argv[1] || '') === fileURLToPath(import.meta.url);
+if (isMain) server.listen(port, '127.0.0.1', async () => {
   const base = `http://127.0.0.1:${server.address().port}/`;
   if (!shots) { console.log(`Dashboard preview on ${base}`); return; }
   const edge = '/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
