@@ -62,15 +62,21 @@ test('two concurrent base image builds get separate temp context dirs, neither f
   await withTempHome(async (hlHome) => {
     const ctxDirs = [];
     let active = 0, peak = 0;
+    // Barrier, not a fixed sleep: each build copies the source tree before `docker build`, and under load one copy can
+    // outlast a timer, so the first build would finish before the second entered. Both must be inside `docker build`
+    // together; the timeout only keeps a broken build from hanging the test (then `peak` stays below 2 and fails).
+    let bothIn;
+    const together = new Promise(r => { bothIn = r; });
     const dk = async (args) => {
       assert.equal(args[0], 'build');
       const ctx = args.at(-1);
       ctxDirs.push(ctx);
       peak = Math.max(peak, ++active);
+      if (peak === 2) bothIn();
       assert.ok(existsSync(join(ctx, 'Dockerfile')), 'Dockerfile present at build start');
       assert.ok(existsSync(join(ctx, 'hauptling', 'src', 'docker.mjs')), 'hauptling/src present at build start');
       assert.ok(existsSync(join(ctx, 'agy')), 'agy stub present at build start');
-      await new Promise(r => setTimeout(r, 25));
+      await Promise.race([together, new Promise(r => setTimeout(r, 10e3))]);
       assert.ok(existsSync(join(ctx, 'hauptling', 'src', 'docker.mjs')), 'other build did not delete our context');
       active--;
       return {};
@@ -120,9 +126,11 @@ test('concurrent ensureBaseImage for the same tag deduplicates across the lock f
 
     // 2. Cross-process contention: another holder builds while we wait on the lock; we recheck imageExists and skip building.
     const tag2 = 'hauptling-worker:same-2';
-    let releaseOther;
-    const otherDone = withBuildLock(tag2, () => new Promise(r => { releaseOther = r; }), { pollMs: 10 });
-    await new Promise(r => setTimeout(r, 15));
+    let releaseOther, holding;
+    const held = new Promise(r => { holding = r; });
+    // Wait for the lock to be taken, not for a fixed time: taking it is async and can outlast a timer under load.
+    const otherDone = withBuildLock(tag2, () => { holding(); return new Promise(r => { releaseOther = r; }); }, { pollMs: 10 });
+    await held;
     const waiter = ensureBaseImage({ dk, tag: tag2, agyBinary, lockPollMs: 10 });
     await new Promise(r => setTimeout(r, 25));
     images.add(tag2); // simulate the other process finishing its docker build
