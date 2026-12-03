@@ -11,6 +11,7 @@ export const GATE_CLASS = 'gate-class';
 export const SCREEN_STATE = 'screen-state';
 export const DIFFICULTY = 'task-difficulty';
 export const PROPOSAL_MATCH = 'proposal-match';
+export const FINDING_MATCH = 'finding-match';
 /** Report checks: question id → the words of the hold ("report check: <words>"). */
 export const REPORT_CHECKS = { 'report-unfinished': 'admits unfinished work', 'report-untested': "claims tests it didn't run" };
 export const REPORT_UNFINISHED = 'report-unfinished';
@@ -23,7 +24,7 @@ export const FAILURE_OPTIONS = [...FAILURE_CLASSES.map(c => c.cls), 'other'];
 /** Gate-output classes that are rerun once rather than sent back to the worker. */
 export const RERUN_CLASSES = ['flaky', 'infra'];
 /** Per-use timeouts (ms): a deferred event or a watch pass waits this long at most. */
-export const TIMEOUT_MS = { failure: 10e3, gate: 15e3, screen: 10e3, difficulty: 10e3, proposal: 20e3, report: 20e3 };
+export const TIMEOUT_MS = { failure: 10e3, gate: 15e3, screen: 10e3, difficulty: 10e3, proposal: 20e3, report: 20e3, finding: 20e3 };
 /** Characters of output a class question reads (its tail). */
 export const TAIL = 4000;
 /** A report check's labels wait this long after the merge for a revert. */
@@ -61,6 +62,24 @@ export function proposalQuestion(open) {
   criteria.none = 'None of these: a different failure or a different cause.';
   return { id: base.id, version: base.version, type: 'choice', instructions: base.instructions, criteria };
 }
+
+/**
+ * The finding-match question for the previous round's findings ([{file, line, text}]): the catalogue's, with one option
+ * per finding (`f<n>`, n = its place in that verdict) plus `new`.
+ */
+export function findingQuestion(prev) {
+  const base = catalogue().get(FINDING_MATCH);
+  if (!base || !prev.length) return null;
+  const criteria = Object.fromEntries(prev.map((f, i) => [`f${i + 1}`, `${f.file ? `${f.file}${f.line ? `:${f.line}` : ''} ` : ''}${f.text}`.slice(0, 200)]));
+  criteria.new = base.options.find(o => o.name === 'new')?.description ?? 'A new problem: not one of the previous round\'s findings.';
+  return { id: base.id, version: base.version, type: 'choice', instructions: base.instructions, criteria };
+}
+
+/** The state of the finding-match question: one finding of the new round. */
+export const findingState = (f) => `Severity: ${f.severity}\nFile: ${f.file ?? '(none)'}${f.line ? `:${f.line}` : ''}\nFinding: ${f.text}`.slice(0, 1000);
+
+/** The place (1-based) of the previous finding an answer picks (`f<n>`), or 0 for `new` and anything else. */
+export const findingPick = (answer) => { const m = /^f(\d+)$/.exec(String(answer ?? '')); return m ? Number(m[1]) : 0; };
 
 /** The state of the proposal-match question: a new proposal's failure. */
 export const proposalState = (p) => `Title: ${p.title}\nRubric: ${p.rubric}\nFailure mode: ${p.failure_mode}\nCause: ${p.cause}\nSuggested change: ${p.suggested}`.slice(0, 6000);

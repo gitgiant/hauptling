@@ -7,6 +7,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import * as D from '../src/decisions.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
 
 /** Adversarial review (PRD "Software Factory", part 1) on fakes like test/core.test.mjs's. */
@@ -49,14 +50,15 @@ function fakeGithub() {
 }
 
 /** `overrides`: a models.json override of the test's own (never the user's ~/.hauptling/models.json). */
-async function setup(review = { review: true }, overrides = null) {
+async function setup(review = { review: true }, overrides = null, mkLocal = null) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
   let file = join(tmpdir(), 'none.json');
   if (overrides) { file = join(mkdtempSync(join(tmpdir(), 'hl-review-')), 'models.json'); writeFileSync(file, JSON.stringify(overrides)); }
   const clones = tempClones();
-  const core = createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(file), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const local = mkLocal?.(db) ?? null;
+  const core = createCore({ db, host, clone: clones.clone, local, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(file), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', ...review });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
@@ -69,7 +71,7 @@ async function setup(review = { review: true }, overrides = null) {
     await settle();
     return id;
   };
-  return { db, host, gh, clones, core, d, row, as, claim, pass, kinds, spawnImpl };
+  return { db, host, gh, clones, core, d, row, as, claim, pass, kinds, spawnImpl, local };
 }
 
 const findings = [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }];
@@ -373,4 +375,87 @@ test('concise findings: at most 8, text ≤200, severity blocking|minor; {still}
   assert.match(db.prepare("SELECT text FROM events WHERE kind = 'review-changes' ORDER BY id DESC").get().text, /0 blocking, 1 minor, 1 still open: Off by one in the loop bound/);
   const shown = await core.call('review.show', {}, as(id));
   assert.match(shown.text, /still open from #1.*Off by one in the loop bound Now: now bounded to 10/s);
+});
+
+// ---------- PRD "Decision models for agent-to-agent traffic", item 2: repeated findings ----------
+
+/** `local.decide` for finding-match: one scripted answer per call; `sure` makes the question calibrated. */
+function fakeFindingLocal(db, answers, { sure = false } = {}) {
+  const asked = [];
+  return {
+    asked,
+    list: () => ({ endpoints: [] }),
+    workerReady: () => ({ reason: 'no endpoint' }),
+    async decide({ state, questions, subject, agent }) {
+      const out = {};
+      for (const [name, q] of Object.entries(questions)) {
+        const id = typeof q === 'string' ? q : q.id;
+        if (id !== 'finding-match') { out[name] = { fallback: 'down' }; continue; }
+        asked.push(state);
+        const answer = answers.shift();
+        const call = D.logCall(db, { question: id, version: 1, type: 'choice', model: 'kev', p: 0.95, answer, subject, agent, at: new Date().toISOString() });
+        out[name] = { type: 'choice', answer, p: 0.95, id: call, model: 'kev', advisory: !sure, threshold: 0.8, sure };
+      }
+      return out;
+    },
+  };
+}
+
+/** Calibrated: 30 labelled answers of finding-match, so its use waits for the answer and acts on a sure one. */
+function calibrateFindings(db) {
+  for (let i = 0; i < D.ADVISORY_UNDER; i++) {
+    D.labelDecision(db, D.logCall(db, { question: 'finding-match', version: 1, type: 'choice', model: 'kev', p: 0.99, answer: 'new', subject: 'seed', at: '2026-11-01T00:00:00.000Z' }), 'new');
+  }
+}
+
+/** The implementer commits a fix and reports; its reviewer is then judged again (a new round). */
+async function nextRound(s, id, text) {
+  s.clones.commit(id);
+  await s.core.call('report', { text }, s.as(id)); await settle();
+  await s.pass(await s.claim()); await settle();
+}
+
+test('repeated findings, advisory: the match is asked and logged, and the verdict goes as sent', async () => {
+  const s = await setup({ review: true }, null, db => fakeFindingLocal(db, ['f1']));
+  const id = await s.spawnImpl();
+  await s.core.call('report', { text: 'done' }, s.as(id)); await settle();
+  await s.pass(await s.claim()); await settle();
+  const rid = s.row(id).reviewer;
+  await s.core.call('review.submit', { verdict: 'changes', findings: [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }] }, s.as(rid)); await settle();
+  assert.equal(s.local.asked.length, 0, 'the first round has nothing to repeat');
+  await nextRound(s, id, 'fixed the bound');
+  await s.core.call('review.submit', { verdict: 'changes', findings: [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Loop still runs one past the end' }] }, s.as(rid)); await settle();
+  assert.equal(s.local.asked.length, 1, 'the round-2 finding is asked once');
+  assert.match(s.local.asked[0], /Finding: Loop still runs one past the end/);
+  const stored = JSON.parse(s.db.prepare('SELECT findings FROM reviews WHERE agent = ? AND round = 2').get(id).findings);
+  assert.equal(stored[0].still, undefined, 'advisory: not recorded as still');
+  assert.equal(stored[0].text, 'Loop still runs one past the end');
+  assert.ok(s.db.prepare("SELECT value FROM kv WHERE key = ?").get(`finding-call:${id}:2:1`), 'its answer is kept for the label');
+});
+
+test('repeated findings, calibrated: a sure match is recorded as still (matched by kev) and the next verdict labels it', async () => {
+  const s = await setup({ review: true }, null, db => fakeFindingLocal(db, ['f1', 'new'], { sure: true }));
+  calibrateFindings(s.db);
+  const id = await s.spawnImpl();
+  await s.core.call('report', { text: 'done' }, s.as(id)); await settle();
+  await s.pass(await s.claim()); await settle();
+  const rid = s.row(id).reviewer;
+  await s.core.call('review.submit', { verdict: 'changes', findings: [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }] }, s.as(rid)); await settle();
+  await nextRound(s, id, 'fixed the bound');
+  await s.core.call('review.submit', { verdict: 'changes', findings: [
+    { file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'The loop bound is still off' },
+    { file: 'b.mjs', severity: 'minor', text: 'Rename the helper' },
+  ] }, s.as(rid)); await settle();
+  const stored = JSON.parse(s.db.prepare('SELECT findings FROM reviews WHERE agent = ? AND round = 2').get(id).findings);
+  assert.deepEqual(stored[0], { file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound', still: 1, matchedBy: 'decision' });
+  assert.equal(stored[1].still, undefined, 'a "new" answer records the finding as it is');
+  assert.equal(stored[1].matchedBy, undefined);
+  assert.match(s.db.prepare("SELECT text FROM events WHERE kind = 'review-changes' ORDER BY id DESC").get().text, /0 blocking, 1 minor, 1 still open/);
+  const shown = await s.core.call('review.show', {}, s.as(id));
+  assert.match(shown.text, /still open from #1, matched by kev\)/);
+  const call = JSON.parse(s.db.prepare("SELECT value FROM kv WHERE key = ?").get(`finding-call:${id}:2:1`).value);
+  assert.equal(call.pick, 1);
+  await nextRound(s, id, 'fixed it too');
+  await s.core.call('review.submit', { verdict: 'changes', findings: [{ still: 1 }] }, s.as(rid)); await settle();
+  assert.equal(s.db.prepare('SELECT truth FROM decision_calls WHERE id = ?').get(call.call).truth, 'f1', 'the next verdict repeats it: the match is labelled right');
 });

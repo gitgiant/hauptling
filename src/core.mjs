@@ -151,9 +151,9 @@ const SEVERITIES = ['blocking', 'minor'];
 const FINDINGS_MAX = 8;
 const FINDING_TEXT_MAX = 200;
 const STILL_NOTE_MAX = 100;
-/** One finding as text: `**blocking** (still open from #2) file:line: text. Now: note`. */
+/** One finding as text: `**blocking** (still open from #2, matched by kev) file:line: text. Now: note`. */
 function findingLine(f) {
-  return `**${f.severity}**${f.still ? ` (still open from #${f.still})` : ''}${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}${f.note ? ` Now: ${f.note}` : ''}`;
+  return `**${f.severity}**${f.still ? ` (still open from #${f.still}${f.matchedBy ? ', matched by kev' : ''})` : ''}${f.file ? ` \`${f.file}${f.line ? `:${f.line}` : ''}\`` : ''}: ${f.text}${f.note ? ` Now: ${f.note}` : ''}`;
 }
 const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
@@ -6100,6 +6100,48 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     });
   }
 
+  /**
+   * PRD "Decision models for agent-to-agent traffic", item 2: each fresh finding of a changes verdict is asked which
+   * finding of the previous verdict it repeats (`finding-match`, or `new`). Calibrated and sure → recorded as `still`
+   * (matchedBy decision), a finding of the previous verdict claimed once. Advisory → asked in the background, logged
+   * only. Every answer is kept (kv `finding-call:<agent>:<round>:<place>` = {call, pick}) for the next round's label.
+   */
+  async function matchRepeats(list, prev, agent, round) {
+    const q = bd.findingQuestion(prev);
+    const fresh = list.map((f, i) => ({ f, i })).filter(({ f }) => !f.still);
+    if (!q || !fresh.length || typeof local?.decide !== 'function' || satellite) return list;
+    const ask = ({ f, i }) => brokerDecide({ state: bd.findingState(f), questions: { match: q }, subject: agent, agent, timeoutMs: bd.TIMEOUT_MS.finding })
+      .then(res => {
+        const r = res?.match;
+        if (r?.id) kvSet(db, `finding-call:${agent}:${round}:${i + 1}`, JSON.stringify({ call: r.id, pick: bd.findingPick(r.answer) }));
+        return r;
+      });
+    if (!bd.calibrated(db, bd.FINDING_MATCH)) { later(`finding match ${agent}`, () => Promise.all(fresh.map(ask))); return list; }
+    const got = await Promise.all(fresh.map(ask));
+    const out = list.slice();
+    const claimed = new Set(list.filter(f => f.still).map(f => f.still));
+    fresh.forEach(({ i }, k) => {
+      const r = got[k];
+      const pick = bd.findingPick(r?.answer);
+      if (!bd.acts(r) || !pick || pick > prev.length || claimed.has(pick)) return;
+      claimed.add(pick);
+      const was = prev[pick - 1];
+      out[i] = { file: was.file, line: was.line, severity: was.severity, text: was.text, still: pick, matchedBy: 'decision' };
+      log(`finding match: ${agent} #${i + 1} repeats #${pick} (decision model)`);
+    });
+    return out;
+  }
+  /** Labels the previous verdict's matches: its finding repeated as `still` by this round's verdict → the pick, else `new`. */
+  function labelRepeats(agent, prevRow, list) {
+    if (!prevRow) return;
+    const prev = JSON.parse(prevRow.findings || '[]');
+    prev.forEach((_, n) => {
+      let k = null;
+      try { k = JSON.parse(kvGet(db, `finding-call:${agent}:${prevRow.round}:${n + 1}`) || 'null'); } catch {}
+      if (k?.call && k.pick) label(k.call, list.some(f => f.still === n + 1) ? `f${k.pick}` : 'new');
+    });
+  }
+
   /** The broker's own summary of a changes verdict: counts, then the first blocking finding (the event and mail text). */
   function findingsSummary(list) {
     const fresh = list.filter(f => !f.still);
@@ -6123,11 +6165,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!['approve', 'changes'].includes(verdict)) throw new Error('Verdict must be approve or changes');
     const text = String(summary || '').trim() ? bounded(String(summary).trim(), MAIL_MAX, 'Summary') : '';
     const a = agentRow(r.depends_on);
-    const prevVerdict = a ? db.prepare("SELECT findings FROM reviews WHERE agent = ? AND verdict = 'changes' AND round < ? ORDER BY round DESC, id DESC LIMIT 1").get(a.id, a.review_round || 1) : null;
-    const list = checkFindings(findings, JSON.parse(prevVerdict?.findings || '[]'));
+    const prevVerdict = a ? db.prepare("SELECT round, findings FROM reviews WHERE agent = ? AND verdict = 'changes' AND round < ? ORDER BY round DESC, id DESC LIMIT 1").get(a.id, a.review_round || 1) : null;
+    const prevList = JSON.parse(prevVerdict?.findings || '[]');
+    let list = checkFindings(findings, prevList);
     if (verdict === 'changes' && !list.length) throw new Error('Requesting changes needs at least one finding (--file findings.json)');
     if (!a || A.ended(a)) throw new Error(`${r.depends_on} has ended: there is nothing left to review. End your turn.`);
     if (a.reviewer !== r.id || a.review_state !== 'reviewing') throw new Error(`No review of ${a.id} is waiting on you now (it is being fixed, or your verdict is in). End your turn; a new round comes as a message.`);
+    labelRepeats(a.id, prevVerdict, list);
+    if (verdict === 'changes') list = await matchRepeats(list, prevList, a.id, a.review_round);
     const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: a.review_sha, verdict, summary: text };
     db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(rev.agent, rev.reviewer, rev.round, rev.sha, verdict, text, JSON.stringify(list), now());
