@@ -1583,3 +1583,11 @@ The dashboard adapts to the window: fluid sizing everywhere, plus a few breakpoi
 - **Board on phones:** list, then detail. The agent list fills the screen; tapping an agent opens its detail full screen with a Back button; browser Back returns to the list (hash route). No splitter on phones. Desktop keeps the split.
 - **Other views (history, db, plans, goals, terminal):** tables become cards or scroll inside their panel, toolbars wrap, graphs fit the width; nothing overflows the page.
 - **Check:** `scripts/dash-preview.mjs --shots` at 360×780, 390×844, 768×1024, 1366×768 and 1920×1080, both themes; the worker reads the PNGs.
+
+## Usage readings that stay fresh (user, 2026-12-03)
+
+Readings went stale between Refresh clicks (only running workers report), and a codex "quota reached" notice blocked codex for a day: seen at 13:24 UTC saying "try again at 1:22 PM", it was parsed as 13:22 tomorrow, and as authoritative it outlived later reads of 5h 0% / week 16%; the `old` satellite kept sending its copy.
+
+- **Auto refresh:** the broker runs the usage refresh (PRD "Usage refresh": same probes, guards and sign-in rules) every 15 min, and right before a task would be held for a reserve, quota or exhausted window (at most once per 30 s, as today). A sign-in busy with a worker is skipped; that worker's own readings cover it.
+- **Newer read wins:** a probe or status-line reading taken after a quota notice, with every window of that pool under 100%, clears the notice (the `quota` / `3p-quota` row) on that host; the hub drops a satellite's older quota reading when it holds a newer read of the same pool.
+- **Notice time:** a notice's clock time with no date that lies within 10 min before now means now (the reset just passed), not tomorrow.
