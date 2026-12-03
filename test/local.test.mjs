@@ -248,3 +248,40 @@ test('test: an endpoint with only decision job finds and uses it, reports the jo
   const txt = testText(r);
   assert.match(txt, /kev-9b \(decision\)/);
 });
+
+/** A fake server with two decision models; first is cheaper. */
+async function fakeDecisionTwo(delayMs = 0) {
+  const seen = [];
+  const s = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const url = new URL(req.url, 'http://x');
+    const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (url.pathname === '/v1/models') return json(200, { data: [
+      { id: 'kev-9b', status: { value: 'loaded', args: ['--ctx-size', '0'] } },
+      { id: 'jev-70b', status: { value: 'loaded', args: ['--ctx-size', '0'] } },
+    ] });
+    if (url.pathname === '/props') return json(200, { default_generation_settings: { n_ctx: 32768 } });
+    if (url.pathname === '/v1/chat/completions') {
+      const body = JSON.parse(raw);
+      seen.push({ body });
+      await wait(Number(body.messages?.[0]?.delay ?? delayMs));
+      return json(200, { model: body.model, choices: [{ message: { content: 'OK' } }], finish_reason: 'stop', usage: { prompt_tokens: 3, completion_tokens: 1 } });
+    }
+    json(404, { error: 'nope' });
+  });
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
+}
+
+test('test: respects per-job model preference ordering over discovery order', async (t) => {
+  const f = await fakeDecisionTwo();
+  t.after(f.close);
+  // Configured decision list puts kev-9b first; test() should pick it, not jev-70b.
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b', 'jev-70b'] } });
+  await local.refresh();
+  const r = await local.test();
+  assert.equal(r[0].testJob, 'decision');
+  assert.equal(r[0].model, 'kev-9b'); // preferred model, not discovery-order winner
+  assert.equal(r[0].text, 'OK');
+});
