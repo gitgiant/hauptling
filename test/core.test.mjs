@@ -177,6 +177,24 @@ test('restart resumes recorded Claude and Codex sessions and keeps a fresh launc
   }
 });
 
+test('report: the spend line counts from the previous report; a question report does not move the mark', async () => {
+  const { db, core } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo', cli: 'claude' });
+  const s = await core.call('spawn', { brief: 'task', model: 'haiku-5-5', vendor: 'claude' });
+  await settle();
+  const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(s.id).token, 'ADMIN');
+  const spentSoFar = (tokens, cost, points) => db.prepare('UPDATE agents SET usage = ?, points_5h = ? WHERE id = ?').run(JSON.stringify({ tokens_in: tokens, tokens_out: 100, cost_usd: cost }), points, s.id);
+  const reported = async () => (await core.call('wait', { timeout: 1 })).events.find(e => e.kind === 'report').text;
+  spentSoFar(3000, 1, 12);
+  await core.call('report', { text: 'first' }, who);
+  assert.match(await reported(), /spent: 3k in\/100 out tok · \$1\.00 · 5h \+12 \(own share\) · 0 test rounds/);
+  spentSoFar(4000, 1.1, 14);
+  await core.call('report', { text: 'stuck', status: 'question', questions: ['which way?'] }, who);
+  spentSoFar(5000, 1.25, 17);
+  await core.call('report', { text: 'second' }, who);
+  assert.match(await reported(), /spent: 2k in\/0 out tok · \$0\.25 · 5h \+5 \(own share\)/);
+});
+
 test('spawn → hooks → mail wake → report → PR without required checks → gate test → merge → slot freed', async () => {
   const { db, host, clones, core, gh } = setup();
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', cli: 'claude' });
@@ -211,6 +229,7 @@ test('spawn → hooks → mail wake → report → PR without required checks �
 
   clones.started(s.id);
   clones.dirty(s.id, 'x.js');
+  db.prepare('UPDATE agents SET usage = ?, points_5h = 12 WHERE id = ?').run(JSON.stringify({ tokens_in: 3000, tokens_out: 400, cost_usd: 1 }), s.id);
   const r = await core.call('report', { text: 'Added thing with tests' }, who);
   assert.equal(r.committed, true, 'leftover changes are committed for the worker');
   assert.equal(clones.git(s.id, 'status', '--porcelain'), '');
@@ -221,7 +240,7 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   assert.deepEqual(gh.log[0], ['create', 'gitgiant/demo', `hl/${s.id}`, 'main', 'Add thing']);
   const ev = await core.call('wait', { timeout: 1 });
   assert.equal(ev.events[0].kind, 'report');
-  assert.match(ev.events[0].text, /spent: .*test round/, 'the delegator sees what the task spent');
+  assert.match(ev.events[0].text, /spent: 3k in\/400 out tok · \$1\.00 · 5h \+12 \(own share\) · 0 test rounds/, 'the delegator sees what the task spent');
 
   const runner = core.authenticate('RUN', 'ADMIN');
   const { job } = await core.call('test.claim', { wait: 0 }, runner);

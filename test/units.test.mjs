@@ -7,7 +7,7 @@ import { openDb } from '../src/db.mjs';
 import * as mail from '../src/mail.mjs';
 import { githubSlug, identityFor, parseArgs, wslPath, shellLine } from '../src/util.mjs';
 import { checkTier, effortFor, launchArgv, loadModels, nextVendor, pick, setPrefer, table } from '../src/models.mjs';
-import { spendLine } from '../src/usage.mjs';
+import { reportSpendLine, spendLine, spendMark } from '../src/usage.mjs';
 import { detect, fill } from '../src/detect.mjs';
 import { parseJunit } from '../src/junit.mjs';
 import { hookOutput, managedFiles, prepare, sizeHint } from '../src/vendors.mjs';
@@ -180,6 +180,19 @@ test('spend line: a window that reset mid-task or had no reading at launch shows
   });
   assert.equal(line, '1.5M in/40k out tok · ~$1.20 · week +3 · 2 test rounds');
   assert.equal(spendLine({ usage: { tokens_in: 1.6e6, cache_read_tokens: 1.4e6, tokens_out: 5000 }, rounds: 1 }), '1.6M in (1.4M cached)/5k out tok · 1 test round');
+});
+
+test('report spend line: own share since the previous report, since launch on the first', () => {
+  const first = { usage: { tokens_in: 1000, tokens_out: 200, cost_usd: 1.5 }, points: { '5h': 35.4, week: 6 } };
+  assert.equal(reportSpendLine({ ...first, rounds: 0 }), '1k in/200 out tok · $1.50 · 5h +35 · week +6 (own share) · 0 test rounds');
+  const second = { usage: { tokens_in: 4000, tokens_out: 500, cost_usd: 2, cost_estimated: true }, points: { '5h': 53.4, week: 6 } };
+  assert.equal(reportSpendLine({ ...second, mark: spendMark(first), rounds: 1 }), '3k in/300 out tok · ~$0.50 · 5h +18 · week +0 (own share) · 1 test round');
+});
+
+test('report spend line: a window with no share recorded is left out; shrunk token totals count as 0', () => {
+  const usage = { tokens_in: 100, tokens_out: 10, cost_usd: null };
+  assert.equal(reportSpendLine({ usage, points: { '5h': null, week: null }, rounds: 0 }), '100 in/10 out tok · 0 test rounds');
+  assert.equal(reportSpendLine({ usage, points: { '5h': 2, week: null }, mark: { tokens_in: 500 }, rounds: 0 }), '0 in/10 out tok · 5h +2 (own share) · 0 test rounds');
 });
 
 test('effort: spawn override > model entry > tier default; vendors without effortArgs refuse an override', () => {
