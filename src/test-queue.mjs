@@ -741,6 +741,9 @@ export function createTestQueue(ctx) {
   const lastGate = (agent, sha) => db.prepare("SELECT * FROM tests WHERE agent = ? AND sha = ? AND purpose = 'gate' AND gpu = 0 AND on_host = 0 AND report IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(agent, sha) ?? null;
   /** The agent's newest gate job on `sha`, finished or not (the reconciler's "gate queued/running" checks), or null. */
   const gateOf = (agent, sha) => db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(agent, sha) ?? null;
+  /** Any queued or running gate job or gate rerun for this head. */
+  const gatePending = (agent, sha) => Boolean(db.prepare(`SELECT 1 FROM tests WHERE agent = ? AND sha = ?
+    AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running') LIMIT 1`).get(agent, sha));
   /** Queued and running jobs ([{ id, state }]), of one agent and/or of some purposes. */
   function open({ agent = null, purposes = null } = {}) {
     const where = ["state IN ('queued', 'running')"], args = [];
@@ -828,7 +831,7 @@ export function createTestQueue(ctx) {
     pump, claim, report: testReport, heartbeat: testHeartbeat, runNow: testRunNow, watch: watchTests, runnerLost, recover,
     gpu: { pause: gpuPause, resume: gpuResume, status: gpuStatus, ready: gpuReady, sample: gpuSample },
     // queries
-    get: testGet, wait: testWait, row: view.row, times: testTimes, passedOn, gateRound, lastGate, gateOf, rounds, gating, amend,
+    get: testGet, wait: testWait, row: view.row, times: testTimes, passedOn, gateRound, lastGate, gateOf, gatePending, rounds, gating, amend,
     // host info
     scale: testScale, waits: testWaits, progress: testProgress, costs: repoTestCosts, counts: testCounts, shardsFor,
     // satellites

@@ -110,6 +110,7 @@ const CHECKS = [
  *   startQueued(delegator) → ids started, blocker(a): why a queued agent waits (null: nothing recorded),
  *   clone: the Clone (src/clone.mjs), heldMerge(id), deferred(id) (Landing has work waiting for the unpause), delegatorRow(id), github(a): a GitHub repo,
  *   recoverGate(a): advance a saved report, gateRecoveryHeld(a): its gate recovery waits for approval,
+ *   gateOf(id, sha): newest gate job for the head, gatePending(id, sha): queued or running gate work,
  *   watched(a): the minute watcher's open verdict on a blocked worker ({ cause, what, todo, since, minutes }) or null.
  * `reconcile(at)` runs one pass and returns what it did (for tests; `run` promises of relaunches included).
  */
@@ -202,7 +203,7 @@ export function createReconciler(ctx) {
       },
       reported: (a) => A.reported(a) && !ctx.heldMerge(a.id),
       /** Something is still under way for a reported agent: a gate job, a merge, or work held for a pause/restart. */
-      pending: (a) => busy(a.id) || ['queued', 'running'].includes(ctx.gateOf(a.id, a.sha ?? '')?.state) || Boolean(ctx.deferred?.(a.id)),
+      pending: (a) => busy(a.id) || Boolean(a.sha && ctx.gatePending(a.id, a.sha)) || Boolean(ctx.deferred?.(a.id)),
       gateOn: (a) => Boolean(delegator(a.delegator).gate),
       gateRecoveryHeld: (a) => ctx.gateRecoveryHeld?.(a),
       automerge: (a) => Boolean(delegator(a.delegator).automerge),

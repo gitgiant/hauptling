@@ -77,6 +77,33 @@ test('a rerun that fails too fails the gate as before; no second rerun', async (
   assert.equal((await s.core.call('flaky.list', {})).length, 0);
 });
 
+test('reconcile waits for a queued or running whole-suite gate rerun', async () => {
+  const s = await setup();
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: {
+    sha: job.sha, status: 'fail', passed: 0, failed: 1, failures: [{ test_id: 'x', message: 'boom' }],
+  } });
+  const rerun = s.db.prepare("SELECT id, state, selector FROM tests WHERE agent = ? AND purpose = 'rerun'").get(s.id);
+  assert.equal(rerun?.state, 'queued');
+  assert.equal(rerun.selector, '');
+  const start = Date.now();
+  const later = (minutes) => s.core.reconcile(start + minutes * 60e3);
+  await later(0);
+  await later(6);
+  assert.equal(s.events().filter(e => e.kind === 'stuck').length, 0, 'queued rerun');
+  const { job: claimed } = await s.core.call('test.claim', { wait: 0 });
+  assert.equal(claimed.id, rerun.id);
+  await later(12);
+  assert.equal(s.events().filter(e => e.kind === 'stuck').length, 0, 'running rerun');
+  const gateCount = () => s.db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'gate'").get(s.id).n;
+  assert.equal(gateCount(), 1);
+  s.db.prepare('DELETE FROM tests WHERE id = ?').run(job.id);
+  await later(18);
+  await later(24);
+  assert.equal(gateCount(), 0, 'the running rerun still covers this head');
+  assert.equal(s.events().filter(e => e.kind === 'stuck').length, 0);
+});
+
 test('failures without a file, and errors, are handled: no file → whole suite rerun; error → no rerun', async () => {
   const s = await setup();
   const { job } = await s.core.call('test.claim', { wait: 0 });

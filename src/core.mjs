@@ -2855,7 +2855,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const reconciler = createReconciler({
     db, host, log, emit, agentRow, update, synced,
     busy: (id) => launching.has(id) || changing.has(id) || fixWaking.has(id) || advancingReports.has(id) || landing.merging(id) || mapWaits.has(id) || mapRunning(agentRow(id)) || ruleRunning.has(id),
-    relaunch, fail: failAgent, startQueued, clone, gateOf: (id, sha) => tests.gateOf(id, sha),
+    relaunch, fail: failAgent, startQueued, clone, gateOf: tests.gateOf, gatePending: tests.gatePending,
     recoverGate: (a) => advanceReport(a.id, 'recover-gate'), gateRecoveryHeld,
     blocker: (a) => blockerNote(a) || headroomNote(a) || pinnedNote(a),
     heldMerge: (id) => heldMerge(id), deferred: (id) => landing.store.deferred(id), delegatorRow: (id) => delegatorRow(id), github: (a) => Boolean(githubSlug(a.repo)),
@@ -3700,7 +3700,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const cur = agentRow(a.id);
     if (!cur || heldMerge(a.id) || cur.sha !== a.sha) return;
     if (trigger === 'recover-gate' && (!A.reported(cur) || !['tests', 'push'].includes(cur.gate) ||
-      !delegatorRow(cur.delegator)?.gate || gateRecoveryHeld(cur) || tests.gateOf(a.id, a.sha))) return;
+      !delegatorRow(cur.delegator)?.gate || gateRecoveryHeld(cur) || tests.gateOf(a.id, a.sha) || tests.gatePending(a.id, a.sha))) return;
     const job = ({ gpu: g = false, onHost = false }) => {
       const withChecks = !g && !onHost && checkFrom;
       const req = { agent: a.id, requester: 'hauptling', sha: a.sha, purpose: 'gate', gpu: g, onHost, reuse: withChecks ? null : tests.passedOn(a.repo, a.sha, g, onHost), checks: withChecks ? { checks, from: checkFrom } : null };
