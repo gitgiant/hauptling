@@ -257,8 +257,15 @@ export function effortFor(cfg, vendor, entry, override) {
   return v.effortArgs ? override || entry.effort || cfg.effort?.[entry.tier] || null : null;
 }
 
+export const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const HEAVY_EFFORTS = ['high', 'xhigh', 'max', 'ultra'];
-const ID_EFFORT = /-(minimal|low|medium|high|xhigh|max|ultra)$/;
+const ID_EFFORT = new RegExp(`-(${EFFORT_ORDER.join('|')})$`);
+
+/** Rank of a shown effort (lowest first); unknown / vendor-default effort ranks after known levels. */
+export const effortRank = (effort) => {
+  const i = EFFORT_ORDER.indexOf(effort);
+  return i < 0 ? EFFORT_ORDER.length : i;
+};
 
 /**
  * The model and effort of a follow-up review round (PRD "Lean review rounds"): medium when it was high or above. A
