@@ -4,7 +4,8 @@ import { join } from 'node:path';
 /*
  * Test commands for a checkout. hauptling.json (optional) overrides any field:
  *   { "install": [argv], "test": [argv], "junit": "path", "gpu": [argv], "gpuMemMB": 6144, "gateGpu": false, "pushToMain": false,
- *     "testConcurrency": 1, "host": [argv], "shard": [argv], "related": [argv], "cacheDirs": ["path"], "depCache": true }
+ *     "testConcurrency": 1, "host": [argv], "shard": [argv], "related": [argv], "cacheDirs": ["path"], "depCache": true,
+ *     "regenerate": { "<glob>": [argv] }, "unionGlobs": ["<glob>"] }
  * "gpu" is the command for `test request --gpu` (never auto-detected); "gpuMemMB" the free VRAM a GPU job
  * waits for; "gateGpu" makes the merge gate run "gpu" after "test". "testConcurrency" is how many of the repo's
  * CPU test jobs may run at once at most (read from the base branch; unset: as many as the host has room for).
@@ -13,6 +14,7 @@ import { join } from 'node:path';
  * "shard" runs one part of the full suite ({index} of {total}, from 1; PRD "Faster test loop", stage 3); "related"
  * prints the tests for changed files ({files}), one selector per line. "cacheDirs" names the installed trees of a
  * custom "install" for the dependency cache; "depCache": false turns that cache off (stage 2).
+ * "unionGlobs" lists append-only files (globs) whose add-only rebase conflict hunks are resolved by keeping both sides' lines.
  * Placeholders in argv: {selector} (dropped when empty), {junit} (absolute report path), {index}, {total}, {files}.
  * Without junit the result comes from the exit code alone.
  */

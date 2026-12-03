@@ -1487,10 +1487,21 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const p = g.plan && plans.row(g.plan);
     const planner = g.planner ? agentRow(g.planner) : null;
     const retries = json(g.retries, {});
+    const taskSpend = (a) => {
+      if (!a) return null;
+      const rows = [a, ...db.prepare("SELECT usage FROM agents WHERE role = 'rebaser' AND depends_on = ?").all(a.id)];
+      const sum = { usd: 0, tokens: 0, priced: true };
+      for (const r of rows) {
+        const s = agentSpend(json(r.usage, null));
+        sum.usd += s.usd; sum.tokens += s.tokens; sum.priced &&= s.priced;
+      }
+      sum.usd = Math.round(sum.usd * 10000) / 10000;
+      return sum;
+    };
     const tasks = p ? plans.tasks(p).map(t => {
       const a = plans.taskAgent(p.id, t.name);
       const st = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
-      return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status: st, retries: retries[t.name] || 0, report: a?.report ?? null, spent: a ? agentSpend(json(a.usage, null)) : null, ...(t.map ? { map: plans.mapShow(p, t) } : {}) };
+      return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status: st, retries: retries[t.name] || 0, report: a?.report ?? null, spent: taskSpend(a), ...(t.map ? { map: plans.mapShow(p, t) } : {}) };
     }) : [];
     const warmLeft = planner && A.reported(planner) ? Math.max(0, Math.round((WARM_MS - (Date.now() - lastSeen(planner))) / 60e3)) : null;
     const { spec, ...row } = g;

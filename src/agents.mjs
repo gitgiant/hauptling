@@ -82,8 +82,8 @@ export const pausedMidTask = (a) => paused(a) && (is(a, WORKING) || is(a, BLOCKE
 export const gaveWay = (a) => pausedMidTask(a) && !frozen(a);
 /** Queued (or starting) to come back from parked: it keeps its clone and resumes its session. */
 export const unparking = (a) => Boolean(a?.unpark) && (queued(a) || spawning(a));
-/** A reported worker unparking for rework: skips `max_agents` (PRD "Rework skips max_agents"). */
-export const reworkUnpark = (a) => Boolean(a?.unpark) && (a.role || 'impl') === 'impl' && a.unpark !== UNPAUSED && !a.unpark.startsWith(QUOTA_PARK);
+/** A reported worker unparking for rework, or a fresh rebaser: skips `max_agents` (PRD "Rework skips max_agents", "Cheap rebases"). */
+export const reworkUnpark = (a) => a?.role === 'rebaser' || (Boolean(a?.unpark) && (a.role || 'impl') === 'impl' && a.unpark !== UNPAUSED && !a.unpark.startsWith(QUOTA_PARK));
 /** In the delegator's queue: queued, paused or not. */
 export const inQueue = (a) => is(a, QUEUED);
 /** At its task with a container: working, blocked, or reported and not parked. */

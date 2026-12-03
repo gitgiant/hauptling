@@ -7,8 +7,9 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, rmSync, mkdirSync } from 'node:fs';
+import { existsSync, rmSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { extractConflictHunks } from './rebasebrief.mjs';
 
 /**
  * @typedef {{ slot?: string, dir: string, branch?: string, base?: string, repo?: string, stack_base?: string|null }} CloneAgent
@@ -109,31 +110,59 @@ export function createClone(io) {
     },
     /**
      * Rebases HEAD onto base (as last fetched); with `from`, only the commits after `from`. A stop whose conflicts
-     * are all files `regenerate(file)` gives a writer for is finished here: each such file is taken from the new base,
-     * written again by its writer and the rebase continues (up to 20 stops). Returns 'clean' or 'conflict' (aborted).
-     * @param {{ from?: string|null, regenerate?: (file: string) => (null | (() => Promise<void>) | Promise<null | (() => Promise<void>)>), log?: (s: string) => void }} [opts]
+     * are all resolved by `regenerate(file)` (taken from new base and rewritten) or `resolve(file, text)` (union
+     * resolution for add-only import blocks / `unionGlobs`) is finished here and the rebase continues (up to 20 stops).
+     * Before aborting a real conflict, `onConflict(conflicts)` receives the conflicted files and their hunks.
+     * Returns 'clean' or 'conflict' (aborted).
+     * @param {{
+     *   from?: string|null,
+     *   regenerate?: (file: string) => (null | (() => Promise<void>) | Promise<null | (() => Promise<void>)>),
+     *   resolve?: (file: string, text: string) => (null | string | Promise<null | string>),
+     *   onConflict?: (conflicts: Array<{ file: string, hunks: string }>) => void,
+     *   log?: (s: string) => void,
+     * }} [opts]
      */
-    async rebase(a, { from = null, regenerate = null, log = () => {} } = {}) {
+    async rebase(a, { from = null, regenerate = null, resolve = null, onConflict = null, log = () => {} } = {}) {
       const args = from ? ['--onto', `origin/${a.base}`, from] : [`origin/${a.base}`];
-      try { await git(a, ['rebase', '--quiet', ...args]); return 'clean'; } catch {}
-      for (let stop = 0; regenerate && stop < 20; stop++) {
+      const rebaseArgs = ['-c', 'merge.conflictStyle=diff3', 'rebase'];
+      try { await git(a, [...rebaseArgs, '--quiet', ...args]); return 'clean'; } catch {}
+      for (let stop = 0; (regenerate || resolve) && stop < 20; stop++) {
         const files = await conflicted(a);
         if (!files.length) break;
-        const writers = await Promise.all(files.map(f => regenerate(f)));
-        if (writers.some(w => !w)) break;
+        const plans = await Promise.all(files.map(async f => {
+          if (regenerate) {
+            const w = await regenerate(f);
+            if (w) return { kind: 'regen', write: w };
+          }
+          if (resolve && io.read && io.write) {
+            const text = await io.read(a, f).catch(() => null);
+            if (text != null) {
+              const resolved = await resolve(f, text);
+              if (typeof resolved === 'string') return { kind: 'union', text: resolved };
+            }
+          }
+          return null;
+        }));
+        if (plans.some(p => !p)) break;
         try {
           for (const [i, f] of files.entries()) {
-            await git(a, ['checkout', '--ours', '--', f]); // during a rebase "ours" is the new base
-            await writers[i]();
+            const p = plans[i];
+            if (p.kind === 'regen') {
+              await git(a, ['checkout', '--ours', '--', f]); // during a rebase "ours" is the new base
+              await p.write();
+            } else {
+              await io.write(a, f, p.text);
+            }
             await git(a, ['add', '--', f]);
           }
         } catch (e) {
-          log(`regenerating ${files.join(', ')} failed: ${e.message}`);
+          log(`resolving ${files.join(', ')} failed: ${e.message}`);
           break;
         }
         try {
-          await git(a, ['rebase', '--continue'], { env: { GIT_EDITOR: 'true' } }); // keeps the message; GIT_EDITOR beats core.editor
-          log(`regenerated ${files.join(', ')}`);
+          await git(a, [...rebaseArgs, '--continue'], { env: { GIT_EDITOR: 'true' } }); // keeps the message; GIT_EDITOR beats core.editor
+          const ways = [...new Set(plans.map(p => (p.kind === 'regen' ? 'regenerated' : 'union-resolved')))].join('/');
+          log(`${ways} ${files.join(', ')}`);
           return 'clean';
         } catch (e) {
           // `--continue` stopped at a later commit's conflicts: those are looked at next; anything else gives up.
@@ -141,6 +170,16 @@ export function createClone(io) {
           log(`continuing failed: ${e.message}`);
           break;
         }
+      }
+      if (onConflict && io.read) {
+        try {
+          const files = await conflicted(a);
+          const list = await Promise.all(files.map(async file => {
+            const text = await io.read(a, file).catch(() => '');
+            return { file, hunks: extractConflictHunks(text) };
+          }));
+          if (list.length) onConflict(list);
+        } catch {}
       }
       await quiet(git(a, ['rebase', '--abort']));
       return 'conflict';
@@ -191,6 +230,15 @@ export function createClone(io) {
     },
     /** The commits in `range`, newest first. */
     async commits(a, range) { return lines(await git(a, ['rev-list', range])); },
+    /** Commits in `range` (optionally touching `files`), newest first: `[{ sha, subject, body }]`. */
+    async logRange(a, range, files = []) {
+      const args = ['log', '--format=%H%x1f%s%x1f%b%x1e', range, ...(files.length ? ['--', ...files] : [])];
+      const out = await git(a, args, { raw: true }).catch(() => '');
+      return out.split('\x1e').map(s => s.trim()).filter(Boolean).map(rec => {
+        const [sha = '', subject = '', body = ''] = rec.split('\x1f');
+        return { sha: sha.trim(), subject: subject.trim(), body: body.trim() };
+      });
+    },
     /** The remote's tip of `branch` without a clone (`a` names the repo and where to ask from). Null when absent. */
     async remoteHead(a, branch) {
       const sha = (await io.lsRemote(a, `refs/heads/${branch}`)).trim().split(/\s/)[0];
@@ -227,6 +275,8 @@ export function repoAdapter(hostGit) {
   const no = (what) => async () => { throw new Error(`a host repo is not ${what}`); };
   return {
     git: (a, args) => hostGit(a.repo, args).then(s => String(s).trim()),
+    read: async (a, file) => readFileSync(join(a.repo, file), 'utf8'),
+    write: no('written'),
     fresh: no('cloned'), exists: async (a) => existsSync(a.repo), remove: no('removed'), lsRemote: no('asked remotely'),
   };
 }
@@ -242,6 +292,8 @@ export function hostAdapter({ host, url, env }) {
       const { stdout } = await host.run(a.slot, ['git', '-C', a.dir, ...args], { ...opts, env: { ...(await env(a)), ...opts.env } });
       return raw ? stdout : stdout.trim();
     },
+    async read(a, file) { return (await host.run(a.slot, ['cat', `${a.dir}/${file}`])).stdout; },
+    async write(a, file, content) { await host.run(a.slot, ['sh', '-c', 'cat > "$0"', `${a.dir}/${file}`], { input: content }); },
     async fresh(a) {
       await host.run(a.slot, ['rm', '-rf', a.dir]);
       await host.run(a.slot, ['mkdir', '-p', host.workRoot]);
@@ -275,6 +327,8 @@ export function localAdapter({ root, origin }) {
   return {
     path,
     git: (a, args, opts) => runGit(path(a), args, opts),
+    read: async (a, file) => readFileSync(join(path(a), file), 'utf8'),
+    write: async (a, file, content) => writeFileSync(join(path(a), file), content),
     async fresh(a) {
       rmSync(path(a), { recursive: true, force: true });
       mkdirSync(dirname(path(a)), { recursive: true });
