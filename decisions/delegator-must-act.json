@@ -1,0 +1,7 @@
+{
+  "id": "delegator-must-act",
+  "type": "noul",
+  "version": 1,
+  "instructions": "The state is an event a worker sent to its delegator (the agent that runs its task): its kind, the worker, and the event's text. Does the delegator have to act on it now, rather than just note it?",
+  "criteria": "Yes when the event asks for an answer or a decision, reports a result that needs a merge, a rework or a choice, or reports a failure the delegator must fix. No when the event only says routine progress that the rules and the gate handle on their own, or a finished report whose next step needs nothing from the delegator."
+}
