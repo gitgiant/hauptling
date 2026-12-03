@@ -210,21 +210,21 @@ test('config: checkEndpoint and the override file', () => {
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).local.endpoints, []);
 });
 
-/** A fake llama.cpp server advertising a single decision model (kev-9b). */
-async function fakeDecisionOnly(delayMs = 0) {
+/** A fake decision model server serving /v1/systemone. */
+async function fakeDecisionServer(models, delayMs = 0) {
   const seen = [];
   const s = createServer(async (req, res) => {
     let raw = '';
     for await (const c of req) raw += c;
     const url = new URL(req.url, 'http://x');
     const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-    if (url.pathname === '/v1/models') return json(200, { data: [{ id: 'kev-9b', status: { value: 'loaded', args: ['--ctx-size', '0'] } }] });
+    if (url.pathname === '/v1/models') return json(200, { data: models.map(m => ({ id: m.id, status: { value: 'loaded', args: ['--ctx-size', '0'] } })) });
     if (url.pathname === '/props') return json(200, { default_generation_settings: { n_ctx: 32768 } });
-    if (url.pathname === '/v1/chat/completions') {
+    if (url.pathname === '/v1/systemone') {
       const body = JSON.parse(raw);
       seen.push({ body });
-      await wait(Number(body.messages?.[0]?.delay ?? delayMs));
-      return json(200, { model: body.model, choices: [{ message: { content: 'OK' } }, { finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 1 } });
+      await wait(Number(body.delay ?? delayMs));
+      return json(200, { model: body.model, answer: 'yes', reasoning: 'simple', delay: body.delay });
     }
     json(404, { error: 'nope' });
   });
@@ -232,56 +232,64 @@ async function fakeDecisionOnly(delayMs = 0) {
   return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
 }
 
-test('test: an endpoint with only decision job finds and uses it, reports the job', async (t) => {
-  const f = await fakeDecisionOnly();
+test('test: an endpoint with only decision job finds and uses it via /v1/systemone', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
   t.after(f.close);
   const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
   await local.refresh();
-  // The endpoint only serves 'decision'; test() must find it instead of failing.
   const r = await local.test();
   assert.equal(r[0].endpoint, 'desk');
   assert.equal(r[0].testJob, 'decision');
   assert.equal(r[0].model, 'kev-9b');
-  assert.equal(r[0].text, 'OK');
+  assert.ok(r[0].json); // systemone result, not chat completions
   assert.ok(r[0].ms >= 0);
   // Verify testText includes the job.
   const txt = testText(r);
   assert.match(txt, /kev-9b \(decision\)/);
 });
 
-/** A fake server with two decision models; first is cheaper. */
-async function fakeDecisionTwo(delayMs = 0) {
-  const seen = [];
-  const s = createServer(async (req, res) => {
-    let raw = '';
-    for await (const c of req) raw += c;
-    const url = new URL(req.url, 'http://x');
-    const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-    if (url.pathname === '/v1/models') return json(200, { data: [
-      { id: 'kev-9b', status: { value: 'loaded', args: ['--ctx-size', '0'] } },
-      { id: 'jev-70b', status: { value: 'loaded', args: ['--ctx-size', '0'] } },
-    ] });
-    if (url.pathname === '/props') return json(200, { default_generation_settings: { n_ctx: 32768 } });
-    if (url.pathname === '/v1/chat/completions') {
-      const body = JSON.parse(raw);
-      seen.push({ body });
-      await wait(Number(body.messages?.[0]?.delay ?? delayMs));
-      return json(200, { model: body.model, choices: [{ message: { content: 'OK' } }], finish_reason: 'stop', usage: { prompt_tokens: 3, completion_tokens: 1 } });
-    }
-    json(404, { error: 'nope' });
-  });
-  await new Promise(r => s.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
-}
-
-test('test: respects per-job model preference ordering over discovery order', async (t) => {
-  const f = await fakeDecisionTwo();
+test('test: respects per-job model preference over discovery order', async (t) => {
+  // Discovery order: jev-70b first (advertised first), kev-9b second.
+  // Preference order: kev-9b first (configured list).
+  // test() should pick kev-9b via preference ordering.
+  const f = await fakeDecisionServer([{ id: 'jev-70b' }, { id: 'kev-9b' }]);
   t.after(f.close);
-  // Configured decision list puts kev-9b first; test() should pick it, not jev-70b.
   const { local } = setup(f.url, { jobs: { decision: ['kev-9b', 'jev-70b'] } });
   await local.refresh();
   const r = await local.test();
   assert.equal(r[0].testJob, 'decision');
-  assert.equal(r[0].model, 'kev-9b'); // preferred model, not discovery-order winner
-  assert.equal(r[0].text, 'OK');
+  assert.equal(r[0].model, 'kev-9b'); // preferred, not discovery-order jev-70b
+});
+
+test('test: reports paused endpoint, not "no model"', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh();
+  local.setPaused('desk', true);
+  const r = await local.test();
+  assert.equal(r[0].fallback, 'paused');
+});
+
+test('test: reports down endpoint, not "no model"', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  // Close server before test so endpoint goes down.
+  await f.close();
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh(); // will fail, setting st.up = false
+  const r = await local.test();
+  assert.equal(r[0].fallback, 'down');
+});
+
+test('test: bypasses job-on check (decision off in config still works)', async (t) => {
+  const f = await fakeDecisionServer([{ id: 'kev-9b' }]);
+  t.after(f.close);
+  const { local } = setup(f.url, { jobs: { decision: ['kev-9b'] } });
+  await local.refresh();
+  // Turn decision job off; test() should still work (bypasses jobOn check).
+  await local.setJob('decision', 'off');
+  const r = await local.test();
+  assert.equal(r[0].testJob, 'decision');
+  assert.ok(r[0].json); // systemone result
 });
