@@ -66,8 +66,11 @@ const ROUNDS_RE = /^(\d+)\s+test rounds?$/;
  * Merges live `usage` (context %, cost, tokens) with the `spend` string's usage-window deltas
  * (`week +N`, `5h +N`) and test rounds (only when > 0) into one line. When only one source
  * exists, shows what it has.
+ *
+ * When `points5h` or `pointsWeek` are present (own-share from the dashboard), they replace
+ * any window parts from `spend` and are labelled "(own share)".
  */
-export function costLine({ usage, spend } = {}) {
+export function costLine({ usage, spend, points5h = null, pointsWeek = null } = {}) {
   let spendTokens = null;
   let spendCost = null;
   let spendRounds = null;
@@ -92,6 +95,10 @@ export function costLine({ usage, spend } = {}) {
     }
   }
 
+  // Own-share overrides window parts from spend (PRD "Dashboard: … one fact once").
+  const own = [];
+  if (pointsWeek != null) own.push(`week +${Math.round(pointsWeek)} (own share)`);
+  if (points5h != null) own.push(`5h +${Math.round(points5h)} (own share)`);
   const parts = [];
   if (usage?.context_pct != null) parts.push(`context ${Math.round(usage.context_pct)}%`);
   const cost = usage?.cost_usd != null ? money(usage.cost_usd, usage.cost_estimated) : spendCost;
@@ -101,7 +108,7 @@ export function costLine({ usage, spend } = {}) {
   } else if (spendTokens) {
     parts.push(spendTokens);
   }
-  parts.push(...windows);
+  parts.push(...(own.length ? own : windows));
   if (spendRounds) parts.push(spendRounds);
 
   return parts.length ? parts.join(' · ') : null;

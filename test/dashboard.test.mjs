@@ -135,6 +135,18 @@ test('dashboard board, detail and actions', async () => {
   s.done();
 });
 
+test('dashboard board: agent includes own-share points5h and pointsWeek, not account-wide windows', async () => {
+  const s = await setup();
+  s.db.prepare('UPDATE agents SET usage = ?, points_5h = ?, points_week = ? WHERE id = ?')
+    .run(JSON.stringify({ cost_usd: 0.5, tokens_in: 1000, tokens_out: 100 }), 7.3, 24.6, s.id);
+  const b = (await s.req('/dash/board')).json;
+  const a = b.agents.find(x => x.id === s.id);
+  assert.equal(a.points5h, 7.3, 'points5h sent as own-share');
+  assert.equal(a.pointsWeek, 24.6, 'pointsWeek sent as own-share');
+  assert.ok(typeof a.spend === 'string', 'spend string still present');
+  s.done();
+});
+
 test('dashboard board includes idle active delegators and drops them when ended', async (t) => {
   const s = await setup();
   t.after(s.done);
