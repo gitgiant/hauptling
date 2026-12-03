@@ -28,6 +28,7 @@ import { DONE_WORDS, classifyFailure, ruleFor } from './rules.mjs';
 import * as bd from './broker-decisions.mjs';
 import * as goals from './goals.mjs';
 import * as improve from './improve.mjs';
+import { localStatsSummary, localTaskStats } from './local-stats.mjs';
 import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
 import * as candidates from './candidates.mjs';
@@ -5698,6 +5699,26 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (n) log(`transcripts: pruned ${n} older than ${improve.KEEP_DAYS} days`);
   }
   const loadKept = (id, vendor) => { const root = transcriptsRoot(); return root && improve.transcriptRow(db, id) ? improve.loadTranscript(join(root, improve.safeName(id)), vendor) : null; };
+  function localStats({ agent, since } = {}) {
+    const from = since == null ? null : new Date(since);
+    if (from && !Number.isFinite(from.getTime())) throw new Error(`--since: not a date: ${since}`);
+    const rows = agent == null
+      ? db.prepare("SELECT * FROM agents WHERE vendor = 'local' AND created_at >= ? ORDER BY created_at, id").all(from?.toISOString() ?? '')
+      : db.prepare("SELECT * FROM agents WHERE vendor = 'local' AND id = ?").all(agent);
+    const root = transcriptsRoot();
+    const at = Date.now();
+    const tasks = rows.map(a => {
+      let transcript = null;
+      try {
+        const liveFile = a.session_id && host.transcriptSources
+          ? improve.liveTranscriptFile({ sources: host.transcriptSources({ slot: a.slot, vendor: a.vendor, id: a.id }), vendor: a.vendor, sessionId: a.session_id })
+          : null;
+        transcript = improve.loadTranscript(root && join(root, improve.safeName(a.id)), a.vendor, { liveFile });
+      } catch (e) { log(`local stats ${a.id}: ${e.message}`); }
+      return localTaskStats(db, a, transcript, at);
+    });
+    return agent == null ? { tasks, summary: localStatsSummary(tasks) } : tasks[0] ?? null;
+  }
   /** An ended agent: transcript kept, measured, linted (src/improve.mjs measure). Again when it ends again after a restart. */
   async function measureAgent(id, { where = 'slot', screen = true } = {}) {
     if (measuring.has(id)) return null;
@@ -6337,6 +6358,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       }
       const options = await workerOptions({ ...a, slot }, { restart: true, newClone, fresh: Boolean(fresh) });
       if (a.slot !== slot) options.resumeArgv = undefined; // vendor sessions are stored in the original slot
+      if (a.vendor === 'local') keepTranscript(a);
       update(a.id, { session_id: null });
       attempted = true;
       const reused = a.slot === slot && await host.restartWorker(options);
@@ -7052,6 +7074,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'review.show': (a, who) => reviewShow(a, who),
     'review.facts': (a, who) => reviewFactsGet(who, a),
     'flaky.list': flakyList, 'flaky.clear': flakyClear, allow: onItsHost('allow', allow),
+    'local.stats': localStats,
     // Self-improvement loop, part A: metrics and lint hits of ended agents.
     'improve.stats': (a) => ({ ...improve.stats(db, { repo: a.repo, role: a.role, since: a.since }), triage: triage.quality(db, { repo: a.repo, role: a.role, since: a.since }) }),
     'improve.show': ({ agent }) => { let id = String(agent); if (!agentRow(id)) { try { id = mail.resolve(db, id) || id; } catch {} } const r = improve.show(db, id); if (!r) throw new Error(`Nothing measured for ${agent} (it hasn't ended, or ended before this was built: \`hauptling improve backfill\`)`); return { ...r, scores: judge.scoresOf(db, id), triage: triage.triageOf(db, id), decisions: triage.decisionsOf(db, id), queue: db.prepare('SELECT reason, outcome, judge FROM judge_queue WHERE agent = ?').get(id) || null }; },

@@ -289,6 +289,7 @@ const ADDED_COLUMNS = [
   ['goals', ['notes TEXT', 'notes_at TEXT', 'notes_by TEXT']],
   // Fewer, smaller turns: per-turn measures of an agent's transcript (src/improve.mjs TURN_METRICS).
   ['agent_metrics', ['turns INTEGER', 'ctx_avg INTEGER', 'ctx_max INTEGER', 'parallel_share REAL', 'big_outputs INTEGER']],
+  ['agent_metrics', ['local_turn_stats TEXT']],
   // Local models phase 2: a local (pi) worker escalated to a paid vendor, JSON {why, to, at}; its metrics' state is 'escalated'.
   ['agents', ['escalated TEXT']],
   // Pause model (PRD "Deepen core"): running | frozen | none; agents.mjs `migrate` fills it from paused_state and parked.

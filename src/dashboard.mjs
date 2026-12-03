@@ -7,6 +7,7 @@ import { cpus, freemem, hostname, totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { kvGet, kvSet } from './db.mjs';
 import * as A from './agents.mjs';
+import { localTaskLine } from './local-stats.mjs';
 import { readOnlyQuery } from './dbquery.mjs';
 import { views as testViews } from './test-queue.mjs';
 import * as judge from './judge.mjs';
@@ -23,7 +24,7 @@ import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, sc
  *   GET  /, /web/*          the static page (web/dashboard)
  *   GET  /favicon.ico       public alias for the SVG favicon
  *   GET  /dash/stream       Server-Sent Events: a board snapshot whenever it changes
- *   GET  /dash/agent/<id>/diff|events, /dash/history, /dash/db/tables, /dash/db/table
+ *   GET  /dash/agent/<id>/diff|events|local-stats, /dash/history, /dash/db/tables, /dash/db/table
  *   POST /dash/db/query     ad-hoc read-only SQL
  *   POST /dash/do/<call>    actions (see ACTIONS), need `X-Hauptling: 1`; goal plans use `goal.task`
  *   GET  /dash/improve, /dash/improve/proposal/<ip_…>, /dash/improve/trends?role&model&repo&judge&days   the Improve tab
@@ -829,10 +830,15 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         if (lp) { json(res, 200, mustSessions().progress(lp[1])); return true; }
         if (p === '/dash/db/tables') { json(res, 200, tables()); return true; }
         if (p === '/dash/db/table') { json(res, 200, table(Object.fromEntries(url.searchParams))); return true; }
-        const m = /^\/dash\/agent\/([\w.-]+)\/(diff|events|screen)$/.exec(p);
+        const m = /^\/dash\/agent\/([\w.-]+)\/(diff|events|screen|local-stats)$/.exec(p);
         if (m) {
           const a = agentRow(m[1]);
           if (!a) { json(res, 404, { error: `No agent ${m[1]}` }); return true; }
+          if (m[2] === 'local-stats') {
+            const stats = await core.call('local.stats', { agent: a.id });
+            json(res, 200, { line: stats ? localTaskLine(stats, { id: false }) : null });
+            return true;
+          }
           // screen: the last screen saved when a worker was parked (PRD "Parking").
           json(res, 200, m[2] === 'diff' ? await diff(a) : m[2] === 'events' ? await events(a) : { text: kvGet(db, `screen:${a.id}`) ?? null });
           return true;
