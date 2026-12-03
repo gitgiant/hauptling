@@ -23,6 +23,15 @@ export const JOBS = ['triage', 'summary', 'decide', 'decision', 'digest', 'worke
 /** Extra tokens a call that lets the model think gets on top of its answer's. */
 export const THINK_TOKENS = 4096;
 
+/** Trivial valid noul question for `local test` on decision-only endpoints (`/v1/systemone`). */
+const TEST_DECISION = decisions.normalise({
+  id: 'test-ok',
+  type: 'noul',
+  instructions: 'Does the state say OK?',
+  criteria: 'The state says OK.',
+  version: 1,
+});
+
 const trimUrl = (u) => String(u || '').replace(/\/+$/, '');
 
 /**
@@ -682,7 +691,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
           const sent = now();
           let r, j;
           try {
-            r = await get(`${ep.url}/v1/systemone`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify({ question: '1+1', model }), signal: ctl.signal });
+            const body = { ...decisions.requestBody('OK', [{ name: 'ok', q: TEST_DECISION }]), model };
+            r = await get(`${ep.url}/v1/systemone`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth(ep) }, body: JSON.stringify(body), signal: ctl.signal });
             j = await r.json();
           } catch (e) {
             if (ctl.signal.aborted) return fb('timeout', { endpoint: ep.name, model });
@@ -695,8 +705,12 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
           const ms = now() - sent;
           const u = usageOf(j, { tokensIn: null, tokensOut: null, gpuMs: null });
           const got = { endpoint: ep.name, model: j?.model || model, tokensIn: u.tokensIn, tokensOut: u.tokensOut, gpuMs: u.gpuMs ?? ms };
+          const parsed = decisions.parseAnswer(TEST_DECISION, decisions.entryOf(j, 'ok'));
+          if (!parsed) return fb('bad answer', { ...got, detail: 'unusable systemone response' });
+          const answer = decisions.answerText(TEST_DECISION, parsed.answer);
+          const p = Math.round(parsed.p * 1000) / 1000;
           record({ job: 'test', agent: null, outcome: 'ok', ms, ...got });
-          return { json: j, ...got, ms, text: String(j?.answer ?? j?.text ?? '') };
+          return { json: j, decision: { answer, p }, ...got, tokens: (u.tokensIn || 0) + (u.tokensOut || 0), ms, text: `${answer} (p ${p})` };
         } finally { clearTimeout(timer); }
       } else {
         // Non-decision jobs: same flow as call() but without jobOn() check.
@@ -770,8 +784,12 @@ export function listText(r) {
 }
 
 /** `hauptling local test` as text. */
-export const testText = (rows) => rows.map(r => (r.fallback
-  ? `${r.endpoint}: no answer (${r.fallback}${r.detail ? `: ${r.detail}` : ''})`
-  : r.json
-    ? `${r.endpoint}: ${r.model} (${r.testJob}) systemone: ${JSON.stringify(r.json).slice(0, 40)} in ${r.ms} ms`
-    : `${r.endpoint}: ${r.model} (${r.testJob}) answered "${r.text.slice(0, 40)}" in ${r.ms} ms (${r.tokens} tokens)`)).join('\n');
+export const testText = (rows) => rows.map(r => {
+  if (r.fallback) return `${r.endpoint}: no answer (${r.fallback}${r.detail ? `: ${r.detail}` : ''})`;
+  const job = r.testJob ? ` (${r.testJob})` : '';
+  if (r.decision) {
+    const p = Math.round(Number(r.decision.p) * 1000) / 1000;
+    return `${r.endpoint}: ${r.model}${job} answered ${r.decision.answer} (p ${p}) in ${r.ms} ms${r.tokens ? ` (${r.tokens} tokens)` : ''}`;
+  }
+  return `${r.endpoint}: ${r.model}${job} answered "${String(r.text ?? '').slice(0, 40)}" in ${r.ms} ms (${r.tokens} tokens)`;
+}).join('\n');
