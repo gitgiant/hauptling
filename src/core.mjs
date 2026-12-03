@@ -5616,8 +5616,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /**
-   * The reviewer's vendor and model: the implementer's tier, at least 2; scored by headroom excluding the implementer's
-   * vendor, else the implementer's vendor with a different model at that tier or higher. `review_with` overrides.
+   * The reviewer's vendor and model: the implementer's tier clamped to [floor, cap] where floor is 1 when
+   * `prefer=cheap` or 2 otherwise, and cap is the prefer tier (1/2/3); scored by headroom excluding the
+   * implementer's vendor, else same vendor. `review_with` overrides. Cap enforced via balance.mjs.
    */
   function reviewerChoice(cfg, a, quotaVendor) {
     if (a.vendor === 'local') {
