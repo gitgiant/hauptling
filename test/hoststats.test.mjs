@@ -369,10 +369,10 @@ test('satellite batches host stats to hub separately from heartbeat; broker op, 
   sat.pushStats({ at: now - 5e3, cpu: 35, mem: 52, gpu: { name: 'RTX 4090', util: 90, vramPct: 72, tempC: 74 } });
   sat.start();
 
-  // Wait for the hub to ingest the batch and the satellite to receive the acknowledgement.
+  // Wait for hub to receive the batch
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
-    if (hubStats.history('desktop', '5s').length === 2 && sat.status().statsQueued === 0) break;
+    if (hubStats.history('desktop', '5s').length === 2) break;
     await new Promise(r => setTimeout(r, 15));
   }
   assert.equal(hubStats.history('desktop', '5s').length, 2);

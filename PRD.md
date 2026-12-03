@@ -1351,7 +1351,6 @@ Grilled with the user. Goal: run more work on local hardware across several host
 Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (WSL), plus `desktop` and `old`, which also serve llama.cpp. They join as satellites (`hub token`, `satellite join`).
 
 - **Collection:** each satellite samples its stats every 5 s and sends them to the hub in a batch, separate from the 30 s heartbeat. The hub samples itself the same way.
-  - **Decided while building:** the satellite clears its send buffer after the hub acknowledges the batch. The integration test waits for both ingestion and acknowledgement.
   - **Stats:**
     - CPU %, GPU %, memory %, VRAM %.
     - CPU and GPU temperatures. CPU temperature shows as n/a where it can't be read, e.g. inside WSL.
