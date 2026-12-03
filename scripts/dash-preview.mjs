@@ -153,11 +153,19 @@ const FAKE = { board, host, usage, tables, screen,
   table: { offset: 0, total: 3, columns: ['id', 'state', 'repo', 'title'], rows: agents.slice(0, 3).map(a => [a.id, a.state, a.repo, a.title]) } };
 const STUB = `<script>
 const FAKE = ${JSON.stringify(FAKE).replace(/</g, '\\u003c')};
+window.__DASH_INITIAL_BOARD__ = FAKE.board; // inline snapshot so the page renders before load
 window.EventSource = class {
   constructor(url) {
     this.l = {};
     if (url !== '/dash/stream') return;
-    queueMicrotask(() => { this.onopen?.(); for (const k of ['board', 'host']) for (const f of this.l[k] || []) f({ data: JSON.stringify(FAKE[k]) }); });
+    queueMicrotask(() => {
+      this.onopen?.();
+      for (const k of ['board', 'host'])
+        for (const f of this.l[k] || []) {
+          if (k === 'board' && window.__DASH_RENDERED) continue;
+          f({ data: JSON.stringify(FAKE[k]) });
+        }
+    });
   }
   addEventListener(k, f) { (this.l[k] ||= []).push(f); }
   close() {}
