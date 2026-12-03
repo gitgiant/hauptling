@@ -409,3 +409,35 @@ test('core: usage.summary and formatUsageSummary show plan type, reserve, and pa
   assert.equal(WINDOW_MS.week, 7 * D);
   assert.equal(typeof formatScores, 'function');
 });
+
+test('agy tiers: normal and no-difficulty work runs neon-medium, easy flash, hard neon-high, explicit kept', async () => {
+  const { core, d, reading } = await setupCore();
+  // Claude and Codex in their reserve, so every spawn lands on agy (Gemini pool).
+  reading('claude', 85);
+  reading('codex', 90);
+  reading('agy', 10, { resets: 2 * H });
+  const spawnAgy = async (o) => { const r = await core.call('spawn', { delegator: d, brief: 'task', ...o }); await settle(); return r; };
+
+  assert.equal((await spawnAgy({ mode: 'rule', difficulty: 'normal' })).model, 'gemini-4-neon-medium');
+  assert.equal((await spawnAgy({ mode: 'rule', difficulty: 'easy' })).model, 'gemini-3.8-flash-medium');
+  assert.equal((await spawnAgy({ mode: 'rule', difficulty: 'hard' })).model, 'gemini-4-neon-high');
+  assert.equal((await spawnAgy({ mode: 'rule' })).model, 'gemini-4-neon-medium', 'no difficulty counts as normal');
+  assert.equal((await spawnAgy({ vendor: 'agy', model: 'gemini-4-neon-high', difficulty: 'normal' })).model, 'gemini-4-neon-high', 'an explicit model is kept');
+});
+
+test('agy tiers: a pinned tier-3 model moved to agy gets the tier its difficulty needs', async () => {
+  const { core, d, reading } = await setupCore();
+  reading('claude', 85);
+  reading('codex', 90);
+  reading('agy', 10, { resets: 2 * H });
+  const moved = await core.call('spawn', { delegator: d, brief: 'task', vendor: 'claude', model: 'opus-5-5', mode: 'rule', difficulty: 'normal' });
+  await settle();
+  assert.equal(moved.vendor, 'agy');
+  assert.equal(moved.model, 'gemini-4-neon-medium');
+  assert.match(moved.moved, /moved from claude/);
+
+  const hard = await core.call('spawn', { delegator: d, brief: 'task', vendor: 'claude', model: 'opus-5-5', mode: 'rule', difficulty: 'hard' });
+  await settle();
+  assert.equal(hard.vendor, 'agy');
+  assert.equal(hard.model, 'gemini-4-neon-high');
+});

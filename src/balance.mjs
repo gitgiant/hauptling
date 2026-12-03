@@ -166,6 +166,13 @@ export function modelForVendor(cfg, vendor, {
   return list[0];
 }
 
+/** The tier a difficulty's rule gives (capped by `prefer` unless `allowTier`), or null when there is no rule. */
+export function difficultyTier(cfg, { difficulty = 'normal', allowTier = false } = {}) {
+  const ruled = cfg?.rules?.[difficulty];
+  if (ruled == null) return null;
+  return allowTier ? ruled : Math.min(ruled, maxTier(cfg));
+}
+
 /** Needed tier for a spawn's mode + difficulty (capped by `prefer` unless `allowTier`). */
 export function neededTier(cfg, { mode = 'suggest', difficulty = 'normal', allowTier = false, tier = null } = {}) {
   if (tier != null) return tier;
