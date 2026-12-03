@@ -5675,6 +5675,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * (every failure must name its file; else the whole suite). True while that rerun is queued or running, or just
    * queued; false once it is done (the job then fails the gate as usual) or for jobs that aren't rerun.
    */
+  /** Check if a file path is a valid repo-relative path (not node:, not absolute outside /work, not empty). */
+  const isRepoRelPath = (p) => p && !p.startsWith('node:') && !p.startsWith('/') && !p.includes('\\');
   async function flakyRerun(a, failed, { infra = false } = {}) {
     if (failed.gpu || failed.on_host || (failed.report.status !== 'fail' && !infra) || failed.report.flaky) return false;
     if (!cfg().flakyRerun) return false; // config.json "flakyRerun": false turns reruns off
@@ -5682,7 +5684,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (prior) return ['queued', 'running'].includes(tests.row(prior)?.state);
     const fails = failed.report.failures || [];
     const files = fails.map(f => String(f.loc || '').replace(/:\d+(:\d+)?$/, '')).filter(Boolean);
-    const selector = fails.length && files.length === fails.length ? [...new Set(files)].join(' ') : '';
+    const selector = fails.length && files.length === fails.length && files.every(isRepoRelPath) ? [...new Set(files)].join(' ') : '';
     const job = tests.request({ agent: a.id, requester: 'hauptling', sha: failed.report.sha || a.sha, purpose: 'rerun', selector });
     kvSet(db, `rerun-of:${failed.id}`, job.id);
     kvSet(db, `rerun:${job.id}`, failed.id);
@@ -5693,11 +5695,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Known flaky: 3 or more hits in the last 14 days. */
   const FLAKY_DAYS = 14, FLAKY_HITS = 3;
   const recentHits = (hits, at = Date.now()) => hits.filter(h => at - Date.parse(h) < FLAKY_DAYS * 864e5).length;
-  /** A rerun job ended: passing turns its original job into a pass (its failures recorded as flaky); either way the gate goes on. */
+  /** A rerun job ended: passing turns its original job into a pass (its failures recorded as flaky); either way the gate goes on.
+   *  Zero-tests rerun (passed+failed=0) is treated as uninformative: try a whole-suite rerun once. */
   async function rerunResult(t, report) {
     const origId = kvGet(db, `rerun:${t.id}`);
     const orig = origId && tests.row(origId);
     if (!orig?.report) return;
+    // Zero-tests rerun: treat as uninformative, fall back to whole-suite rerun once
+    if (report.status === 'fail' && report.passed + report.failed === 0 && t.selector) {
+      // Selector-based rerun ran 0 tests; try whole suite
+      const job = tests.request({ agent: orig.agent, requester: 'hauptling', sha: orig.sha, purpose: 'rerun', selector: '' });
+      kvSet(db, `rerun-of:${orig.id}`, job.id);
+      kvSet(db, `rerun:${job.id}`, orig.id);
+      log(`gate rerun ${t.id} ran 0 tests; triggering whole-suite rerun ${job.id} for ${orig.id}`);
+      return;
+    }
     let r = JSON.parse(orig.report);
     try {
       const gc = JSON.parse(kvGet(db, `gate-class:${orig.id}`) || 'null');
