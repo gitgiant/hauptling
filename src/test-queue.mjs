@@ -33,6 +33,18 @@ export function views(db) {
         .filter(n => n > 0).sort((a, b) => a - b);
       return d.length ? Math.round(d[Math.floor(d.length / 2)]) : null;
     },
+    /** Typical test result count for a repo's jobs of this kind and selector: median of the last 5 finished, or null. */
+    expectedTests(repo, gpu, selector, onHost = 0) {
+      const d = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = ? AND COALESCE(selector, '') = ? AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC LIMIT 5").all(repo, gpu ? 1 : 0, onHost ? 1 : 0, selector || '')
+        .map(r => {
+          const j = json(r.report, null);
+          if (!j || !['pass', 'fail'].includes(j.status)) return NaN;
+          const total = (Number(j.passed) || 0) + (Number(j.failed) || 0) + (Number(j.skipped) || 0);
+          return total > 0 ? total : NaN;
+        })
+        .filter(n => n > 0).sort((a, b) => a - b);
+      return d.length ? Math.round(d[Math.floor(d.length / 2)]) : null;
+    },
     /** The CPU queue: running container jobs (claim order) and queued ones (line order). */
     cpu: () => ({
       running: db.prepare("SELECT id, agent, repo, selector, purpose, claimed_at, attempt, retry_note FROM tests WHERE state = 'running' AND gpu = 0 AND on_host = 0 ORDER BY claimed_at").all(),

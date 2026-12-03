@@ -59,7 +59,8 @@ test('graph has a node per task; graph and list clicks select the agent, merged 
   const link = all(el, x => x.tag === 'a' && text(x) === 'api')[0];
   link.attrs.onclick({ preventDefault() {} });
   assert.deepEqual(picked, ['a_api', 'a_api']);
-  assert.equal(all(el, x => x.tag === 'a' && x.attrs.href === 'https://x/pr/4').length, 1);
+  assert.equal(all(el, x => x.tag === 'a' && x.attrs.href === 'https://x/pr/4').length, 2,
+    'PR link appears in both the task graph node and the task list row');
   assert.match(text(el), /gave up/);
 });
 

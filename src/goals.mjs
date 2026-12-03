@@ -1509,7 +1509,9 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
       const a = plans.taskAgent(p.id, t.name);
       const st = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text ?? null : null;
       const review = plans.review(a);
-      return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status: st, retries: retries[t.name] || 0, report: a?.report ?? null, spent: taskSpend(a), ...(review ? { review } : {}), ...(t.map ? { map: plans.mapShow(p, t) } : {}) };
+      const map = t.map ? plans.mapShow(p, t) : null;
+      const meta = plans.taskMeta ? plans.taskMeta(p, t, a, { map, status: st, review, retries: retries[t.name] || 0, alwaysSpent: true }) : {};
+      return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, dependsOn: t.dependsOn, covers: t.covers || [], difficulty: t.difficulty || null, pr: a?.pr_url ?? null, status: st, retries: retries[t.name] || 0, report: a?.report ?? null, spent: meta.spent ?? taskSpend(a), ...(review ? { review } : {}), ...(map ? { map } : {}), ...meta };
     }) : [];
     const warmLeft = planner && A.reported(planner) ? Math.max(0, Math.round((WARM_MS - (Date.now() - lastSeen(planner))) / 60e3)) : null;
     const { spec, ...row } = g;
