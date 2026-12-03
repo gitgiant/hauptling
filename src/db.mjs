@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS transcripts (
   files TEXT NOT NULL DEFAULT '[]', bytes INTEGER NOT NULL DEFAULT 0, saved_at TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
   pruned_at TEXT
 );
--- Measured at an agent's end (improve.METRICS names the numeric columns). tools: JSON {kind: calls}; outliers: JSON
+-- Measured at an agent's end (improve.METRICS names the numeric columns). tools: JSON {kind: {calls, errors}} (rows before the errors were kept: {kind: calls}); outliers: JSON
 -- [{metric, value, p90}] vs. its role × model history; flagged = a lint hit or an outlier (part B judges it).
 CREATE TABLE IF NOT EXISTS agent_metrics (
   agent TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'agent', role TEXT, vendor TEXT, model TEXT, repo TEXT, delegator TEXT,

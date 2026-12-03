@@ -99,7 +99,7 @@ test('measure: metrics from the usage, the transcript and the store; lint hits; 
   measure(db, { ...base, id: 'a1', usage: null }, t, { lints, at: ts(21) });
   assert.equal(db.prepare("SELECT COUNT(*) n FROM lint_hits WHERE agent = 'a1'").get().n, 1);
   const s = show(db, 'a1');
-  assert.equal(s.metrics.tools.shell, 5);
+  assert.equal(s.metrics.tools.shell.calls, 5);
   assert.equal(s.hits[0].lint, 'test-rerun-no-edit');
   assert.equal(s.transcript, null);
   assert.equal(show(db, 'nobody'), null);

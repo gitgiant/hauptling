@@ -50,7 +50,7 @@ test('metrics from a transcript: re-reads without an edit between, repeated comm
   const m = transcriptMetrics(parseClaude(fixture('claude-session.jsonl')));
   assert.equal(m.tool_calls, 8);
   assert.equal(m.tool_errors, 1);
-  assert.deepEqual(m.tools, { read: 3, shell: 3, edit: 1, mcp: 1 });
+  assert.deepEqual(m.tools, { read: { calls: 3, errors: 0 }, shell: { calls: 3, errors: 1 }, edit: { calls: 1, errors: 0 }, mcp: { calls: 1, errors: 0 } });
   assert.equal(m.repeated_reads, 1, 'the read right after the edit is not a re-read; the one after it is');
   assert.equal(m.repeated_commands, 1, '`npm test` twice after the edit (whitespace ignored)');
   assert.equal(m.test_runs, 3);
