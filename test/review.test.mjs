@@ -318,6 +318,22 @@ test('same-vendor fallback respects prefer cap', async () => {
   assert.deepEqual(await reviewerFor({ model: 'sonnet-5-5' }, { ...onlyClaude, prefer: 'cheap' }), ['claude', 'haiku-5-5'], 'tier 2 → tier 1 same vendor when prefer=cheap');
 });
 
+test('vendor with no models at prefer tier falls back gracefully', async () => {
+  // Claude with only tier-2+ models, prefer=cheap (cap=1)
+  const noTier1Claude = {
+    vendors: {
+      claude: { models: [{ id: 'sonnet-5-5', tier: 2, usd_in: 2, usd_out: 10 }, { id: 'opus-5-5', tier: 3, usd_in: 4, usd_out: 20 }] }
+    },
+    prefer: 'cheap',
+  };
+  const onlyClaude = { vendors: { ...noTier1Claude.vendors, codex: { enabled: false }, agy: { enabled: false } } };
+  // Implementer is claude/sonnet-5-5 (tier 2), prefer=cheap (cap=1)
+  // No tier-1 model in claude → falls back to cheapest available (sonnet-5-5 itself is excluded, so opus-5-5 is tried first as no-tier-1)
+  // Actually: own=['sonnet-5-5','opus-5-5'], others=[], implementer tier-2 > cap-1
+  // Fallback chain: others=[], own.find(==model && <=cap)=null, own.find(<=cap)=null, own.find(≠model)='opus-5-5'
+  assert.deepEqual(await reviewerFor({ vendor: 'claude', model: 'sonnet-5-5' }, onlyClaude), ['claude', 'opus-5-5'], 'no tier-1: falls back to any other model');
+});
+
 test('--review-vendor and --review-model override the tier rule', async () => {
   assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewModel: 'gpt-6.2-astra' }), ['codex', 'gpt-6.2-astra']);
   assert.deepEqual(await reviewerFor({ model: 'haiku-5-5', reviewVendor: 'codex', reviewModel: 'gpt-6-luna' }), ['codex', 'gpt-6-luna']);
