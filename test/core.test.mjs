@@ -1104,3 +1104,33 @@ test('spawn --vendor local starts a pi worker on the local endpoint\'s model; re
   assert.equal(options.resumeArgv[0], 'pi');
   db.close();
 });
+
+test('report: truncated body returns a warning', async () => {
+  const { core, db } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  const longText = 'x'.repeat(400);
+  const r = await core.call('report', { text: longText }, who);
+  assert.ok(r.warning, 'Should have a truncation warning');
+  assert.match(r.warning, /Report truncated to 300/);
+});
+
+test('report: followup claiming push failed is dropped when branch exists at reported sha', async () => {
+  const { core, db, host } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  const r = await core.call('report', { text: 'done', followups: ['Push failed, I\'m on main'] }, who);
+  // The branch was pushed successfully at the reported sha, so the followup is dropped
+  assert.ok(!r.note?.includes('Push failed'), 'Followup about push failure should be dropped');
+  // Check the followup was replaced with a note
+  const agentRow = db.prepare('SELECT followups FROM agents WHERE id = ?').get(id);
+  assert.ok(agentRow.followups, 'Should have followups recorded');
+  const followups = JSON.parse(agentRow.followups);
+  assert.ok(!followups.some(f => f.toLowerCase().includes('push failed')), 'Push failed followup should be dropped');
+});
