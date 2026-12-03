@@ -22,6 +22,8 @@ const RUNNING = 'running', FROZEN = 'frozen', NONE = 'none';
 const PAUSED_SHOWN = 'paused', PARKED_SHOWN = 'parked';
 /** The `unpark` reason of a worker that gave way while paused: it resumes mid-task (UNPAUSE_PREAMBLE). */
 export const UNPAUSED = 'unpaused';
+/** The `unpark` prefix of a worker parked mid-task after a usage-limit notice. */
+export const QUOTA_PARK = 'usage limit: ';
 
 const ENDED = [MERGED, KILLED, CLOSED, HANDED_OFF];
 /** Lost to the tasks that build on it, until `plan retry` (PRD "Software Factory" part 2). */
@@ -76,6 +78,8 @@ export const pausedMidTask = (a) => paused(a) && (is(a, WORKING) || is(a, BLOCKE
 export const gaveWay = (a) => pausedMidTask(a) && !frozen(a);
 /** Queued (or starting) to come back from parked: it keeps its clone and resumes its session. */
 export const unparking = (a) => Boolean(a?.unpark) && (queued(a) || spawning(a));
+/** A reported worker unparking for rework: skips `max_agents` (PRD "Rework skips max_agents"). */
+export const reworkUnpark = (a) => Boolean(a?.unpark) && (a.role || 'impl') === 'impl' && a.unpark !== UNPAUSED && !a.unpark.startsWith(QUOTA_PARK);
 /** In the delegator's queue: queued, paused or not. */
 export const inQueue = (a) => is(a, QUEUED);
 /** At its task with a container: working, blocked, or reported and not parked. */

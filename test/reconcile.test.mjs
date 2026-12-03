@@ -64,12 +64,13 @@ const github = {
 };
 const MIN = 60e3;
 
-async function setup({ max = 3 } = {}) {
+async function setup({ max = 3, slots = null } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const logs = [];
   const clones = tempClones();
   const core = createCore({ db, host, clone: clones.clone, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', log: (m) => logs.push(m) });
+  if (slots) await core.call('slots.set', { slots });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max });
   const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
   const events = (x, kind) => db.prepare(`SELECT kind, text FROM events WHERE agent = ?${kind ? ' AND kind = ?' : ''} ORDER BY id`).all(...(kind ? [x, kind] : [x]));
@@ -309,7 +310,7 @@ test('budgets: gate queued, then running past its timeout, then merge pending; o
 });
 
 test('budgets: parked awaiting a gate, unparking; paused is exempt', async () => {
-  const env = await setup({ max: 1 });
+  const env = await setup({ max: 1, slots: ['hl-w1'] });
   const a = await env.spawn('one');
   await env.report(a);
   const t = env.db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate'").get(a);
@@ -329,7 +330,7 @@ test('budgets: parked awaiting a gate, unparking; paused is exempt', async () =>
   await env.reconcile(t1);
   assert.equal(env.row(a).state, 'queued');
   await env.reconcile(t1 + 30 * MIN);
-  assert.match(env.events(a, 'stuck').at(-1).text, new RegExp(`unparking \\(mail arrived\\) for 30 min; waiting: ${env.d} is at max_agents 1`));
+  assert.match(env.events(a, 'stuck').at(-1).text, new RegExp(`unparking \\(mail arrived\\) for 30 min; waiting for a free claude slot \\(hl-w1 busy: ${b}\\)`));
 
   // Paused: exempt from every budget, and its flags clear.
   await env.core.call('pause', { agent: a });

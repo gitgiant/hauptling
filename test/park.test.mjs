@@ -539,8 +539,8 @@ test('mail racing a merge already under way: the merge wins and the delegator he
 
 // Another worker's mail does not hold (PRD "Brought back after its report").
 /** A reported, parked worker with its gate job running, and a second worker to mail it from. */
-async function withPeer({ park = true } = {}) {
-  const s = await setup({ slots: ['hl-w1', 'hl-w2'] });
+async function withPeer({ park = true, slots = ['hl-w1', 'hl-w2'] } = {}) {
+  const s = await setup({ slots });
   const spawn = async () => { const { id } = await s.core.call('spawn', { brief: 'a', vendor: 'claude', mode: 'cheapest' }); await settle(); return id; };
   let a;
   if (park) a = await s.parked();
@@ -582,8 +582,7 @@ test('a peer-woken worker that finished answering parks again; the later merge s
 });
 
 test('the gate passes while the peer-woken worker still waits for a slot: it merges', async () => {
-  const { core, row, runner, a, job, ask, events, db } = await withPeer();
-  db.prepare('UPDATE delegators SET max_agents = 1').run();
+  const { core, row, runner, a, job, ask, events } = await withPeer({ slots: ['hl-w1'] });
   await ask();
   assert.equal(row(a).state, 'queued');
   await gatePass(core, runner, job);
