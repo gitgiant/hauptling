@@ -1075,7 +1075,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           } else {
             opts = { delegator: a.delegator, repo: a.repo, base: a.base || undefined, title: a.title, gpu: Boolean(a.gpu), host: a.want_host || undefined, review: Boolean(a.review) };
           }
-          const r = spawnRows({ ...opts, brief: a.brief, vendor, model, difficulty, forceVendor: true, allowTier: true }, { localHandoff: vendor === 'local' });
+          const r = spawnRows({ ...opts, brief: opts.brief ?? a.brief, vendor, model, difficulty, forceVendor: true, allowTier: true }, { localHandoff: vendor === 'local' });
           update(r.id, { start_from: from, auto: retry ? null : paid });
           if (retry) setLocalState(r.id, { retryWhy: why || 'The previous local worker was escalated' });
           db.prepare('UPDATE aliases SET new = ? WHERE new = ?').run(r.id, a.id);

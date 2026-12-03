@@ -45,6 +45,11 @@ export const DEFAULT_WORKER_CTX = WORKER_MIN_CTX;
 /** Default tier of a local worker model when models.json doesn't set one: Qwen counts as tier 1 (PRD "Balancing by headroom"), others 0. */
 export const defaultLocalTier = (id) => (/qwen/i.test(String(id || '')) ? 1 : 0);
 
+/** Worker model ids advertised by or configured for an endpoint, including unloaded models. */
+const workerModels = (ep, found) => new Set(
+  [...found.map(m => m.id), ...Object.keys(ep.models)].filter(id => jobAllows(ep, 'worker', id)),
+);
+
 /**
  * The `local` worker vendor as a models.json vendor entry (it isn't one: `local` is a top-level key): every endpoint's
  * models its `jobs.worker` allows (default: all but decision models), discovered (`discovered`, from `createLocal().discovered()`) or
@@ -54,8 +59,8 @@ export function localVendor(cfg, discovered = null) {
   const models = [], seen = new Set();
   for (const ep of localConfig(cfg).endpoints) {
     const found = discovered?.endpoints?.find(e => e.name === ep.name)?.models || [];
-    for (const id of [...found.map(m => m.id), ...Object.keys(ep.models)]) {
-      if (seen.has(id) || !jobAllows(ep, 'worker', id)) continue;
+    for (const id of workerModels(ep, found)) {
+      if (seen.has(id)) continue;
       seen.add(id);
       const m = found.find(x => x.id === id) || {}, c = ep.models[id] || {};
       models.push({ id, model: id, tier: Number.isInteger(c.tier) ? c.tier : defaultLocalTier(id), endpoint: ep.name, ctx: m.ctx ?? c.ctx ?? null, loaded: m.loaded ?? null,
@@ -238,7 +243,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
    * Can an endpoint take a pi worker now (PRD "Local models" phase 2)? Synchronous (no check runs): per endpoint in
    * config order, not paused, up, job `worker` on, and a worker model (its `jobs.worker` list, loaded or `load: true`)
    * with real context of at least 48k. `model`: that model only, and an unknown context counts as enough (an explicit
-   * spawn; the rotation wants it known). `busy`: endpoint name → the local worker running there (skipped).
+   * spawn; the rotation wants it known). `busy`: endpoint name → the worker running or queued for rework there.
    * Returns {endpoint, model} or {reason} (the first endpoint's).
    */
   function workerReady({ model = null, busy = new Map() } = {}) {
@@ -246,11 +251,18 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     if (!eps.length) return { reason: 'no local endpoint' };
     if (!jobOn('worker')) return { reason: 'job worker is off (hauptling local set worker on)' };
     let first = null;
+    const seen = new Set();
     for (const ep of eps) {
       const st = stateOf(ep.name);
-      if (model && !st.models.some(m => m.id === model) && !ep.models[model]) continue;
+      // Launch uses the first endpoint advertising this model (see localVendor).
+      const owned = workerModels(ep, st.models);
+      for (const id of owned) {
+        if (seen.has(id)) owned.delete(id);
+        else seen.add(id);
+      }
+      if (model && !owned.has(model)) continue;
       const ctx = (m) => m.ctx ?? ep.models[m.id]?.ctx ?? null;
-      const fits = usable(ep, 'worker').filter(m => (!model || m.id === model) && (ctx(m) == null ? model != null : ctx(m) >= WORKER_MIN_CTX));
+      const fits = usable(ep, 'worker').filter(m => owned.has(m.id) && (!model || m.id === model) && (ctx(m) == null ? model != null : ctx(m) >= WORKER_MIN_CTX));
       let reason = null;
       if (paused(ep.name)) reason = `${ep.name} is paused`;
       else if (st.up === null) reason = `${ep.name} is not checked yet`;

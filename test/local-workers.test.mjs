@@ -123,6 +123,24 @@ test('one local worker per endpoint: a second easy task goes to the paid rotatio
   assert.equal(row(c.id).state, 'working', 'the endpoint is free: the queued one starts');
 });
 
+test('a second endpoint advertising the same model cannot bypass the first endpoint’s reservation', async () => {
+  const db = openDb(':memory:');
+  const endpoints = [{ name: 'desk', url: 'http://desk:9931' }, { name: 'spare', url: 'http://spare:9931' }];
+  const shared = { id: 'shared', loaded: true, ctx: 65536 };
+  const unique = { id: 'unique', loaded: true, ctx: 65536 };
+  const desk = fakeFetch({ models: [shared] });
+  const spare = fakeFetch({ models: [shared, unique] });
+  const local = createLocal({
+    db,
+    config: () => ({ local: { endpoints } }),
+    fetch: (url) => (new URL(url).hostname === 'desk' ? desk(url) : spare(url)),
+  });
+  await local.refresh();
+  const busy = new Map([['desk', 'worker waiting for rework']]);
+  assert.match(local.workerReady({ model: shared.id, busy }).reason, /desk runs worker waiting for rework/);
+  assert.deepEqual(local.workerReady({ busy }), { endpoint: 'spare', model: unique.id });
+});
+
 test('a rotation-chosen local worker still queued moves to a paid vendor once its endpoint is taken', async () => {
   const { core, d, row, db } = await setup();
   db.prepare('UPDATE delegators SET max_agents = 0 WHERE id = ?').run(d);
