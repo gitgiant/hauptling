@@ -398,6 +398,7 @@ export function rankVendors({
   forceHint = true,
   waitForReserve = false,
   localDownOverflow = false,
+  localAllowed = true,
 } = {}) {
   const tier = wantTier ?? pin?.tier ?? neededTier(cfg, { mode, difficulty, allowTier });
   const hard = wantHard != null ? Boolean(wantHard) : (difficulty === 'hard' || (tier != null && tier >= 3));
@@ -428,7 +429,7 @@ export function rankVendors({
 
   // Local-prefer, tier ≤ 1, but no local endpoint free: queue for local instead of paid.
   // When local has been down for 15 min (localDownOverflow), fall through to paid vendors as `cheap`.
-  if (cfg?.prefer === 'local' && tier != null && tier <= 1 && !excluded.has('local') && !pin?.vendor && !localDownOverflow) {
+  if (cfg?.prefer === 'local' && tier != null && tier <= 1 && localAllowed && !excluded.has('local') && !pin?.vendor && !localDownOverflow) {
     const waitReason = local?.reason || 'no local endpoint available';
     const queued = { vendor: 'local', model: null, endpoint: null, pool: '',
       billing: 'plan', score: -Infinity, inReserve: false, exhausted: false, available: false,

@@ -967,12 +967,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         allowTier: Boolean(allowTier),
         effort,
         local: localOpt(),
+        localAllowed: allowLocal,
       }));
       scores = res.scoresText || null;
       const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
       if (!picked) throw new Error('No enabled vendor has a matching model');
+      // `local` preference, every local worker busy: the task queues for the local model it will start on.
+      const queuedModel = picked.queued ? localQueueModel(difficulty, allowTier) : null;
       vendor = picked.vendor;
-      entry = checkTier(cfg, vendor, placementModel(cfg, vendor, picked.model, picked.endpoint), allowTier);
+      entry = checkTier(cfg, vendor, queuedModel ? placementModel(cfg, 'local', queuedModel.model, queuedModel.endpoint) : placementModel(cfg, vendor, picked.model, picked.endpoint), allowTier);
       eff = effortForMoved(cfg, vendor, entry, effort);
       if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
       auto = JSON.stringify({ mode, difficulty, tier: wantTier, allowTier: Boolean(allowTier), effort: effort ?? null });
@@ -1139,6 +1142,16 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function localWait(a) {
     if (a.vendor !== 'local' || autoOpts(a)?.paidOnly) return null;
     return roomForLocalAgent(a, a.id).reason;
+  }
+  /** The local model a queued task waits for: the best worker model for its difficulty, on any endpoint (busy or not). */
+  function localQueueModel(difficulty, allowTier) {
+    const cap = allowTier ? Infinity : maxTier(models());
+    const r = local?.workerReady?.({ difficulty, maxTier: cap });
+    if (r && !r.reason) return { model: r.model, endpoint: r.endpoint };
+    const cands = (models().vendors.local?.models || []).filter(m => m.tier <= cap && (m.ctx == null || m.ctx >= WORKER_MIN_CTX));
+    const pick = [...cands].sort((a, b) => (difficulty === 'easy' ? a.tier - b.tier : b.tier - a.tier))[0];
+    if (!pick) throw new Error('No local worker model within the preference');
+    return { model: pick.id, endpoint: pick.endpoint };
   }
   function localCandidate({ queued = true, except = null, reserveRework = true, ...selection } = {}) {
     if (!local?.workerReady || isDisabled(models(), 'local')) return null;
@@ -1654,6 +1667,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         effort: o.effort ?? null,
         only: room?.room || null,
         local: localOpt,
+        localAllowed: allowLocal,
         tieOrder: vendorsAfter(cfg, kvGet(db, 'rr_vendor')),
       }));
     }
@@ -1675,6 +1689,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       effort: o.effort ?? null,
       only: room?.room || null,
       local: localOpt,
+      localAllowed: allowLocal,
       tieOrder,
     }));
   }

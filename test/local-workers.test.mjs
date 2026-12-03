@@ -136,6 +136,20 @@ test('one local worker per endpoint: a second easy task goes to the paid rotatio
   assert.equal(row(c.id).state, 'working', 'the endpoint is free: the queued one starts');
 });
 
+test('prefer local: an easy task with the worker busy queues for local (no paid spawn), then starts when it frees', async () => {
+  const { core, d, row, easy } = await setup({ mutateModels: m => { m.prefer = 'local'; } });
+  const a = await easy();
+  await settle();
+  const b = await easy();
+  assert.equal(b.vendor, 'local', 'tier 1 under local preference waits for local, not paid');
+  assert.equal(b.model, 'Qwen3.6-35B-A3B');
+  await settle();
+  assert.equal(row(b.id).state, 'queued');
+  await core.call('kill', { agent: a.id });
+  await settle();
+  assert.equal(row(b.id).state, 'working', 'the endpoint is free: the queued one starts');
+});
+
 test('a shared model can use a second endpoint when the first has reserved all slots', async () => {
   const db = openDb(':memory:');
   const endpoints = [{ name: 'desk', url: 'http://desk:9931' }, { name: 'spare', url: 'http://spare:9931' }];
