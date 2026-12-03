@@ -1,6 +1,6 @@
-- Per-tool counts are keyed by tool kind (shell, read, edit, …), as before; `tools` becomes `{kind: {calls, errors}}`.
-- Old rows `{kind: calls}` stay readable: `toolCounts()` gives `errors: null` (unknown, not zero).
-- `tool_errors` stays the total, so existing dashboards and outliers keep working.
-- `bin/hauptling.mjs` `improve show` line not changed (outside the task's file list): it prints `[object Object]` until it uses `toolCounts`. Needs a one-line change.
-- No local transcripts readable in this container; `docs/local-tool-errors.md` holds the host run steps and an empty failure table.
-- Updated old assertions in `improve-parse` and `improve-store` to the new shape (intended contract change).
+## Decisions and why
+- Tried holding cleared plan dependents while their dependency merge is in flight.
+- This guard does not close the race: dependents can be released before merge starts.
+- Existing plans intentionally allow dependents to stack on cleared heads.
+- No regression test added; current plan tests show that a broad wait-for-merged change breaks stacking.
+- Work is incomplete and needs a design-compatible merge/release ordering fix.

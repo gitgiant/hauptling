@@ -4811,9 +4811,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /**
-   * Starts the plan's waiting tasks whose dependencies have all passed gate and review or merged. One that builds on
-   * unmerged ones starts from their heads (several: merged by its clone); a dependency already in another one's head
-   * (a chain) isn't merged twice.
+   * Starts plan tasks only after every dependency is recorded merged. A cleared PR may still be merging on GitHub;
+   * starting then races branch deletion and can fail before the broker records the merge.
    */
   function releasePlan(planId) {
     const p = planRow(planId);
@@ -4833,7 +4832,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         continue;
       }
       if (states.some(([, s]) => s !== 'merged' && s !== 'cleared')) continue;
-      if (landing.store.get(w.id).stack_wait && states.some(([, s]) => s !== 'merged')) continue; // their heads conflicted: after they land
+      // Once a GitHub merge is in flight, wait for its result to be recorded. GitHub may
+      // delete the dependency branch before the broker sees the merged state.
+      if (states.some(([n, s]) => s === 'cleared' && landing.merging(taskAgent(planId, n)?.id))) continue;
+      if (landing.store.get(w.id).stack_wait && states.some(([, s]) => s !== 'merged')) continue;
       let open = states.filter(([, s]) => s === 'cleared').map(([n]) => n);
       open = open.filter(n => !open.some(m => m !== n && anc.get(m).has(n)));
       const heads = open.map(n => taskAgent(planId, n));
