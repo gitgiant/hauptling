@@ -1,3 +1,4 @@
+import { messageSizeStats } from './message-sizes.mjs';
 import { execFileSync as gitSync } from 'node:child_process';
 import { fileURLToPath as rootUrl } from 'node:url';
 import { createHash, timingSafeEqual, randomUUID } from 'node:crypto';
@@ -688,7 +689,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     // Vendor `local` (pi workers, PRD "Local models" phase 2): its own card, not a paid vendor (no sign-ins or windows).
     const chips = local?.chips() || [];
     const localVendor = chips.length || core.vendorOff('local') ? { vendor: 'local', enabled: !core.vendorOff('local'), endpoints: chips } : null;
-    return { vendors, local: chips, decisions: local?.decisionChips?.() || [], localVendor, spend: spend(), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
+    return { vendors, local: chips, decisions: local?.decisionChips?.() || [], localVendor, spend: spend(), messages: messageSizeStats(db), prefer: await core.call('models.prefer'), ...(sats.length ? { hosts: hostsPanel(sats) } : {}) };
   }
 
   /** The Hosts panel: each satellite's link state, sign-ins, free slots, GPU and live workers against its cap. */

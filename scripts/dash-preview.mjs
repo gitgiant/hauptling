@@ -129,6 +129,7 @@ const agyLimits = [['5h', 12], ['week', 8], ['3p-5h', 95], ['3p-week', 55]].map(
 const row = (key, n) => ({ key, agents: n, cost_usd: n * 2.37, unknown: 0, estimated: 0, tokens_in: n * 310e3, tokens_out: n * 21e3 });
 const usage = {
   vendors: [vendor('claude', 42, 71, { key: 'sk-…a1', budget: { usd: 100, spent: 38.2, stop_at: 95, until: ago(-20 * 1440) } }), vendor('codex', 93, 40, { enabled: false }), vendor('agy', 12, 8, { limits: agyLimits, refresh: { status: 'failed', note: 'timed out after 45 s', at: ago(1) } })],
+  messages: { days: 7, kinds: [{ kind: 'brief', n: 12, median: 1450, p90: 3900 }, { kind: 'report', n: 30, median: 180, p90: 290 }, { kind: 'mail', n: 44, median: 96, p90: 240 }], models: [{ vendor: 'claude', model: 'claude-opus-5-5', n: 9, median: 1210 }, { vendor: 'codex', model: 'gpt-5.5-codex', n: 14, median: 640 }] },
   spend: { total: row('total', 31), byVendor: [row('claude', 22), row('codex', 9)], byRepo: [row('/home/me/hauptling', 25), row('example/nullpunkt', 6)], byDay: [0, 1, 2, 3].map(d => row(ago(d * 1440).slice(0, 10), 8 - d)) },
 };
 const tables = ['agents', 'events', 'tests', 'gpu_jobs', 'mail', 'usage', 'keys'].map((name, i) => ({ name, rows: (i + 1) * 37 }));
