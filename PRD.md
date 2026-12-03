@@ -1442,6 +1442,8 @@ Seen: plan p_d7b504 step `slots` failed at spawn with `'origin/hl/<dep>' is not 
 - If a dependency branch disappears before the dependent starts, use the base if it contains the dependency's reported commit. If GitHub already recorded a squash merge, use its merge commit for the ancestry check. If the work is missing from base, the spawn fails with the dependency and branch named.
 - A plan step that fails at spawn emits a waking `[plan-step-failed]` event with the error and `hauptling plan retry PLAN TASK`.
 - **Still seen (2026-12-03 ~14:30 UTC, after PRs #183 and #186):** hostui and findings failed with `'origin/hl/<dep>' is not a commit`: the gate merged the PR (`gh pr merge` deletes the branch) and the dependent started before the broker recorded `merged`. Fix: start dependents only after the merge is recorded, and on a missing dependency branch fall back to the base when the PR is merged on GitHub (`gh pr view --json mergeCommit`) instead of failing.
+- **Built** (2026-12-03, race fix): `startFromGone` in core `cloneWorker`: when `start_from`'s branch is gone from origin, base if the dependency's commit or its GitHub `mergeCommit` is on base; else the spawn fails naming the dependency and branch. `mergingDep` in `placements`/`blockerNote`: a dependent waits while a dependency's merge is in flight. Tests: core "dependent whose dependency branch is gone" (2).
+- **Unverified live:** a real plan with a dependency gated, merged and branch-deleted on GitHub, dependent starts with no `failed` row.
 
 ## max_agents: 3 per host (2026-12-03)
 
