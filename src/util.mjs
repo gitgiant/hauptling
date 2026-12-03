@@ -39,6 +39,14 @@ export function bounded(text, max = MAIL_MAX, what = 'Text') {
   return text;
 }
 
+/** Like `bounded` but trims to `max` with an ellipsis when the text is too long; returns `{ text, truncated }`. */
+export function boundedTrim(text, max = MAIL_MAX, what = 'Text') {
+  text = String(text ?? '').trim();
+  if (!text) return { text, truncated: false };
+  if (text.length > max) return { text: `${text.slice(0, max - 3)}...`, truncated: true };
+  return { text, truncated: false };
+}
+
 export function sanitizeModel(model) {
   const cleaned = String(model || '').toLowerCase().replace(/^claude-/, '').replace(/[^a-z0-9.-]+/g, '-').replace(/^-+|-+$/g, '');
   return cleaned || 'unknown';

@@ -144,7 +144,6 @@ test('pi worker tools submit literal text and return broker validation errors', 
   hauptlingExtension({ registerTool: tool => { tools[tool.name] = tool; }, on() {} }, { hasCodegraph: false });
   const invoke = (name, params) => tools[name].execute('call', params, undefined, undefined, { cwd });
 
-  await assert.rejects(invoke('report', { summary: 'x'.repeat(301) }), { message: 'Report must contain 1–300 characters; say less' });
   await assert.rejects(invoke('report', { summary: 'Work', status: 'maybe' }), { message: '--status is done, partial, question; got "maybe"' });
   await assert.rejects(invoke('report', { summary: 'Work', status: 'question' }), /needs at least one --question/);
   await assert.rejects(invoke('ask', { question: 'Which?', choices: [] }), /Give at least one --choice/);

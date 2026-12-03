@@ -1,4 +1,5 @@
-- local_calls gets a nullable `error` column (ensureColumns); `record` stores the failed call's detail, cut to 300 chars; ok rows store null.
-- Routing: in `choose`, a decision call (no endpoint named) ranks endpoints without a live worker (`workersOf`, the same holders `local list` shows) above those with one; free slots break ties within a rank. So a holder is used only when no other endpoint has a usable decision model.
-- Not changed: busy/timeout still not re-routed; HANDOFF.md not rewritten (left to the lead).
-- Tests: test/decision-failures.test.mjs (error stored, ≤300, ok null; routing away from holder, holder fallback, no-holder unchanged). Related local/decision tests pass.
+- Over-300 report text is trimmed (boundedTrim, with "...") and warned on every path via a wrapper around `reportInner` in src/core.mjs, not only the done path.
+- Followups and questions over 300 chars are still refused ("say less"); the brief covers report text only.
+- Root cause of the push-failure followup bug: `clone.lsRemote` was never on the clone API, so the check threw and was swallowed. Added `clone.remoteSha(a, branch)`.
+- Tests: core `report:` (question-path warning; push-failed followup dropped now that the branch is pushed in the fixture).
+- The pi worker test asserted the old 301-char refusal in test/structured-report.test.mjs; removed it, since over-long reports are now trimmed and warned (core test covers that). It was the gate's one failure.
