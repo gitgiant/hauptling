@@ -11,7 +11,7 @@ import * as A from '../src/agents.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { createDashboard } from '../src/dashboard.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { tempClones, waitFor } from './clone-fixture.mjs';
 import { QUIET_BUDGETS } from '../src/screens.mjs';
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/screens/${name}.txt`, import.meta.url), 'utf8');
@@ -73,7 +73,8 @@ async function setup({ slots = ['hl-w1'], rules = true, maxAgents = 1, vendor = 
   };
   const spawnOne = async (brief, v = vendor) => {
     const r = await core.call('spawn', { brief, vendor: v, mode: 'cheapest', allowTier: true });
-    await settle();
+    // A working agent is started in the background: wait until its start is recorded before the test drives it.
+    if (r.state !== 'queued') await waitFor(() => host.starts.some(s => s.id === r.id), `${r.id} started`);
     return r;
   };
   return { db, host, clones, core, row, status, who, quiet, spawnOne };
@@ -100,10 +101,12 @@ test('login block → parked after budget + rules check → slot and max_agents 
   assert.equal(A.blockedRunning(row(a)), true, 'waits for rules action next check');
   assert.equal(row(b).state, 'queued');
 
-  await settle(); // unstick runs and leaves the login prompt in place
-  await core.watch();
-  await core.reconcile();
-  await settle();
+  // Each round runs the next check; the rules action from the previous round finishes in the background.
+  await waitFor(async () => {
+    await core.watch();
+    await core.reconcile();
+    return A.parkedBlocked(row(a)) && row(b).state === 'working';
+  }, 'a parked and b started');
 
   // Parked: screen + session saved, container stopped, slot/max_agents freed, b started!
   assert.equal(A.parkedBlocked(row(a)), true);
@@ -133,14 +136,14 @@ test('login block → parked after budget + rules check → slot and max_agents 
 
   stamp = 2000; // sign-in restored
   await core.watch();
-  await settle();
+  await waitFor(() => row(a).state === 'queued' && row(a).unpark === 'sign-in restored', 'a unparked to queued');
   assert.equal(row(a).state, 'queued');
   assert.equal(row(a).unpark, 'sign-in restored');
 
   // Free b's slot: a starts before c, with its saved session restored.
   host.screens.set(a, fixture('claude-working'));
   await core.call('kill', { agent: b });
-  await settle();
+  await waitFor(() => row(a).state === 'working', 'a resumed');
   assert.equal(row(a).state, 'working');
   assert.equal(row(c).state, 'queued');
   assert.equal(host.sessions.restored.length, 1);
@@ -164,17 +167,19 @@ test('unanswered ask → parked after 20 min → slot freed, queued task starts;
   assert.equal(row(b).state, 'queued');
 
   // Past 20 min budget: parked, b takes the slot.
-  await core.reconcile(Date.now() + 21 * 60e3);
-  await settle();
+  await waitFor(async () => {
+    await core.reconcile(Date.now() + 21 * 60e3);
+    return A.parkedBlocked(row(a)) && row(b).state === 'working';
+  }, 'a parked and b started');
   assert.equal(A.parkedBlocked(row(a)), true);
   assert.match(status(a), /^parked: question: Which DB\?/);
   assert.equal(row(b).state, 'working');
 
   // Kill b to free the slot, then reply to a: a unparks and resumes its saved session.
   await core.call('kill', { agent: b });
-  await settle();
+  await waitFor(() => core.freeSlots('claude').includes('hl-w1'), 'slot freed');
   await core.call('reply', { agent: a, text: 'sqlite' });
-  await settle();
+  await waitFor(() => row(a).state === 'working', 'a resumed after reply');
   assert.equal(row(a).state, 'working');
   assert.equal(host.sessions.restored.at(-1).id, a);
   assert.ok(host.starts.at(-1).resumeArgv?.includes('sess-ask'));
@@ -189,11 +194,11 @@ test('permission and trust prompts park after rules check; reply unparks with se
     quiet(a, 3);
     await core.watch();
     await core.watch();
-    await core.reconcile();
-    await settle();
-    await core.watch();
-    await core.reconcile();
-    await settle();
+    await waitFor(async () => {
+      await core.watch();
+      await core.reconcile();
+      return A.parkedBlocked(row(a));
+    }, 'a parked');
     assert.equal(A.parkedBlocked(row(a)), true, name);
     assert.equal(status(a), `parked: ${expected}`, name);
     assert.ok(core.freeSlots('claude').includes('hl-w1'), name);
@@ -201,7 +206,7 @@ test('permission and trust prompts park after rules check; reply unparks with se
     // Reply unparks it with its saved session.
     host.screens.set(a, fixture('claude-working'));
     await core.call('reply', { agent: a, text: 'go ahead' });
-    await settle();
+    await waitFor(() => row(a).state === 'working', 'a resumed after reply');
     assert.equal(row(a).state, 'working', name);
     assert.ok(host.starts.at(-1).resumeArgv?.includes(`sess-${name}`), name);
   }
@@ -215,12 +220,14 @@ test('quota block → parked, slot freed, reset → unparks; moves vendor only w
     const before = row(a);
     host.screens.set(a, fixture('claude-limit'));
     quiet(a, 3);
-    await core.watch();
-    await settle();
+    await waitFor(async () => {
+      await core.watch();
+      return db.prepare('SELECT new FROM aliases WHERE old = ?').get(a);
+    }, 'alias created');
     const alias = db.prepare('SELECT new FROM aliases WHERE old = ?').get(a);
     assert.ok(alias, 'clean worker moved to another vendor');
     assert.notEqual(row(alias.new).vendor, before.vendor);
-    assert.equal(row(alias.new).state, 'working');
+    await waitFor(() => row(alias.new).state === 'working', 'moved worker started');
     assert.equal(row(alias.new).dir, before.dir);
     assert.equal(clones.head(row(alias.new)), clones.head(before));
   }
@@ -239,7 +246,7 @@ test('quota block → parked, slot freed, reset → unparks; moves vendor only w
     host.screens.set(a, fixture('claude-limit'));
     quiet(a, 3, at);
     await core.watch(at);
-    await settle();
+    await waitFor(() => row(a).state === 'queued', 'a re-queued');
 
     assert.equal(row(a).state, 'queued');
     assert.equal(row(a).vendor, 'claude');
@@ -250,7 +257,7 @@ test('quota block → parked, slot freed, reset → unparks; moves vendor only w
     t.mock.method(Date, 'now', () => Date.parse('2026-12-03T16:00:01Z'));
     host.screens.set(a, fixture('claude-working'));
     await core.startQueued(before.delegator);
-    await settle();
+    await waitFor(() => row(a).state === 'working', 'a resumed at reset');
     assert.equal(row(a).state, 'working');
     assert.equal(row(a).vendor, 'claude');
     assert.ok(host.starts.at(-1).resumeArgv?.includes('sess-quota'));
@@ -266,10 +273,11 @@ test('not parked: stalled, quiet, background work, and paused workers keep their
     const t0 = Date.now();
     quiet(a, 11, t0);
     await core.watch(t0 - 11 * 60e3);
-    await core.watch(t0);
-    assert.equal(A.blockedRunning(row(a)), true);
+    await waitFor(async () => {
+      await core.watch(t0);
+      return A.blockedRunning(row(a));
+    }, 'a flagged as blocked');
     await core.reconcile(t0);
-    await settle();
     await core.watch(t0 + 60e3);
     await core.reconcile(t0 + 60e3);
     assert.equal(A.parkedBlocked(row(a)), false, 'stalled is not parked');
