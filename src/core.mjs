@@ -3,6 +3,7 @@ import { hostname } from 'node:os';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import { recordMessageSize, messageSizeStats } from './message-sizes.mjs';
 import * as A from './agents.mjs';
+import { createRoleTracker, ROLE_PINS } from './host-roles.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
 import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
 import { createLanding, mergeTargets } from './landing.mjs';
@@ -175,6 +176,7 @@ const QUIET_KINDS = new Set([
   'held',
   'host-paused',
   'host-resumed',
+  'host-role',
   'killed',
   'map-leftovers',
   'map-started',
@@ -1388,6 +1390,49 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   /** Single gate for every placement path: whether `hostName` accepts new work (agents, gates, host tests, unparks). */
   const hostAcceptsWork = (hostName) => !hostName || hostName === 'hub' || Boolean(hub?.acceptsWork(hostName));
+  /** Host roles (src/host-roles.mjs, PRD "Host stats and satellite roles"): observed per stats tick, never per placement. */
+  const roles = createRoleTracker();
+  const hostRole = (name) => {
+    const n = String(name || 'hub').toLowerCase();
+    if (n !== 'hub' && hub?.isPaused(n)) return 'off';
+    return roles.get(n) ?? 'agents';
+  };
+  /** New agents land on a satellite only in role `agents`; the hub's own slots are not gated by role. */
+  const hostTakesAgents = (name) => !name || name === 'hub' || hostRole(name) === 'agents';
+  function announceRole({ host, role, from }) {
+    log(`host ${host} role ${from} → ${role}`);
+    for (const d of db.prepare('SELECT id FROM delegators WHERE active = 1').all()) {
+      emit(d.id, null, 'host-role', `${host} is now ${role} (was ${from})`, new Date().toISOString(), { host, role, from });
+    }
+  }
+  /** One observation per host (the hub and every joined satellite) from its latest stats and live agents. */
+  function observeRoles() {
+    const names = ['hub', ...db.prepare('SELECT name FROM hosts WHERE key_hash IS NOT NULL').all().map(r => r.name)];
+    for (const name of names) {
+      const pin = name === 'hub' ? null : db.prepare('SELECT role_pin FROM hosts WHERE name = ?').get(name)?.role_pin ?? null;
+      const llm = hostStats?.latest(name)?.llm ?? null;
+      const busy = (llm?.slotsBusy ?? 0) > 0 || (name === 'hub' && localBusy().size > 0);
+      const loaded = busy || Boolean(llm?.model);
+      const agentsLive = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND vendor != 'local' AND ${A.sql.live()}`).get(name).n;
+      const r = roles.observe(name, { pin, paused: name !== 'hub' && Boolean(hub?.isPaused(name)), loaded, busy, agentsLive });
+      // A pause is announced by its own event; leaving or entering `off` is not a role change to report.
+      if (r.changed && r.role !== 'off' && r.from !== 'off') announceRole(r);
+    }
+  }
+  /** `satellite role HOST local|agents|mixed|auto|off`: `off` is the satellite pause; other pins resume a paused host. */
+  function setSatelliteRole({ host, role } = {}) {
+    if (!ROLE_PINS.includes(role)) throw new Error(`role takes ${ROLE_PINS.join('|')}`);
+    const name = String(host || '').toLowerCase();
+    if (role === 'off') {
+      const r = mustHub().pause({ host: name });
+      return { host: name, pin: null, role: hostRole(name), changed: r.changed };
+    }
+    const pin = role === 'auto' ? null : role;
+    mustHub().setRolePin({ host: name, pin });
+    if (mustHub().isPaused(name)) mustHub().resume({ host: name });
+    observeRoles();
+    return { host: name, pin, role: hostRole(name), changed: true };
+  }
   /** Agents the hub has placed on a satellite that still hold (or wait there for) a worker. */
   const liveOn = (name, vendor = null, except = null) => db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND (? IS NULL OR vendor = ?) AND ${notIn} AND (${inActive} OR ${A.sql.queued()})`).get(name, vendor, vendor, ids(except)).n;
   /**
@@ -1409,7 +1454,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (hub && pin !== 'hub' && githubSlug(a.repo)) {
       for (const h of db.prepare('SELECT name, capabilities FROM hosts WHERE online = 1 AND key_hash IS NOT NULL ORDER BY name').all()) {
         if (pin && pin !== h.name) continue;
-        if (!hostAcceptsWork(h.name)) continue;
+        if (!hostAcceptsWork(h.name) || !hostTakesAgents(h.name)) continue;
         let c = {};
         try { c = JSON.parse(h.capabilities || '{}') || {}; } catch {}
         if (a.gpu && !c.gpu) continue;
@@ -7784,7 +7829,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     },
     'slots.set': ({ slots: s }) => { kvSet(db, 'slots', JSON.stringify(s)); return s; },
     'hub.token': () => mustHub().issueToken(),
-    'satellite.list': () => mustHub().list(),
+    'satellite.list': () => mustHub().list().map(h => ({ ...h, role: hostRole(h.name) })),
+    'satellite.role': (a) => setSatelliteRole(a),
     'satellite.pause': (a) => mustHub().pause(a),
     'satellite.resume': (a) => mustHub().resume(a),
     'satellite.revoke': (a) => {
@@ -7861,6 +7907,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   hub?.bind({ receive, onState: hostUsageChanged, onResult: commandDone, onPause: hostPauseChanged, ...(hostStats ? { onStats: (name, samples) => hostStats.ingest(name, samples) } : {}) });
+  if (hostStats) { const t = setInterval(() => { try { observeRoles(); } catch (e) { log(`host roles: ${e.message}`); } }, 5000); t.unref?.(); }
   if (satellite) tests.sync();
 
   return { call, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };

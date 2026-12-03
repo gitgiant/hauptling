@@ -148,6 +148,7 @@ Setup:
   satellite join HUB_URL TOKEN [--name H]  make this host a satellite of the hub (then \`broker restart\`)
   satellite list | satellite revoke HOST   on the hub: joined satellites; cut one off
   satellite pause|resume HOST              on the hub: stop/resume new placements on a satellite (running work finishes)
+  satellite role HOST local|agents|mixed|auto|off  on the hub: pin a satellite's role (off = paused; auto = observed)
   satellite status                         on a satellite: which hub it is joined to
 Internal: hook VENDOR EVENT, prepare VENDOR DIR, usage VENDOR (status line), egress, test-exec`;
 
@@ -265,6 +266,11 @@ async function main() {
         const r = await call('satellite.resume', { host: args._[1] });
         return out(r.changed ? `${r.host}: resumed (accepting new placements).` : `${r.host}: already accepting placements.`);
       }
+      if (sub === 'role') {
+        const r = await call('satellite.role', { host: args._[1], role: args._[2] });
+        const pin = r.pin ? `pinned ${r.pin}` : 'auto';
+        return out(r.role === 'off' && !r.pin ? `${r.host}: paused (role off).` : `${r.host}: role ${r.role} (${pin}).`);
+      }
       if (sub === 'list' || !sub) {
         const hosts = await call('satellite.list');
         if (!hosts.length) return out('No satellites. `hauptling hub token` starts a join.');
@@ -274,10 +280,10 @@ async function main() {
           const state = h.revoked ? 'revoked'
             : !h.online ? `offline${h.paused ? ', paused' : ''}${h.offlineSince ? ` since ${h.offlineSince}` : ''}`
             : h.paused ? 'paused' : 'online';
-          return `${h.name.padEnd(16)} ${state.padEnd(10)} ${vendors}${c.gpu ? ', GPU' : ''}; ${h.agents} agents; last seen ${h.lastSeen || 'never'}`;
+          return `${h.name.padEnd(16)} ${state.padEnd(10)} ${vendors}${c.gpu ? ', GPU' : ''}; role ${h.revoked ? '-' : h.role}; ${h.agents} agents; last seen ${h.lastSeen || 'never'}`;
         }).join('\n'));
       }
-      throw new Error('satellite join|list|pause|resume|revoke|status');
+      throw new Error('satellite join|list|pause|resume|role|revoke|status');
     }
     case 'delegator': {
       if (args._[0] === 'end') { const r = await call('delegator.end', { delegator: args.delegator }); return out(`Delegator ${r.delegator} ended.`); }
