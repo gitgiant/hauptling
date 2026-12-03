@@ -4912,6 +4912,62 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     emit(p.delegator, id, 'dep-lost', `${id} (plan ${planId}, task ${a.task}) ${to.state}; held until it is redone: ${held.map(x => `${x.task} (${x.id})`).join(', ')}. \`hauptling plan retry ${planId} ${a.task}\` redoes it; \`hauptling plan detach ${planId} <task>\` lets one go on without it; or kill them.`, now(), { plan: planId, task: a.task, state: to.state, held: held.map(x => ({ task: x.task, agent: x.id })) });
   }
 
+  /**
+   * Minimal review summary for a plan or goal task's current head (PRD "Software Factory", task graph), else null.
+   * Clears once a newer head has not entered review yet; replaces finished verdicts when a new head is under review.
+   */
+  function taskReview(a) {
+    if (!a || !a.review_state || a.review_sha !== a.sha) return null;
+    if (a.review_state === 'reviewing') {
+      const r = a.reviewer ? agentRow(a.reviewer) : null;
+      if (!r) return null;
+      let state = 'reviewing';
+      if (A.queued(r)) {
+        const rw = resetWaitInfo(r);
+        if (rw?.waiting) state = `waiting for ${rw.vendor} reset`;
+        else {
+          const hn = headroomNote(r);
+          if (hn) state = hn.startsWith('waiting for headroom') ? 'waiting for headroom' : hn.startsWith('waiting for plan') ? 'waiting for plan' : hn;
+          else if (r.vendor !== 'local' && !refused(r.vendor, r.model) && billingFor(r.vendor, r.model) !== 'api' && exhausted(r.vendor, r.model)) state = `waiting for ${r.vendor} reset`;
+          else state = 'queued';
+        }
+      } else if (A.paused(r)) {
+        state = 'paused';
+      } else if (A.waiting(r)) {
+        state = 'queued';
+      }
+      return { reviewer: r.id, round: a.review_round || 1, state, verdict: null };
+    }
+    if (a.review_state === 'approved' || a.review_state === 'changes' || a.review_state === 'stuck') {
+      const verdict = a.review_state === 'approved' ? 'approve' : 'changes';
+      const rev = (a.review_round
+        ? db.prepare('SELECT reviewer, round, verdict, summary, findings FROM reviews WHERE agent = ? AND round = ? ORDER BY id DESC LIMIT 1').get(a.id, a.review_round)
+        : null)
+        || db.prepare('SELECT reviewer, round, verdict, summary, findings FROM reviews WHERE agent = ? ORDER BY id DESC LIMIT 1').get(a.id);
+      const reviewer = rev?.reviewer || a.reviewer || null;
+      if (!reviewer) return null;
+      let summary = (rev?.summary || '').replace(/\s+/g, ' ').trim();
+      if (!summary && verdict === 'changes' && rev?.findings) {
+        try {
+          const list = JSON.parse(rev.findings);
+          if (Array.isArray(list) && list.length) {
+            const first = String(list[0].text || '').replace(/\s+/g, ' ').trim();
+            summary = list.length === 1 ? first : `${list.length} findings: ${first}`;
+          }
+        } catch {}
+      }
+      if (summary.length > 160) summary = `${summary.slice(0, 159)}…`;
+      return {
+        reviewer,
+        round: rev?.round || a.review_round || 1,
+        state: a.review_state,
+        verdict,
+        ...(summary ? { summary } : {}),
+      };
+    }
+    return null;
+  }
+
   /** `hauptling plan show [P]`: the delegator's plans, or one plan's tasks. */
   function planShow({ delegator, plan }) {
     if (!plan) {
@@ -4925,7 +4981,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const a = taskAgent(p.id, t.name);
         const tw = a?.depends_on && A.waiting(a) ? agentRow(a.depends_on) : null;
         const status = a ? db.prepare('SELECT text FROM status WHERE identity = ?').get(tw?.id || a.id)?.text ?? null : null;
-        return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, ...(tw ? { testWriter: tw.id, testWriterState: A.shown(tw) } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(t.map ? { map: mapShow(p, t) } : {}) };
+        const review = taskReview(a);
+        return { task: t.name, agent: a?.id ?? null, state: A.shown(a) ?? null, ...(tw ? { testWriter: tw.id, testWriterState: A.shown(tw) } : {}), dependsOn: t.dependsOn, paths: t.paths, ...(a?.pr_url ? { pr: a.pr_url } : {}), ...(status ? { status } : {}), ...(review ? { review } : {}), ...(t.map ? { map: mapShow(p, t) } : {}) };
       }),
     };
   }
@@ -5282,7 +5339,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     plans: {
       check: checkPlan, submit: planSubmit, amend: planAmend, retry: planRetry, detach: planDetach,
       row: planRow, tasks: planTasks, reqs: planReqs, taskAgent, taskSpec: taskSpecOf, mayOverlap,
-      mapStarted, mapOfBatch, mapBatches, mapShow, countsLine, flagged, followupOf, spawnFollowup,
+      mapStarted, mapOfBatch, mapBatches, mapShow, countsLine, flagged, review: taskReview, followupOf, spawnFollowup,
     },
   });
 

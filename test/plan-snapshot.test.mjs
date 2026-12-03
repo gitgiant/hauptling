@@ -319,3 +319,77 @@ test('the diff view shows a clone\'s change since base, committed and not, throu
   assert.deepEqual(d.untracked, ['new.txt']);
 });
 
+test('plan and goal snapshots include current-head review state, clear on new head, and keep ended reviewers selectable', async (t) => {
+  const { db, core, dash, submit, goalPlan } = await setup(t);
+  const { plan, tasks } = await submit([task('api'), task('ui', { dependsOn: ['api'] })], 'Reviewed plan');
+  const api = tasks.find(x => x.task === 'api').id;
+  const revId = 'codex_gpt-5.5_rev01';
+  const insertReviewer = (id, implId, state = 'queued', extra = {}) => {
+    const row = db.prepare('SELECT delegator, repo, base, branch, brief FROM agents WHERE id = ?').get(implId);
+    db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, role, depends_on, created_at, updated_at, host)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'review', ?, ?, ?, 'hub')`)
+      .run(id, row.delegator, extra.vendor || 'codex', extra.model || 'gpt-5.5-codex', row.repo, row.base, row.branch, row.brief, `Review: ${implId}`, state, `tok_${id}`, implId, ago(2), ago(1));
+  };
+  const snapTask = async () => (await dash.snapshot()).plans.find(p => p.plan === plan).tasks.find(x => x.task === 'api');
+
+  // 1. No review yet.
+  assert.equal((await snapTask()).review, undefined);
+
+  // 2. Queued reviewer on current head.
+  insertReviewer(revId, api, 'queued');
+  db.prepare("UPDATE agents SET sha = 'sha1', review_sha = 'sha1', review_state = 'reviewing', review_round = 1, reviewer = ? WHERE id = ?").run(revId, api);
+  assert.deepEqual((await snapTask()).review, { reviewer: revId, round: 1, state: 'queued', verdict: null });
+
+  // 3. Waiting for vendor reset (exhausted vendor plan window, and manual reset-override).
+  const future = new Date(Date.now() + 1800e3).toISOString();
+  db.prepare("INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES ('hl-w1', 'codex', '5h', 100, ?, ?)").run(future, ago(0.05));
+  assert.deepEqual((await snapTask()).review, { reviewer: revId, round: 1, state: 'waiting for codex reset', verdict: null });
+  db.prepare("UPDATE slot_usage SET used_pct = 20 WHERE vendor = 'codex'").run();
+  db.prepare("INSERT INTO kv (key, value) VALUES (?, ?)").run(`reset-override:${revId}`, JSON.stringify({ mode: 'wait', vendor: 'codex', window: '5h', resets_at: future }));
+  assert.deepEqual((await snapTask()).review, { reviewer: revId, round: 1, state: 'waiting for codex reset', verdict: null });
+  db.prepare("DELETE FROM kv WHERE key = ?").run(`reset-override:${revId}`);
+
+  // 4. Actively reviewing.
+  db.prepare("UPDATE agents SET state = 'working' WHERE id = ?").run(revId);
+  assert.deepEqual((await snapTask()).review, { reviewer: revId, round: 1, state: 'reviewing', verdict: null });
+
+  // 5. Changes requested (falls back to finding text when summary is empty).
+  db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, 1, 'sha1', 'changes', '', ?, ?)")
+    .run(api, revId, JSON.stringify([{ file: 'src/api.mjs', line: 10, severity: 'high', text: 'Validate input bounds' }]), ago(0.5));
+  db.prepare("UPDATE agents SET review_state = 'changes' WHERE id = ?").run(api);
+  assert.deepEqual((await snapTask()).review, { reviewer: revId, round: 1, state: 'changes', verdict: 'changes', summary: 'Validate input bounds' });
+
+  // 6. New head reported (sha2 != review_sha): stale verdict clears until round 2 starts.
+  db.prepare("UPDATE agents SET sha = 'sha2' WHERE id = ?").run(api);
+  assert.equal((await snapTask()).review, undefined);
+  db.prepare("UPDATE agents SET review_sha = 'sha2', review_state = 'reviewing', review_round = 2 WHERE id = ?").run(api);
+  assert.deepEqual((await snapTask()).review, { reviewer: revId, round: 2, state: 'reviewing', verdict: null });
+
+  // 7. Approved on round 2, then implementer merges and reviewer closes >24h ago: still selectable via plan_only.
+  db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, 2, 'sha2', 'approve', 'Bounds validated; ready to merge.', '[]', ?)")
+    .run(api, revId, ago(0.2));
+  db.prepare("UPDATE agents SET state = 'merged', review_state = 'approved' WHERE id = ?").run(api);
+  db.prepare("UPDATE agents SET state = 'closed', updated_at = ? WHERE id = ?").run(ago(26), revId);
+  const board = await dash.snapshot();
+  const approvedTask = board.plans.find(p => p.plan === plan).tasks.find(x => x.task === 'api');
+  assert.deepEqual(approvedTask.review, { reviewer: revId, round: 2, state: 'approved', verdict: 'approve', summary: 'Bounds validated; ready to merge.' });
+  const revAgent = board.agents.find(a => a.id === revId);
+  assert.equal(revAgent?.ended, true);
+  assert.equal(revAgent?.plan_only, true, 'ended reviewer older than 24h stays selectable from the plan graph');
+
+  // 8. Goal panel tasks also carry review metadata and keep ended reviewers selectable.
+  const { goal } = await goalPlan();
+  const goalApi = (await dash.snapshot()).goals.find(g => g.id === goal).tasks.find(x => x.task === 'api').agent;
+  const goalRev = 'agy_gemini_grev1';
+  insertReviewer(goalRev, goalApi, 'closed', { vendor: 'agy', model: 'gemini-3.8-flash' });
+  db.prepare("UPDATE agents SET updated_at = ? WHERE id = ?").run(ago(26), goalRev);
+  db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, 1, 'gsha1', 'approve', 'Goal API approved.', '[]', ?)")
+    .run(goalApi, goalRev, ago(0.1));
+  db.prepare("UPDATE agents SET sha = 'gsha1', review_sha = 'gsha1', review_state = 'approved', review_round = 1, reviewer = ? WHERE id = ?").run(goalRev, goalApi);
+  const goalBoard = await dash.snapshot();
+  assert.deepEqual(goalBoard.goals.find(g => g.id === goal).tasks.find(x => x.task === 'api').review, {
+    reviewer: goalRev, round: 1, state: 'approved', verdict: 'approve', summary: 'Goal API approved.',
+  });
+  assert.equal(goalBoard.agents.find(a => a.id === goalRev)?.plan_only, true);
+});
+

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { graphLayout, taskGraph } from '../web/dashboard/taskgraph.js';
-import { graphLayout as goalsGraphLayout } from '../web/dashboard/goals.js';
+import { graphLayout, reviewBadge, taskGraph } from '../web/dashboard/taskgraph.js';
+import { graphLayout as goalsGraphLayout, goalPanel } from '../web/dashboard/goals.js';
+import { planPanel } from '../web/dashboard/plans.js';
 
 const mk = (tag, attrs = {}, ...kids) => ({ tag, attrs, kids: kids.flat(Infinity).filter(k => k != null) });
 
@@ -98,4 +99,107 @@ test('taskGraph draws nodes, edges, state classes, selection, and click/Enter ha
   assert.match(nodes[3].attrs['aria-label'], /item map · 1\/2 batches merged/);
   assert.equal(nodes[3].kids[2].kids[0], 'map-items-very-lo…');
   assert.equal(nodes[3].kids[3].kids[0], 'working · 1/2 batches');
+  assert.equal(wrap.kids.filter(k => k.tag === 'button').length, 0, 'no review buttons when no task has a review');
+});
+
+test('taskGraph renders review states (none, in progress, approved, changes) and clicks focus the reviewer', () => {
+  const picked = [];
+  const tasks = [
+    { task: 'none', agent: 'claude_sonnet_0001a', state: 'working', dependsOn: [] },
+    { task: 'queued-rev', agent: 'claude_sonnet_0002b', state: 'done', dependsOn: [],
+      review: { reviewer: 'codex_gpt-5.5_r1q01', round: 1, state: 'queued', verdict: null } },
+    { task: 'wait-rev', agent: 'claude_sonnet_0003c', state: 'done', dependsOn: [],
+      review: { reviewer: 'codex_gpt-5.5_r2w02', round: 2, state: 'waiting for codex reset', verdict: null } },
+    { task: 'active-rev', agent: 'claude_sonnet_0004d', state: 'done', dependsOn: ['none'],
+      review: { reviewer: 'agy_gemini_r3a03', round: 3, state: 'reviewing', verdict: null } },
+    { task: 'passed', agent: 'claude_sonnet_0005e', state: 'merged', dependsOn: ['queued-rev'],
+      review: { reviewer: 'codex_gpt-5.5_r4p04', round: 1, state: 'approved', verdict: 'approve', summary: 'Clean change.\nTests look good.' } },
+    { task: 'failed-rev', agent: 'claude_sonnet_0006f', state: 'working', dependsOn: ['wait-rev'],
+      review: { reviewer: 'agy_gemini_r5c05', round: 2, state: 'changes', verdict: 'changes', summary: 'Fix null guard on empty input' } },
+  ];
+
+  const wrap = taskGraph(mk, tasks, {
+    select: (id) => picked.push(id),
+    selected: 'agy_gemini_r3a03',
+    svg: mk,
+  });
+
+  const svg = wrap.kids[0];
+  const nodes = svg.kids.filter(k => k.tag === 'g');
+  assert.equal(nodes.length, 6, 'still one SVG node per task');
+  const buttons = wrap.kids.filter(k => k.tag === 'button');
+  assert.equal(buttons.length, 5, 'no button for task without review; one per reviewed task');
+
+  // In-progress states show the magnifier+spinner SVG and expected tooltips/aria-labels.
+  const [bQueued, bWait, bActive, bApproved, bChanges] = buttons;
+  for (const b of [bQueued, bWait, bActive]) {
+    assert.equal(b.attrs.type, 'button');
+    assert.match(b.attrs.class, /\breview-btn r-progress\b/);
+    const ico = b.kids[0];
+    assert.equal(ico.tag, 'svg');
+    assert.equal(ico.attrs.class, 'review-ico');
+    assert.equal(ico.attrs['aria-hidden'], 'true');
+    assert.deepEqual(ico.kids.map(k => k.attrs.class), ['review-ring', 'review-lens', 'review-handle']);
+  }
+  assert.equal(bQueued.attrs.title, 'r1q01 · round 1 · queued');
+  assert.equal(bQueued.attrs['aria-label'], 'queued-rev review: r1q01 · round 1 · queued');
+  assert.equal(bWait.attrs.title, 'r2w02 · round 2 · waiting for codex reset');
+  assert.equal(bActive.attrs.title, 'r3a03 · round 3 · reviewing');
+  assert.match(bActive.attrs.class, /\bselected\b/, 'selected reviewer highlights its review button');
+  assert.doesNotMatch(nodes[3].attrs.class, /\bselected\b/, 'task node is not highlighted when reviewer is selected');
+
+  // Approved and changes requested show thumbs and single-line summary tooltips.
+  assert.equal(bApproved.attrs.class, 'review-btn r-approve');
+  assert.equal(bApproved.kids[0], '👍');
+  assert.equal(bApproved.attrs.title, 'round 1 · r4p04 · approved — Clean change. Tests look good.');
+  assert.equal(bApproved.attrs['aria-label'], 'passed review: round 1 · r4p04 · approved — Clean change. Tests look good.');
+
+  assert.equal(bChanges.attrs.class, 'review-btn r-changes');
+  assert.equal(bChanges.kids[0], '👎');
+  assert.equal(bChanges.attrs.title, 'round 2 · r5c05 · changes requested — Fix null guard on empty input');
+  assert.equal(bChanges.attrs['aria-label'], 'failed-rev review: round 2 · r5c05 · changes requested — Fix null guard on empty input');
+
+  // Clicking review buttons focuses the reviewer, while clicking the task node focuses the implementer.
+  bQueued.attrs.onclick();
+  bApproved.attrs.onclick();
+  bChanges.attrs.onclick();
+  nodes[4].attrs.onclick();
+  assert.deepEqual(picked, ['codex_gpt-5.5_r1q01', 'codex_gpt-5.5_r4p04', 'agy_gemini_r5c05', 'claude_sonnet_0005e']);
+
+  // Stuck state also renders thumbs-down; null returns null.
+  assert.equal(reviewBadge(null), null);
+  const stuck = reviewBadge({ reviewer: 'codex_m_z9z9z', round: 4, state: 'stuck', verdict: 'changes' });
+  assert.equal(stuck.kind, 'changes');
+  assert.equal(stuck.icon, '👎');
+  assert.equal(stuck.tooltip, 'round 4 · z9z9z · changes requested');
+});
+
+test('planPanel and goalPanel wire review button clicks to select(reviewer)', () => {
+  const picked = [];
+  const taskWithReview = {
+    task: 'api', agent: 'claude_a_11111', state: 'done', dependsOn: [], covers: ['R1'], is: {},
+    review: { reviewer: 'codex_r_22222', round: 1, state: 'reviewing', verdict: null },
+  };
+  const all = (n, pred, out = []) => {
+    if (n && typeof n === 'object') {
+      if (pred(n)) out.push(n);
+      for (const k of n.kids || []) all(k, pred, out);
+    }
+    return out;
+  };
+  const pp = planPanel(mk, { plan: 'p_1', title: 'P', state: 'active', merged: 0, tasks: [taskWithReview] }, {
+    act: () => {}, select: (id) => picked.push(`plan:${id}`), selected: null, svg: mk,
+  });
+  const gp = goalPanel(mk, {
+    id: 'g_1', title: 'G', state: 'running', paused: 0, merged: 0, amendments: 0, amend_limit: 3,
+    blocks: [], requirements: [{ id: 'R1', text: 'R1' }], tasks: [taskWithReview], spec: '',
+  }, { act: () => {}, select: (id) => picked.push(`goal:${id}`), selected: null, svg: mk });
+
+  const planBtns = all(pp, x => x.tag === 'button' && /\breview-btn\b/.test(x.attrs.class || ''));
+  const goalBtns = all(gp, x => x.tag === 'button' && /\breview-btn\b/.test(x.attrs.class || ''));
+  assert.equal(planBtns.length, 1);
+  assert.equal(goalBtns.length, 1);
+  planBtns[0].attrs.onclick();
+  goalBtns[0].attrs.onclick();
+  assert.deepEqual(picked, ['plan:codex_r_22222', 'goal:codex_r_22222']);
 });
