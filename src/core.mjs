@@ -3619,7 +3619,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const mustPlan = (id) => { const p = planRow(String(id || '')); if (!p) throw new Error(`No plan ${id}`); return p; };
   const planTasks = (p) => JSON.parse(p.tasks);
   /** The implementer doing a plan task now (a retry replaces the one before). */
-  const taskAgent = (plan, task) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(plan, task);
+  const taskAgent = (plan, task) => db.prepare("SELECT * FROM agents WHERE plan = ? AND task = ? AND role = 'impl' ORDER BY rowid DESC LIMIT 1").get(plan, task);
   /** A plan task's dependencies (task names); [] for an agent outside a plan. */
   function depsOf(a) {
     if (!a?.plan || !a.task) return [];
