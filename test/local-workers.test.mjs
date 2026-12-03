@@ -477,7 +477,7 @@ for (const [scenario, minutes, alternateUsed, handsOver] of [
     const alternate = old.vendor === 'claude' ? 'codex' : 'claude';
     const asOld = core.authenticate(old.token, 'ADMIN');
     for (const round of handsOver ? [1, 2] : [1]) {
-      await core.call('review.submit', { verdict: 'changes', summary: `summary ${round}`, findings: [{ severity: 'high', text: `finding ${round}` }] }, asOld);
+      await core.call('review.submit', { verdict: 'changes', summary: `summary ${round}`, findings: [{ severity: 'blocking', text: `finding ${round}` }] }, asOld);
       await waitFor(() => row(impl).state === 'working', 'implementer to address findings');
       clones.commit(impl, { [`reply-${round}.txt`]: `fix for round ${round}` });
       if (!handsOver || round === 2) {
@@ -539,7 +539,7 @@ test('returning reviewer hands over to agy flash-medium when only agy has Gemini
   assert.ok(codexLaunch[3].includes('model_reasoning_effort="low"'), 'vendor with effortArgs still runs at low effort');
 
   const asOld = core.authenticate(old.token, 'ADMIN');
-  await core.call('review.submit', { verdict: 'changes', summary: 'fix it', findings: [{ severity: 'high', text: 'bug' }] }, asOld);
+  await core.call('review.submit', { verdict: 'changes', summary: 'fix it', findings: [{ severity: 'blocking', text: 'bug' }] }, asOld);
   await waitFor(() => row(impl).state === 'working', 'implementer to address findings');
   clones.commit(impl, { 'reply-1.txt': 'fixed' });
   // Codex out of quota (>30m), claude in reserve, agy Gemini in reserve (even if agy 3p has headroom): no handover.

@@ -160,12 +160,12 @@ test('pure helpers: chooseWakeMode threshold, vendor compaction support, and wak
 
   const b = fixBrief({
     preamble: 'Preamble', baseBrief: 'Do the thing', why: 'review requested changes', decisions: '- kept API small',
-    review: { round: 1, summary: 'fix null', findings: [{ file: 'src/x.mjs', line: 7, severity: 'high', text: 'null deref' }] },
+    review: { round: 1, summary: 'fix null', findings: [{ file: 'src/x.mjs', line: 7, severity: 'blocking', text: 'null deref' }] },
     mailLines: ['[hauptling] Review round 1 requested changes (1 finding(s)): fix null', '[user] also check empty array'],
     diffStat: ' src/x.mjs | 5 +++--', base: 'main',
   });
   assert.match(b, /### Decisions and why\n\n- kept API small/);
-  assert.match(b, /\[high\] `src\/x\.mjs:7`: null deref/);
+  assert.match(b, /\[blocking\] `src\/x\.mjs:7`: null deref/);
   assert.doesNotMatch(b, /\[hauptling\] Review round 1 requested changes/);
   assert.match(b, /\[user\] also check empty array/);
   assert.match(b, /git diff origin\/main\.\.HEAD --stat/);
@@ -262,7 +262,7 @@ test('over fixContextK: compaction failure falls back to fresh session with Deci
   const sha = s.row(id).sha;
   s.db.prepare("UPDATE agents SET review_state = 'changes', review_round = 1, review_sha = ? WHERE id = ?").run(sha, id);
   s.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_1', 1, ?, 'changes', 'Edge case on empty input', ?, ?)")
-    .run(id, sha, JSON.stringify([{ file: 'src/parser.mjs', line: 42, severity: 'high', text: 'throws on empty string' }]), new Date().toISOString());
+    .run(id, sha, JSON.stringify([{ file: 'src/parser.mjs', line: 42, severity: 'blocking', text: 'throws on empty string' }]), new Date().toISOString());
   // Compaction fails: CLI reports error on screen.
   s.host.state.onType = async (_agentId, text) => {
     if (text.startsWith('/compact')) s.host.state.capture = 'Error: failed to compact conversation';
@@ -444,7 +444,7 @@ test('fresh fix brief excludes stale review findings after approval or after a n
   const id1 = await s1.spawnReported({ brief: 'approved feature', vendor: 'agy', ctxPct: 80, decisions: '- Kept schema flat' });
   const sha1 = s1.row(id1).sha;
   s1.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_1', 1, ?, 'changes', 'Old issue', ?, ?)")
-    .run(id1, sha1, JSON.stringify([{ file: 'src/old.mjs', line: 9, severity: 'high', text: 'stale finding from round 1' }]), new Date().toISOString());
+    .run(id1, sha1, JSON.stringify([{ file: 'src/old.mjs', line: 9, severity: 'blocking', text: 'stale finding from round 1' }]), new Date().toISOString());
   s1.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_2', 2, ?, 'approve', 'Looks good', '[]', ?)")
     .run(id1, sha1, new Date().toISOString());
   s1.db.prepare("UPDATE agents SET review_state = 'approved', review_round = 2, review_sha = ? WHERE id = ?").run(sha1, id1);
@@ -461,7 +461,7 @@ test('fresh fix brief excludes stale review findings after approval or after a n
   const id2 = await s2.spawnReported({ brief: 're-reported feature', vendor: 'agy', ctxPct: 80, decisions: '- Fixed round 1' });
   const shaA = s2.row(id2).sha;
   s2.db.prepare("INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, 'rev_1', 1, ?, 'changes', 'Round 1 bug', ?, ?)")
-    .run(id2, shaA, JSON.stringify([{ file: 'src/a.mjs', line: 3, severity: 'high', text: 'already fixed in shaB' }]), new Date().toISOString());
+    .run(id2, shaA, JSON.stringify([{ file: 'src/a.mjs', line: 3, severity: 'blocking', text: 'already fixed in shaB' }]), new Date().toISOString());
   s2.db.prepare("UPDATE agents SET review_state = 'changes', review_round = 1, review_sha = ? WHERE id = ?").run(shaA, id2);
   // Simulate worker re-reporting a newer commit shaB (review_sha still points to shaA).
   s2.clones.commit(id2);

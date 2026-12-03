@@ -3,7 +3,7 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Keep command output short: `| tail -n 40`, quiet flags (`-q`, `--silent`), no full logs or dumps.
 - Run only the tests your change touches; the full suite once at the end if the brief asks for it.
 - New or changed behaviour needs new behaviour tests (updating old assertions so they pass is not enough).
-- Reports, followups, questions and mail hold at most 300 characters each; a longer one is refused. Write it short the first time.
+- Reports, questions and mail hold at most 300 characters each; a longer one is refused. Write it short the first time. A report says what changed and why, and what is left open; not test results, PR links, costs or file lists (the broker adds those). Work you saw outside your task: `--open "<text>"` (≤150 each, repeatable).
 - Don't re-read files you just wrote or re-run a command whose result you already have.
 - Batch: gather what you need in one turn with parallel tool calls (several reads, greps, commands at once), not one per turn.
   - Never issue a single read-only tool (read, grep, find, ls) when you already know another read you need — call them in parallel, or combine into one shell command.
