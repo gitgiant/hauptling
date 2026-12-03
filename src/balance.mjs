@@ -9,10 +9,128 @@ import { DEFAULT_HARD, DEFAULT_RESERVE } from './settings.mjs';
  */
 
 export const WINDOW_MS = { '5h': 5 * 3600e3, week: 7 * 24 * 3600e3 };
+/** Horizon before a reset within which unused headroom triggers `[use-it]` and the gauge badge. */
+export const USE_IT_WINDOW_MS = 60 * 60e3;
 /** Minimum share of a window's time left used in pace = shareLeft / timeLeft, preventing Infinity right before reset. */
 const MIN_TIME_SHARE = 0.001;
 const SCORE_EPS = 1e-6;
+const FIT_EPS = 1e-9;
 const ID_EFFORT = /-(minimal|low|medium|high|xhigh|max|ultra)$/;
+
+const median = (xs) => {
+  const s = xs.filter(x => typeof x === 'number' && Number.isFinite(x)).sort((a, b) => a - b);
+  return s.length ? s[Math.floor((s.length - 1) / 2)] : null;
+};
+
+/** Compact points formatter (whole number from 10 up, 1 decimal below, avoiding "0" for tiny positive values). */
+export function formatPts(n) {
+  if (n == null || !Number.isFinite(n)) return '?';
+  const v = Math.max(0, n);
+  return String(v >= 10 ? Math.round(v) : Math.round(v * 10) / 10);
+}
+
+/** Duration in minutes for a finished-agent history row (`duration_min`, `duration_s`, or `created_at`..`updated_at`). */
+function durationMinutes(h) {
+  if (typeof h?.duration_min === 'number' && Number.isFinite(h.duration_min) && h.duration_min > 0) return h.duration_min;
+  if (typeof h?.duration_s === 'number' && Number.isFinite(h.duration_s) && h.duration_s > 0) return h.duration_s / 60;
+  if (h?.created_at && h?.updated_at) {
+    const ms = Date.parse(h.updated_at) - Date.parse(h.created_at);
+    if (Number.isFinite(ms) && ms > 0) return ms / 60e3;
+  }
+  return null;
+}
+
+/**
+ * Expected cost (own-share points) and burn rate (points/min) per window period ('5h', 'week')
+ * for `(vendor, model, difficulty)` from finished agents' spend records. Returns null when there is no history.
+ */
+export function estimateTaskCost(history, { vendor, model, difficulty = 'normal' } = {}) {
+  if (!Array.isArray(history) || !history.length || !vendor || !model) return null;
+  const diff = difficulty || 'normal';
+  const rows = history.filter(h => h && h.vendor === vendor && h.model === model && (h.difficulty || 'normal') === diff);
+  if (!rows.length) return null;
+  const out = {};
+  for (const [period, col] of [['5h', 'points_5h'], ['week', 'points_week']]) {
+    const pts = [];
+    const rates = [];
+    for (const r of rows) {
+      const p = r[col];
+      if (typeof p !== 'number' || !Number.isFinite(p) || p < 0) continue;
+      pts.push(p);
+      const dur = durationMinutes(r);
+      if (dur != null && dur > 0) rates.push(p / dur);
+    }
+    const cost = median(pts);
+    if (cost != null) out[period] = { cost, ppm: median(rates), samples: pts.length };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** Typical single-task cost (in window points) for a vendor quota pool, used for unused-headroom alerts. */
+export function typicalPoolCost(history, { vendor, pool = '', model = null, window = '5h' } = {}) {
+  if (!Array.isArray(history) || !history.length || !vendor) return null;
+  const period = bareWindow(window);
+  if (period !== '5h' && period !== 'week') return null;
+  const col = period === 'week' ? 'points_week' : 'points_5h';
+  const poolRows = history.filter(h => h && h.vendor === vendor && poolOf(vendor, h.model) === pool
+    && typeof h[col] === 'number' && Number.isFinite(h[col]) && h[col] > 0);
+  if (!poolRows.length) return null;
+  const exact = model ? poolRows.filter(h => h.model === model && (h.difficulty || 'normal') === 'normal') : [];
+  const norm = poolRows.filter(h => (h.difficulty || 'normal') === 'normal');
+  const pick = exact.length ? exact : norm.length ? norm : poolRows;
+  return median(pick.map(h => h[col]));
+}
+
+/**
+ * Evaluates whether a pool's windows fit a task's expected burn before each window's next reset.
+ * Burn before reset = min(expected cost, ppm * minutes left). Headroom above reserve = max(0, cap - used_pct).
+ */
+export function evaluatePoolFit(readings, estimate, { reserve = 20, now = Date.now() } = {}) {
+  const res = Math.max(0, Math.min(100, Number(reserve) || 0));
+  const cap = Math.max(0, 100 - res);
+  const checks = (readings || []).map(r => {
+    const resetMs = r.resets_at ? Date.parse(r.resets_at) : NaN;
+    const expired = Number.isFinite(resetMs) && resetMs <= now;
+    const used = expired ? 0 : Math.max(0, Math.min(100, Number(r.used_pct) || 0));
+    const inReserve = cap <= 0 || used >= cap;
+    const left = inReserve ? 0 : Math.max(0, cap - used);
+    const period = bareWindow(r.window);
+    const est = estimate?.[period] || null;
+    let burn = null;
+    let fits = !inReserve;
+    if (est) {
+      const minLeft = !expired && Number.isFinite(resetMs) ? Math.max(0, (resetMs - now) / 60e3) : null;
+      burn = minLeft != null && est.ppm != null ? Math.min(est.cost, est.ppm * minLeft) : est.cost;
+      fits = !inReserve && (used === 0 || burn <= left + FIT_EPS);
+    }
+    const reason = !fits
+      ? (burn != null ? `needs ~${formatPts(burn)} pts, ${formatPts(left)} left above reserve` : `in ${res}% reserve`)
+      : null;
+    return {
+      window: r.window,
+      used_pct: used,
+      resets_at: expired ? null : r.resets_at || null,
+      left,
+      burn,
+      expectedCost: est?.cost ?? null,
+      ppm: est?.ppm ?? null,
+      inReserve,
+      fits,
+      reason,
+    };
+  });
+  const blocking = checks.filter(w => !w.fits);
+  const fits = blocking.length === 0;
+  let readyAt = fits ? now : null;
+  let waitWindow = null;
+  if (!fits && cap > 0 && blocking.every(w => w.resets_at && Number.isFinite(Date.parse(w.resets_at)))) {
+    waitWindow = blocking.reduce((latest, w) => (Date.parse(w.resets_at) > Date.parse(latest.resets_at) ? w : latest));
+    readyAt = Date.parse(waitWindow.resets_at);
+  } else if (!fits) {
+    waitWindow = blocking[0] || null;
+  }
+  return { fits, checks, blocking, readyAt, waitWindow };
+}
 
 /** Window length in milliseconds for a window id ('5h', 'week', '3p-5h', '3p-week', '<n>m', '<n>h', '<n>d'). */
 export function windowMs(window) {
@@ -216,30 +334,49 @@ export function formatScores(result) {
     if (c.billing === 'api') { parts.push(`${name} api`); continue; }
     if (!c.signedIn) { parts.push(`${name} no sign-in`); continue; }
     if (c.inReserve) { parts.push(`${name} 0 (res)`); continue; }
+    if (c.fits === false) { parts.push(`${name} ${formatPace(c.score)} (no fit)`); continue; }
     parts.push(`${name} ${formatPace(c.score)}`);
   }
   return parts.join(', ');
 }
 
 function moveReason(from, to, { forceHint = true } = {}) {
+  const fitBlock = from.fit?.waitWindow;
   const why = !from.signedIn
     ? `${from.vendor} has no plan sign-in`
+    : fitBlock?.reason ? `${from.vendor} ${windowLabel(fitBlock.window, from.vendor)} ${fitBlock.reason}`
     : from.resetWait ? `${from.vendor} scores lower after its reset`
     : from.worst ? `${from.vendor} ${windowLabel(from.worst.window, from.vendor)} at ${Math.round(from.worst.used_pct)}% (in ${from.reserve}% reserve)`
     : `${from.vendor} is in its ${from.reserve}% reserve`;
   return `moved from ${from.vendor} (${why}) to ${to.vendor} ${to.model}${forceHint ? ` (pass --force-vendor to keep ${from.vendor})` : ''}`;
 }
 
+function fitResetWait(c) {
+  const w = c?.fit?.waitWindow;
+  if (!w || !w.resets_at) return null;
+  return {
+    vendor: c.vendor,
+    pool: c.pool,
+    window: w.window,
+    resets_at: w.resets_at,
+    ...(w.burn != null ? { needed: w.burn, left: w.left } : { left: w.left }),
+    inReserve: Boolean(w.inReserve),
+    reason: w.reason,
+  };
+}
+
 /**
  * Scores and ranks enabled vendors for a task, returning `{ chosen, ranked, allInReserve, moved, reason, scoresText, tier }`.
- * Pure function of readings + settings + now.
+ * Pure function of readings + settings + history + now.
  */
 export function rankVendors({
   cfg,
   readings = [],
   settings = {},
+  history = [],
   now = Date.now(),
   resetSoonMin = settings.resetSoonMin ?? 15,
+  ignoreFit = false,
   tier: wantTier = null,
   hard: wantHard = null,
   mode = 'rule',
@@ -291,7 +428,7 @@ export function rankVendors({
   const tieRank = (v) => { const i = order.indexOf(v); return i < 0 ? order.length + enabled.indexOf(v) : i; };
 
   const has3pReadings = readings.some(r => r.vendor === 'agy' && windowPool(r.window) === THIRD_PARTY);
-  const candidates = [];
+  const specs = [];
 
   for (const vendor of enabled) {
     const pools = [''];
@@ -307,31 +444,55 @@ export function rankVendors({
       const entry = modelForVendor(cfg, vendor, { tier, pool, hard, hardList, mode, allowTier, review, preferEffort: effort, exactTier });
       if (!entry) continue;
       const bill = billing(vendor, entry.id);
-      const isRefused = Boolean(refused(vendor, entry.id));
-      const isSigned = bill === 'api' ? true : Boolean(signedIn(vendor, entry.id));
-      const ps = scorePool(readings, { vendor, pool, reserve: reserveFor(settings, vendor), now, resetSoonMin });
-      const inReserve = bill === 'api' ? false : ps.inReserve;
-      const exhausted = bill === 'api' ? false : ps.exhausted;
-      const available = !isRefused && (bill === 'api' || (!inReserve && isSigned));
-      candidates.push({
-        vendor,
-        model: entry.id,
-        entry,
-        pool,
-        billing: bill,
-        reserve: ps.reserve,
-        cap: ps.cap,
-        score: bill === 'api' ? null : ps.score,
-        inReserve,
-        exhausted,
-        signedIn: isSigned,
-        refused: isRefused,
-        available,
-        ...(bill === 'plan' && ps.resetWait ? { resetWait: ps.resetWait } : {}),
-        worst: ps.worst,
-        windows: ps.windows,
-      });
+      const est = !ignoreFit && bill === 'plan' ? estimateTaskCost(history, { vendor, model: entry.id, difficulty }) : null;
+      specs.push({ vendor, pool, entry, bill, est });
     }
+  }
+
+  const pinBillEarly = pin?.vendor ? billing(pin.vendor, pin.model) : null;
+  const pinEst = pin?.vendor && !ignoreFit && !forceVendor && pinBillEarly === 'plan'
+    ? estimateTaskCost(history, { vendor: pin.vendor, model: pin.model, difficulty })
+    : null;
+  // History for any eligible candidate enables fits-until-reset (replacing the fixed resetSoonMin projection).
+  const useFitMode = !ignoreFit && (specs.some(s => s.est != null) || pinEst != null);
+  const effResetSoon = ignoreFit || useFitMode ? 0 : resetSoonMin;
+
+  const matchingReadings = (vendor, pool) => (readings || []).filter(r => (!r.vendor || r.vendor === vendor) && windowPool(r.window) === pool);
+  const candidates = [];
+
+  for (const { vendor, pool, entry, bill, est } of specs) {
+    const isRefused = Boolean(refused(vendor, entry.id));
+    const isSigned = bill === 'api' ? true : Boolean(signedIn(vendor, entry.id));
+    const reserve = reserveFor(settings, vendor);
+    const ps = scorePool(readings, { vendor, pool, reserve, now, resetSoonMin: effResetSoon });
+    const inReserve = bill === 'api' ? false : ps.inReserve;
+    const exhausted = bill === 'api' ? false : ps.exhausted;
+    const fit = useFitMode && bill === 'plan'
+      ? evaluatePoolFit(matchingReadings(vendor, pool), est, { reserve, now })
+      : null;
+    const fits = bill === 'api' ? true : (fit ? fit.fits : !inReserve);
+    const available = !isRefused && (bill === 'api' || (fits && !inReserve && isSigned));
+    candidates.push({
+      vendor,
+      model: entry.id,
+      entry,
+      pool,
+      billing: bill,
+      reserve: ps.reserve,
+      cap: ps.cap,
+      score: bill === 'api' ? null : ps.score,
+      inReserve,
+      exhausted,
+      fits,
+      ...(fit ? { fit } : {}),
+      ...(est ? { estimate: est } : {}),
+      signedIn: isSigned,
+      refused: isRefused,
+      available,
+      ...(bill === 'plan' && ps.resetWait ? { resetWait: ps.resetWait } : {}),
+      worst: ps.worst,
+      windows: ps.windows,
+    });
   }
 
   const entryPrice = (c) => (c.entry?.usd_in == null || c.entry?.usd_out == null ? Number.MAX_VALUE : c.entry.usd_in + c.entry.usd_out);
@@ -345,18 +506,42 @@ export function rankVendors({
   // API-billed candidates only come into play when every allowed plan vendor is in reserve (or when pinned).
   const ranked = [...planReady, ...apiReady, ...blocked];
 
+  /** Earliest reset across eligible plan candidates that makes one fit (only used in fit mode when none fits now). */
+  const pickEarliestFitWait = (list, prefer = null) => {
+    const eligible = list.filter(c => c.billing === 'plan' && c.signedIn && !c.refused && c.fit?.readyAt != null);
+    if (!eligible.length) return null;
+    eligible.sort((a, b) => {
+      const diff = a.fit.readyAt - b.fit.readyAt;
+      if (diff !== 0) return diff;
+      if (prefer) {
+        const ap = a.vendor === prefer.vendor && a.pool === prefer.pool ? 0 : 1;
+        const bp = b.vendor === prefer.vendor && b.pool === prefer.pool ? 0 : 1;
+        if (ap !== bp) return ap - bp;
+      }
+      return byTie(a, b);
+    });
+    const best = eligible[0];
+    const rw = fitResetWait(best);
+    return rw ? { ...best, resetWait: rw } : null;
+  };
+
   // Pinned paid vendor.
   if (pin?.vendor) {
     const pinPool = poolOf(pin.vendor, pin.model);
-    const pinBill = billing(pin.vendor, pin.model);
+    const pinBill = pinBillEarly;
     const pinRefused = Boolean(refused(pin.vendor, pin.model));
     const pinSigned = pinBill === 'api' ? true : Boolean(signedIn(pin.vendor, pin.model));
+    const pinReserve = reserveFor(settings, pin.vendor);
     const ps = scorePool(readings, {
-      vendor: pin.vendor, pool: pinPool, reserve: reserveFor(settings, pin.vendor), now,
-      resetSoonMin: forceVendor || isDisabled(cfg, pin.vendor) ? 0 : resetSoonMin,
+      vendor: pin.vendor, pool: pinPool, reserve: pinReserve, now,
+      resetSoonMin: forceVendor || isDisabled(cfg, pin.vendor) ? 0 : effResetSoon,
     });
     const pinInReserve = pinBill === 'api' ? false : ps.inReserve;
     const pinExhausted = pinBill === 'api' ? false : ps.exhausted;
+    const pinFit = useFitMode && !forceVendor && pinBill === 'plan'
+      ? evaluatePoolFit(matchingReadings(pin.vendor, pinPool), pinEst, { reserve: pinReserve, now })
+      : null;
+    const pinFits = forceVendor || pinBill === 'api' ? true : (pinFit ? pinFit.fits : !pinInReserve);
     const pinnedCand = {
       vendor: pin.vendor,
       model: pin.model,
@@ -367,9 +552,12 @@ export function rankVendors({
       score: pinBill === 'api' ? null : ps.score,
       inReserve: pinInReserve,
       exhausted: pinExhausted,
+      fits: pinFits,
+      ...(pinFit ? { fit: pinFit } : {}),
+      ...(pinEst ? { estimate: pinEst } : {}),
       signedIn: pinSigned,
       refused: pinRefused,
-      available: !pinRefused && (pinBill === 'api' || (!pinInReserve && pinSigned)),
+      available: !pinRefused && (pinBill === 'api' || (pinFits && !pinInReserve && pinSigned)),
       ...(pinBill === 'plan' && ps.resetWait ? { resetWait: ps.resetWait } : {}),
       worst: ps.worst,
       windows: ps.windows,
@@ -377,13 +565,13 @@ export function rankVendors({
     };
     const withPin = ranked.some(c => c.vendor === pin.vendor && c.pool === pinPool) ? ranked : [pinnedCand, ...ranked];
 
-    if (forceVendor || pinBill === 'api' || (!pinInReserve && !pinnedCand.resetWait)) {
+    if (forceVendor || pinBill === 'api' || (pinFits && !pinInReserve && !pinnedCand.resetWait)) {
       const reason = forceVendor ? 'forced pin (--force-vendor)' : pinBill === 'api' ? 'pinned API vendor' : 'pinned vendor has headroom';
       const res = { chosen: pinnedCand, ranked: withPin, allInReserve: false, moved: null, reason, tier };
       return { ...res, scoresText: formatScores(res) };
     }
 
-    // Pinned vendor is in its reserve (or unsigned): move to best allowed vendor of the same tier.
+    // Pinned vendor is in its reserve, doesn't fit, or is unsigned: move to best allowed vendor of the same tier.
     if (local?.free && local.model && tier != null && tier <= 1 && !excluded.has('local')) {
       const to = {
         vendor: 'local', model: local.model, endpoint: local.endpoint || null, pool: '',
@@ -408,11 +596,26 @@ export function rankVendors({
       const res = { chosen: best, ranked: withPin, allInReserve: false, moved: { from: pinnedCand, to: best, reason }, reason, tier };
       return { ...res, scoresText: formatScores(res) };
     }
+    if (useFitMode) {
+      const poolList = [pinnedCand, ...candidates.filter(c => c.vendor !== pin.vendor || c.pool !== pinPool)];
+      const waitCand = pickEarliestFitWait(poolList, pinnedCand);
+      if (waitCand) {
+        const same = waitCand.vendor === pin.vendor && waitCand.pool === pinPool;
+        const reason = same ? formatResetWait(waitCand.resetWait, now) : moveReason(pinnedCand, waitCand, { forceHint });
+        const allRes = poolList.every(c => c.billing !== 'api' && (c.inReserve || !c.signedIn || c.refused));
+        const res = {
+          chosen: waitCand, ranked: withPin, allInReserve: allRes,
+          moved: same ? null : { from: pinnedCand, to: waitCand, reason },
+          reason, tier,
+        };
+        return { ...res, scoresText: formatScores(res) };
+      }
+    }
     const res = { chosen: null, ranked: withPin, allInReserve: true, moved: null, reason: 'pinned vendor and all allowed vendors are in reserve', tier };
     return { ...res, scoresText: formatScores(res) };
   }
 
-  // Unpinned selection: highest-scoring available plan vendor, else API fallback, else queued (all in reserve).
+  // Unpinned selection: highest-scoring available plan vendor, else API fallback, else earliest fit-reset wait or queued.
   if (planReady.length) {
     const chosen = planReady[0];
     const res = { chosen, ranked, allInReserve: false, moved: null, reason: `highest headroom score (${formatPace(chosen.score)})`, tier };
@@ -423,8 +626,61 @@ export function rankVendors({
     const res = { chosen, ranked, allInReserve: false, moved: null, reason: 'API fallback (all allowed plan vendors in reserve)', tier };
     return { ...res, scoresText: formatScores(res) };
   }
+  if (useFitMode) {
+    const waitCand = pickEarliestFitWait(candidates);
+    if (waitCand) {
+      const allRes = candidates.every(c => c.billing !== 'api' && (c.inReserve || !c.signedIn || c.refused));
+      const res = { chosen: waitCand, ranked, allInReserve: allRes, moved: null, reason: formatResetWait(waitCand.resetWait, now), tier };
+      return { ...res, scoresText: formatScores(res) };
+    }
+  }
   const res = { chosen: null, ranked, allInReserve: true, moved: null, reason: 'all allowed vendors in reserve', tier };
   return { ...res, scoresText: formatScores(res) };
+}
+
+/**
+ * Finds enabled plan vendors' windows resetting within `horizonMs` (default 60 min) that have unused headroom
+ * above their reserve of at least one typical task's cost. Pure; callers filter out pools queued work will use.
+ */
+export function findUnusedHeadroom({
+  cfg,
+  readings = [],
+  settings = {},
+  history = [],
+  now = Date.now(),
+  horizonMs = USE_IT_WINDOW_MS,
+  billing = () => 'plan',
+  refused = () => false,
+  signedIn = () => true,
+} = {}) {
+  const out = [];
+  const enabled = enabledVendors(cfg);
+  const normTier = difficultyTier(cfg, { difficulty: 'normal' }) ?? 2;
+  for (const vendor of enabled) {
+    const pools = [''];
+    if (vendor === 'agy' && readings.some(r => r.vendor === 'agy' && windowPool(r.window) === THIRD_PARTY)) pools.push(THIRD_PARTY);
+    for (const pool of pools) {
+      const entry = modelForVendor(cfg, vendor, { tier: normTier, pool, exactTier: false });
+      if (!entry) continue;
+      if (billing(vendor, entry.id) === 'api' || refused(vendor, entry.id) || !signedIn(vendor, entry.id)) continue;
+      const reserve = reserveFor(settings, vendor);
+      const cap = Math.max(0, 100 - reserve);
+      const ps = scorePool(readings, { vendor, pool, reserve, now, resetSoonMin: 0 });
+      if (ps.inReserve || !ps.windows.length) continue;
+      const poolUsable = Math.min(...ps.windows.map(w => Math.max(0, cap - w.used_pct)));
+      for (const w of ps.windows) {
+        if (!w.resets_at) continue;
+        const leftMs = Date.parse(w.resets_at) - now;
+        if (!(leftMs > 0 && leftMs <= horizonMs)) continue;
+        const typical = typicalPoolCost(history, { vendor, pool, model: entry.id, window: w.window });
+        if (typical == null || !(typical > 0)) continue;
+        const unused = Math.min(Math.max(0, cap - w.used_pct), poolUsable);
+        if (unused + FIT_EPS < typical) continue;
+        out.push({ vendor, pool, window: w.window, pts: Math.round(unused), unused, typical, resets_at: w.resets_at });
+      }
+    }
+  }
+  return out.sort((a, b) => Date.parse(a.resets_at) - Date.parse(b.resets_at));
 }
 
 // ---------- Plan detection (reads only plan/tier fields; never logs or returns tokens) ----------
@@ -495,18 +751,43 @@ export function resetClock(resetsAt, now = Date.now()) {
   return d.toDateString() === new Date(now).toDateString() ? hm : `${d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })} ${hm}`;
 }
 
-export function formatResetWait({ vendor, window, resets_at }, now = Date.now()) {
-  return `waits for ${vendor} ${windowLabel(window, vendor)} reset at ${resetClock(resets_at, now)}`;
+/** Compact countdown to `resetsAt` ("40m", "1h 36m", "2d 3h", "30s", "0m"). */
+export function formatCountdown(resetsAt, now = Date.now()) {
+  const ms = (typeof resetsAt === 'number' ? resetsAt : Date.parse(resetsAt)) - now;
+  if (!Number.isFinite(ms)) return '?';
+  if (ms <= 0) return '0m';
+  if (ms < 60e3) return `${Math.max(1, Math.ceil(ms / 1000))}s`;
+  const mins = Math.round(ms / 60e3);
+  if (mins < 60) return `${mins}m`;
+  if (mins < 24 * 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m ? `${h}h ${m}m` : `${h}h`;
+  }
+  const d = Math.floor(mins / (24 * 60));
+  const h = Math.floor((mins % (24 * 60)) / 60);
+  return h ? `${d}d ${h}h` : `${d}d`;
 }
 
-/** Formats a `usage.summary` response (plan, reserve, pace and resets) for the CLI. */
+export function formatResetWait({ vendor, window, resets_at, reason }, now = Date.now()) {
+  const cd = resets_at ? ` · ${formatCountdown(resets_at, now)}` : '';
+  return `waits for ${vendor} ${windowLabel(window, vendor)} reset${cd}${reason ? ` (${reason})` : ''}`;
+}
+
+/** Text for a `[use-it]` event: "codex 25 pts unused, resets in 40m". */
+export function formatUseIt({ vendor, pool = '', window = '5h', pts, resets_at }, now = Date.now()) {
+  const name = vendor === 'agy' && pool ? `${vendor} ${windowLabel(window, vendor).replace(/\s+(?:5h|week)$/i, '')}` : vendor;
+  return `${name} ${formatPts(pts)} pts unused, resets in ${formatCountdown(resets_at, now)}`;
+}
+
+/** Formats a `usage.summary` response (plan, reserve, pace, countdowns, waiting counts and unused headroom) for the CLI. */
 export function formatUsageSummary(summary, { now = Date.now() } = {}) {
   const lines = [];
   const resetText = (w) => {
     if (!w.resets_at) return noReset(w.used_pct);
     const ms = Date.parse(w.resets_at);
     if (!Number.isFinite(ms)) return 'reset time unknown';
-    return `resets ${resetClock(ms, now)}`;
+    return `resets in ${formatCountdown(ms, now)} · ${resetClock(ms, now)}`;
   };
   for (const v of summary.vendors || []) {
     const meta = [];
@@ -518,6 +799,8 @@ export function formatUsageSummary(summary, { now = Date.now() } = {}) {
       const s = v.pools?.[0];
       if (s) meta.push(s.inReserve ? 'in reserve' : `score ${formatPace(s.score)}${s.windows.length ? '' : ' (no readings)'}`);
     }
+    if (v.waiting > 0) meta.push(`waiting: ${v.waiting}`);
+    for (const u of v.unused || []) meta.push(`unused ${formatPts(u.pts)} · ${formatCountdown(u.resets_at, now)}`);
     lines.push(`${v.vendor.padEnd(7)} ${meta.join(' · ')}`);
     const allWins = (v.pools || []).flatMap(p => p.windows || []);
     for (const w of allWins) {
@@ -530,7 +813,7 @@ export function formatUsageSummary(summary, { now = Date.now() } = {}) {
   if (summary.hard?.length) lines.push(`hard tasks: ${summary.hard.join(', ')}`);
   if (summary.nextResets?.length) {
     lines.push('', 'Next resets');
-    for (const r of summary.nextResets) lines.push(`  ${r.vendor} ${windowLabel(r.window, r.vendor)} at ${resetClock(r.resets_at, now)}`);
+    for (const r of summary.nextResets) lines.push(`  ${r.vendor} ${windowLabel(r.window, r.vendor)} at ${resetClock(r.resets_at, now)} (in ${formatCountdown(r.resets_at, now)})`);
   }
   if (summary.resetWaits?.length) {
     lines.push('', 'Queued tasks');

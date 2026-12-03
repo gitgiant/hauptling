@@ -360,7 +360,7 @@ export const kvDel = (db, key) => db.prepare('DELETE FROM kv WHERE key = ?').run
 export const kvSet = (db, key, value) => db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, String(value));
 
 /** Per-agent kv keys (`<prefix>:<agent id>`): moved when the agent is renamed, and all but `stuck` removed when it ends (its landing row too). */
-export const AGENT_KV_PREFIXES = ['screen', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'stuck-rule', 'quota-session', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'dep-lost', 'rules', 'rerun-of', 'review-facts', 'planner-digest', 'local-worker', 'report-check', 'report-holds', 'report-stat', 'screen-ask', 'question', 'question-told', 'decisions', 'fix-wake'];
+export const AGENT_KV_PREFIXES = ['screen', 'peer-woken', 'nudged', 'watch', 'stall', 'stuck', 'stuck-rule', 'quota-session', 'callfail', 'rotate-worker', 'api-out', 'signin:lost', 'dep-lost', 'rules', 'rerun-of', 'review-facts', 'planner-digest', 'local-worker', 'report-check', 'report-holds', 'report-stat', 'screen-ask', 'question', 'question-told', 'decisions', 'fix-wake', 'reset-override'];
 export function kvCleanAgent(db, id) {
   const del = db.prepare('DELETE FROM kv WHERE key = ?');
   // stuck:<id> stays: reconcile's settle() walks those keys to clear the ended agent's open causes (agents.stuck), then drops it.
