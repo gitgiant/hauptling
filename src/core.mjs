@@ -3076,7 +3076,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const there = await clone.presence(a);
     const tree = there === 'clone';
     if (!restart && (!a.step || a.step === 'cloning' || !tree)) {
-      a = await cloneWorker(a); // no work in it yet: a half-made clone is cloned again
+      // No work in it yet: the clone is made again from scratch, one retry (a broker restart can cut a clone short).
+      a = await cloneWorker(a).catch(e => {
+        log(`recovering ${a.id}: clone failed (${e.message}); cloning again`);
+        return cloneWorker(a);
+      });
       newClone = true;
     } else if (!tree) {
       if (there === 'other') throw new Error(`${a.dir} is not a git work tree`);
