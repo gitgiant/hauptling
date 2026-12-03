@@ -296,7 +296,7 @@ export function createLanding(ctx) {
         update(a.id, { gate: checks.length ? 'ci' : f.gate ? 'tests' : 'off' });
         return true;
       }
-      case 'request-gate': store.set(a.id, { gated: a.sha }); await ctx.requestGate(a); return { step: 'request-gate' };
+      case 'request-gate': store.set(a.id, { gated: a.sha }); await ctx.requestGate(a, f.trigger); return { step: 'request-gate' };
       case 'clear': store.set(a.id, { cleared: a.sha }); ctx.releasePlan(a.plan); return true;
       case 'wait-deps': status(a.id, `stacked: merges after ${f.deps.join(', ')}`); return { step: 'wait-deps' };
       case 'wait-protect': {

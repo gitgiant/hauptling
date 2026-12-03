@@ -43,6 +43,8 @@ export const STATE_BUDGETS = {
 };
 
 const mins = (ms) => Math.max(0, Math.floor(ms / 60e3));
+const missingGate = (a, x, gate) => a.sha && a.report_status !== 'partial' && (a.gate == null || ['tests', 'push'].includes(a.gate))
+  && !gate && x.reported(a) && x.gateOn(a) && !x.pending(a) && !x.gateRecoveryHeld(a);
 
 /**
  * The budget checks: each looks at one agent (`x` has its gate job and the core's helpers) and returns null, or
@@ -73,10 +75,9 @@ const CHECKS = [
   }],
   ['reported with nothing pending', (a, x) => {
     if (!x.reported(a) || x.pending(a) || a.gate === 'none') return null;
-    const lost = a.gate == null ? 'its gate never started'
-      : ['tests', 'push'].includes(a.gate) && x.gateOn(a) && !x.gate ? `no gate job for ${String(a.sha).slice(0, 8)}`
-        : x.gate?.state === 'done' && x.gate.status !== 'pass' ? `its gate job ${x.gate.id} ended ${x.gate.status || 'without a result'}`
-          : a.gate === 'ci' && !a.pr_number ? 'no PR' : null;
+    const lost = missingGate(a, x, x.gate) ? `no gate job for ${a.sha.slice(0, 8)}`
+      : x.gate?.state === 'done' && x.gate.status !== 'pass' ? `its gate job ${x.gate.id} ended ${x.gate.status || 'without a result'}`
+        : a.gate === 'ci' && !a.pr_number ? 'no PR' : null;
     return lost && { what: `reported with nothing pending (${lost})`, todo: `\`hauptling merge ${a.id}\`, or reply to it to rework it` };
   }],
   ['unparking', (a, x) => A.queued(a) && A.unparking(a) && {
@@ -108,6 +109,8 @@ const CHECKS = [
  *   fail(a, why, text): `failed` with the reason and `[failed]`,
  *   startQueued(delegator) → ids started, blocker(a): why a queued agent waits (null: nothing recorded),
  *   clone: the Clone (src/clone.mjs), heldMerge(id), deferred(id) (Landing has work waiting for the unpause), delegatorRow(id), github(a): a GitHub repo,
+ *   recoverGate(a): advance a saved report, gateRecoveryHeld(a): its gate recovery waits for approval,
+ *   gateOf(id, sha): newest gate job for the head, gatePending(id, sha): queued or running gate work,
  *   watched(a): the minute watcher's open verdict on a blocked worker ({ cause, what, todo, since, minutes }) or null.
  * `reconcile(at)` runs one pass and returns what it did (for tests; `run` promises of relaunches included).
  */
@@ -116,6 +119,7 @@ export function createReconciler(ctx) {
   const line = (id, text) => log(`reconcile ${id}: ${text}`);
   /** The row as read is still current, and nothing in this process is acting on it. */
   const fresh = (a) => { const cur = agentRow(a.id); return cur && !busy(a.id) && cur.state === a.state && cur.updated_at === a.updated_at; };
+  const live = () => db.prepare(`SELECT * FROM agents WHERE host = 'hub' AND NOT ${A.sql.ended()}`).all();
 
   async function containers(rows, out, flag) {
     let list;
@@ -199,8 +203,9 @@ export function createReconciler(ctx) {
       },
       reported: (a) => A.reported(a) && !ctx.heldMerge(a.id),
       /** Something is still under way for a reported agent: a gate job, a merge, or work held for a pause/restart. */
-      pending: (a) => busy(a.id) || ['queued', 'running'].includes(ctx.gateOf(a.id, a.sha ?? '')?.state) || Boolean(ctx.deferred?.(a.id)),
+      pending: (a) => busy(a.id) || Boolean(a.sha && ctx.gatePending(a.id, a.sha)) || Boolean(ctx.deferred?.(a.id)),
       gateOn: (a) => Boolean(delegator(a.delegator).gate),
+      gateRecoveryHeld: (a) => ctx.gateRecoveryHeld?.(a),
       automerge: (a) => Boolean(delegator(a.delegator).automerge),
       github: (a) => ctx.github(a),
       blocker: (a) => ctx.blocker(a),
@@ -265,15 +270,30 @@ export function createReconciler(ctx) {
     return toPark;
   }
 
+  /** A report and its landing mode can survive a broker exit before the first gate job is inserted. */
+  async function recoverGates() {
+    const rows = live();
+    const x = helpers(rows);
+    for (const a of rows) {
+      if (!fresh(a) || !missingGate(a, x, x.gateFor(a))) continue;
+      try {
+        const result = await ctx.recoverGate(a);
+        if (result?.step === 'request-gate' && x.gateFor(a)) line(a.id, `requeued gate for ${a.sha.slice(0, 8)}`);
+      } catch (e) {
+        line(a.id, `could not recover gate for ${a.sha.slice(0, 8)}: ${e.message}`);
+      }
+    }
+  }
+
   async function reconcile(at = Date.now()) {
     const out = { relaunched: [], failed: [], removed: [], started: [], filled: [], stuck: [] };
     const open = new Map();
     const flag = (id, cause, f) => { if (!open.has(id)) open.set(id, new Map()); open.get(id).set(cause, f); };
     // Rows first, then Docker: a launch that finishes between the two is not mistaken for a lost container.
-    const live = () => db.prepare(`SELECT * FROM agents WHERE host = 'hub' AND NOT ${A.sql.ended()}`).all();
     await containers(live(), out, flag);
     await queues(out);
     await fields(live(), out, flag);
+    await recoverGates();
     const rows = live();
     const x = helpers(rows);
     for (const a of rows) {
@@ -291,5 +311,5 @@ export function createReconciler(ctx) {
     return out;
   }
 
-  return { reconcile };
+  return { reconcile, recoverGates };
 }

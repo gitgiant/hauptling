@@ -64,12 +64,13 @@ const github = {
 };
 const MIN = 60e3;
 
-async function setup({ max = 3, slots = null } = {}) {
+async function setup({ max = 3, slots = null, initialGithub = github } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const logs = [];
   const clones = tempClones();
-  const core = createCore({ db, host, clone: clones.clone, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', log: (m) => logs.push(m) });
+  const makeCore = (gh = github) => createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', log: (m) => logs.push(m) });
+  const core = makeCore(initialGithub);
   if (slots) await core.call('slots.set', { slots });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', max });
   const row = (x) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
@@ -88,7 +89,7 @@ async function setup({ max = 3, slots = null } = {}) {
     writeFileSync(hook, `#!/bin/sh\necho ${JSON.stringify(msg)} >&2\nexit 1\n`);
     chmodSync(hook, 0o755);
   };
-  return { db, host, clones, core, d, row, events, spawn, who, set, logs, report, reconcile, unclone, failPush };
+  return { db, host, clones, core, makeCore, d, row, events, spawn, who, set, logs, report, reconcile, unclone, failPush };
 }
 const nothingDone = (r) => assert.deepEqual({ ...r, relaunched: r.relaunched.map(x => x.id) }, { relaunched: [], failed: [], removed: [], started: [], filled: [], stuck: [] });
 
@@ -213,7 +214,7 @@ test('free slot and a queue nothing started → started; queued with no stated r
     db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
     agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
     busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [], clone: { presence: async () => 'missing' },
-    blocker: () => reason, heldMerge: () => null, gateOf: () => null, delegatorRow: () => ({ gate: 1, automerge: 1 }), github: () => true,
+    blocker: () => reason, heldMerge: () => null, gateOf: () => null, gatePending: () => false, delegatorRow: () => ({ gate: 1, automerge: 1 }), github: () => true,
   });
   const t0 = Date.now();
   await rec.reconcile(t0);
@@ -249,7 +250,7 @@ test('empty base, branch or dir: filled from the clone; what nothing tells is fl
   assert.equal(env.events(b, 'stuck').length, 1, 'once per cause');
 });
 
-test('parked with a container, and reported with nothing pending, are flagged', async () => {
+test('a parked worker with a container is flagged and a missing gate that cannot be requeued is flagged', async () => {
   const env = await setup();
   const a = await env.spawn('one');
   const b = await env.spawn('two');
@@ -257,6 +258,7 @@ test('parked with a container, and reported with nothing pending, are flagged', 
   env.set(a, { state: 'done', container: 'none' }); // parked, but its container stayed
   await env.report(b);
   env.db.prepare("DELETE FROM tests WHERE agent = ?").run(b); // the gate job is lost
+  env.db.exec("CREATE TRIGGER reject_gate BEFORE INSERT ON tests WHEN NEW.purpose = 'gate' BEGIN SELECT RAISE(ABORT, 'cannot queue gate'); END;");
   const t0 = Date.now();
   await env.reconcile(t0);
   assert.equal(env.events(a, 'stuck').length, 0);
@@ -265,6 +267,76 @@ test('parked with a container, and reported with nothing pending, are flagged', 
   assert.match(env.events(a, 'stuck')[0].text, new RegExp(`parked with its container still there for 5 min; \`docker rm -f hl-${a}\``));
   assert.ok(env.events(b, 'stuck')[0].text.includes(`reported with nothing pending (no gate job for ${env.row(b).sha.slice(0, 8)}) for 5 min; \`hauptling merge`));
   assert.equal(JSON.parse(env.row(b).stuck)[0].cause, 'reported with nothing pending');
+  env.db.exec('DROP TRIGGER reject_gate');
+  await env.reconcile(t0 + 6 * MIN);
+  assert.equal(env.row(b).stuck, null);
+  assert.equal(env.events(b, 'stuck').length, 1);
+});
+
+test('reconcile quietly requeues a missing gate on the reported sha only once', async () => {
+  const env = await setup();
+  const a = await env.spawn();
+  await env.report(a);
+  const sha = env.row(a).sha;
+  env.db.prepare("DELETE FROM tests WHERE agent = ? AND purpose = 'gate'").run(a);
+  const gates = () => env.db.prepare("SELECT sha, state FROM tests WHERE agent = ? AND purpose = 'gate'").all(a);
+  const t0 = Date.now();
+  await Promise.all([env.reconcile(t0), env.reconcile(t0)]);
+  await env.reconcile(t0 + 6 * MIN);
+  assert.deepEqual(gates().map(({ sha, state }) => ({ sha, state })), [{ sha, state: 'queued' }]);
+  assert.equal(env.events(a, 'stuck').length, 0);
+  assert.equal(env.logs.filter(l => l === `reconcile ${a}: requeued gate for ${sha.slice(0, 8)}`).length, 1);
+});
+
+test('broker startup resumes a saved report interrupted before choosing a gate', async () => {
+  // The old broker is interrupted while GitHub's required-checks request is in flight.
+  const env = await setup({ initialGithub: { ...github, requiredChecks: () => new Promise(() => {}) } });
+  const a = await env.spawn();
+  await env.report(a);
+  const { sha, gate, pr_number } = env.row(a);
+  assert.equal(gate, null);
+  assert.equal(pr_number, 5);
+  await env.reconcile(); // the report is still advancing in this process
+  const gateCount = () => env.db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND sha = ? AND purpose = 'gate'").get(a, sha).n;
+  assert.equal(gateCount(), 0);
+
+  const restarted = env.makeCore({ ...github, prCreate: async () => assert.fail('the saved PR already exists') });
+  await restarted.recover();
+  assert.equal(env.row(a).gate, 'tests');
+  assert.equal(gateCount(), 1);
+  assert.equal(env.events(a, 'report').length, 1);
+  assert.equal(env.events(a, 'stuck').length, 0);
+});
+
+test('reconcile leaves missing gates alone while reports are protected, held, partial or ungated', async () => {
+  const env = await setup();
+  const a = await env.spawn();
+  await env.report(a);
+  const { sha } = env.row(a);
+  env.db.prepare('DELETE FROM tests WHERE agent = ?').run(a);
+  const count = () => env.db.prepare('SELECT COUNT(*) n FROM tests WHERE agent = ?').get(a).n;
+  const t0 = Date.now();
+  const remainsAbsent = async () => {
+    await env.reconcile(t0);
+    await env.reconcile(t0 + 6 * MIN);
+    assert.equal(count(), 0);
+    assert.equal(env.events(a, 'stuck').length, 0);
+  };
+
+  env.set(a, { protected: JSON.stringify({ sha, files: ['.github/workflows/test.yml'] }) });
+  await remainsAbsent();
+  env.set(a, { protected: null });
+  env.db.prepare('UPDATE landing SET held = ? WHERE agent = ?').run(JSON.stringify({ sha, why: 'new work' }), a);
+  await remainsAbsent();
+  env.db.prepare('UPDATE landing SET held = NULL WHERE agent = ?').run(a);
+  env.set(a, { gate: 'partial', report_status: 'partial' });
+  await remainsAbsent();
+  env.set(a, { gate: 'tests', report_status: 'done' });
+  env.db.prepare('UPDATE delegators SET gate = 0 WHERE id = ?').run(env.d);
+  await remainsAbsent();
+  env.db.prepare('UPDATE delegators SET gate = 1 WHERE id = ?').run(env.d);
+  await env.reconcile(t0 + 7 * MIN);
+  assert.equal(count(), 1);
 });
 
 test('budgets: gate queued, then running past its timeout, then merge pending; once per cause, cleared on progress', async () => {
