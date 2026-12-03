@@ -24,7 +24,7 @@ function agent(i, delegator, repo) {
   const st = STATES[i % STATES.length];
   return {
     id: `claude_opus-5-5_${(0xe9583 + i * 7919).toString(16).slice(0, 5)}`, vendor: ['claude', 'codex', 'agy'][i % 3], model: ['claude-opus-5-5', 'gpt-5.5-codex', 'gemini-3.8-flash'][i % 3],
-    state: st, ended: false, title: TITLES[i % TITLES.length], headline: i % 2 ? `Step ${i}: ${TITLES[(i + 3) % TITLES.length].toLowerCase()}` : null,
+    state: st, ended: false, is: {}, title: TITLES[i % TITLES.length], headline: i % 2 ? `Step ${i}: ${TITLES[(i + 3) % TITLES.length].toLowerCase()}` : null,
     repo, delegator, branch: `hl/agent_${i}`, base: 'main', slot: `hl-w${(i % 3) + 1}`, created_at: ago(5 + i * 17), updated_at: ago(i),
     pr_url: i % 2 ? `https://github.com/example/${repo.split('/').pop()}/pull/${40 + i}` : null, pr_number: 40 + i,
     test: i % 4 === 0 ? { id: `t${i}`, status: i % 8 ? 'pass' : 'fail', passed: 54, failed: i % 8 ? 0 : 2, purpose: 'gate', at: ago(3) } : null,
@@ -230,7 +230,9 @@ server.listen(port, '127.0.0.1', async () => {
       const profile = mkdtempSync(join(win ? shots : tmpdir(), '.profile-'));
       const out = join(shots, `${name}-${w}x${h}.png`);
       try {
-        await runShot(browser, ['--headless', '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
+        // Linux Chromium in a container can't start its sandbox (it aborts); the page is our own fake data.
+        const sandbox = win ? [] : ['--no-sandbox'];
+        await runShot(browser, ['--headless', ...sandbox, '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
           `--screenshot=${winPath(out)}`, base + hash]);
         console.log(out);
       } catch (e) { console.error(`${name} ${w}x${h}: ${e.message}`); }
