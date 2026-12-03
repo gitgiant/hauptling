@@ -863,6 +863,7 @@ function renderBoard(b) {
     out.push(h('div', { class: `group${shut ? ' shut' : ''}`, 'data-key': key },
       h('h2', {}, h('button', { class: 'gtoggle', type: 'button', 'aria-expanded': String(!shut), title: toggleTitle, onclick: () => toggleGroup(key) },
         h('span', { class: 'caret', 'aria-hidden': 'true', text: '▾' }), h('span', { class: 'mono', text: repo || 'No repo' }), ' · ', h('span', { class: 'mono', text: d }), shut && !idle ? h('span', { class: 'count', text: ` (${list.length})` }) : null),
+      delegator ? h('span', { class: 'count', title: delegator.auto_max_agents ? '3 workers per joined host' : 'Fixed worker cap', text: `max ${delegator.effective_max_agents}${delegator.auto_max_agents ? ' (3 per host)' : ''}` }) : null,
       mergeToggle(d, delegator, 'gate'),
       mergeToggle(d, delegator, 'review'),
       mergeToggle(d, delegator, 'automerge'),

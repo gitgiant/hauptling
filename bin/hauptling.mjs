@@ -16,10 +16,10 @@ const USAGE = `hauptling — delegate coding tasks to Claude, Codex and agy work
 
 Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   (optional when only one delegator is active; required when several are)
-  delegator start [--repo R] [--cli claude|codex|agy] [--max 3] [--no-gate] [--no-automerge] [--review [--review-order O] [--fix-rounds 3]] [--no-rules] [--host H]
+  delegator start [--repo R] [--cli claude|codex|agy] [--max N|auto] [--no-gate] [--no-automerge] [--review [--review-order O] [--fix-rounds 3]] [--no-rules] [--host H]
                                            new delegator session; --review: another vendor's worker reviews each PR before it merges;
                                            --no-rules: routine events (exited, stuck, …) wake you instead of being handled by the broker
-  delegator set [--delegator ID] [--gate on|off] [--automerge on|off] [--review on|off] [--review-order after-gate|parallel|before-gate]
+  delegator set [--delegator ID] [--max N|auto] [--gate on|off] [--automerge on|off] [--review on|off] [--review-order after-gate|parallel|before-gate]
         [--fix-rounds N] [--rules on|off] [--nudge on|off] [--host H|auto]   gate off: reports merge with no test job
                                            (cancels a queued gate and merges); automerge off: stop at [ready]
                                            --host: run its agents on H (hub = this machine, or a satellite); auto: place each
@@ -272,7 +272,7 @@ async function main() {
         const onoff = (k) => { if (args[k] == null) return undefined; if (!['on', 'off'].includes(args[k])) throw new Error(`--${k} takes on or off`); return args[k] === 'on'; };
         // --review is also spawn's flag (no value), so its on|off arrives as the next word.
         if (args.review === true) { if (!['on', 'off'].includes(args._[1])) throw new Error('--review takes on or off'); args.review = args._[1]; }
-        const r = await call('delegator.set', { delegator: args.delegator, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), review: onoff('review'), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), rules: onoff('rules'), host: args.host });
+        const r = await call('delegator.set', { delegator: args.delegator, max: args.max, gate: onoff('gate'), automerge: onoff('automerge'), nudge: onoff('nudge'), review: onoff('review'), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), rules: onoff('rules'), host: args.host });
         return out(`Delegator ${r.delegator}: gate ${r.gate ? 'on' : 'off'}, automerge ${r.automerge ? 'on' : 'off'}, review ${r.review ? `on (${r.reviewOrder}, ${r.fixRounds} fix rounds)` : 'off'}, rules ${r.rules ? 'on' : 'off'}, nudge ${r.nudge ? 'on' : 'off'}, host ${r.host || 'auto'}.`);
       }
       if (args._[0] === 'stats') {
@@ -289,8 +289,8 @@ async function main() {
         const s = await call('delegator.session', { target: args._[1] });
         return attachSession(s.sid);
       }
-      if (args._[0] !== 'start') { const list = await call('delegator.list'); return out(list.map(d => `${d.id} ${d.active ? 'active' : 'ended'} ${d.cli || ''} ${d.repo || ''} max ${d.max_agents}${d.host ? ` host ${d.host}` : ''}`).join('\n') || 'none'); }
-      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ? Number(args.max) : 3, gate: !args.noGate, automerge: !args.noAutomerge, review: Boolean(args.review), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), rules: !args.noRules, host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
+      if (args._[0] !== 'start') { const list = await call('delegator.list'); return out(list.map(d => `${d.id} ${d.active ? 'active' : 'ended'} ${d.cli || ''} ${d.repo || ''} max ${d.effective_max_agents}${d.auto_max_agents ? ' (3 per host)' : ''}${d.host ? ` host ${d.host}` : ''}`).join('\n') || 'none'); }
+      const r = await call('delegator.start', { repo: args.repo && normalizeRepo(args.repo), cli: args.cli, max: args.max ?? 'auto', gate: !args.noGate, automerge: !args.noAutomerge, review: Boolean(args.review), reviewOrder: args.reviewOrder, fixRounds: args.fixRounds == null ? undefined : Number(args.fixRounds), rules: !args.noRules, host: args.host, tmux: process.env.HAUPTLING_DELEGATOR_SESSION });
       return out(`Delegator ${r.id} started${r.host ? ` on ${r.host}` : ''}. Pass --delegator ${r.id} on every spawn, wait, status, handoff and resume.`);
     }
     case 'resume': {
@@ -299,7 +299,7 @@ async function main() {
       const d = r.delegator;
       // Suggest the GitHub owner/name when there is one, so workers get PRs.
       if (!d) return out(`No active delegator for ${r.repo}. Start one: hauptling delegator start --repo ${names.at(-1)} --cli <claude|codex|agy>`);
-      out(`Delegator ${d.id} (${d.repo || 'no default repo'}, max ${d.max_agents} agents), ${r.pendingEvents} unread events.`);
+      out(`Delegator ${d.id} (${d.repo || 'no default repo'}, max ${d.effective_max_agents} agents${d.auto_max_agents ? ', 3 per host' : ''}), ${r.pendingEvents} unread events.`);
       if (r.state) out(`State (from Hauptling, now):\n${r.state}`);
       out(d.handoff ? `Handoff note (${d.handoff_at}):\n${d.handoff}` : 'No handoff note.');
       return out(board(r.agents));
