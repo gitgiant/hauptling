@@ -28,6 +28,30 @@ export function decideRole({ pin = null, paused = false, loaded, busy, agentsLiv
   return 'agents';
 }
 
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Local model endpoints are configured and probed by the hub, so their load is read from `local.list()`, not from
+ * a satellite's own stats. An endpoint counts for a host when its URL names that host; the hub's own endpoints also
+ * count when they are on loopback.
+ * @param {string} host lower-case host name
+ * @param {Array<{ url?: string, busy?: boolean, models?: Array<{ loaded?: boolean }> }>} endpoints
+ * @param {{ isHub?: boolean }} [opts]
+ * @returns {{ busy: boolean, loaded: boolean }}
+ */
+export function endpointLoadOn(host, endpoints = [], { isHub = false } = {}) {
+  let busy = false;
+  let loaded = false;
+  for (const e of endpoints) {
+    let h;
+    try { h = new URL(e?.url).hostname.toLowerCase(); } catch { continue; }
+    if (!(h === host || (isHub && LOOPBACK.has(h)))) continue;
+    busy ||= e.busy === true;
+    loaded ||= (e.models ?? []).some(m => m?.loaded === true);
+  }
+  return { busy, loaded };
+}
+
 /**
  * Keeps each host's last observed role and when its local work last ended. `observe` is called on every
  * stats sample; it reports whether the role changed (the first observation is not a change).

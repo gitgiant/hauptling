@@ -3,7 +3,7 @@ import { hostname } from 'node:os';
 import { kvDel, kvGet, kvSet, kvCleanAgent, kvRenameAgent, tx } from './db.mjs';
 import { recordMessageSize, messageSizeStats } from './message-sizes.mjs';
 import * as A from './agents.mjs';
-import { createRoleTracker, ROLE_PINS } from './host-roles.mjs';
+import { createRoleTracker, endpointLoadOn, ROLE_PINS } from './host-roles.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
 import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
 import { createLanding, mergeTargets } from './landing.mjs';
@@ -1439,8 +1439,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (n !== 'hub' && hub?.isPaused(n)) return 'off';
     return roles.get(n) ?? 'agents';
   };
-  /** New agents land on a satellite only in role `agents`; the hub's own slots are not gated by role. */
-  const hostTakesAgents = (name) => !name || name === 'hub' || hostRole(name) === 'agents';
+  /** New Docker agents land on a host (the hub included) only in role `agents`. */
+  const hostTakesAgents = (name) => hostRole(name) === 'agents';
   function announceRole({ host, role, from }) {
     log(`host ${host} role ${from} → ${role}`);
     for (const d of db.prepare('SELECT id FROM delegators WHERE active = 1').all()) {
@@ -1453,8 +1453,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const name of names) {
       const pin = name === 'hub' ? null : db.prepare('SELECT role_pin FROM hosts WHERE name = ?').get(name)?.role_pin ?? null;
       const llm = hostStats?.latest(name)?.llm ?? null;
-      const busy = (llm?.slotsBusy ?? 0) > 0 || (name === 'hub' && localBusy().size > 0);
-      const loaded = busy || Boolean(llm?.model);
+      const ep = endpointLoadOn(name, local?.list?.().endpoints ?? [], { isHub: name === 'hub' });
+      const busy = (llm?.slotsBusy ?? 0) > 0 || (name === 'hub' && localBusy().size > 0) || ep.busy;
+      const loaded = busy || Boolean(llm?.model) || ep.loaded;
       const agentsLive = db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND vendor != 'local' AND ${A.sql.live()}`).get(name).n;
       const r = roles.observe(name, { pin, paused: name !== 'hub' && Boolean(hub?.isPaused(name)), loaded, busy, agentsLive });
       // A pause is announced by its own event; leaving or entering `off` is not a role change to report.
@@ -1486,7 +1487,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const pin = a.unpark ? 'hub' : a.want_host || drow.host; // an unparking agent stays on this host (its clone is here)
     const fits = [];
     if (stranded(a)) return fits;
-    if ((!pin || pin === 'hub') && hostAcceptsWork('hub') && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers()) {
+    // The hub's Docker workers obey its role too; local-model slots are gated by their endpoint, not by role.
+    const hubTakesDocker = a.vendor === 'local' || hostTakesAgents('hub');
+    if ((!pin || pin === 'hub') && hostAcceptsWork('hub') && hubTakesDocker && (!a.gpu || hubGpu) && slotsFor(a, except).length && workerCount(except) < maxWorkers()) {
       const localPlace = a.vendor === 'local' ? roomForLocalAgent(a, except) : null;
       const ready = localPlace
         ? !autoOpts(a)?.paidOnly && !localPlace.reason
@@ -7954,5 +7957,5 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   if (hostStats) { const t = setInterval(() => { try { observeRoles(); } catch (e) { log(`host roles: ${e.message}`); } }, 5000); t.unref?.(); }
   if (satellite) tests.sync();
 
-  return { call, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };
+  return { call, placements, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };
 }

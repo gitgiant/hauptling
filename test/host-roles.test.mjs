@@ -95,3 +95,18 @@ test('satellite role: off is the pause; a pin resumes a paused host; auto clears
   assert.equal(hub.list().find(h => h.name === 'desk').rolePin, null);
   await assert.rejects(core.call('satellite.role', { host: 'desk', role: 'loud' }), /role takes/);
 });
+
+test('endpointLoadOn: an endpoint counts for the host its URL names; hub also takes loopback', async () => {
+  const { endpointLoadOn } = await import('../src/host-roles.mjs');
+  const eps = [
+    { url: 'http://desktop:9931', busy: true, models: [{ id: 'q', loaded: true }] },
+    { url: 'http://127.0.0.1:9932', busy: false, models: [{ id: 'r', loaded: true }] },
+    { url: 'http://old:9931', busy: false, models: [{ id: 's', loaded: false }] },
+    { url: 'not a url' },
+  ];
+  assert.deepEqual(endpointLoadOn('desktop', eps), { busy: true, loaded: true });
+  assert.deepEqual(endpointLoadOn('old', eps), { busy: false, loaded: false });
+  assert.deepEqual(endpointLoadOn('hub', eps), { busy: false, loaded: false });
+  assert.deepEqual(endpointLoadOn('hub', eps, { isHub: true }), { busy: false, loaded: true });
+  assert.deepEqual(endpointLoadOn('desktop', []), { busy: false, loaded: false });
+});
