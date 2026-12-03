@@ -222,8 +222,9 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   const record = (r) => {
     if (r.outcome === 'error') log(`local: ${r.endpoint} ${r.job} call failed (${r.model}): ${r.detail || 'no error text'}`);
     try {
-      db.prepare('INSERT INTO local_calls (at, endpoint, model, job, agent, tokens_in, tokens_out, gpu_ms, ms, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(new Date(now()).toISOString(), r.endpoint ?? null, r.model ?? null, r.job, r.agent ?? null, r.tokensIn ?? null, r.tokensOut ?? null, r.gpuMs ?? null, r.ms ?? null, r.outcome);
+      const error = r.outcome === 'ok' || !r.detail ? null : String(r.detail).slice(0, 300);
+      db.prepare('INSERT INTO local_calls (at, endpoint, model, job, agent, tokens_in, tokens_out, gpu_ms, ms, outcome, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(new Date(now()).toISOString(), r.endpoint ?? null, r.model ?? null, r.job, r.agent ?? null, r.tokensIn ?? null, r.tokensOut ?? null, r.gpuMs ?? null, r.ms ?? null, r.outcome, error);
     } catch (e) { log(`local: record failed: ${e.message}`); }
   };
 
@@ -358,19 +359,24 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     return best ? { endpoint: best.endpoint, model: best.model } : { reason: first || `no local endpoint has ${model}` };
   }
 
-  /** Choose by free request slots. Reserve synchronously with selection for concurrent broker calls. */
+  /** Choose by free request slots. Reserve synchronously with selection for concurrent broker calls.
+   * A decision call goes to an endpoint that holds no live local worker when one can take it (PRD "Decision failures"); a
+   * holder is picked only when no other endpoint has a decision model. */
   async function choose(job, only, pick = (l) => l[0], deadline = null) {
     const eps = endpoints().filter(e => !only || e.name === only);
     if (!eps.length) return { fallback: 'no endpoint' };
     await Promise.all(eps.filter(ep => !paused(ep.name) && stateOf(ep.name).up === null).map(check));
-    let first = null, best = null, mostFree = -1;
+    const holds = workersOf();
+    const holderRank = (ep) => (job === 'decision' && !only && (holds[ep.name]?.length ?? 0) > 0 ? 1 : 0);
+    let first = null, best = null, mostFree = -1, bestRank = Infinity;
     for (const ep of eps) {
       const st = stateOf(ep.name);
       const model = pick(usable(ep, job));
       const reason = paused(ep.name) ? 'paused' : !st.up ? 'down' : !model ? 'no model' : null;
       if (reason) { first ||= reason; continue; }
       const free = Math.max(0, ep.workers - st.active);
-      if (free > mostFree) { best = { ep, model: model.id }; mostFree = free; }
+      const rank = holderRank(ep);
+      if (rank < bestRank || (rank === bestRank && free > mostFree)) { best = { ep, model: model.id }; mostFree = free; bestRank = rank; }
     }
     if (!best) return { fallback: first };
     if (deadline != null) best.slot = await acquire(best.ep.name, PRIORITY[job] ?? PRIORITY.worker, deadline - now());

@@ -334,6 +334,8 @@ const ADDED_COLUMNS = [
   // Paused host (PRD "Host stats and satellite roles" → "Paused host"): no new placements on a paused satellite.
   ['hosts', ['paused INTEGER NOT NULL DEFAULT 0', 'role_pin TEXT']],
   ['message_sizes', ['flags TEXT']],
+  // error: the failed call's error text (≤300 chars, src/local.mjs `record`); null for ok calls.
+  ['local_calls', ['error TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */
