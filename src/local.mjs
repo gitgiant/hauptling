@@ -4,6 +4,10 @@ import { kvDel, kvGet, kvSet } from './db.mjs';
 import * as triage from './triage.mjs';
 import { PI_LAUNCH } from './pi/worker.mjs';
 import * as decisions from './decisions.mjs';
+import { getSecret } from './secrets.mjs';
+import { ENDPOINT_TYPES, checkEndpointType, checkWorkersCount } from './models.mjs';
+
+export { ENDPOINT_TYPES, checkEndpointType };
 
 /**
  * Local model endpoints (PRD "Local models"): llama.cpp servers or routers on the tailnet, OpenAI-compatible.
@@ -21,19 +25,33 @@ export const THINK_TOKENS = 4096;
 const trimUrl = (u) => String(u || '').replace(/\/+$/, '');
 
 /**
- * Whether a job may use a model on an endpoint: its `jobs` list, else by kind. Without a list, the `decision` job takes
- * decision models (`/v1/systemone`, see `decisions.isDecisionModel`) and every other job the rest.
+ * Whether a job may use a model on an endpoint: the model's own `jobs` list (set via `local model --jobs`), else the
+ * endpoint's `jobs[job]` list, else by kind. Without either list, `decision` takes decision models (`/v1/systemone`,
+ * see `decisions.isDecisionModel`) and every other job takes the rest.
  */
-export const jobAllows = (ep, job, id) => (Array.isArray(ep.jobs[job]) ? ep.jobs[job].includes(id) : (job === 'decision') === decisions.isDecisionModel(id, ep));
+export const jobAllows = (ep, job, id) => {
+  if (Array.isArray(ep.models?.[id]?.jobs)) return ep.models[id].jobs.includes(job);
+  if (Array.isArray(ep.jobs?.[job])) return ep.jobs[job].includes(id);
+  return (job === 'decision') === decisions.isDecisionModel(id, ep);
+};
 
 /**
- * `local` from models.json, normalised. Shape: `{endpoints: [{name, url, api: "openai", key?, models?: {<id>: {tier?,
- * load?, ctx?}}, jobs?: {<job>: [ids]}}], jobs?: {<job>: [ids]}}`; an endpoint's `jobs` wins over the top-level one.
+ * `local` from models.json, normalised. Shape: `{endpoints: [{name, url, api: "openai", type: "llama.cpp", workers: 1,
+ * key?, models?: {<id>: {tier?, load?, ctx?, jobs?}}, jobs?: {<job>: [ids]}}], jobs?: {<job>: [ids]}}`;
+ * an endpoint's `jobs` wins over the top-level one.
  */
 export function localConfig(cfg) {
   const l = cfg?.local || {};
   const endpoints = (Array.isArray(l.endpoints) ? l.endpoints : []).filter(e => e?.name && e?.url)
-    .map(e => ({ api: 'openai', ...e, url: trimUrl(e.url), models: e.models || {}, jobs: { ...(l.jobs || {}), ...(e.jobs || {}) } }));
+    .map(e => ({
+      api: 'openai',
+      ...e,
+      type: ENDPOINT_TYPES.includes(e.type) ? e.type : 'llama.cpp',
+      workers: Number.isInteger(e.workers) && e.workers >= 1 ? e.workers : 1,
+      url: trimUrl(e.url),
+      models: e.models || {},
+      jobs: { ...(l.jobs || {}), ...(e.jobs || {}) },
+    }));
   return { endpoints };
 }
 
@@ -91,6 +109,84 @@ export function checkEndpoint(name, url) {
   return { name, url: trimUrl(u.href) };
 }
 
+/** Validates `--workers N` (integer >= 1) and refuses when N × 48k exceeds a known server context. */
+export function checkWorkers(value, knownCtx = null) {
+  const n = checkWorkersCount(value);
+  if (knownCtx != null && Number.isFinite(knownCtx) && knownCtx > 0 && n * WORKER_MIN_CTX > knownCtx) {
+    throw new Error(`workers=${n} needs ${(n * WORKER_MIN_CTX) / 1024}k context (${n} × ${WORKER_MIN_CTX / 1024}k), exceeding known context (${Math.round(knownCtx / 1024)}k)`);
+  }
+  return n;
+}
+
+/** Parses `--jobs a,b` (or `none` / `-` / empty for `[]`) and checks every job name. */
+export function parseModelJobs(value) {
+  const s = String(value ?? '').trim();
+  if (!s || s === 'none' || s === '-') return [];
+  const jobs = [...new Set(s.split(',').map(x => x.trim()).filter(Boolean))];
+  for (const j of jobs) {
+    if (!JOBS.includes(j)) throw new Error(`Unknown job "${j}" (jobs: ${JOBS.join(', ')})`);
+  }
+  return jobs;
+}
+
+/** Parses `--tier N` (integer >= 0). */
+export function parseModelTier(value) {
+  const n = Number(value);
+  if (value === '' || value == null || typeof value === 'boolean' || !Number.isInteger(n) || n < 0) {
+    throw new Error(`--tier must be a non-negative integer (got "${value}")`);
+  }
+  return n;
+}
+
+/** Parses `--ctx N` (positive integer, or `<N>k` for N × 1024). */
+export function parseModelCtx(value) {
+  const s = String(value ?? '').trim();
+  const m = /^(\d+)[kK]$/.exec(s);
+  const n = m ? Number(m[1]) * 1024 : Number(s);
+  if (!s || !Number.isInteger(n) || n < 1) throw new Error(`--ctx must be a positive integer or Nk (got "${value}")`);
+  return n;
+}
+
+/** Largest known model context for an endpoint from broker discovery and/or models.json, else null. */
+export function knownEndpointContext(ep, discoveredEp = null) {
+  const ctxs = [];
+  for (const m of discoveredEp?.models || []) if (Number.isFinite(m?.ctx) && m.ctx > 0) ctxs.push(m.ctx);
+  for (const m of Object.values(ep?.models || {})) if (Number.isFinite(m?.ctx) && m.ctx > 0) ctxs.push(m.ctx);
+  return ctxs.length ? Math.max(...ctxs) : null;
+}
+
+/**
+ * Best-effort probe of a llama.cpp endpoint's largest known context (for `local add/set --workers` when the broker
+ * hasn't checked it yet). Returns null when unreachable or for non-llama.cpp types (adapters come in a later step).
+ */
+export async function probeEndpointContext(url, { type = 'llama.cpp', key = null, fetch: get = globalThis.fetch, timeoutMs = 3000 } = {}) {
+  if (type !== 'llama.cpp') return null;
+  const base = trimUrl(url);
+  const headers = key ? { authorization: `Bearer ${key}` } : {};
+  const fetchJson = async (u) => {
+    const r = await get(u, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) return null;
+    return r.json();
+  };
+  try {
+    const j = await fetchJson(`${base}/v1/models`);
+    const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : [];
+    const ctxs = [];
+    for (const m of list) {
+      const id = m.id ?? m.model ?? m.name;
+      if (!id) continue;
+      let ctx = null;
+      if (isLoaded(m)) {
+        const p = await fetchJson(`${base}/props?model=${encodeURIComponent(id)}`).catch(() => null);
+        ctx = propsCtx(p);
+      }
+      ctx ??= argsCtx(m.status?.args) ?? m.meta?.n_ctx ?? null;
+      if (Number.isFinite(ctx) && ctx > 0) ctxs.push(ctx);
+    }
+    return ctxs.length ? Math.max(...ctxs) : null;
+  } catch { return null; }
+}
+
 /** Text a model wrote, without thinking it put in the answer itself (`<think>…</think>`). */
 export const stripThink = (s) => String(s ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/^[\s\S]*<\/think>/, '').trim();
 
@@ -124,7 +220,7 @@ function usageOf(j, into) {
  * @param {() => object} o.config  models.json (the `local` part is read on every check and call)
  * @param {typeof fetch} [o.fetch]
  */
-export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000, catalogueDir = decisions.CATALOGUE_DIR }) {
+export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000, catalogueDir = decisions.CATALOGUE_DIR, secret = getSecret }) {
   /** name → {up, checkedAt, error, models, busy, waiters, ctx} */
   const states = new Map();
   let seq = 0, timer = null;
@@ -154,7 +250,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     if (!r.ok) throw new Error(`HTTP ${r.status} from ${url}`);
     return r.json();
   }
-  const auth = (ep) => (ep.key ? { authorization: `Bearer ${ep.key}` } : {});
+  const keyOf = (ep) => secret(ep.name) || ep.key || null;
+  const auth = (ep) => { const k = keyOf(ep); return k ? { authorization: `Bearer ${k}` } : {}; };
 
   /** Discovery and health in one: `/v1/models` within the timeout means up; loaded models' context from `/props`. */
   async function check(ep) {
@@ -235,7 +332,9 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const st = stateOf(ep.name);
     const ids = st.models.map(m => m.id);
     const kind = ids.filter(id => jobAllows(ep, job, id));
-    const prefs = Array.isArray(ep.jobs[job]) ? ep.jobs[job].filter(id => ids.includes(id)) : job === 'decision' ? decisions.decisionOrder(kind) : kind;
+    const prefs = Array.isArray(ep.jobs[job])
+      ? [...ep.jobs[job].filter(id => kind.includes(id)), ...kind.filter(id => !ep.jobs[job].includes(id))]
+      : job === 'decision' ? decisions.decisionOrder(kind) : kind;
     return prefs.map(id => st.models.find(m => m.id === id)).filter(m => m.loaded || ep.models[m.id]?.load === true);
   }
 
@@ -547,7 +646,8 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       endpoints: endpoints().map(ep => {
         const st = stateOf(ep.name);
         return {
-          name: ep.name, url: ep.url, up: st.up, paused: paused(ep.name), checked_at: st.checkedAt ? new Date(st.checkedAt).toISOString() : null,
+          name: ep.name, url: ep.url, type: ep.type, workers: ep.workers, key_set: Boolean(keyOf(ep)),
+          up: st.up, paused: paused(ep.name), checked_at: st.checkedAt ? new Date(st.checkedAt).toISOString() : null,
           error: st.error, busy: st.busy, queued: st.waiters.length, worker: workersOf()[ep.name] ?? null,
           models: st.models.map(m => ({ ...m, tier: Number.isInteger(ep.models[m.id]?.tier) ? ep.models[m.id].tier : defaultLocalTier(m.id), load: ep.models[m.id]?.load === true, jobs: JOBS.filter(j => jobAllows(ep, j, m.id)) })),
         };
@@ -598,7 +698,10 @@ export function listText(r) {
   const lines = [];
   for (const e of r.endpoints) {
     const state = e.paused ? 'paused' : e.up ? 'up' : e.up === false ? `down${e.error ? ` (${e.error})` : ''}` : 'not checked yet';
-    lines.push(`${e.name}  ${e.url}  ${state}${e.busy ? `  busy, ${e.queued} queued` : ''}${e.worker ? `  worker: ${e.worker}` : ''}`);
+    const type = e.type && e.type !== 'llama.cpp' ? `  [${e.type}]` : '';
+    const workers = e.workers && e.workers > 1 ? `  workers: ${e.workers}` : '';
+    const key = e.key_set ? '  key set' : '';
+    lines.push(`${e.name}  ${e.url}${type}  ${state}${e.busy ? `  busy, ${e.queued} queued` : ''}${e.worker ? `  worker: ${e.worker}` : ''}${workers}${key}`);
     for (const m of e.models) lines.push(`  ${m.id.padEnd(30)} ${m.loaded ? 'loaded  ' : 'unloaded'}  ctx ${m.ctx ? `${Math.round(m.ctx / 1024)}k` : '?'}${m.tier != null ? `  tier ${m.tier}` : ''}${m.load ? '  load: true' : ''}  jobs: ${m.jobs.join(',') || '-'}`);
     if (e.up && !e.models.length) lines.push('  (no models listed)');
   }
