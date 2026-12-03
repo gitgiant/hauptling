@@ -1344,3 +1344,33 @@ Grilled with the user. Goal: run more work on local hardware across several host
     - `openai`: `/v1/models` for health and ids union configured `ep.models`, all treated as `loaded: true` with context taken only from config (`local model ... --ctx`); `load` is a no-op and `unload` reports `supported: false`.
     - `chat_template_kwargs: { enable_thinking }` is sent only for `llama.cpp` endpoints so strict OpenAI-compatible servers do not reject unknown fields; `probeEndpointContext` delegates to `adapterFor(type)` so `local add/set --workers` also discovers context on `ollama` and `lmstudio`.
 - **Unverified live:** `local add`/`set`/`model`/`rm` against a running broker and real llama.cpp endpoint with `--key-stdin`, verifying `secrets.json` mode 600, `local list` showing `key set`, and live broker refresh without restart; real Ollama, LM Studio (v1/v0), and generic OpenAI endpoints for discovery, on-demand load/unload, and pi worker chat through `/local/<endpoint>/v1`.
+
+## Host stats and satellite roles (2026-12-03)
+
+Grilled with the user. All three machines run Hauptling: the hub `shittylappy` (WSL), plus `desktop` and `old`, which also serve llama.cpp. They join as satellites (`hub token`, `satellite join`).
+
+- **Collection:** each satellite samples its stats every 5 s and sends them to the hub in a batch, separate from the 30 s heartbeat. The hub samples itself the same way.
+  - **Stats:**
+    - CPU %, GPU %, memory %, VRAM %.
+    - CPU and GPU temperatures. CPU temperature shows as n/a where it can't be read, e.g. inside WSL.
+  - **LLM throughput:** prompt and generation tokens/s, slots busy/total, queue depth and the loaded model. These come from llama.cpp `/slots` and `/props` on the host, or the endpoint adapter, plus Hauptling's call log.
+  - **GPU detail:** power draw vs limit, clocks, and the throttle reason (thermal or power cap), from `nvidia-smi`.
+  - **Disk and swap:** free space on the model and Docker drives, and swap/pagefile in use.
+  - **Network:** Tailscale direct vs relay, round-trip time to the hub, uptime, and the last sleep/wake.
+  - **History:** 1 h at 5 s resolution in memory, 24 h at 1 min in SQLite, and 7 days at 5 min. Older samples are pruned.
+- **Roles:** `local`, `agents`, `mixed`, `idle`, decided automatically unless pinned.
+  - **When local is busy:** a host serving a loaded worker model that is busy is `local` and takes no Docker workers.
+  - **When local goes idle:** after 10 min with no local work queued or running on it, it is available for agents.
+  - **When local work returns:** the host stops taking new agents, and returns to `local` once its agents finish.
+  - **Pinning:** `hauptling satellite role HOST local|agents|mixed|auto`, or the host menu.
+  - **Running work:** a role change never interrupts it.
+  - **Interaction with the local-endpoints plan:** placement for Docker workers and for local worker slots both read the role.
+- **Where it shows:**
+  - **Host switcher:** the header CPU/Mem chip becomes a host switcher. Each host gets one compact row: name, role badge, CPU/GPU/Mem/VRAM % with sparklines, and its hottest temperature.
+  - **Host info:** clicking a host opens Host info for that host. It shows gauges, 1 h and 24 h graphs, the extra stats, and role pin buttons.
+  - **Hosts panel table:** gains the role and the same % columns.
+  - **The Claude Code mod band (`/h`):** one line per host.
+- **Build order**, after the local-endpoints plan:
+  1. Stats reporting and history.
+  2. Roles and auto-shift.
+  3. Host menu UI and the band.
