@@ -62,7 +62,6 @@ const ROTATE_PREAMBLE = `You were restarted fresh to keep your context small. Fi
 const UNPARK_PREAMBLE = 'You were parked after your report (your container was removed to free its slot) and are back because you are needed again; continue from the current state of the branch and working tree.';
 const UNPAUSE_PREAMBLE = 'You were paused mid-task, and your container was removed to free its slot; you are unpaused now. Check your working tree for unfinished work (an interrupted command or edit) and continue. If you were waiting for an answer to a question, keep waiting: end your turn.';
 const UNPARK_PROMPT = 'You were parked after your report and are back because new mail arrived for you (it comes with this message). Continue from the current state of the branch and working tree.';
-const QUOTA_PARK = 'usage limit: ';
 /** Paths added to every clone's .git/info/exclude: Hauptling's own files and caches tools write into the clone. */
 // node_modules/: prepare installs dependencies into the clone (vendors.mjs installDeps); a repo that doesn't ignore it must not get it committed.
 export const CLONE_EXCLUDES = ['.hauptling/', '.pnpm-store/', 'node_modules/'];
@@ -1195,11 +1194,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const activeOf = (d, except = null) => db.prepare(`SELECT id FROM agents WHERE delegator = ? AND ${notIn} AND (${inActive} OR (${A.sql.queued()} AND host != 'hub'))`).all(d, ids(except)).map(r => r.id);
 
   /**
-   * Starts queued agents while the delegator is under its limit (agents on every host count): each goes to the
-   * first host from `placements`. On the hub: a slot free for its vendor, the hub under `maxWorkers`, and on the
-   * API key or on a plan that isn't at 100% (below the headroom threshold if the rotation chose the vendor),
-   * else it waits for the reset. On a satellite: a `spawn` command. When only paused workers are in the way,
-   * they are parked (`giveWay`).
+   * Starts queued agents while the delegator is under its limit (agents on every host count; rework unparks skip
+   * `max_agents`, PRD "Rework skips max_agents"): each goes to the first host from `placements`. On the hub: a slot
+   * free for its vendor, the hub under `maxWorkers`, and on the API key or on a plan that isn't at 100% (below the
+   * headroom threshold if the rotation chose the vendor), else it waits for the reset. On a satellite: a `spawn`
+   * command. When only paused workers are in the way, they are parked (`giveWay`).
    */
   async function startQueued(d, { rescore = false } = {}) {
     const started = [];
@@ -1213,11 +1212,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (;;) {
       const next = tx(db, () => {
         const drow = delegatorRow(d);
-        if (activeOf(d).length >= drow.max_agents) return null;
+        const atCap = activeOf(d).length >= drow.max_agents;
         let a, place;
         const room = goalEngine.room(d); // a goal's point caps (PRD "Software Factory" part 4, Budget)
         // Unparking agents first: they were reported work that is needed again (PRD "Parking").
         for (const q of db.prepare(`SELECT * FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' ORDER BY ${A.sql.queueOrder()}`).all(d)) {
+          if (atCap && !A.reworkUnpark(q)) continue;
           if (goalEngine.pointsCapped(q, room)) {
             const moved = !rescore || headroomGated(q) ? pointsRevendor(q, room, drow, hubGpu) : null;
             if (moved) { ({ a, place } = moved); break; }
@@ -1511,7 +1511,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   // ---------- giving way (PRD "Paused workers give way") ----------
   /** Could queued agent `a` start if the agents in `gone` held nothing? */
   function fitsWithout(a, drow, hubGpu, gone, bestOnly) {
-    if (activeOf(a.delegator, gone).length >= drow.max_agents || goalEngine.pointsCapped(a)) return false;
+    if ((!A.reworkUnpark(a) && activeOf(a.delegator, gone).length >= drow.max_agents) || goalEngine.pointsCapped(a)) return false;
     const rank = queuedRank(a);
     if (rank?.chosen?.resetWait) return false;
     const where = a.want_host || drow.host;
@@ -1583,8 +1583,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   function blockerNote(a) {
     if (!A.queued(a) || a.host !== 'hub') return null;
     const drow = delegatorRow(a.delegator);
-    const active = activeOf(a.delegator);
-    if (active.length >= drow.max_agents) return `waiting: ${a.delegator} is at max_agents ${drow.max_agents} (busy: ${active.join(', ')})`;
+    if (!A.reworkUnpark(a)) {
+      const active = activeOf(a.delegator);
+      if (active.length >= drow.max_agents) return `waiting: ${a.delegator} is at max_agents ${drow.max_agents} (busy: ${active.join(', ')})`;
+    }
     const gNote = goalEngine.blockerNote(a);
     if (gNote) return gNote;
     const pin = a.unpark ? 'hub' : a.want_host || drow.host;
@@ -2747,7 +2749,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // A goal's planner reads the latest base each time it is woken (PRD "Software Factory" part 4).
     if (a.role === 'plan' && !newClone) await clone.checkout(a, a.base).catch(e => log(`unpark ${a.id}: moving to the latest base failed: ${e.message}`));
     const restored = a.session_id ? await Promise.resolve(host.restoreSession?.({ slot: a.slot, vendor: a.vendor, id: a.id, billing: a.billing })).catch(e => { log(`unpark ${a.id}: restoring the session failed: ${e.message}`); return []; }) || [] : [];
-    const quota = a.unpark?.startsWith(QUOTA_PARK) ? a.unpark.slice(QUOTA_PARK.length) : null;
+    const quota = a.unpark?.startsWith(A.QUOTA_PARK) ? a.unpark.slice(A.QUOTA_PARK.length) : null;
     let fixWhy = '';
     if (rawFix) try { fixWhy = JSON.parse(rawFix).why || ''; } catch {}
     const why = (a.unpark === A.UNPAUSED && fixWhy) || agentRow(a.id).unpark || 'needed again';
@@ -5941,7 +5943,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const canMove = a.role === 'impl' && await Promise.all([clone.ahead(a), clone.dirty(a, { untracked: true })])
           .then(([ahead, dirty]) => ahead === 0 && !dirty, () => false);
         const auto = canMove ? JSON.stringify({ quota: true, tier, allowTier: true, effort: a.effort }) : null;
-        agents.queue(a.id, { idle: 0, unpark: `${QUOTA_PARK}${why}`, auto });
+        agents.queue(a.id, { idle: 0, unpark: `${A.QUOTA_PARK}${why}`, auto });
         setStatus(a.id, `queued: ${why}`.slice(0, STATUS_MAX));
       }
       emit(a.delegator, a.id, 'parked', `${a.id} parked: ${why}.`, now(), { cause: 'usage-limit', pool, resets_at: reset, retry_at: retry });

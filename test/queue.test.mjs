@@ -27,13 +27,14 @@ const host = () => ({
 });
 
 /** A delegator that runs one agent at a time: the first spawn starts, the rest queue. */
-async function setup(spawns = 4) {
+async function setup(spawns = 4, { slots = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-queue-'));
   const dbPath = join(dir, 'hauptling.db');
   const clones = tempClones();
   const db = openDb(dbPath);
   const h = host();
   const core = createCore({ db, host: h, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(dir, 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone });
+  if (slots) await core.call('slots.set', { slots });
   const { id: delegator } = await core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
   const ids = [];
   for (let i = 0; i < spawns; i++) ids.push((await core.call('spawn', { delegator, brief: `task ${i}`, vendor: 'claude', mode: 'cheapest' })).id);
@@ -113,7 +114,7 @@ test('delegators have independent queues', async () => {
 });
 
 test('an unparking agent goes before a top-priority queued one, paused or reworked included', async () => {
-  const s = await setup();
+  const s = await setup(4, { slots: ['hl-w1'] });
   const [run, a, b, c] = s.ids;
   s.db.prepare("UPDATE agents SET unpark = 'mail arrived', dir = '/hl/work/x' WHERE id = ?").run(c);
   await s.core.call('queue.move', { agent: b, top: true });
@@ -193,4 +194,81 @@ test('board: which cards trade places, the drop side and the keyboard moves', ()
   assert.equal(keyMove(rows, 'a', 'up'), null);
   assert.equal(keyMove(rows, 'a', 'top'), null);
   assert.equal(keyMove(rows, 'r', 'up'), null);
+});
+
+test('rework skips max_agents while new tasks, reviewers, unpaused and quota-parked wait; running rework counts toward the cap', async () => {
+  const s = await setup(2, { slots: ['hl-w1', 'hl-w2', 'hl-w3'] });
+  const [run, newTask] = s.ids;
+  // Additional non-rework queued rows: reviewer round 2, test writer, mid-task unpause, quota park.
+  const review = (await s.core.call('spawn', { delegator: s.delegator, brief: 'rev', vendor: 'claude', mode: 'cheapest' })).id;
+  const unpaused = (await s.core.call('spawn', { delegator: s.delegator, brief: 'unp', vendor: 'claude', mode: 'cheapest' })).id;
+  const quota = (await s.core.call('spawn', { delegator: s.delegator, brief: 'quo', vendor: 'claude', mode: 'cheapest' })).id;
+  const rework = (await s.core.call('spawn', { delegator: s.delegator, brief: 'fix', vendor: 'claude', mode: 'cheapest' })).id;
+  s.db.prepare("UPDATE agents SET role = 'review', unpark = 'review round 2', dir = '/hl/work/rev' WHERE id = ?").run(review);
+  s.db.prepare('UPDATE agents SET unpark = ?, dir = ? WHERE id = ?').run(A.UNPAUSED, '/hl/work/unp', unpaused);
+  s.db.prepare('UPDATE agents SET unpark = ?, dir = ? WHERE id = ?').run(`${A.QUOTA_PARK}5h`, '/hl/work/quo', quota);
+  // Make rework a parked reported worker, then wake it via reply (which queues unpark and calls startQueued).
+  s.db.prepare("UPDATE agents SET state = 'done', container = 'none', dir = '/hl/work/fix' WHERE id = ?").run(rework);
+  await s.core.call('reply', { agent: rework, text: 'fix the failing test' });
+  await settle();
+  assert.equal(s.row(run).state, 'working');
+  assert.equal(s.row(rework).state, 'working', 'rework starts even when delegator is at max_agents');
+  for (const id of [newTask, review, unpaused, quota]) assert.equal(s.row(id).state, 'queued', `${id} still waits for max_agents`);
+
+  // Killing the original worker still leaves running rework counting toward max_agents (1 >= 1).
+  await s.finish(run);
+  assert.equal(s.row(rework).state, 'working');
+  for (const id of [newTask, review, unpaused, quota]) assert.equal(s.row(id).state, 'queued', `${id} waits while running rework fills max_agents`);
+
+  // Once rework finishes, delegator is under max_agents and the next queued unparking/new agent starts.
+  await s.finish(rework);
+  assert.equal(s.row(review).state, 'working', 'next queued agent starts once under max_agents');
+  assert.equal(s.row(newTask).state, 'queued');
+  s.done();
+});
+
+test('rework blocked by a busy vendor slot stays queued ahead of new tasks, never blames max_agents, and starts when a slot frees', async () => {
+  const s = await setup(3, { slots: ['hl-w1'] });
+  const [run, newTask, rework] = s.ids;
+  s.db.prepare("UPDATE agents SET unpark = 'gate failed', dir = '/hl/work/fix' WHERE id = ?").run(rework);
+  assert.deepEqual(await s.order(), [rework, newTask], 'rework stays ahead of new tasks');
+
+  const dash = createDashboard({ db: s.db, dbPath: s.dbPath, core: s.core, host: s.h });
+  const cookie = `hl_dash=${dashToken(s.db)}`;
+  const res = { body: '', writeHead() {}, end(x) { this.body += x ?? ''; } };
+  await dash.handle({ method: 'GET', headers: { host: '127.0.0.1:47800', cookie }, socket: { localAddress: '127.0.0.1' }, on() {} }, res, new URL('/dash/board', 'http://x'));
+  const board = JSON.parse(res.body);
+  const byId = (id) => board.agents.find(x => x.id === id);
+  assert.doesNotMatch(byId(rework).blocker || '', /max_agents/, 'rework never says it waits for max_agents');
+  assert.match(byId(rework).blocker || '', /waiting for a free claude slot/);
+  assert.match(byId(newTask).blocker || '', /is at max_agents 1/);
+
+  // Adding a second slot lets rework start immediately via startQueued even though run is still active (at max_agents 1).
+  await s.core.call('slots.set', { slots: ['hl-w1', 'hl-w2'] });
+  await s.core.startQueued(s.delegator);
+  await settle();
+  assert.equal(s.row(rework).state, 'working');
+  assert.equal(s.row(newTask).state, 'queued');
+  s.done();
+});
+
+test('a paused worker gives way its vendor slot to rework even when the delegator is at max_agents', async () => {
+  const s = await setup(1, { slots: ['hl-w1', 'hl-w2'] });
+  const [run] = s.ids;
+  // Another delegator holds the second claude slot, paused and frozen.
+  const { id: other } = await s.core.call('delegator.start', { repo: 'gitgiant/other', max: 1 });
+  const { id: frozen } = await s.core.call('spawn', { delegator: other, brief: 'hold slot', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  s.h.pauseWorker = async () => {};
+  await s.core.call('pause', { agent: frozen });
+  assert.ok(A.frozen(s.row(frozen)));
+
+  // Rework on the first delegator (which is at max_agents 1 because of `run`) needs a claude slot.
+  const { id: rework } = await s.core.call('spawn', { delegator: s.delegator, brief: 'fix', vendor: 'claude', mode: 'cheapest' });
+  s.db.prepare("UPDATE agents SET state = 'done', container = 'none', dir = '/hl/work/fix' WHERE id = ?").run(rework);
+  await s.core.call('reply', { agent: rework, text: 'merge conflict' });
+  await settle();
+  assert.equal(s.row(rework).state, 'working', 'rework takes the slot after frozen gives way');
+  assert.ok(A.gaveWay(s.row(frozen)), 'frozen worker gave way to rework');
+  s.done();
 });
