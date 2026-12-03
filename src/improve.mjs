@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SESSION_ROOTS, sessionFilesIn } from './sessions.mjs';
+import { createSerialReadTracker } from './pi/worker.mjs';
 
 /*
  * Self-improvement loop, part A (PRD "Self-improvement loop"): the data layer. When an agent ends, its raw vendor
@@ -157,6 +158,8 @@ function derive(t, call) {
   } else if (call.kind === 'read') {
     const p = a.file_path ?? a.path ?? a.notebook_path;
     call.read = p ? { path: relPath(p, cwd), whole: a.offset == null && a.limit == null && a.pages == null } : null;
+  } else if (t.vendor === 'local' && call.name === 'read_many' && Array.isArray(a.reads)) {
+    call.readPaths = a.reads.map(r => relPath(r?.path, cwd)).filter(Boolean);
   } else if (call.kind === 'edit' || call.kind === 'write') {
     const p = a.file_path ?? a.path ?? a.notebook_path;
     call.edits = p ? [relPath(p, cwd)] : patchFiles(a.input ?? a.patch ?? '', cwd);
@@ -419,9 +422,24 @@ export function mainFiles(dir, vendor) {
 }
 
 /** A kept transcript dir → Transcript (its sessions merged), or null when it holds none. Reads files. */
-export function loadTranscript(dir, vendor) {
-  if (!dir || !existsSync(dir) || !['claude', 'codex', 'local'].includes(vendor)) return null;
-  const list = mainFiles(dir, vendor).map(f => parseTranscript(vendor, readFileSync(join(dir, f), 'utf8')));
+export function loadTranscript(dir, vendor, { liveFile = null } = {}) {
+  if (!['claude', 'codex', 'local'].includes(vendor)) return null;
+  const files = dir && existsSync(dir) ? mainFiles(dir, vendor).map(f => join(dir, f)) : [];
+  if (liveFile) files.push(liveFile);
+  const list = files.flatMap(f => {
+    try { return [parseTranscript(vendor, readFileSync(f, 'utf8'))]; }
+    catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+  });
+  if (vendor === 'local') {
+    // A session can be present in the slot, in a parked copy, and in the archive.
+    const sessions = new Map();
+    for (const t of list) {
+      const key = t.sessionId || t;
+      const previous = sessions.get(key);
+      if (!previous || t.turns.length >= previous.turns.length) sessions.set(key, t);
+    }
+    return sessions.size ? mergeTranscripts(vendor, [...sessions.values()]) : null;
+  }
   return list.length ? mergeTranscripts(vendor, list) : null;
 }
 
@@ -433,6 +451,31 @@ export function callsByTurn(t) {
   for (const c of t.tools) if (c.turn != null) out[c.turn]?.push(c);
   return out;
 }
+
+/** Turns through each report, plus work since the last report, and the longest run of serial read turns. */
+export function localTurnStats(t, reports) {
+  const rounds = [];
+  const times = t.turns.map(u => Date.parse(u.at)).filter(Number.isFinite).sort((a, b) => a - b);
+  let turn = 0;
+  for (const { at } of reports) {
+    const start = turn;
+    const cutoff = Date.parse(at);
+    while (turn < times.length && times[turn] <= cutoff) turn++;
+    rounds.push(turn - start);
+  }
+  if (turn < t.turns.length || !rounds.length) rounds.push(t.turns.length - turn);
+  const tracker = createSerialReadTracker({ limit: Infinity });
+  let streak = 0;
+  for (const calls of callsByTurn(t)) {
+    tracker.onTurnEnd(calls.map(c => ({ toolName: c.name, input: c.args })));
+    streak = Math.max(streak, tracker.streak);
+  }
+  return { rounds, streak };
+}
+
+export const localReports = (db, id) => db.prepare(
+  "SELECT at FROM events WHERE agent = ? AND kind = 'report' ORDER BY at, id"
+).all(id);
 
 /** Per-turn measures; all null when the transcript has no usage data (but `big_outputs`, which needs none). */
 function turnMetrics(t) {
@@ -512,7 +555,10 @@ export function transcriptMetrics(t) {
       if (!c.edits.length) readSince.clear();
       for (const p of c.edits) readSince.delete(p);
     }
-    if (c.read?.path) { if (readSince.has(c.read.path)) rereads++; readSince.add(c.read.path); }
+    for (const p of c.readPaths ?? (c.read?.path ? [c.read.path] : [])) {
+      if (readSince.has(p)) rereads++;
+      readSince.add(p);
+    }
     if (c.command && !c.edits) {
       const key = c.command.replace(/\s+/g, ' ').trim();
       if (ranSince.has(key)) repeats++;
@@ -672,6 +718,7 @@ export function measure(db, a, t, { lints = [], facts = null, at = new Date().to
     ...f,
     tools: JSON.stringify(tm.tools || {}),
     has_transcript: t ? 1 : 0,
+    local_turn_stats: t && a.vendor === 'local' ? JSON.stringify(localTurnStats(t, localReports(db, a.id))) : null,
   };
   const hits = t ? runLints(lints, t, a.role || a.kind, log) : [];
   const history = db.prepare(`SELECT * FROM agent_metrics WHERE role IS ? AND model IS ? AND agent != ? AND ended_at <= ? ORDER BY ended_at DESC LIMIT ?`)

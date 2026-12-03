@@ -90,7 +90,9 @@ export function brokerHandler({ core, hub, dash, local = null, adminToken, log =
       if (m[1].startsWith('local.')) {
         if (who.role !== 'admin') return send(403, { error: `${m[1]} is for the host CLI` });
         if (!local) throw new Error('Local models are served by the hub, not a satellite');
-        return send(200, { ok: true, result: (await local.api(m[1], raw ? JSON.parse(raw) : {})) ?? null });
+        const args = raw ? JSON.parse(raw) : {};
+        const result = m[1] === 'local.stats' ? await core.call(m[1], args, who) : await local.api(m[1], args);
+        return send(200, { ok: true, result: result ?? null });
       }
       const result = await core.call(m[1], raw ? JSON.parse(raw) : {}, who);
       send(200, { ok: true, result: result ?? null });

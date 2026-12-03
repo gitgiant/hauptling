@@ -942,9 +942,28 @@ function select(wanted) {
   if (!a) return;
   renderBoard(state.board);
   const el = $('#detail');
-  put(el, h('div', { class: 'dhead' }), h('nav', { class: 'subtabs' }), h('div', { class: 'body' }));
+  put(el, h('div', { class: 'dhead' }), localStatsLine(a), h('nav', { class: 'subtabs' }), h('div', { class: 'body' }));
   renderDetailHead(a, el);
   renderSub(el, a);
+}
+
+async function refreshLocalStats(line) {
+  if (!line) return;
+  try {
+    const data = await api.get(`/dash/agent/${encodeURIComponent(line.dataset.agent)}/local-stats`);
+    line.textContent = data.line ?? '';
+    line.hidden = !data.line;
+  } catch (e) {
+    line.textContent = `Local stats unavailable (${e.message})`;
+    line.hidden = false;
+  }
+}
+
+function localStatsLine(a) {
+  if (a.vendor !== 'local') return null;
+  const line = h('p', { class: 'resets local-stats', 'data-agent': a.id, hidden: true });
+  refreshLocalStats(line);
+  return line;
 }
 
 function renderDetailHead(a, el) {
@@ -1566,7 +1585,7 @@ async function loadHistory() {
             h('span', { class: 'mono', text: a.repo }),
             a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', text: `PR #${a.pr_number}` }) : null,
             h('span', { text: `ended ${clock(a.updated_at)}` })),
-          a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null));
+          a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null), localStatsLine(a));
         try { det.append(...timelineView(await api.get(`/dash/agent/${encodeURIComponent(a.id)}/events`)).filter(Boolean)); } catch (e) { det.append(h('p', { class: 'empty', text: e.message })); }
       };
       return el;
@@ -1686,7 +1705,12 @@ $('#db-query textarea').addEventListener('keydown', (e) => { if (e.key === 'Ente
 // ---------- start ----------
 renderUpdate();
 if (!state.board) renderGpu(); // ⋯ holds theme and report: there before the first board arrives
-setInterval(() => { if (state.board && state.view === 'board') renderBoard(state.board); }, 30e3); // elapsed times
+setInterval(() => {
+  if (state.board && state.view === 'board') {
+    renderBoard(state.board);
+    refreshLocalStats($('#detail > .local-stats'));
+  }
+}, 30e3); // elapsed times
 setInterval(() => { tickWheels(document); tickCountdowns(document); }, 1000); // seconds in a start step & live reset countdowns
 const hash = location.hash.slice(1);
 connect();

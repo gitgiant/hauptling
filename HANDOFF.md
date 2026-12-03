@@ -8,7 +8,7 @@
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Start progress, favicon.
 - Browser, controls: Queue priority, Update from the dashboard, Unstick, gate/automerge, host gate chip, Usage refresh, Sign in/out, Disabling a vendor.
-- Browser, other: Several hosts part 3, Delegators on the dashboard, Typing feels instant, Web terminal size, Scrollback, Parking screen.
+- Browser, other: Several hosts part 3, Delegators on the dashboard, Typing feels instant, Web terminal size, Scrollback, Parking screen, Local worker stats.
 - Real TUIs/Docker: Parking, Paused workers give way, Starts never stay stuck, Standing checks, No stuck agents, lifecycle controls.
 - Real TUIs: vendor autonomy and agy Claude models (no such agy worker run), Slots per vendor, `--effort`, Codex `mcp_servers={}`, API keys.
 - Real jobs: Tests scale with the host, test restart adoption, Watchdog, GPU `pause --now`/VRAM wait, Host tests in the gate.

@@ -68,6 +68,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   models prefer [cheap|balanced|best]      show or set the highest tier workers may use (spawn --allow-tier overrides)
   local add NAME URL | local rm NAME       a llama.cpp endpoint (OpenAI-compatible; e.g. desktop http://desktop:9931)
   local list | local test [ENDPOINT]       endpoints (up/down/paused), models with context and loaded state; a tiny call's latency
+  local stats [--since D]                 per-task local worker metrics and medians before and after the pi harness
   local pause|unpause [ENDPOINT] | local set JOB on|off   paused/off: jobs take their fallback (JOB: triage, summary, decide, decision, digest, worker)
   local decisions | local calibrate [--question Q] [--target 0.9]   decision questions: calls, labels, threshold or advisory; fit thresholds
   local label ID yes|no|OPTION|LEVEL       ground truth for a logged decision answer (its id from decide's output)
@@ -401,6 +402,10 @@ async function main() {
     }
     case 'local': {
       const [sub, a, b] = args._;
+      if (sub === 'stats') {
+        const { localStatsText } = await import('../src/local-stats.mjs');
+        return out(localStatsText(await call('local.stats', { since: args.since })));
+      }
       const L = await import('../src/local.mjs');
       if (sub === 'add' || sub === 'rm') {
         const { setLocalEndpoint } = await import('../src/models.mjs');
@@ -437,7 +442,7 @@ async function main() {
         const r = await call('local.label', { id: Number(a), truth: b });
         return out(`${r.question} v${r.version} #${r.id}: answered ${r.answer}, labelled ${r.truth}.`);
       }
-      throw new Error('local add NAME URL | local rm NAME | local list | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
+      throw new Error('local add NAME URL | local rm NAME | local list | local stats [--since D] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
     }
     case 'vendor': {
       const [what, vendor] = args._;

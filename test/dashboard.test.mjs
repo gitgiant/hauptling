@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
 import { openDb } from '../src/db.mjs';
@@ -90,6 +90,25 @@ test('dashboard links to a public SVG favicon and serves it at the default URL',
   assert.equal(fallback.code, 200);
   assert.equal(fallback.headers['content-type'], 'image/svg+xml');
   assert.equal(fallback.body, icon.body);
+});
+
+test('dashboard shows the selected local task’s live statistics and the broker filters by creation date', async (t) => {
+  const s = await setup();
+  t.after(s.done);
+  const dir = mkdtempSync(join(tmpdir(), 'hl-local-transcript-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sid = '01a236c4-8ef8-7322-a50e-07f9274ed3b2';
+  copyFileSync(new URL('./fixtures/transcripts/pi-session.jsonl', import.meta.url), join(dir, `session_${sid}.jsonl`));
+  s.host.transcriptSources = () => [{ dir }];
+  const url = `/dash/agent/${s.id}/local-stats`;
+  assert.deepEqual((await s.req(url)).json, { line: null });
+  s.db.prepare("UPDATE agents SET vendor = 'local', session_id = ?, state = 'working', created_at = ? WHERE id = ?")
+    .run(sid, '2026-12-02T12:39:40.000Z', s.id);
+  const { line } = (await s.req(url)).json;
+  assert.match(line, /turns\/round 3 .*input tokens 600 cached \/ 5,400 uncached · peak context tokens 3,000/);
+  assert.deepEqual((await s.core.call('local.stats', { since: '2026-12-02' })).tasks.map(task => task.id), [s.id]);
+  assert.deepEqual((await s.core.call('local.stats', { since: '2026-12-03' })).tasks, []);
+  await assert.rejects(s.core.call('local.stats', { since: 'tomorrow' }), /--since: not a date/);
 });
 
 test('dashboard lifecycle actions require POST and show the paused headline', async () => {
