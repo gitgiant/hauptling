@@ -1,7 +1,7 @@
 # Handoff — 2026-12-04
 
 ## State
-- Image `d6fa65de354f` / broker #243 (hub); `old` runs older code.
+- Image `c8c4ce0d5524` / broker #247 (hub); `old` runs older code.
 - Skill changes wait for `setup --no-host --no-login`; pending restart for Codex rules/lint.
 - Plain `setup` (host status lines) and `host-tests allow gitgiant/hauptling` remain pending; egress restarts stay 0.
 
@@ -14,8 +14,8 @@
 ## Open
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`; discard main MCP edits, then sync.
 - Rebaser can fail locking `.git/config`; mail the implementer if it idles.
-- `old` has an outdated codex quota row and queued task; hub manual 0% quota row is harmless.
-- Broker log: `decide …: table decision_calls has no column named state` (200+ times); schema migration missing, not queued.
+- `old` accepts codex spawns (3 slots free) but never starts them; respawn with `--host hub`. Hub manual 0% quota row is harmless.
+- Desktop local endpoint (Qwen) hung 2026-12-04 ~05:00 UTC: `local test desktop` timed out; local workers sat 2 h at Working.
 - Local Qwen workers can loop for hours re-writing a file that never lands; check `git status` in the clone.
 
 ## This machine
