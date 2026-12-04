@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import { openDb } from '../src/db.mjs';
 import * as keyStore from '../src/keys.mjs';

@@ -37,7 +37,10 @@ function fakeHost() {
     attachArgv: (u, s) => ['wsl.exe', '-u', u, 'tmux', 'attach', '-t', s],
     // The local repo: its branches are where the workers pushed them (`tip`: the clones' origin), `main` is checked out.
     tip: () => null,
-    async hostGit(repo, args) { return args?.[1]?.startsWith('refs/heads/') ? this.tip(args[1].slice('refs/heads/'.length)) : 'main'; },
+    async hostGit(repo, args) {
+      if (args[0] === 'show' && args[1]?.endsWith(':hauptling.json')) return JSON.stringify({ reportNeedsTest: false });
+      return args[1]?.startsWith('refs/heads/') ? this.tip(args[1].slice('refs/heads/'.length)) : 'main';
+    },
   };
 }
 
@@ -950,7 +953,8 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
 
   // Local repo, gate off: merges like `hauptling merge`.
   ctx = setup();
-  ctx.host.hostGit = async (repo, args) => (args[0] === 'status' ? '' : args[1]?.startsWith('refs/heads/') ? ctx.clones.tip(args[1].slice('refs/heads/'.length)) : 'main');
+  const localGit = ctx.host.hostGit.bind(ctx.host);
+  ctx.host.hostGit = async (repo, args) => args[0] === 'status' ? '' : localGit(repo, args);
   const { id: d3 } = await ctx.core.call('delegator.start', { repo: '/tmp/demo', gate: false });
   const a3 = await spawnReport(ctx, d3);
   assert.equal(state(ctx.db, a3), 'merged');
