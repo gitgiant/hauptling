@@ -125,6 +125,8 @@ test('extractConflictHunks and buildRebaseBrief include hunks, both PR descripti
   assert.match(brief, /PR #41: Refactor app/);
   assert.match(brief, /Kept sync API/);
   assert.match(brief, /node --test \{selector\}/);
+  assert.match(brief, /Then run the affected tests on the resulting HEAD; earlier test results do not count after a conflict resolution/);
+  assert.match(brief, /Include the tested HEAD SHA in your report/);
   assert.match(brief, /### `src\/app\.mjs`/);
   assert.match(brief, /container tests 1 failed/);
 });

@@ -1,5 +1,10 @@
 # PRD: Hauptling agent delegator
 
+## Rebase workers test the resolved head (2026-12-04)
+
+- **Decided while building:** rebase and rebase-failure follow-up briefs require affected tests after conflict resolution, on the resulting HEAD, and require the tested HEAD SHA in the report. Tests from before resolution do not verify the final tree.
+- **Built:** `buildRebaseBrief` states this sequence; its focused brief test guards both requirements.
+
 ## Local pi early-test nudge (2026-12-04)
 
 - **Decided while building:** after three distinct successful edits to source files without a recognized test command, pi appends a one-shot reminder to run a targeted test file before further edits. A test command resets the count for later work in the session. The tracker is process-local and receives tool results directly.
