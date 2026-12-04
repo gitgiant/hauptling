@@ -86,7 +86,8 @@ export function createClone(io) {
     /** Commits everything uncommitted (new files too). Returns true if there was anything. */
     async commitAll(a, message) {
       if (!(await git(a, ['status', '--porcelain']))) return false;
-      await git(a, ['add', '-A', '--', '.', ':(exclude).hauptling/decisions.md']);
+      await git(a, ['add', '-A']);
+      await git(a, ['rm', '--cached', '-q', '--ignore-unmatch', '--', '.hauptling/decisions.md']);
       await git(a, ['commit', '--quiet', '-m', message]);
       return true;
     },
