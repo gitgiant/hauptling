@@ -11,6 +11,11 @@ Status: design agreed 2026-11-20 (grill-me interview). Phases 1 and 2 done (deci
 - **Decided while building:** the pi bash wrapper blocks `git push` and unscoped `npm test` / `node --test` commands before invoking hooks. Scoped test-file commands stay allowed; the merge gate owns the full suite.
 - **Unverified live:** requires `hauptling image` and `hauptling broker restart`; then check the local pi tool's blocked reason for bare push and full-suite commands.
 
+## Local pi worker turn checkpoint (2026-12-04)
+
+- **Decided while building:** inject one checkpoint at 80% of the configured per-round `localTurns` budget. It reminds the worker to verify every brief requirement, run targeted tests early, and commit/report partial work before the cap. The count is process-local and resets when pi restarts; the existing broker escalation remains authoritative.
+- **Unverified live:** requires `hauptling image` and `hauptling broker restart`; confirm a local worker receives the checkpoint before `localTurns` and still escalates if it reaches the cap.
+
 Hauptling delegates coding tasks to Claude, Codex and agy (Antigravity CLI) agents running in disposable containers, across any repo.
 
 ## Shape

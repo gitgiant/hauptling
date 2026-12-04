@@ -10,7 +10,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { askUser, submitReport } from '../worker-actions.mjs';
 import {
   ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, createReadTracker, createSerialReadTracker,
-  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput, createTurnBudgetTracker,
+  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput, createTurnBudgetTracker, createTurnCheckpoint,
   unchangedMessage, usagePayload, wrap,
 } from './worker.mjs';
 
@@ -225,6 +225,7 @@ export function hauptlingExtension(pi, {
   const reads = createReadTracker();
   const serialReads = createSerialReadTracker({ hasCodegraph });
   const turnBudgetTracker = createTurnBudgetTracker({ budget: turnBudget });
+  const turnCheckpoint = createTurnCheckpoint(turnBudget || Number(process.env.HAUPTLING_LOCAL_TURNS) || 120);
 
   const raw = (event, ctx, tool = null) => hookRaw({
     event, tool, cwd: ctx?.cwd ?? null, model: ctx?.model?.id ?? null,
@@ -336,12 +337,14 @@ export function hauptlingExtension(pi, {
     turnCalls = [];
     const nudge = serialReads.onTurnEnd(calls);
     const budgetNudge = turnBudgetTracker.onTurnEnd(calls);
-    if (!nudge && !budgetNudge) return undefined;
+    const checkpoint = turnCheckpoint.onTurnEnd();
+    if (!nudge && !budgetNudge && !checkpoint) return undefined;
     return {
       entries: [
         ...(e?.entries || []),
         ...(nudge ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(nudge), display: true }] : []),
         ...(budgetNudge ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(budgetNudge), display: true }] : []),
+        ...(checkpoint ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(checkpoint), display: true }] : []),
       ],
     };
   });
