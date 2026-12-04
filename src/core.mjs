@@ -963,6 +963,7 @@ Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch}; do not push.
+- Record decisions and "Unverified live" steps in \`.hauptling/decisions.md\` or your report. Leave \`PRD.md\` updates to the delegator.
 - Add and run a new acceptance test as each changed behaviour path lands. Assertion edits alone do not count. ${delegatorRow(a.delegator)?.gate ? 'Run focused tests; your report runs the full suite and sends you failures.' : ''}
 - When adding a parallel helper or branch, compare it with sibling functions in this file for auth, cleanup/finally, error handling, and recording.
 - When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.${a.codegraph ? `
@@ -4188,12 +4189,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     kvDel(db, `nudged:${a.id}`);
     kvDel(db, `watch:${a.id}`);
     const outside = ahead ? await outsidePaths(cur).catch(e => { log(`paths ${a.id}: ${e.message}`); return []; }) : [];
+    const touchedPrd = ahead && await clone.files(cur, changeRange(cur), ['PRD.md'])
+      .then(files => files.includes('PRD.md'), e => { log(`PRD diff ${a.id}: ${e.message}`); return false; });
     const guarded = ahead && a.role === 'impl' ? await checkProtected({ ...cur, sha }).catch(e => { log(`protect ${a.id}: ${e.message}`); return null; }) : null;
     if (!guarded) update(a.id, { protected: null });
     markLocalRound(agentRow(a.id));
     agents.report(a.id, { report: body, sha, idle: 0, gate: !ahead ? 'none' : partial ? 'partial' : null, report_status: fields.status, followups: fields.followups.length ? JSON.stringify(fields.followups) : null, questions: null });
     setStatus(a.id, `${partial ? 'partial' : 'done'}: ${a.title}`.slice(0, STATUS_MAX));
-    const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}: ${body}`, `  spent: ${reportSpend(agentRow(a.id))}`];
+    const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}${touchedPrd ? ' (touched PRD.md)' : ''}: ${body}`, `  spent: ${reportSpend(agentRow(a.id))}`];
     if (fixNote) lines.push(`  ${fixNote}`);
     if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);

@@ -1,5 +1,5 @@
 // Mechanical conflicts & cheap rebases (PRD "Software Factory" part 3, PRD "Cheap rebases"):
-// 1) PRD.md merge=union (.gitattributes), lockfiles/regenerate, JS/TS import blocks, repo unionGlobs.
+// 1) PRD.md additions, lockfiles/regenerate, JS/TS import blocks, repo unionGlobs.
 // 2) Real conflict → fresh cheap rebaser (tier 1, local preferred), implementer woken only if rebaser
 //    can't resolve or gate fails twice after its resolution.
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { settle, tempClones } from './clone-fixture.mjs';
 
@@ -98,21 +98,47 @@ test('a PR that conflicts with base is rebased by the broker (clean), pushed and
   assert.ok(s.events().some(e => e.kind === 'merged' && /conflict resolved by union/.test(e.text)));
 });
 
-test('PRD.md both-appended with .gitattributes merge=union → resolved by union, implementer not woken', async () => {
+test('PRD.md additions are kept in rebase order, including Markdown code fences', async () => {
+  const base = '# PRD\n\n## Intro\nBase text.\n';
+  const main = '\n## Feature B\n\n```\nAdded by main.\n```\n';
+  const worker = '\n## Feature A\n\n```\nAdded by branch.\n```\n';
   const s = await setup({
-    seed: { '.gitattributes': 'PRD.md merge=union\n', 'PRD.md': '# PRD\n\n## Intro\nBase text.\n' },
-    mine: { 'PRD.md': '# PRD\n\n## Intro\nBase text.\n\n## Feature A\nAdded by branch.\n' },
-    theirs: { 'PRD.md': '# PRD\n\n## Intro\nBase text.\n\n## Feature B\nAdded by main.\n' },
+    seed: { 'PRD.md': base },
+    mine: { 'PRD.md': base + worker },
+    theirs: { 'PRD.md': base + main },
   });
   await s.core.call('report', { text: 'done' }, s.who);
   await settle(6);
   const content = s.clones.git(s.id, 'show', 'HEAD:PRD.md');
-  assert.match(content, /## Feature A/);
-  assert.match(content, /## Feature B/);
+  assert.equal(content, (base + main + worker).trimEnd());
   assert.deepEqual(s.merged, [s.clones.head(s.id)]);
   assert.equal(s.rebasers().length, 0, 'no rebaser needed');
   assert.notEqual(s.row().state, 'working');
   assert.ok(s.events().some(e => e.kind === 'rebased' && /union/.test(e.text)));
+});
+
+test('PRD.md overlapping edits reach the rebaser even when another hunk has only additions', async () => {
+  const base = '# PRD\n\n## Intro\nBase text.\n\n## Status\n\nReady.\n';
+  const edit = (who) => base.replace('Base text.', `Edited by ${who}.`) + `\nAdded by ${who}.\n`;
+  const attributes = readFileSync(new URL('../.gitattributes', import.meta.url), 'utf8');
+  const s = await setup({
+    seed: { '.gitattributes': attributes, 'PRD.md': base },
+    mine: { 'PRD.md': edit('branch') },
+    theirs: { 'PRD.md': edit('main') },
+  });
+  await s.core.call('report', { text: 'done' }, s.who);
+  await settle(6);
+  const [rb] = s.rebasers();
+  assert.ok(rb, 'overlapping edits are handed to a rebaser');
+  assert.match(rb.brief, /PRD\.md/);
+  assert.match(rb.brief, /Edited by main/);
+  assert.match(rb.brief, /Edited by branch/);
+  assert.equal(s.clones.head(s.id), s.before, 'the failed rebase was aborted');
+  assert.deepEqual(s.merged, []);
+
+  await s.core.call('report', { text: 'conflicting edits', status: 'partial' }, s.whoOf(rb.id));
+  await settle(4);
+  assert.equal(s.row().state, 'working', 'the implementer receives the unresolved conflict');
 });
 
 test('JS/TS import lists both-added → both kept (ours then theirs, deduplicated), implementer not woken', async () => {

@@ -80,6 +80,25 @@ test('a plain report is status done: typed data on [report], gate as before', as
   assert.equal(s.gateJobs().length, 1);
 });
 
+test('a worker PRD.md change is noted on the report line and still advances to the gate', async () => {
+  const s = await setup();
+  s.clones.started(s.id);
+  s.clones.commit(s.id, { 'PRD.md': '# New decision\n' });
+  await s.core.call('report', { text: 'did it' }, s.who);
+  await settle();
+  assert.match(s.events().find(e => e.kind === 'report').text.split('\n')[0], /\(touched PRD\.md\): did it$/);
+  assert.equal(s.gateJobs().length, 1);
+});
+
+test('a PRD.md change only on base is absent from the worker report line', async () => {
+  const s = await setup();
+  s.clones.land({ 'PRD.md': '# Delegator decision\n' });
+  await s.clones.clone.fetch(s.row(), 'main');
+  await s.core.call('report', { text: 'did it' }, s.who);
+  assert.doesNotMatch(s.events().find(e => e.kind === 'report').text, /touched PRD\.md/);
+  await settle();
+});
+
 test('partial: pushed and a PR opened, but no gate and no merge; `merge` refuses it', async () => {
   const s = await setup();
   const r = await s.core.call('report', { text: 'half of it', status: 'partial', followups: ['wire up the CLI'] }, s.who);

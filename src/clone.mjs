@@ -206,8 +206,10 @@ export function createClone(io) {
       }
       return { shas, start: await git(a, ['rev-parse', 'HEAD']) };
     },
-    /** Files changed in `range` (default: the agent's own change). */
-    async files(a, range = changeRange(a)) { return lines(await git(a, ['diff', '--name-only', range])); },
+    /** Files changed in `range` (default: the agent's own change), optionally limited to paths. */
+    async files(a, range = changeRange(a), paths = []) {
+      return lines(await git(a, ['diff', '--name-only', range, '--', ...paths]));
+    },
     /** The files `range` adds (new in it, not changed). */
     async added(a, range = changeRange(a)) { return lines(await git(a, ['diff', '--name-only', '--diff-filter=A', range])); },
     /** All tracked files in the clone. */
