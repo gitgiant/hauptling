@@ -1,4 +1,4 @@
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home } from './util.mjs';
@@ -6,6 +6,7 @@ import { kvGet, kvSet } from './db.mjs';
 import { hasSecret, setSecret } from './secrets.mjs';
 
 const SHIPPED = fileURLToPath(new URL('../models.json', import.meta.url));
+const modelFiles = new Map();
 export const ENDPOINT_TYPES = ['llama.cpp', 'ollama', 'lmstudio', 'openai'];
 
 /** Validates an endpoint type (default `llama.cpp`). */
@@ -34,10 +35,20 @@ function merge(a, b) {
  * Shipped models.json deep-merged with ~/.hauptling/models.json (arrays replace).
  * Migrates any legacy `key` on `local.endpoints[]` into secrets.json (mode 600) and removes it from models.json.
  */
-export function loadModels(override = join(home(), 'models.json'), secrets = join(dirname(override), 'secrets.json')) {
-  const base = JSON.parse(readFileSync(SHIPPED, 'utf8'));
-  if (!existsSync(override)) return base;
-  const user = JSON.parse(readFileSync(override, 'utf8'));
+export function loadModels(override = join(home(), 'models.json'), secrets = join(dirname(override), 'secrets.json'), io = {}) {
+  const read = io.readFileSync || readFileSync;
+  const stat = io.statSync || statSync;
+  let base = modelFiles.get(SHIPPED)?.value;
+  if (!base) {
+    base = JSON.parse(read(SHIPPED, 'utf8'));
+    modelFiles.set(SHIPPED, { value: base });
+  }
+  if (!existsSync(override)) return JSON.parse(JSON.stringify(base));
+  const before = stat(override, { bigint: true });
+  const signature = `${before.mtimeNs ?? BigInt(Math.round(before.mtimeMs * 1e6))}:${before.size}`;
+  const cached = modelFiles.get(override);
+  if (cached?.signature === signature) return merge(base, cached.value);
+  const user = JSON.parse(read(override, 'utf8'));
   if (Array.isArray(user?.local?.endpoints)) {
     let migrated = false;
     for (const ep of user.local.endpoints) {
@@ -50,6 +61,8 @@ export function loadModels(override = join(home(), 'models.json'), secrets = joi
     }
     if (migrated) writeFileSync(override, JSON.stringify(user, null, 2) + '\n');
   }
+  const after = stat(override, { bigint: true });
+  modelFiles.set(override, { signature: `${after.mtimeNs ?? BigInt(Math.round(after.mtimeMs * 1e6))}:${after.size}`, value: user });
   return merge(base, user);
 }
 

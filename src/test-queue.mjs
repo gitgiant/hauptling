@@ -25,6 +25,8 @@ export const errorReport = (job, notes) => ({ id: job.id, sha: job.sha, status: 
 export function views(db) {
   const lineOf = (where) => db.prepare(`SELECT id FROM tests WHERE state = 'queued' AND ${where} ORDER BY created_at, rowid`).all().map(r => r.id);
   const CARD = 'id, sha, state, gpu, on_host, purpose, repo, selector, report, created_at, claimed_at, done_at, attempt, retry_note';
+  const latestContainer = db.prepare(`SELECT ${CARD}, rowid FROM tests WHERE agent = ? AND on_host = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1`);
+  const latestHost = db.prepare(`SELECT ${CARD}, rowid FROM tests WHERE agent = ? AND on_host = 1 ORDER BY created_at DESC, rowid DESC LIMIT 1`);
   return {
     /** Typical run time in seconds for a repo's jobs of this kind and selector: the median of the last 5 finished, or null. */
     expectedSecs(repo, gpu, selector, onHost = 0) {
@@ -53,10 +55,7 @@ export function views(db) {
     /** Queued ids in line order, per queue. */
     lines: () => ({ cpu: lineOf('gpu = 0 AND on_host = 0'), gpu: lineOf('gpu = 1'), host: lineOf('on_host = 1') }),
     /** The agent's latest container job and latest host job (card columns and rowid), each or null. */
-    latest: (agent) => ({
-      container: db.prepare(`SELECT ${CARD}, rowid FROM tests WHERE agent = ? AND on_host = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(agent) ?? null,
-      host: db.prepare(`SELECT ${CARD}, rowid FROM tests WHERE agent = ? AND on_host = 1 ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(agent) ?? null,
-    }),
+    latest: (agent) => ({ container: latestContainer.get(agent) ?? null, host: latestHost.get(agent) ?? null }),
     /** Every job of the agent, for its timeline. */
     ofAgent: (agent) => db.prepare('SELECT id, gpu, on_host, purpose, state, report, created_at FROM tests WHERE agent = ?').all(agent),
     /** One job's row, or null. */
