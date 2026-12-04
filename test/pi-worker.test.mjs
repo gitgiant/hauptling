@@ -628,7 +628,7 @@ test('local turn budget nudges at 75% and 90%, and starts a fresh count after re
 
 test('pi turn checkpoint injects a one-shot brief verification and partial report reminder at 80 percent', async () => {
   const { pi, fire } = fakePi();
-  hauptlingExtension(pi, { run: async () => '', localTurns: 5 });
+  hauptlingExtension(pi, { run: async () => '', turnBudget: 5 });
   for (let i = 0; i < 3; i++) {
     await fire('turn_start');
     assert.equal(await fire('turn_end', { entries: [] }), undefined);

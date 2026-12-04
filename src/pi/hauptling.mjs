@@ -197,7 +197,7 @@ export function detectCodegraph(env = process.env, home = homedir()) {
 export function hauptlingExtension(pi, {
   run = runCli, now = Date.now, readRange = null, readFile = null, stat = fileSig,
   readManyMax = READ_MANY_MAX, hasCodegraph = detectCodegraph(),
-  turnBudget = Number(process.env.HAUPTLING_LOCAL_TURNS) || 0,
+  turnBudget = Number(process.env.HAUPTLING_LOCAL_TURNS) || 120,
 } = {}) {
   const effectiveReadRange = readRange ?? (readFile ? null : readFileRange);
   let pending = []; // SessionStart context, given with the first prompt
@@ -225,7 +225,8 @@ export function hauptlingExtension(pi, {
   const reads = createReadTracker();
   const serialReads = createSerialReadTracker({ hasCodegraph });
   const turnBudgetTracker = createTurnBudgetTracker({ budget: turnBudget });
-  const turnCheckpoint = createTurnCheckpoint(turnBudget || Number(process.env.HAUPTLING_LOCAL_TURNS) || 120);
+  const turnCheckpoint = createTurnCheckpoint(turnBudget);
+  let checkpointSent = false;
 
   const raw = (event, ctx, tool = null) => hookRaw({
     event, tool, cwd: ctx?.cwd ?? null, model: ctx?.model?.id ?? null,
@@ -338,12 +339,14 @@ export function hauptlingExtension(pi, {
     const nudge = serialReads.onTurnEnd(calls);
     const budgetNudge = turnBudgetTracker.onTurnEnd(calls);
     const checkpoint = turnCheckpoint.onTurnEnd();
-    if (!nudge && !budgetNudge && !checkpoint) return undefined;
+    if (checkpoint) checkpointSent = true;
+    const checkpointNudge = checkpointSent && budgetNudge ? null : budgetNudge;
+    if (!nudge && !checkpointNudge && !checkpoint) return undefined;
     return {
       entries: [
         ...(e?.entries || []),
         ...(nudge ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(nudge), display: true }] : []),
-        ...(budgetNudge ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(budgetNudge), display: true }] : []),
+        ...(checkpointNudge ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(checkpointNudge), display: true }] : []),
         ...(checkpoint ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(checkpoint), display: true }] : []),
       ],
     };
