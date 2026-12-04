@@ -40,7 +40,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   handoff <text|--file F>                  store a handoff note
   spawn --brief FILE [--check '<argv json>' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard] [--force-vendor]
                                            --brief: file path; --difficulty: easy, normal or hard
-        [--repo R] [--base B] [--title T] [--allow-tier N] [--effort N] [--test-writer [VENDOR]] [--test-writer-model M]
+        [--repo R] [--base B] [--title T] [--allow-tier] [--effort N] [--test-writer] [--test-writer-vendor V] [--test-writer-model M]
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
         --force-vendor: keep a pinned vendor even in its reserve; --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
                                            --check: repeat a JSON argv array; the gate runs each beside the suite, failing on start point and passing on head
@@ -357,7 +357,7 @@ async function main() {
       return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
-      if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier N] [--effort N] [--gpu] [--test-writer [VENDOR]] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
+      if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier] [--effort N] [--gpu] [--test-writer] [--test-writer-vendor V] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
       if (!args.brief) throw new Error('--brief FILE is required');
       const parsedBrief = parseSpawnBrief(readFileSync(args.brief, 'utf8'));
       const briefOptions = spawnBriefOptions(parsedBrief, args);
