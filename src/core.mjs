@@ -3029,7 +3029,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl,
         ...(process.env.HAUPTLING_MACHINE ? { HAUPTLING_MACHINE: process.env.HAUPTLING_MACHINE } : {}), // its status line's first field
         // A pi worker's endpoint and models, for its models.json (written by `hauptling prepare local`).
-        ...(a.vendor === 'local' ? { HAUPTLING_LOCAL: workerLocalEnv(cfg.vendors.local, a.model, entry.endpoint) } : {}),
+        ...(a.vendor === 'local' ? { HAUPTLING_LOCAL: workerLocalEnv(cfg.vendors.local, a.model, entry.endpoint), HAUPTLING_LOCAL_TURNS: String(localTurns()) } : {}),
         // A goal's planner keeps its prompt cache an hour, so a wake within goals.WARM_MS resumes warm (PRD "Software Factory" part 4).
         // Claude Code's own default is 1 h on a subscription within its limits but 5 min on an API key.
         ...(a.role === 'plan' && a.vendor === 'claude' ? { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' } : {}) } };

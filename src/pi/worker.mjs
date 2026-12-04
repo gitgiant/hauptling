@@ -224,6 +224,29 @@ export function createSerialReadTracker({ limit = SERIAL_READ_NUDGE, hasCodegrap
   };
 }
 
+/** Warns local workers at 75% and 90% of their per-round turn budget, resetting after a report. */
+export function createTurnBudgetTracker({ budget = 0 } = {}) {
+  let turns = 0;
+  const warned = new Set();
+  const thresholds = [...new Set([Math.ceil(budget * 0.75), Math.ceil(budget * 0.9)])].filter(n => n > 0);
+  return {
+    onTurnEnd(calls) {
+      if (!budget) return null;
+      const list = Array.isArray(calls) ? calls : [];
+      if (list.some(call => call?.toolName === 'report')) {
+        turns = 0;
+        warned.clear();
+        return null;
+      }
+      turns += 1;
+      const threshold = thresholds.find(n => turns >= n && !warned.has(n));
+      if (!threshold) return null;
+      warned.add(threshold);
+      return `Turn budget: ${turns} of ${budget} turns used this round; ${Math.max(0, budget - turns)} remain. Stop extra exploration and tests; commit the work and run \`hauptling report\` now (or \`hauptling report --status partial\` if unfinished) before the limit.`;
+    },
+  };
+}
+
 function throwIfAborted(signal) {
   if (!signal?.aborted) return;
   const r = signal.reason;
