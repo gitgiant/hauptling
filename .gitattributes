@@ -2,4 +2,3 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.png binary
-PRD.md merge=union

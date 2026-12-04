@@ -1074,6 +1074,7 @@ test('local worker spawn: long task brief keeps its ending requirement intact on
   assert.equal(execCalls, 0, 'skips codegraph when base brief leaves no snippet budget');
   const fullBrief = briefs.at(-1);
   assert.ok(fullBrief.length <= BRIEF_GUARD_MAX, `near-full brief (${fullBrief.length}) <= ${BRIEF_GUARD_MAX}`);
+  assert.match(fullBrief, /"Unverified live" steps in `\.hauptling\/decisions\.md` or your report\. Leave `PRD\.md` to the delegator/);
   assert.doesNotMatch(fullBrief, /## Likely relevant/);
   assert.equal(guardContent([{ type: 'text', text: fullBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')), null);
   assert.ok(guardText(fullBrief, guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')).includes(veryLongReq));

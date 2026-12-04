@@ -88,6 +88,20 @@ export function unionLines(ours, theirs) {
   return out;
 }
 
+/** Keeps each side's Markdown additions between their original base lines, including repeated lines. */
+function unionPrdLines(ours, base, theirs) {
+  const out = [];
+  let o = 0, t = 0;
+  for (const line of base) {
+    while (ours[o] !== line) out.push(ours[o++]);
+    while (theirs[t] !== line) out.push(theirs[t++]);
+    out.push(line);
+    o++;
+    t++;
+  }
+  return out.concat(ours.slice(o), theirs.slice(t));
+}
+
 /** True when `lines` (the file above a conflict hunk) consists only of module preamble and imports. */
 export function isImportPreamble(lines) {
   let inBlock = false;
@@ -124,7 +138,7 @@ export function isImportPreamble(lines) {
 
 /**
  * Resolves `text` if every conflict hunk is an add-only hunk in either:
- * - a file matching `union` (the repo's `unionGlobs`), or
+ * - the root PRD.md or a file matching `union` (the repo's `unionGlobs`), or
  * - a JS/TS import block at the top of the module (all non-blank lines are `import … from`).
  * Returns the resolved file text, or null if any hunk is a real conflict.
  * @param {string} file
@@ -135,8 +149,9 @@ export function isImportPreamble(lines) {
 export function resolveConflictText(file, text, { union = false } = {}) {
   const { lines, hunks, valid } = parseConflictHunks(text);
   if (!valid || !hunks.length) return null;
+  const prd = file === 'PRD.md';
   const jsImport = !union && IMPORT_EXT.test(file);
-  if (!union && !jsImport) return null;
+  if (!prd && !union && !jsImport) return null;
 
   const out = [];
   let cursor = 0;
@@ -148,7 +163,7 @@ export function resolveConflictText(file, text, { union = false } = {}) {
       if (!nonBlank.length || !nonBlank.every(l => IMPORT_LINE.test(l))) return null;
       if (!isImportPreamble(out)) return null;
     }
-    out.push(...unionLines(h.ours, h.theirs));
+    out.push(...(prd ? unionPrdLines(h.ours, h.base, h.theirs) : unionLines(h.ours, h.theirs)));
     cursor = h.end + 1;
   }
   for (let i = cursor; i < lines.length; i++) out.push(lines[i]);
