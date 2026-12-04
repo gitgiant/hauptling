@@ -210,6 +210,15 @@ export function createClone(io) {
     async files(a, range = changeRange(a), paths = []) {
       return lines(await git(a, ['diff', '--name-only', range, '--', ...paths]));
     },
+    /** The newest commit in `range` that changed code (anything but Markdown or docs/). */
+    async lastCodeCommit(a, range = changeRange(a)) {
+      const commits = lines(await git(a, ['rev-list', range.replace('...', '..')]));
+      for (const sha of commits) {
+        const files = lines(await git(a, ['diff-tree', '--no-commit-id', '--name-only', '-r', sha]));
+        if (files.some((f) => !/\.md$/i.test(f) && !/^docs\//i.test(f))) return sha;
+      }
+      return null;
+    },
     /** The files `range` adds (new in it, not changed). */
     async added(a, range = changeRange(a)) { return lines(await git(a, ['diff', '--name-only', '--diff-filter=A', range])); },
     /** All tracked files in the clone. */
@@ -260,6 +269,11 @@ export function createClone(io) {
     /** Uncommitted changes to tracked files, with untracked files included when requested. */
     async dirty(a, { untracked = false } = {}) {
       return Boolean(await git(a, ['status', '--porcelain', untracked ? '--untracked-files=normal' : '--untracked-files=no']));
+    },
+    /** Files that are dirty in the worktree: tracked (modified/staged) and untracked. */
+    async dirtyFiles(a) {
+      const lines = (await git(a, ['status', '--porcelain', '--untracked-files=normal'])).split('\n').filter(Boolean);
+      return lines.map(l => l.slice(3));
     },
     /** Commit `sha` merged into the checked-out branch with a merge commit; a merge that fails is aborted. */
     async mergeCommit(a, sha, message) {

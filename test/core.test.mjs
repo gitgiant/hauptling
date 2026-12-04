@@ -53,16 +53,27 @@ function fakeGithub({ required = [] } = {}) {
     prAutoMerge: async (s, n) => log.push(['auto', n]),
     prMerge: async (s, n) => log.push(['merge', n]),
     prView: async () => ({ state: 'MERGED', headRefOid: gh.head(), statusCheckRollup: [], mergeCommit: { oid: 'e'.repeat(40) } }),
+    /** Simulated hauptling.json content; null by default (no opt-out). */
+    _hauptlingJson: null,
+    fileAt: async (slug, file, base) => {
+      if (file !== 'hauptling.json') throw new Error('not found');
+      if (!gh._hauptlingJson) throw new Error('404');
+      return gh._hauptlingJson;
+    },
   };
   return gh;
 }
 
-function setup(gh = fakeGithub()) {
+function setup(ghOrOpts = fakeGithub(), opts) {
+  const gh = typeof ghOrOpts === 'object' && ghOrOpts && 'log' in ghOrOpts ? ghOrOpts : fakeGithub();
+  // Most core tests exercise unrelated report flows; guard-specific tests opt in explicitly.
+  if (!gh._hauptlingJson) gh._hauptlingJson = JSON.stringify({ reportNeedsTest: false });
+  const clonesOpts = typeof ghOrOpts === 'object' && !('log' in ghOrOpts) ? ghOrOpts : (opts || {});
   const db = openDb(':memory:');
   const host = fakeHost();
   const toasts = [];
   const settings = staticSettings({ flakyRerun: false }); // a failed gate fails at once here (flaky reruns: test/flaky.test.mjs)
-  const clones = tempClones();
+  const clones = tempClones(clonesOpts);
   host.tip = clones.tip;
   const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   return { db, host, clones, core, gh, toasts, settings };
@@ -1271,4 +1282,137 @@ test('report: push failure followup is kept when remote branch differs from repo
 
   const { followups } = db.prepare('SELECT followups FROM agents WHERE id = ?').get(id);
   assert.deepEqual(JSON.parse(followups), ['Push failed; verify the branch']);
+});
+
+test('report --status done refuses when code changed without a test run', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  // Commit code changes (not docs)
+  clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  // No test ran at this sha, so report --status done should refuse
+  await assert.rejects(
+    core.call('report', { text: 'done' }, who),
+    /Branch changed .* code file\(s\) without a test/
+  );
+});
+
+test('report --status done allows when a test ran at the current head', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  const sha = clones.head(agent);
+  // Manually record a completed test at the current sha
+  db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, timeout_s, round, purpose, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 600, 1, 'agent', 'done', datetime('now'))`).run(
+    'test-' + sha.slice(0, 8), agent.id, agent.id, 'gitgiant/demo', sha, `hl/${agent.id}`
+  );
+  // Now report should succeed
+  const result = await core.call('report', { text: 'done' }, who);
+  assert.ok(result.sha);
+});
+
+test('report --status done allows a test at the last code commit after a docs-only commit', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  const testedSha = clones.head(agent);
+  db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, timeout_s, round, purpose, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 600, 1, 'agent', 'done', datetime('now'))`).run(
+    'test-' + testedSha.slice(0, 8), agent.id, agent.id, 'gitgiant/demo', testedSha, `hl/${agent.id}`
+  );
+  clones.commit(agent, { 'README.md': 'updated docs\n' }, 'docs change');
+  const result = await core.call('report', { text: 'done' }, who);
+  assert.ok(result.sha);
+});
+
+test('report --status done is exempt for partial status', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  // Partial report should not be subject to the test check
+  const result = await core.call('report', { text: 'partial', status: 'partial' }, who);
+  assert.equal(result.status, 'partial');
+});
+
+test('report --status done is exempt for question status', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  // Question report should not be subject to the test check
+  const result = await core.call('report', { text: 'stuck', status: 'question', questions: ['which way?'] }, who);
+  assert.equal(result.status, 'question');
+});
+
+test('report --status done allows docs-only changes', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  // Only docs changes
+  clones.commit(agent, { 'README.md': 'updated docs\n' }, 'docs change');
+  // Should not refuse since only docs changed
+  const result = await core.call('report', { text: 'done' }, who);
+  assert.ok(result.sha);
+});
+
+test('report --status done refuses when uncommitted code exists in worktree', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  // Write uncommitted code changes (not committed — simulate editing without git add)
+  const dir = clones.path(agent.id);
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { dirname, join } = await import('node:path');
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'dirty.mjs'), 'uncommitted code\n');
+  // Should refuse because uncommitted code exists
+  await assert.rejects(
+    core.call('report', { text: 'done' }, who),
+    /Branch changed .* code file\(s\) without a test/
+  );
+});
+
+test('report --status done is skipped when reportNeedsTest is false', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  // Simulate opt-out: baseConfig reads hauptling.json from the base branch via github.fileAt.
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: false });
+  // With opt-out, report should succeed despite code changes without tests
+  const result = await core.call('report', { text: 'done' }, who);
+  assert.ok(result.sha);
 });

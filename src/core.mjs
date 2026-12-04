@@ -4132,6 +4132,38 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'verify') throw new Error('The final reviewer gives a verdict instead of a report: `hauptling goal verdict --file .hauptling/verdict.json`');
     if (a.role === 'score') throw new Error('A Score worker submits scores instead of a report: `hauptling improve submit .hauptling/scores.json`');
     if (fields.status === 'question') return reportQuestion(a, body, fields);
+    // PRD "Enforce in code, not prose" part 2: refuse `--status done` when code changed without a test.
+    if (a.role === 'impl' && fields.status === 'done') {
+      const optOut = await baseConfig(a.repo, a.base).then(c => c?.reportNeedsTest === false);
+      if (!optOut) {
+        const changed = await clone.files(a).catch(() => []);
+        // Also check uncommitted (dirty) worktree files — clone.files is committed-only.
+        const dirty = await clone.dirtyFiles(a).catch(() => []);
+        const allFiles = [...new Set([...changed, ...dirty])];
+        const codeFiles = allFiles.filter(f => !/\.md$/.test(f) && !/^docs\//i.test(f));
+        if (codeFiles.length) {
+          const [head, lastCodeCommit] = await Promise.all([
+            clone.head(a).catch(() => null),
+            clone.lastCodeCommit(a).catch(() => null),
+          ]);
+          const hasDirtyCode = dirty.some((f) => !/\.md$/i.test(f) && !/^docs\//i.test(f));
+          const candidates = head && lastCodeCommit && !hasDirtyCode
+            ? db.prepare(`SELECT sha FROM tests WHERE agent = ? AND state = 'done'`).all(a.id)
+            : [];
+          let testRow = false;
+          for (const { sha } of candidates) {
+            if (await clone.contains(a, lastCodeCommit, sha) && await clone.contains(a, sha, head)) {
+              testRow = true;
+              break;
+            }
+          }
+          if (!testRow) {
+            const cmd = await repoConfig(a).then(c => Array.isArray(c?.test) ? c.test.join(' ') : 'npm test');
+            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. Run \`${cmd}\` (or equivalent) and report again.`);
+          }
+        }
+      }
+    }
     labelBrief(a.id, 'yes');
     padCheck(a, 'report', body, sizeId);
     if (a.role === 'rebaser') return reportRebaser(a, body, fields);
