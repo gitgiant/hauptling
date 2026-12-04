@@ -7262,31 +7262,29 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     log(`gate ${a.id}: ${failed.id} failed; rerun ${job.id}${selector ? ` (${selector})` : ' (whole suite)'}`);
     return true;
   }
-  /** Known flaky: 3 or more hits in the last 14 days. */
-  const FLAKY_DAYS = 14, FLAKY_HITS = 3;
-  const recentHits = (hits, at = Date.now()) => hits.filter(h => at - Date.parse(h) < FLAKY_DAYS * 864e5).length;
+  /** Known flaky: 3 or more hits in the last 14 days. Older rows can still contain bare timestamps. */
+  const FLAKY_DAYS = 14, FLAKY_HITS = 3, SUITE_FLAKE_THRESHOLD = 5;
+  const recentHits = (hits, at = Date.now()) => hits.filter(h => at - Date.parse(typeof h === 'string' ? h : h.at) < FLAKY_DAYS * 864e5).length;
 
   /** Record a hit and wake the current delegator once per repo/test until it has a 14-day gap. */
   function recordTestHit(a, id, kind) {
     const row = db.prepare('SELECT * FROM flaky WHERE repo = ? AND test_id = ?').get(a.repo, id);
     const at = now(), time = Date.parse(at);
-    const hits = JSON.parse(row?.hits || '[]');
+    let hits = JSON.parse(row?.hits || '[]');
     let base = JSON.parse(row?.base_hits || '[]');
-    if (kind === 'base') {
-      const pr = a.pr_number ? `pr:${a.pr_number}` : a.id;
-      base = [...base.filter(hit => hit.pr !== pr), { pr, at }];
-    } else {
-      hits.push(at);
-    }
-    const flaky = recentHits(hits, time), broken = recentHits(base.map(hit => hit.at), time);
+    const pr = a.pr_number ? `pr:${a.pr_number}` : a.id;
+    const updateHits = (history) => [...history.filter(hit => hit.pr !== pr), { pr, at }];
+    if (kind === 'base') base = updateHits(base);
+    else hits = updateHits(hits).slice(-20);
+    const flaky = recentHits(hits, time), broken = recentHits(base, time);
     const notified = row?.notified_at && recentHits([row.last_at], time) ? row.notified_at : null;
     const alert = !notified && (broken >= 2 || flaky >= 2);
     db.prepare(`INSERT INTO flaky (repo, test_id, hits, base_hits, last_at, notified_at) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (repo, test_id) DO UPDATE SET hits = excluded.hits, base_hits = excluded.base_hits,
       last_at = excluded.last_at, notified_at = excluded.notified_at`)
-      .run(a.repo, id, JSON.stringify(hits.slice(-20)), JSON.stringify(base), at, alert ? at : notified);
+      .run(a.repo, id, JSON.stringify(hits), JSON.stringify(base), at, alert ? at : notified);
     if (alert) {
-      const reasons = [broken >= 2 && `failed on base for ${broken} PRs`, flaky >= 2 && `flaky ${flaky} times`].filter(Boolean);
+      const reasons = [broken >= 2 && `failed on base for ${broken} PRs`, flaky >= 2 && `flaky on ${flaky} PRs`].filter(Boolean);
       emit(a.delegator, a.id, 'test-broken', `${id}: ${reasons.join(' / ')} in 14 d; one fix task, not every implementer`, at,
         { repo: a.repo, test: id, base: broken, flaky });
     }
@@ -7336,7 +7334,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     await gateResult(agentRow(a.id), { id: failed.id, sha: a.sha }, report);
     return true;
   }
-  /** A rerun job ended: passing turns its original job into a pass (its failures recorded as flaky); either way the gate goes on.
+  /** A rerun job ended: passing turns its original job into a pass and records the flake; either way the gate goes on.
    *  Zero-tests rerun (passed+failed=0) is treated as uninformative: try a whole-suite rerun once. */
   async function rerunResult(t, report) {
     const origId = kvGet(db, `rerun:${t.id}`);
@@ -7356,15 +7354,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const gc = JSON.parse(kvGet(db, `gate-class:${orig.id}`) || 'null');
       if (gc?.call && ['pass', 'fail'].includes(report.status)) label(gc.call, bd.gateTruth(gc.answer, report.status === 'pass'));
     } catch {}
-    if (report.status === 'pass') {
-      const ids = [...new Set((r.failures || []).map(f => f.test_id).filter(Boolean))];
-      const a = agentRow(orig.agent);
-      const known = a ? ids.filter(id => recordTestHit(a, id, 'flaky')) : [];
-      r = { ...r, status: 'pass', flaky: ids, notes: `failed, then passed when rerun (${t.id}): ${ids.length ? ids.slice(0, 5).join('; ') : 'whole suite'}`.slice(0, 300) };
-      tests.amend(orig.id, r);
-      if (a) emit(a.delegator, a.id, 'flaky', `${a.id}: ${ids.length || 'the'} test(s) failed, then passed when rerun: ${t.selector || 'whole suite'}${known.length ? ` (known flaky: ${known.slice(0, 5).join('; ')})` : ''}`, now(), { job: orig.id, rerun: t.id, tests: ids, known });
-    }
     const a = agentRow(orig.agent);
+    if (report.status === 'pass') {
+      const suite = r.failed > SUITE_FLAKE_THRESHOLD;
+      const ids = suite ? [] : [...new Set((r.failures || []).map(f => f.test_id).filter(Boolean))];
+      const known = a ? ids.filter(id => recordTestHit(a, id, 'flaky')) : [];
+      const detail = suite ? `suite-level flake (${r.failed} tests)` : ids.slice(0, 5).join('; ') || 'whole suite';
+      r = { ...r, status: 'pass', flaky: ids, notes: `failed, then passed when rerun (${t.id}): ${detail}`.slice(0, 300) };
+      tests.amend(orig.id, r);
+      if (a) {
+        const pr = suite && a.pr_number ? `${a.id} PR #${a.pr_number}` : a.id;
+        const count = suite ? r.failed : ids.length || 'the';
+        const suffix = suite ? ' (suite-level flake)' : known.length ? ` (known flaky: ${known.slice(0, 5).join('; ')})` : '';
+        const message = `${pr}: ${count} test(s) failed, then passed when rerun: ${t.selector || 'whole suite'}${suffix}`;
+        emit(a.delegator, a.id, 'flaky', message, now(), { job: orig.id, rerun: t.id, tests: ids, known, ...(suite ? { suite, count } : {}) });
+      }
+    }
     if (a) await gateResult(a, orig, r);
   }
   function flakyList({ repo } = {}) {
@@ -7373,7 +7378,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const hits = JSON.parse(r.hits), base = JSON.parse(r.base_hits);
       const recent = recentHits(hits);
       return { repo: r.repo, test: r.test_id, hits: hits.length, recent, known: recent >= FLAKY_HITS,
-        base_hits: base.length, base_recent: recentHits(base.map(hit => hit.at)), last: r.last_at };
+        base_hits: base.length, base_recent: recentHits(base), last: r.last_at };
     });
   }
   function flakyClear({ repo, test } = {}) {
