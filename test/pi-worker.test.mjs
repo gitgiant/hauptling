@@ -211,6 +211,28 @@ test('the extension never breaks pi when the CLI fails', async () => {
   assert.deepEqual(sent, []);
 });
 
+test('pi bash guard blocks pushes and unscoped full-suite tests, while allowing scoped tests and ordinary commands', async () => {
+  const { pi, fire } = fakePi();
+  const calls = [];
+  hauptlingExtension(pi, { run: async (args) => { calls.push(args); return '{}'; } });
+  const invoke = (command) => fire('tool_call', { toolName: 'bash', input: { command } });
+
+  const push = await invoke('cd /work && git push origin main');
+  assert.equal(push.block, true);
+  assert.match(push.reason, /hauptling report/);
+  assert.equal((await invoke('git -C /work push origin main')).block, true);
+
+  for (const command of ['npm test', 'npm test 2>&1 | tail -10', 'node --test', 'node --test 2>&1 | grep foo']) {
+    const blocked = await invoke(command);
+    assert.equal(blocked.block, true, command);
+    assert.match(blocked.reason, /touched test file/);
+  }
+  assert.equal(await invoke('npm test -- test/pi-worker.test.mjs'), undefined);
+  assert.equal(await invoke('node --test test/pi-worker.test.mjs'), undefined);
+  assert.equal(await invoke("echo 'git push'"), undefined);
+  assert.equal(calls.length, 3, 'only allowed commands reach the hook');
+});
+
 test('usage: a pi worker\'s payload normalises to tokens and context, costs nothing, has no windows', () => {
   const p = usagePayload([{ type: 'message', message: { role: 'assistant', usage: { input: 10, output: 5, cacheRead: 90, cacheWrite: 0 } } }, { type: 'compaction', usage: { input: 100, output: 20 } }],
     { sessionId: 's', model: 'm', context: { tokens: 6553.6, contextWindow: 65536, percent: null } });
