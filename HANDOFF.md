@@ -5,9 +5,6 @@
 - Pending: `setup --no-host --no-login` (skill changes, Codex rules/lint); plain `setup` (host status lines); `host-tests allow gitgiant/hauptling`.
 - Live delegator work: `hauptling resume --repo gitgiant/hauptling` (d_5b39bc).
 
-## Unverified
-- Dashboard views, real TUIs, Docker lifecycle, parking, watchdog, several hosts, Claude CLI mod: see PRD "Unverified live:" notes.
-
 ## Open
 - `old` accepts spawns but never starts them; spawn with `--host hub`.
 - Rebaser can fail locking `.git/config`; mail the implementer if it idles.

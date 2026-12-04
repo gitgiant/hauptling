@@ -55,7 +55,7 @@ Status: design agreed 2026-11-20 (grill-me interview). Phases 1 and 2 done (deci
 
 ## Local pi worker command guard (2026-12-04)
 
-- **Decided while building:** the pi bash wrapper blocks `git push` and unscoped `npm test` / `node --test` commands before invoking hooks. Scoped test-file commands stay allowed; the merge gate owns the full suite.
+- **Decided while building:** the pi bash wrapper blocks `git push` and unscoped runs of the repo's test command before invoking hooks. See "Built for any repo" for the shared full-suite matcher.
 - **Unverified live:** requires `hauptling image` and `hauptling broker restart`; then check the local pi tool's blocked reason for bare push and full-suite commands.
 
 ## Local pi worker turn checkpoint (2026-12-04)
@@ -424,7 +424,7 @@ Goal: subscription usage windows last longer. Workers first, then the delegator;
 
 - **Stage 1** (measurement + cheap fixes):
   - **Per-task totals**: at launch the agent stores its vendor's window readings (`usage_start`); its final tokens are already kept. The `[report]` event and the dashboard's agent detail add one line: tokens in (cache reads among them, 2026-12-02: see "Cache reads in cost" under Software Factory part 4)/out, cost, how many points each window rose during the task (a window that reset mid-task shows no delta), test rounds used.
-- **Worker preamble**: `prompts/worker-rules.md`, put in front of every brief by the broker: read files in ranges, search before reading, keep command output short (`| tail`, `-q`), run focused tests only (the merge gate runs full `npm test`), reports stay ≤300 chars, and end immediately after a successful report.
+- **Worker preamble**: `prompts/worker-rules.md`, put in front of every brief by the broker: read files in ranges, search before reading, keep command output short (`| tail`, `-q`), run focused tests only (the merge gate runs the repo's full test suite), reports stay ≤300 chars, and end immediately after a successful report.
     - **Batch reads explicitly** (2026-12-02; ip_e6221c): workers must combine independent read-only tool calls (read/grep/find/ls) into parallel calls or one shell command, not one per turn. The broker injects a PostToolUse nudge after 4 consecutive single-read turns (`serial-reads` counter, `SERIAL_READS_NUDGE = 4`), and worker-rules.md states the rule.
   - Reports, followups, questions and mail stay capped at 300 characters; the preamble, worker notes, planner brief, delegator skill and `report`/`reply` help state it (2026-12-02).
   - **Bare worker CLI**: workers load no user MCP servers or plugins, only hauptling's hooks. Claude: the per-agent `managed-mcp.json` (see "CodeGraph in workers"; it already admits only Hauptling's servers, so the branch's `--strict-mcp-config` was dropped in the 2026-11-25 merge, as it could shut CodeGraph out) and every `enabledPlugins` entry set false in the slot's settings; hooks and status line stay managed in the image (see Workers). Codex: `-c mcp_servers={}` in its launch template. agy: unknown, open.
@@ -1790,4 +1790,6 @@ Hauptling is a factory for other repos, but every task so far ran on Hauptling i
 
 - **Test selection is opt-in per repo:** the gate picks tests by import graph only for a repo whose `hauptling.json` has `"gateSelect": { "roots": [...], "fullOn": [...] }` (roots: directories the graph covers; fullOn: files or dirs/ that run the full suite). Without it the gate runs the full suite. Hauptling's own `hauptling.json` carries today's values; the host-wide `gateFullOn` setting goes (read but ignored, with a note). The `bin/` and test-helper rules become part of Hauptling's `fullOn`/defaults, not hardcoded.
 - **Neutral test wording:** worker rules, the reviewer brief, report replies and the worker skill say "the repo's full test suite" (its `hauptling.json` `test` command, or what `detect` found), not `npm test`; examples of a focused run come from the repo's command. The local-worker guard refuses a full-suite run by matching the repo's own test command run without a file or selector, not only `npm test` / `node --test`.
+- **Decided while building:** pi and the CLI hook share the matcher and use the tool's working directory. The matcher recognizes simple shell commands, configured argv, auto-detected runners without gate reporting flags, and common runner aliases. Additional positional arguments and runner filter flags scope a run.
+- **Unverified live:** rebuild the worker image and restart the broker after merge, then try full and focused pytest commands in a non-Node worker checkout.
 - **First real run elsewhere:** after both, one small task on a non-Node repo to prove the path.

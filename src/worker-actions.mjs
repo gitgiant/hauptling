@@ -12,7 +12,8 @@ export async function submitReport({ summary, status = 'done', followups = [], q
   const warn = r.warning ? `\n${r.warning}` : '';
   if (r.note) return r.note + warn;
   if (r.status === 'partial') return `Reported as partial. Pushed ${r.branch} at ${r.sha.slice(0, 8)}; a PR is opened but nothing merges. Your delegator replies with what to do next.` + warn;
-  return (r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. End your turn now—do not run npm test, sleep, or poll GitHub/git; Hauptling runs the merge gate and will wake you if needed. Follow-up work arrives as a new message.` : 'Reported (no commits ahead of base, nothing pushed). End your turn now—do not run npm test, sleep, or poll GitHub/git; Hauptling runs the merge gate and will wake you if needed.') + warn;
+  return (r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}. Hauptling opens the PR and gates the merge.` : 'Reported (no commits ahead of base, nothing pushed).')
+    + " End your turn now. Leave the repo's full test suite to the merge gate. Skip sleeping and polling GitHub or git. Follow-up work arrives as a new message." + warn;
 }
 
 /** Ask the user and return the broker's next steps for the worker. */

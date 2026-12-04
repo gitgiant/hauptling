@@ -117,7 +117,8 @@ test('reviewer brief: the implementer\'s brief, the review facts (run before the
   assert.match(b, /src\/x\.mjs: console\.log/);
   assert.match(b, /## The change \(`git diff origin\/main\.\.\.HEAD`\)\n\n```diff\ndiff --git a\/src\/x\.mjs/);
   assert.ok(b.includes(BATCH_RULES), 'the batching rules');
-  assert.match(b, /Do not run the full test suite in a review; the merge gate runs it after you report/);
+  assert.match(b, /Leave the repo's full test suite to the merge gate/);
+  assert.match(b, /use the repo's test command with a file or selector for a focused run/);
   assert.match(b, /arm one `Monitor` \(or `run_in_background`\) and end the turn; never poll PTY sessions with repeated `write_stdin` calls/);
   assert.match(b, /`hauptling review facts` refreshes/);
 });

@@ -7,6 +7,7 @@ import { open as fsOpen, stat as fsStat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { fullTestCommand, fullTestReason } from '../guard.mjs';
 import { askUser, submitReport } from '../worker-actions.mjs';
 import {
   ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, createReadTracker, createSerialReadTracker,
@@ -204,7 +205,7 @@ export function hauptlingExtension(pi, {
   let lastUsage = 0;
   let turn = 0;
   let turnCalls = [];
-  const commandGuard = (command) => {
+  const commandGuard = (command, cwd) => {
     const text = String(command ?? '');
     // Shell operators delimit commands; inspect each command's leading words so
     // prose such as `echo 'git push'` does not trigger the guard.
@@ -214,13 +215,9 @@ export function hauptlingExtension(pi, {
       if (/^(?:\w+=\S*\s+)*git\s+(?:-C\s+\S+\s+)?(?:-[^\s]+\s+)*push(?:\s|$)/.test(s)) {
         return 'Do not push from a worker; use `hauptling report` so the broker can commit and push.';
       }
-      const npmFull = /^(?:\w+=\S*\s+)*npm\s+test(?:\s|$)/.test(s);
-      const nodeFull = /^(?:\w+=\S*\s+)*node\s+--test(?:\s|$)/.test(s);
-      if ((npmFull || nodeFull) && !/(?:^|\s)(?:test\/|\.\/test\/|[^\s;&|]+\.test\.[cm]?js)(?:\s|$)/.test(s)) {
-        return 'Run only the touched test file(s), for example `node --test test/foo.test.mjs`; the merge gate runs the full suite.';
-      }
     }
-    return null;
+    const test = fullTestCommand(text, cwd);
+    return test ? fullTestReason(test) : null;
   };
   const reads = createReadTracker();
   const serialReads = createSerialReadTracker({ hasCodegraph });
@@ -305,7 +302,7 @@ export function hauptlingExtension(pi, {
     turnCalls.push({ toolName: e?.toolName, input: e?.input });
     earlyTests.onToolCall({ toolName: e?.toolName, input: e?.input });
     if (e?.toolName === 'bash') {
-      const blocked = commandGuard(e?.input?.command);
+      const blocked = commandGuard(e?.input?.command, ctx?.cwd);
       if (blocked) return { block: true, reason: blocked };
     }
     const r = await hook('tool_call', ctx, e?.toolName);

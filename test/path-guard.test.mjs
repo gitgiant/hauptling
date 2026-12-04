@@ -46,6 +46,25 @@ test('Claude PreToolUse denies Edit/Write outside the brief allowed file list be
   assert.equal(ok, null);
 });
 
+test('Claude Bash hook resolves the repo test command in the tool working directory', async (t) => {
+  const cwd = makeClone(t, '# Test Python changes\n');
+  writeFileSync(join(cwd, 'pytest.ini'), '[pytest]\n');
+  const events = [];
+  const invoke = (command) => runHook('claude', 'PreToolUse', {
+    cwd,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    tool_input: { command },
+  }, async (_method, event) => { events.push(event); return {}; });
+
+  const full = await invoke('pytest');
+  assert.equal(full?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(full.hookSpecificOutput.permissionDecisionReason, /python3 -m pytest/);
+  assert.equal(events[0].guardRule, 'full-test');
+  assert.equal(await invoke('pytest tests/test_api.py'), null);
+  assert.equal(events[1].guardRule, undefined);
+});
+
 test('parseBriefAllowedPaths extracts explicit restrictions and ignores prose / informational lists', () => {
   // Plan task scope line with "(and tests for them)"
   assert.deepEqual(

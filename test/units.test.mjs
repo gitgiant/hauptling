@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
@@ -101,6 +101,34 @@ test('worker guard matcher refuses full tests, long sleeps, sleep loops, and rep
   assert.equal(guardCommand('cat /tmp/run.output', { now: 1000, stateFile }), null);
   assert.equal(guardCommand('tail -n 5 /tmp/run.output', { now: 2000, stateFile })?.rule, 'repeat-output');
   assert.equal(guardCommand('cat /tmp/run.output', { now: 32_000, stateFile }), null);
+});
+
+test('worker guard uses detected Python and Node commands and allows focused runs', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-guard-repos-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const python = join(dir, 'python'), node = join(dir, 'node');
+  mkdirSync(python);
+  mkdirSync(node);
+  writeFileSync(join(python, 'pytest.ini'), '[pytest]\n');
+  writeFileSync(join(node, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+
+  const guard = (command, cwd) => guardCommand(command, { cwd });
+  for (const command of ['pytest --maxfail 1', 'python3 -m pytest --junitxml=results.xml']) {
+    const blocked = guard(command, python);
+    assert.equal(blocked?.rule, 'full-test', command);
+    assert.match(blocked.reason, /python3 -m pytest/);
+  }
+  assert.equal(guard('pytest tests/test_api.py', python), null);
+  assert.equal(guard('pytest -k api', python), null);
+  assert.equal(guard('pytest', node), null);
+
+  for (const command of ['npm run test', 'node --test --test-reporter spec']) {
+    const blocked = guard(command, node);
+    assert.equal(blocked?.rule, 'full-test', command);
+    assert.match(blocked.reason, /node --test/);
+  }
+  assert.equal(guard('node --test tests/api.test.mjs', node), null);
+  assert.equal(guard('npm test -- --test-name-pattern api', node), null);
 });
 
 test('vendors: hook output shapes and prepare is idempotent', (t) => {
