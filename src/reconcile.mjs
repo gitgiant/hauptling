@@ -43,6 +43,7 @@ export const STATE_BUDGETS = {
 };
 
 const mins = (ms) => Math.max(0, Math.floor(ms / 60e3));
+const RESET_AT_STARTUP = new Set(['gate queued', 'gate running', 'parked awaiting a gate', 'merge pending']);
 const missingGate = (a, x, gate) => a.sha && a.report_status !== 'partial' && (a.gate == null || ['tests', 'push'].includes(a.gate))
   && !gate && x.reported(a) && x.gateOn(a) && !x.pending(a) && !x.gateRecoveryHeld(a);
 
@@ -222,7 +223,7 @@ export function createReconciler(ctx) {
   }
 
   /** Records this pass's open causes: new ones past their budget send `[stuck]` once; gone ones clear. Returns uncleared parkable blocks. */
-  function settle(open, rows, at, out) {
+  function settle(open, rows, at, out, brokerStartedAt) {
     const ids = new Set([...open.keys(), ...db.prepare("SELECT substr(key, instr(key, ':') + 1) id FROM kv WHERE key LIKE 'stuck:%' OR key LIKE 'stuck-rule:%'").all().map(r => r.id)]);
     const byId = new Map(rows.map(a => [a.id, a]));
     const toPark = [];
@@ -240,22 +241,24 @@ export function createReconciler(ctx) {
         if (!e || (Number.isFinite(f.since) && e.since !== f.since)) e = { since: Number.isFinite(f.since) ? f.since : at, noStuck: f.noStuck };
         else if (e.noStuck !== f.noStuck) e.noStuck = f.noStuck;
         const minutes = f.minutes ?? STATE_BUDGETS[cause];
+        // Keep the original timestamp for cause identity and deduplication across broker restarts.
+        const elapsed = at - (RESET_AT_STARTUP.has(cause) ? Math.max(e.since, brokerStartedAt) : e.since);
         if (action?.cause === cause) {
           const a = byId.get(id);
           e.noStuck = f.noStuck;
-          e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo} (rules: ${action.action} did not clear it)`;
-          emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since), noRule: true, wake: true });
+          e.text = `${id} stuck: ${f.what} for ${mins(elapsed)} min; ${f.todo} (rules: ${action.action} did not clear it)`;
+          emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(elapsed), noRule: true, wake: true });
           out.stuck.push({ id, cause });
           if (f.park && A.blockedRunning(a)) park ||= f.park;
-        } else if (!e.text && at - e.since >= minutes * 60e3) {
+        } else if (!e.text && elapsed >= minutes * 60e3) {
           const a = byId.get(id) || agentRow(id);
-          e.text = `${id} stuck: ${f.what} for ${mins(at - e.since)} min; ${f.todo}`;
+          e.text = `${id} stuck: ${f.what} for ${mins(elapsed)} min; ${f.todo}`;
           e.noStuck = f.noStuck;
           let ruled = null;
           // `once`: told once per `since`, even when the cause cleared meanwhile (a pause) and came back.
           // `noStuck`: legitimate wait (vendor reset, reserve, local endpoint) — record for the dashboard, no [stuck].
           if (!f.noStuck && (!f.once || kvGet(db, `question-told:${id}`) !== String(e.since))) {
-            ruled = emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(at - e.since) });
+            ruled = emit(a.delegator, id, 'stuck', e.text, undefined, { cause, minutes: mins(elapsed) });
             out.stuck.push({ id, cause });
           }
           if (f.once) kvSet(db, `question-told:${id}`, String(e.since));
@@ -297,7 +300,7 @@ export function createReconciler(ctx) {
     }
   }
 
-  async function reconcile(at = Date.now()) {
+  async function reconcile(at = Date.now(), brokerStartedAt = 0) {
     const out = { relaunched: [], failed: [], removed: [], started: [], filled: [], stuck: [] };
     const open = new Map();
     const flag = (id, cause, f) => { if (!open.has(id)) open.set(id, new Map()); open.get(id).set(cause, f); };
@@ -316,7 +319,7 @@ export function createReconciler(ctx) {
         if (f) flag(a.id, cause, f);
       }
     }
-    const toPark = settle(open, rows, at, out);
+    const toPark = settle(open, rows, at, out, brokerStartedAt);
     for (const { id, park } of toPark) {
       await ctx.parkBlocked?.(id, park).catch(e => log(`reconcile ${id}: park blocked: ${e.message}`));
     }

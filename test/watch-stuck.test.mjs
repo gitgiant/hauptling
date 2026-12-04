@@ -48,7 +48,8 @@ async function setup({ vendor = 'claude', model, rules = false, onlyVendor = fal
     for (const [name, spec] of Object.entries(models.vendors)) if (name !== vendor) spec.enabled = false;
     if (model) models.vendors[vendor].models = models.vendors[vendor].models.filter(m => m.id === model);
   }
-  const core = createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => models, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const makeCore = () => createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => models, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const core = makeCore();
   await core.call('delegator.start', { repo: 'x/y', rules });
   const { id } = await core.call('spawn', { brief: 'task', vendor, model, mode: 'cheapest', allowTier: true });
   await settle();
@@ -62,7 +63,7 @@ async function setup({ vendor = 'claude', model, rules = false, onlyVendor = fal
   /** The reconciler's pass after the watcher's: it reports the watcher's verdicts as [stuck]. */
   const events = async () => { await core.reconcile(); return (await core.call('wait', { timeout: 0 })).events; };
   const stuck = async () => { await core.reconcile(); return JSON.parse(row().stuck || '[]').map(x => x.cause); };
-  return { db, host, clones, core, toasts, id, row, who, quiet, events, stuck };
+  return { db, host, clones, core, makeCore, toasts, id, row, who, quiet, events, stuck };
 }
 
 // ---------- screen table ----------
@@ -282,6 +283,23 @@ test('heartbeat: one write per agent per 10 s; mail still arrives in between; bl
   db.prepare("UPDATE agents SET state = 'blocked' WHERE id = ?").run(row().id);
   await core.call('hook', { vendor: 'claude', event: 'PreToolUse' }, who);
   assert.equal(row().state, 'working');
+});
+
+test('broker startup gives a surviving worker a fresh no-activity budget', async () => {
+  const { host, makeCore, row, quiet } = await setup();
+  host.screen = fixture('claude-working');
+  quiet(150);
+  const restarted = makeCore();
+  const at = Date.now();
+  await restarted.recover(at);
+
+  await restarted.watch(at);
+  await restarted.watch(at + 9 * 60e3);
+  assert.equal(row().state, 'working');
+  await restarted.watch(at + 10 * 60e3);
+  assert.equal(row().state, 'blocked');
+  await restarted.reconcile(at + 10 * 60e3);
+  assert.match(JSON.parse(row().stuck)[0].text, /no activity, screen unchanged for 10 min/);
 });
 
 test('no activity: unchanged screen past the stall budget → blocked + [stuck]; a changing screen waits for the busy budget', async () => {

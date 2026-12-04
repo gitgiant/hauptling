@@ -35,7 +35,7 @@ function fakeHost() {
     async restartWorker(o) {
       calls.push(`restartWorker ${o.id}`);
       const c = this.containers.get(o.id);
-      if (!c) return false;
+      if (!c || c.cli === 'stopped') return false;
       c.cli = 'up';
       return true;
     },
@@ -45,7 +45,7 @@ function fakeHost() {
       if (!this.docker) throw new Error('Cannot connect to the Docker daemon');
       return [...this.containers].map(([agent, c]) => ({ agent, slot: c.slot, name: `hl-${agent}`, state: 'running' }));
     },
-    async cliState(slot, id) { return this.containers.get(id)?.cli ?? 'missing'; },
+    async cliState(slot, id) { return this.docker ? this.containers.get(id)?.cli ?? 'missing' : 'unknown'; },
     async tmuxAlive(slot, id) { return this.containers.get(id)?.cli === 'up'; },
     async tmuxCapture() { return ''; },
     async tmuxType() {},
@@ -288,6 +288,50 @@ test('reconcile quietly requeues a missing gate on the reported sha only once', 
   assert.equal(env.logs.filter(l => l === `reconcile ${a}: requeued gate for ${sha.slice(0, 8)}`).length, 1);
 });
 
+test('broker startup immediately resumes working sessions whose containers are missing or stopped', async () => {
+  const env = await setup();
+  const missing = await env.spawn('missing container');
+  const stopped = await env.spawn('stopped container');
+  const live = await env.spawn('running container');
+  for (const id of [missing, stopped, live]) env.set(id, { session_id: `session-${id}` });
+  env.host.containers.delete(missing);
+  env.host.containers.get(stopped).cli = 'stopped';
+  const resumed = new Map();
+  const startWorker = env.host.startWorker.bind(env.host);
+  env.host.startWorker = async (options) => {
+    resumed.set(options.id, options.resumeArgv);
+    await startWorker(options);
+  };
+
+  const { workers } = await env.makeCore().recover();
+  assert.deepEqual(workers.map(({ id }) => id).sort(), [missing, stopped].sort());
+  await Promise.all(workers.map(({ run }) => run));
+
+  assert.deepEqual([...resumed.keys()].sort(), [missing, stopped].sort());
+  for (const id of [missing, stopped]) {
+    assert.ok(resumed.get(id)?.includes(`session-${id}`));
+    assert.equal(env.row(id).state, 'working');
+    assert.equal(env.host.containers.get(id).cli, 'up');
+    assert.match(env.events(id, 'restarted')[0].text, /container gone after broker restart/);
+  }
+  assert.equal(env.row(live).session_id, `session-${live}`);
+  assert.equal(env.events(live, 'restarted').length, 0);
+});
+
+test('broker startup leaves working sessions alone when Docker is unavailable', async () => {
+  const env = await setup();
+  const a = await env.spawn();
+  env.host.containers.delete(a);
+  env.host.docker = false;
+  env.host.calls.length = 0;
+
+  await env.makeCore().recover();
+
+  assert.deepEqual(env.host.calls, []);
+  assert.equal(env.row(a).state, 'working');
+  assert.equal(env.events(a, 'restarted').length, 0);
+});
+
 test('broker startup resumes a saved report interrupted before choosing a gate', async () => {
   // The old broker is interrupted while GitHub's required-checks request is in flight.
   const env = await setup({ initialGithub: { ...github, requiredChecks: () => new Promise(() => {}) } });
@@ -379,6 +423,35 @@ test('budgets: gate queued, then running past its timeout, then merge pending; o
   await env.reconcile(done + 61 * MIN);
   assert.equal(env.row(a).stuck, null);
   assert.equal(kvGet(env.db, `stuck:${a}`), null);
+});
+
+test('broker startup resets gate and merge-pending budgets after an outage', async () => {
+  const env = await setup();
+  const queued = await env.spawn('queued gate');
+  const parked = await env.spawn('parked gate');
+  const merge = await env.spawn('pending merge');
+  for (const a of [queued, parked, merge]) await env.report(a);
+  env.host.containers.delete(parked);
+  env.set(parked, { container: 'none' });
+  const prior = Date.now() - 150 * MIN;
+  const stamp = new Date(prior).toISOString();
+  env.db.prepare("UPDATE tests SET created_at = ? WHERE purpose = 'gate'").run(stamp);
+  env.db.prepare("UPDATE tests SET state = 'done', done_at = ?, report = ? WHERE agent = ? AND purpose = 'gate'")
+    .run(stamp, JSON.stringify({ status: 'pass' }), merge);
+  await env.reconcile(prior + 5 * MIN); // the previous broker had already seen these waits
+
+  const restarted = env.makeCore();
+  const at = prior + 150 * MIN;
+  await restarted.recover(at);
+  await restarted.reconcile(at + 59 * MIN);
+  for (const a of [queued, parked, merge]) assert.equal(env.events(a, 'stuck').length, 0);
+  await restarted.reconcile(at + 60 * MIN);
+  assert.match(env.events(queued, 'stuck')[0].text, /gate queued for 60 min/);
+  assert.match(env.events(merge, 'stuck')[0].text, /merge pending after a passed gate for 60 min/);
+  assert.equal(env.events(parked, 'stuck').length, 0);
+  await restarted.reconcile(at + 120 * MIN);
+  assert.match(env.events(parked, 'stuck')[0].text, /parked awaiting its gate \(queued\) for 120 min/);
+  for (const a of [queued, parked, merge]) assert.equal(env.events(a, 'stuck').length, 1);
 });
 
 test('budgets: parked awaiting a gate, unparking; paused is exempt', async () => {

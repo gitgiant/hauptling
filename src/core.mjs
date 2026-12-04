@@ -3278,7 +3278,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   // ---------- standing checks (PRD "Standing checks") ----------
   /** A worker whose container is gone: relaunched by the `restart` path; if that throws, `failed` with the reason. */
-  const relaunch = (a) => restart({ agent: a.id }).catch(e => {
+  const relaunch = (a, reason) => restart({ agent: a.id, reason }).catch(e => {
     if (/lifecycle action in progress/.test(e.message)) return log(`reconcile ${a.id}: relaunch skipped: ${e.message}`);
     const cur = agentRow(a.id);
     if (!cur || A.finished(cur)) return;
@@ -3352,7 +3352,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const pin = a.unpark ? null : a.want_host || delegatorRow(a.delegator)?.host;
     return pin && pin !== 'hub' ? `waiting for ${pin}` : null;
   }
-  const reconcile = (at) => reconciler.reconcile(at);
+  let brokerStartedAt = 0;
+  const reconcile = (at) => reconciler.reconcile(at, brokerStartedAt);
 
   /**
    * A worker's report, ask or test request that is refused or throws: the delegator hears it once while the same call
@@ -6775,18 +6776,36 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /**
-   * Broker start: the starts, maps and follow-ups left mid-way, and the test queue's own recovery (cancel ended
-   * agents' jobs, adopt or requeue running ones).
+   * Broker start: interrupted launches, working sessions, maps, follow-ups, and the test queue's own recovery
+   * (cancel ended agents' jobs, adopt or requeue running ones).
    */
-  async function recover() {
-    resetAfter = Date.now();
+  async function recover(at = Date.now()) {
+    brokerStartedAt = at;
+    resetAfter = at;
     armUsageReset();
     const starts = await recoverStarts();
     const maps = await recoverMaps();
     const followups = await recoverLeftovers();
     const t = await tests.recover();
+    const workers = await recoverWorkers();
     await reconciler.recoverGates();
-    return { ...t, ...(starts.length ? { starts } : {}), ...(maps.length ? { maps } : {}), ...(followups.length ? { followups } : {}) };
+    return { ...t, ...(starts.length ? { starts } : {}), ...(workers.length ? { workers } : {}), ...(maps.length ? { maps } : {}), ...(followups.length ? { followups } : {}) };
+  }
+
+  /** Resume local working sessions whose containers did not survive the broker restart. */
+  async function recoverWorkers() {
+    const workers = [];
+    if (!host.cliState) return workers;
+    for (const a of db.prepare(`SELECT * FROM agents WHERE host = 'hub' AND slot IS NOT NULL AND ${A.sql.working()}`).all()) {
+      if (mapRunning(a) || changing.has(a.id)) continue;
+      const cli = await cliState(a);
+      if (cli !== 'missing' && cli !== 'stopped') continue;
+      const current = agentRow(a.id);
+      if (!A.working(current) || current.updated_at !== a.updated_at || changing.has(a.id)) continue;
+      // Start recovery now and let the broker accept requests while the container prepares.
+      workers.push({ id: a.id, run: relaunch(current, 'container gone after broker restart') });
+    }
+    return workers;
   }
 
   async function agentTestRequest(who, args) {
@@ -7546,7 +7565,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     .map(r => ({ id: r.id, state: A.shown(r), vendor: r.vendor, stuck: JSON.parse(r.stuck) })).filter(r => r.stuck.length);
 
   /** `fresh`: a context rotation, so the vendor session is not resumed and the brief asks for the progress note. */
-  const restart = ({ agent, fresh = false }) => lifecycle(agent, async a => {
+  const restart = ({ agent, fresh = false, reason }) => lifecycle(agent, async a => {
     noScriptMap(a, 'restarted');
     await holdMerge(a.id, 'restart');
     if (A.parked(a) || (A.held(a) && (!A.pausedQueued(a) || a.unpark))) {
@@ -7607,7 +7626,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!(await stillStarting({ ...a, slot }))) return { restarted: a.id, state: agentRow(a.id).state };
     update(a.id, { ...STARTED, base: a.base });
     refreshAgent(a, 'work', 0);
-    emit(a.delegator, a.id, 'restarted', `${a.id} restarted`);
+    emit(a.delegator, a.id, 'restarted', `${a.id} restarted${reason ? `: ${reason}` : ''}`);
     await releaseHeldWork(a.id);
     return { restarted: a.id };
   });
@@ -7638,8 +7657,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     screens.set(id, { hash, since: at });
     return { changed: true, since: at };
   }
-  /** The last sign of life: a hook call (heartbeat) or any other worker call. */
-  const lastActive = (a) => Math.max(Date.parse(a.seen_at) || 0, Date.parse(a.last_activity_at) || 0);
+  /** Worker silence is timed from the last contact or the current broker start, whichever is later. */
+  const lastActive = (a) => Math.max(brokerStartedAt, Date.parse(a.seen_at) || 0, Date.parse(a.last_activity_at) || 0);
   /**
    * A working agent that stopped making progress: `blocked: <status>` and one notification now; the watcher's verdict
    * (kv `watch:<agent>`) is what the reconciler's screen checks report as `[stuck]` (src/reconcile.mjs `CHECKS`).
@@ -7744,7 +7763,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           const cli = await cliState(a);
           if (!unchanged() || cli === 'up' || cli === 'unknown') continue;
           if (NO_CLI[cli]) {
-            const why = `stuck in ${A.shown(a)} with no ${a.vendor} CLI (${NO_CLI[cli]}) for ${Math.max(0, Math.floor((at - Date.parse(a.seen_at)) / 60e3))} min`;
+            const why = `stuck in ${A.shown(a)} with no ${a.vendor} CLI (${NO_CLI[cli]}) for ${Math.max(0, Math.floor((at - lastActive(a)) / 60e3))} min`;
             agents.fail(a.id, { report: why, step: null, step_error: why, idle: 0 });
             setStatus(a.id, `failed: ${a.title}`.slice(0, STATUS_MAX));
             cancelAgentTests(a.id, 'failed');
