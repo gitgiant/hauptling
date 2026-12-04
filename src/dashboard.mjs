@@ -472,15 +472,18 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       counts.set(q.delegator, (counts.get(q.delegator) || 0) + 1);
       places.set(q.id, counts.get(q.delegator));
     }
-    const agents = rows.map(a => {
+    const latestAsk = db.prepare('SELECT id, question, choices, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1');
+    const oldAliases = db.prepare('SELECT old FROM aliases WHERE new = ?');
+    const agentStatus = db.prepare('SELECT text FROM status WHERE identity = ?');
+    const buildAgents = () => rows.map(a => {
       // The latest container job, and the agent's latest host job beside it when it is newer or for the same sha.
       const { container: t, host: ht } = queue.latest(a.id);
       const hostTest = ht && (!t || ht.rowid > t.rowid || ht.sha === t.sha) ? ht : null;
-      const ask = db.prepare('SELECT id, question, choices, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1').get(a.id);
+      const ask = latestAsk.get(a.id);
       return {
         ...pub(a),
         queue: places.get(a.id) ?? null,
-        aliases: db.prepare('SELECT old FROM aliases WHERE new = ?').all(a.id).map(r => r.old),
+        aliases: oldAliases.all(a.id).map(r => r.old),
         ended: A.ended(a),
         shown: A.shown(a), // the state to show: the lifecycle, or paused/parked
         is: A.flags(a), // computed checks (live, ended, held, paused, parked, …): the browser keeps no state lists
@@ -495,7 +498,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         blocker: core.blockerNote?.(a) ?? null,
         waits_on: core.planWaits?.(a) ?? null, // a plan task's open dependencies (PRD "Software Factory" part 2)
         map: a.plan ? core.mapPanel?.(a) ?? null : null, // a map task's progress, digest and ledger (part 5)
-        status: db.prepare('SELECT text FROM status WHERE identity = ?').get(a.id)?.text || null,
+        status: agentStatus.get(a.id)?.text || null,
         test: testOf(t) || testOf(hostTest),
         host_test: t && hostTest ? testOf(hostTest) : null,
         ask: ask ? { id: ask.id, question: ask.question, choices: JSON.parse(ask.choices), at: ask.at } : null,
@@ -504,6 +507,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     // `state` is the one to show (paused, parked or the lifecycle; the Claude mod's pause key reads it), `lifecycle` the
     // row's own: headline() reads the row's checks, so it runs before.
     }).map(a => ({ ...a, headline: headline(a), state: A.shown(a), lifecycle: a.state }));
+    const agents = core.dashboardSnapshot ? core.dashboardSnapshot(buildAgents) : buildAgents();
     // Delegator CLIs in the host tmux: `session` on the delegator paired with one; unpaired ones (still starting,
     // or their delegator ended) as `sessions`.
     const onTmux = sessions ? await sessions.list().catch(() => []) : [];

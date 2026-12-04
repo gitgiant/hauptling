@@ -206,9 +206,16 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   /** name → {up, checkedAt, error, models, active, waiters, ctx} */
   const states = new Map();
   let seq = 0, timer = null;
+  let snapshotEndpoints = null;
   const endpoints = () => {
+    if (snapshotEndpoints) return snapshotEndpoints;
     try { return localConfig(config()).endpoints; } catch (e) { log(`local: models.json: ${e.message}`); return []; }
   };
+  function withSnapshot(fn) {
+    const previous = snapshotEndpoints;
+    snapshotEndpoints = endpoints();
+    try { return fn(); } finally { snapshotEndpoints = previous; }
+  }
   const find = (name) => endpoints().find(e => e.name === name);
   const stateOf = (name) => {
     if (!states.has(name)) states.set(name, { up: null, checkedAt: null, error: null, models: [], active: 0, waiters: [], ctx: new Map(), instances: new Map(), type: null });
@@ -821,7 +828,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     }
   }
 
-  return { start, stop, refresh, check, health, unload, call, systemone, decide, decisionChips, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
+  return { start, stop, refresh, check, health, unload, call, systemone, decide, decisionChips, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, withSnapshot, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
 }
 
 /** `hauptling local list` as text. */

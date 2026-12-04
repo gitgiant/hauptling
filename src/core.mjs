@@ -283,7 +283,19 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const { getKey, getBudget, getUpTo, periodStart, periodEnd, STOP_AT } = keys;
   /** models.json plus the `local` worker vendor: the local endpoints' models (PRD "Local models" phase 2). */
-  const models = () => withLocalVendor(baseModels(), local?.discovered?.() ?? null);
+  let dashboardModelCache = null;
+  let dashboardRankCache = null;
+  const models = () => dashboardModelCache || withLocalVendor(baseModels(), local?.discovered?.() ?? null);
+  /** Runs synchronous dashboard derivations against one consistent model/discovery view. */
+  function dashboardSnapshot(fn) {
+    const previous = dashboardModelCache, previousRanks = dashboardRankCache;
+    const run = () => {
+      dashboardModelCache = withLocalVendor(baseModels(), local?.discovered?.() ?? null);
+      dashboardRankCache = new Map();
+      try { return fn(); } finally { dashboardModelCache = previous; dashboardRankCache = previousRanks; }
+    };
+    return local?.withSnapshot ? local.withSnapshot(run) : run();
+  }
   /** vendor → slots signed in to its plan, for keys with a ceiling (read before placing; unknown = all). */
   const planSlots = new Map();
   const mustAgent = (id) => { const a = agentRow(id) || agentRow(mail.resolve(db, id)); if (!a) throw new Error(`No agent ${id}`); return a; };
@@ -1881,7 +1893,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       tieOrder,
     }));
   }
-  const queuedRank = (a) => headroomGated(a) ? rankForAgent(a, { allowLocal: true, except: a.id }) : null;
+  const queuedRank = (a) => {
+    if (!headroomGated(a)) return null;
+    if (!dashboardRankCache) return rankForAgent(a, { allowLocal: true, except: a.id });
+    if (!dashboardRankCache.has(a.id)) dashboardRankCache.set(a.id, rankForAgent(a, { allowLocal: true, except: a.id }));
+    return dashboardRankCache.get(a.id);
+  };
   /** The active reset wait for queued hub agent `a` (manual override first, else balancer fit/resetSoon wait). */
   function effectiveResetWait(a, nowMs = Date.now()) {
     if (!A.queued(a) || a.host !== 'hub') return null;
@@ -8331,5 +8348,5 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   if (satellite) tests.sync();
 
-  return { call, placements, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, startUsageRefreshTimer, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };
+  return { call, placements, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, startUsageRefreshTimer, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, dashboardSnapshot, publicUrl };
 }

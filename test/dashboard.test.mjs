@@ -24,12 +24,12 @@ function fakeHost() {
 }
 const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async () => ({ url: 'u', number: 1 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }) };
 
-async function setup({ now, tailnet } = {}) {
+async function setup({ now, tailnet, modelLoader } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-dash-'));
   const dbPath = join(dir, 'hauptling.db');
   const db = openDb(dbPath);
   const host = fakeHost();
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: modelLoader || (() => loadModels(join(tmpdir(), 'none.json'))), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
   const dash = createDashboard({ db, dbPath, core, host, ...(now ? { now } : {}), ...(tailnet ? { tailnet } : {}) });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task brief', vendor: 'claude', mode: 'cheapest' });
@@ -47,6 +47,19 @@ async function setup({ now, tailnet } = {}) {
   }
   return { db, core, dash, host, id, tok, req, done: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
+
+test('dashboard snapshot reads the model source once for many queued agents', async () => {
+  let reads = 0;
+  const s = await setup({ modelLoader: () => { reads++; return loadModels(join(tmpdir(), 'none.json')); } });
+  try {
+    for (let i = 0; i < 12; i++) await s.core.call('spawn', { brief: `queued ${i}`, vendor: 'claude', mode: 'cheapest' });
+    reads = 0;
+    const board = await s.req('/dash/board');
+    assert.equal(board.code, 200);
+    assert.equal(board.json.agents.length, 13);
+    assert.equal(reads, 1);
+  } finally { s.done(); }
+});
 
 test('dashboard: local endpoint writes go to the local admin; a satellite-less broker without local refuses them', async () => {
   const s = await setup();
