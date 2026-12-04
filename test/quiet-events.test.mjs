@@ -22,7 +22,7 @@ const host = () => ({
   dropSession() {}, saveSession() { return []; }, attachArgv: () => [],
 });
 
-/** One running agent (its report wakes) and one queued one (pausing and unpausing it makes two quiet events). */
+/** One running agent (its report is quiet) and one queued one (pausing and unpausing it makes two quiet events). */
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'hl-quiet-'));
   const clones = tempClones();

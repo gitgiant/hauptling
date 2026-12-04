@@ -352,7 +352,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
 
   /**
    * An event for the delegator: its prose line, and `data`, its typed fields (PRD "Software Factory" part 3). Runs
-   * registered reactors in exact order (satellite → failure-fallback → local → map-leftovers → rules → toast → insert
+   * registered reactors in exact order (satellite → failure-fallback → quiet-reports-merges → local → map-leftovers → rules → toast → insert
    * → bus → goal). Returns the rule that took it (its action runs shortly after), or null.
    */
   const eventPipe = createEmitter();
