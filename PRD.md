@@ -10,6 +10,11 @@
 - **Decided while building:** worker rules include a concise ≤300-character report example that distinguishes an HTTP/served-page assertion from visual screenshot inspection. Workers claim visual inspection only after opening the image; when no browser run is available, they say so and leave the visual check open with `--open`.
 - **Check:** generated worker-brief test asserts the distinction and example are present.
 
+## Stuck timer counts from gate start (2026-12-04)
+
+- **Decided while building:** for a parked agent awaiting a gate, measure the budget from the gate's latest state change (`claimed_at` while running, `created_at` while queued), but never earlier than the report time (`agents.updated_at`).
+- **Check:** regression cases cover an old queued job that started recently and a running gate that exceeds the parked budget.
+
 ## Local pi early-test nudge (2026-12-04)
 
 - **Decided while building:** after three distinct successful edits to source files without a recognized test command, pi appends a one-shot reminder to run a targeted test file before further edits. A test command resets the count for later work in the session. The tracker is process-local and receives tool results directly.

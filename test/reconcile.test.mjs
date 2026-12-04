@@ -570,14 +570,14 @@ test('no [stuck] for the real reset-wait, paused-endpoint and busy-endpoint stri
   }
 });
 
-// PRD "Stuck timer from gate start": parked awaiting a gate should measure from the gate's actual state change.
-test('parked awaiting a gate: running gate uses claimed_at, not created_at', async () => {
+// PRD "Stuck timer from gate start": the parked timer starts at the later of report and gate state change.
+test('parked awaiting a gate: queued age does not carry into a recently running gate', async () => {
   // Gate queued long ago (160 min) but started running only 2 min ago → no [stuck].
   const db = openDb(':memory:');
   const now = Date.now();
   const gateCreatedAt = new Date(now - 160 * MIN); // 160 min ago
   const gateClaimedAt = new Date(now - 2 * MIN); // 2 min ago
-  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p1', 'd1', 'claude', 'm', 'r', 'main', 'hl/p1', 'b', 't', 'done', 'abc123', '/hl/work/p1', 'none', 'tok', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')`).run();
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p1', 'd1', 'claude', 'm', 'r', 'main', 'hl/p1', 'b', 't', 'done', 'abc123', '/hl/work/p1', 'none', 'tok', ?, ?)`).run(new Date(now - 180 * MIN).toISOString(), new Date(now - 180 * MIN).toISOString());
 
   const gateOf = (id, sha) => (id === 'p1' && sha === 'abc123') ? { state: 'running', created_at: gateCreatedAt.toISOString(), claimed_at: gateClaimedAt.toISOString(), id: 'g1' } : null;
   const emitted = [];
@@ -589,7 +589,7 @@ test('parked awaiting a gate: running gate uses claimed_at, not created_at', asy
     github: () => true, clone: { presence: async () => 'missing' },
   });
   await rec.reconcile(now);
-  const r2 = await rec.reconcile(now + 16 * MIN); // 15 min budget + 1 min; should NOT emit because claimed_at is recent
+  const r2 = await rec.reconcile(now + 16 * MIN); // 120 min budget + 16 min; should NOT emit because claimed_at is recent
   for (const x of r2.relaunched) await x.run();
   assert.equal(emitted.length, 0, 'no [stuck]: running gate started only 2 min ago');
 });
@@ -600,7 +600,7 @@ test('parked awaiting a gate: running gate past budget → [stuck]', async () =>
   const now = Date.now();
   const gateCreatedAt = new Date(now - 100 * MIN);
   const gateClaimedAt = new Date(now - 100 * MIN); // same as created_at (running for 100 min)
-  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p2', 'd1', 'claude', 'm', 'r', 'main', 'hl/p2', 'b', 't', 'done', 'def456', '/hl/work/p2', 'none', 'tok', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')`).run();
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p2', 'd1', 'claude', 'm', 'r', 'main', 'hl/p2', 'b', 't', 'done', 'def456', '/hl/work/p2', 'none', 'tok', ?, ?)`).run(new Date(now - 180 * MIN).toISOString(), new Date(now - 180 * MIN).toISOString());
 
   const gateOf = (id, sha) => (id === 'p2' && sha === 'def456') ? { state: 'running', created_at: gateCreatedAt.toISOString(), claimed_at: gateClaimedAt.toISOString(), id: 'g2' } : null;
   const emitted = [];
