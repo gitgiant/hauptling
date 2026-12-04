@@ -77,6 +77,18 @@ test('background-output-polling: repeated reads and duplicate Claude monitors', 
   assert.deepEqual(l.detect(transcript([sh('cat /tmp/a.output'), sh('cat /tmp/b.output')])), [], 'isolated reads are not a polling loop');
 });
 
+test('polling-loops flags repeated wait plus PR checks and Codex empty write_stdin loops', async () => {
+  const { 'polling-loops': l } = await byId();
+  const codex = transcript([sh('sleep 55'), sh('gh pr checks 149'), sh('sleep 55'), sh('git ls-remote origin')]);
+  codex.vendor = 'codex';
+  assert.equal(l.detect(codex).length, 1);
+  const stdin = transcript([1, 2, 3].map(() => call({ name: 'write_stdin', args: { session_id: 4, chars: '' } })));
+  stdin.vendor = 'codex';
+  assert.match(l.detect(stdin)[0].note, /write_stdin/);
+  assert.deepEqual(l.detect(transcript([sh('sleep 5'), sh('git status')])), []);
+  assert.deepEqual(l.detect(transcript([1, 2, 3].map(() => call({ name: 'write_stdin', args: { chars: '' } })))), []);
+});
+
 test('role-scoped lints and a lint that throws', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lints-'));
   writeFileSync(join(dir, 'a-review.mjs'), "export default { id: 'review-only', role: 'review', description: 'x', detect: () => [{ at: null, note: 'hit' }] };\n");
