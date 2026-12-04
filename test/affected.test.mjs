@@ -62,12 +62,41 @@ test('a change to a file no test reaches runs the full suite, as does nothing ch
 
 test('broad modules, bin/, test helpers, and files the graph does not cover run the full suite', () => {
   const g = graphOf(TREE);
-  for (const f of ['src/core.mjs', 'src/db.mjs', 'src/server.mjs', 'package.json', 'bin/hauptling.mjs', 'test/helper.mjs', 'web/dashboard/app.js', 'PRD.md', 'docs/x.md']) {
+  for (const f of ['src/core.mjs', 'src/db.mjs', 'src/server.mjs', 'package.json', 'bin/hauptling.mjs', 'test/helper.mjs', 'web/dashboard/app.js']) {
     const r = selectTests({ changed: [f], graph: g });
     assert.equal(r.full, true, f);
     assert.match(r.why, new RegExp(f.replace(/[.*]/g, '\\$&')));
   }
   assert.ok(GATE_FULL_ON.includes('src/core.mjs') && GATE_FULL_ON.includes('package.json'), 'the shipped default');
+});
+
+test('markdown: no test mentions the file → empty selection; a test that references it → that test', () => {
+  const tree = { ...TREE, 'PRD.md': '# Project', 'README.md': '# README',
+    'test/a.test.mjs': "import { a } from '../src/a.mjs';\n// checks PRD.md drift" };
+  const g = graphOf(tree);
+  // PRD.md alone: no test mentions it → empty selection (gate passes without run)
+  const r = selectTests({ changed: ['PRD.md'], graph: g });
+  assert.equal(r.full, false);
+  assert.equal(r.tests.length, 0);
+  assert.match(r.selected, /no test mentions the markdown file/);
+  // README.md alone: same
+  assert.equal(selectTests({ changed: ['README.md'], graph: g }).tests.length, 0);
+  // test/a references 'PRD.md' by basename → PRD.md selects test/a
+  assert.deepEqual(selectTests({ changed: ['PRD.md'], graph: g, read: (f) => tree[f] || '' }).tests, ['test/a.test.mjs']);
+  // docs/x.md: no test mentions it → empty selection
+  const g2 = graphOf({ ...TREE, 'docs/x.md': 'notes' });
+  assert.equal(selectTests({ changed: ['docs/x.md'], graph: g2 }).tests.length, 0);
+});
+
+test('markdown plus code: code takes priority, markdown is ignored', () => {
+  const tree = { ...TREE, 'PRD.md': '# Project',
+    'test/a.test.mjs': "import { a } from '../src/a.mjs';\n// PRD.md" };
+  const g = graphOf(tree);
+  // PRD.md + src/leaf.mjs: only leaf's test (code), test/a (markdown) is ignored
+  const r = selectTests({ changed: ['PRD.md', 'src/leaf.mjs'], graph: g, read: (f) => tree[f] || '' });
+  assert.equal(r.full, false);
+  assert.ok(r.tests.includes('test/leaf.test.mjs'), 'code test included');
+  assert.ok(!r.tests.includes('test/a.test.mjs'), 'markdown-matched test excluded when code present');
 });
 
 test('a changed test file runs itself; a mix of test and source adds up; a broad file in the mix wins', () => {
@@ -116,7 +145,7 @@ test('gateSelect on a tree: the picked files, the selection line, and the full-s
     assert.equal(picked.selected, `gate: 1 of ${listCode(dir).filter(f => /\.test\.mjs$/.test(f)).length} files`);
     assert.equal(run(['src/core.mjs']).selector, undefined);
     assert.match(run(['src/core.mjs']).selected, /^full suite: src\/core\.mjs is broad$/);
-    assert.match(run(['docs/notes.md']).selected, /not code the import graph covers/);
+    assert.match(run(['docs/notes.md']).selected, /no test mentions the markdown file/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
