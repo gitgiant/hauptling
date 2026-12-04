@@ -713,6 +713,9 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.match(host.state.input, /When a shell command runs in the background, start one `Monitor` \(or use `run_in_background`\) and end your turn/);
   assert.match(host.state.input, /Never poll its output with `cat` or `sleep`/);
   assert.match(host.state.input, /don't start duplicate watchers for the same job/);
+  assert.match(host.state.input, /Use `--open` only for follow-ups outside this task or live checks of code you built/);
+  assert.match(host.state.input, /If any in-scope brief deliverable is omitted, report `--status partial`/);
+  assert.match(host.state.input, /do not report complete with `--open`/);
   const off = setup();
   await off.core.call('delegator.start', { repo: 'gitgiant/demo', gate: false });
   await off.core.call('spawn', { brief: '# A\nDo it.', model: 'haiku-5-5', vendor: 'claude' });
@@ -720,6 +723,7 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.match(off.host.state.input, /Run them with your usual commands\./);
   assert.doesNotMatch(off.host.state.input, /whole suite/);
   assert.match(off.host.state.input, /When a shell command runs in the background/);
+  assert.match(off.host.state.input, /If any in-scope brief deliverable is omitted, report `--status partial`/);
 });
 
 test('CodeGraph: on by default (MCP server, cache, brief line); hauptling.json turns it off and allowlists repo servers', async () => {

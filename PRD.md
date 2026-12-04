@@ -2,6 +2,7 @@
 
 ## Decided while building (2026-12-04)
 
+- Shared worker briefs define `--open` for out-of-scope follow-ups or live checks of built code; omission of an in-scope deliverable requires `report --status partial`.
 - Worker procedure rules tell agents to await any background shell command by arming a single `Monitor` (or `run_in_background`) and ending the turn; never poll output with `cat`/`sleep` or duplicate watchers. The shared rule applies to worker roles and is tested in generated briefs.
 
 Status: design agreed 2026-11-20 (grill-me interview). Phases 1 and 2 done (decisions under Phases); phase 3 (GPU runner and lease) built and verified on the RTX 2070 SUPER 2026-11-24; phase 4a (dashboard) built 2026-11-24; 4b (usage, web terminal, vendors panel) built 2026-11-24. Token economy stages 1–2 built 2026-11-25, stage 3 2026-11-26. Model prices recorded 2026-11-25 from official standard API rates: OpenAI https://developers.openai.com/api/docs/pricing and https://developers.openai.com/api/docs/models/gpt-6-luna; Anthropic https://platform.claude.com/docs/en/about-claude/pricing; Google https://aistudio.google.com/docs/pricing. OpenAI cached-input rates are separate; Anthropic cached-input rates are separate and Haiku 5.5 costs more for prompts over 100k tokens; Google cached-input and storage rates are separate. Gemini 3.8 Flash rises from $0.75/$3.75 to $1.50/$7.50 per million input/output tokens on 2027-01-01; both Gemini 4 Neon models are $3/$15 per million tokens. Living copy: https://claude.ai/artifact/YbwvdtdzM8JuvEagKG1Xh4
