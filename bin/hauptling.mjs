@@ -40,7 +40,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   handoff <text|--file F>                  store a handoff note
   spawn --brief FILE [--check '<argv json>' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard] [--force-vendor]
                                            --brief: file path; --difficulty: easy, normal or hard
-        [--repo R] [--base B] [--title T] [--allow-tier] [--effort low|medium|high|…] [--test-writer [--test-writer-vendor V] [--test-writer-model M]]
+        [--repo R] [--base B] [--title T] [--allow-tier] [--effort N] [--test-writer] [--test-writer-vendor V] [--test-writer-model M]
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
         --force-vendor: keep a pinned vendor even in its reserve; --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
                                            --check: repeat a JSON argv array; the gate runs each beside the suite, failing on start point and passing on head
@@ -53,6 +53,15 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            retry only a killed or failed task; --brief: file path; --model: model id
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
+  improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json]
+        | improve approve|reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill
+        | improve candidates [--since D] [--question Q]   quality improvement system: measure agent performance, review proposals, submit scores
+  local stats | local add NAME URL [--type llama.cpp|ollama] [--workers N] [--key-stdin] [--no-key] [--json]
+        | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]
+        | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list
+        | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off
+        | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH   local models (llama.cpp router on the tailnet)
+  flow run SCRIPT [--fresh] [--id ID] [--sample N] [--items FILE] | flow status ID | flow exec ID SCRIPT [--sample N] [--items FILE]   automated flow scripts
 Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
   goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--approve-amendments] [--budget B] [--planner-model M]
                                            B: $20 or 5M / 500k tokens (API keys; a bare number is refused), or usage-window points per vendor:
@@ -348,7 +357,7 @@ async function main() {
       return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
-      if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier N] [--effort N] [--gpu] [--test-writer [VENDOR]] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
+      if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier] [--effort N] [--gpu] [--test-writer] [--test-writer-vendor V] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
       if (!args.brief) throw new Error('--brief FILE is required');
       const parsedBrief = parseSpawnBrief(readFileSync(args.brief, 'utf8'));
       const briefOptions = spawnBriefOptions(parsedBrief, args);
