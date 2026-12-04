@@ -4142,8 +4142,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         const allFiles = [...new Set([...changed, ...dirty])];
         const codeFiles = allFiles.filter(f => !/\.md$/.test(f) && !/^docs\//i.test(f));
         if (codeFiles.length) {
-          const curSha = await clone.head(a).catch(() => null);
-          const testRow = curSha && db.prepare(`SELECT 1 FROM tests WHERE agent = ? AND sha = ? AND state = 'done' LIMIT 1`).get(a.id, curSha);
+          const [head, lastCodeCommit] = await Promise.all([
+            clone.head(a).catch(() => null),
+            clone.lastCodeCommit(a).catch(() => null),
+          ]);
+          const hasDirtyCode = dirty.some((f) => !/\.md$/i.test(f) && !/^docs\//i.test(f));
+          const candidates = head && lastCodeCommit && !hasDirtyCode
+            ? db.prepare(`SELECT sha FROM tests WHERE agent = ? AND state = 'done'`).all(a.id)
+            : [];
+          let testRow = false;
+          for (const { sha } of candidates) {
+            if (await clone.contains(a, lastCodeCommit, sha) && await clone.contains(a, sha, head)) {
+              testRow = true;
+              break;
+            }
+          }
           if (!testRow) {
             const cmd = await repoConfig(a).then(c => Array.isArray(c?.test) ? c.test.join(' ') : 'npm test');
             throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. Run \`${cmd}\` (or equivalent) and report again.`);

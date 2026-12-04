@@ -66,6 +66,8 @@ function fakeGithub({ required = [] } = {}) {
 
 function setup(ghOrOpts = fakeGithub(), opts) {
   const gh = typeof ghOrOpts === 'object' && ghOrOpts && 'log' in ghOrOpts ? ghOrOpts : fakeGithub();
+  // Most core tests exercise unrelated report flows; guard-specific tests opt in explicitly.
+  if (!gh._hauptlingJson) gh._hauptlingJson = JSON.stringify({ reportNeedsTest: false });
   const clonesOpts = typeof ghOrOpts === 'object' && !('log' in ghOrOpts) ? ghOrOpts : (opts || {});
   const db = openDb(':memory:');
   const host = fakeHost();
@@ -1283,7 +1285,8 @@ test('report: push failure followup is kept when remote branch differs from repo
 });
 
 test('report --status done refuses when code changed without a test run', async () => {
-  const { core, db, clones } = setup({ work: () => false });
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -1299,7 +1302,8 @@ test('report --status done refuses when code changed without a test run', async 
 });
 
 test('report --status done allows when a test ran at the current head', async () => {
-  const { core, db, clones } = setup({ work: () => false });
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -1316,8 +1320,27 @@ test('report --status done allows when a test ran at the current head', async ()
   assert.ok(result.sha);
 });
 
+test('report --status done allows a test at the last code commit after a docs-only commit', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  const testedSha = clones.head(agent);
+  db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, timeout_s, round, purpose, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 600, 1, 'agent', 'done', datetime('now'))`).run(
+    'test-' + testedSha.slice(0, 8), agent.id, agent.id, 'gitgiant/demo', testedSha, `hl/${agent.id}`
+  );
+  clones.commit(agent, { 'README.md': 'updated docs\n' }, 'docs change');
+  const result = await core.call('report', { text: 'done' }, who);
+  assert.ok(result.sha);
+});
+
 test('report --status done is exempt for partial status', async () => {
-  const { core, db, clones } = setup({ work: () => false });
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -1330,7 +1353,8 @@ test('report --status done is exempt for partial status', async () => {
 });
 
 test('report --status done is exempt for question status', async () => {
-  const { core, db, clones } = setup({ work: () => false });
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -1343,7 +1367,8 @@ test('report --status done is exempt for question status', async () => {
 });
 
 test('report --status done allows docs-only changes', async () => {
-  const { core, db, clones } = setup({ work: () => false });
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
@@ -1357,7 +1382,8 @@ test('report --status done allows docs-only changes', async () => {
 });
 
 test('report --status done refuses when uncommitted code exists in worktree', async () => {
-  const { core, db, clones } = setup({ work: () => false });
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
