@@ -24,13 +24,13 @@ function fakeHost() {
 }
 const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async () => ({ url: 'u', number: 1 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }) };
 
-async function setup({ now, tailnet, modelLoader } = {}) {
+async function setup({ now, tailnet, modelLoader, workerInputEnabled = () => true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-dash-'));
   const dbPath = join(dir, 'hauptling.db');
   const db = openDb(dbPath);
   const host = fakeHost();
   const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: modelLoader || (() => loadModels(join(tmpdir(), 'none.json'))), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
-  const dash = createDashboard({ db, dbPath, core, host, ...(now ? { now } : {}), ...(tailnet ? { tailnet } : {}) });
+  const dash = createDashboard({ db, dbPath, core, host, workerInputEnabled, ...(now ? { now } : {}), ...(tailnet ? { tailnet } : {}) });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task brief', vendor: 'claude', mode: 'cheapest' });
   await new Promise(r => setTimeout(r, 20));
@@ -255,7 +255,7 @@ test('web terminal: frames from the agent pane; input off until switched on, gat
   assert.throws(() => checkKeys([{ t: 'key', v: 'rm -rf' }]), /Bad key/);
   assert.throws(() => checkKeys([]), /1–200/);
   let t = 1_000_000;
-  const terms = createTerminals({ db: s.db, host: s.host, slotDir: () => '/x', now: () => t });
+  const terms = createTerminals({ db: s.db, host: s.host, slotDir: () => '/x', now: () => t, workerInputEnabled: () => true });
   assert.equal((await terms.screen(s.id)).text, '\x1b[32mgreen\x1b[0m prompt> ');
   assert.equal((await terms.screen(s.id)).history, null, 'no scrollback from a host without tmuxHistory');
   s.host.tmuxHistory = async () => 'older line\n';
@@ -276,6 +276,30 @@ test('web terminal: frames from the agent pane; input off until switched on, gat
   const on = await s.req(`/dash/term/${s.id}/input`, { method: 'POST', headers: { 'x-hauptling': '1' }, body: { on: true } });
   assert.equal(on.json.input, true);
   assert.equal((await s.req(`/dash/term/${s.id}/keys`, { method: 'POST', body: { keys: [{ t: 'lit', v: 'x' }] } })).code, 403);
+  s.done();
+});
+
+test('terminal input policy refuses delegators and disabled workers while allowing enabled workers and login', async () => {
+  const s = await setup();
+  const { createTerminals } = await import('../src/terminal.mjs');
+  const delegatorSid = 'dlg-demo-abc123';
+  const terms = (workerInputEnabled) => createTerminals({ db: s.db, host: { ...s.host, async tmuxKeys() {} }, slotDir: () => '/x', workerInputEnabled,
+    listDelegators: async () => [{ sid: delegatorSid }] });
+  const off = terms(() => false);
+  assert.equal(off.inputState(s.id).inputAllowed, false);
+  assert.throws(() => off.input(s.id, true), /disabled/);
+  await assert.rejects(off.keys(s.id, [{ t: 'lit', v: 'x' }]), /disabled/);
+  assert.equal(off.inputState(delegatorSid).inputAllowed, false);
+  assert.throws(() => off.input(delegatorSid, true), /disabled/);
+  await assert.rejects(off.keys(delegatorSid, [{ t: 'lit', v: 'x' }]), /disabled/);
+  assert.equal(off.inputState('login-hl-w1-claude').inputAllowed, true);
+  off.input('login-hl-w1-claude', true);
+  assert.equal(off.inputState('login-hl-w1-claude').input, true);
+  const on = terms(() => true);
+  assert.equal(on.inputState(s.id).inputAllowed, true);
+  on.input(s.id, true);
+  await on.keys(s.id, [{ t: 'lit', v: 'x' }]);
+  assert.equal(on.inputState(s.id).input, true);
   s.done();
 });
 

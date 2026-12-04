@@ -89,6 +89,7 @@ export const SCHEMA = {
   cpus: { default: 3, check: number(0, Infinity, { above: true }), doc: 'Cores of a worker or CPU test container' },
   maxWorkers: { default: 6, check: integer(1), doc: 'Live workers on this host at most' },
   signins: { default: 1, check: signinCount, doc: 'Sign-ins per vendor: n, or { vendor: n }' },
+  workerTerminalInput: { default: false, check: bool, doc: 'Allow dashboard keyboard input to worker terminals' },
   // GPU
   gpu: { default: true, check: bool, doc: 'false: no GPU jobs on this host' },
   gpuMemory: { default: '6g', check: size, doc: 'Docker memory limit of a GPU test container' },

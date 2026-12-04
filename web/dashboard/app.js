@@ -1389,6 +1389,10 @@ function openTerminal(container, sid, { autoInput = false, onEnd } = {}) {
   const kb = h('textarea', { class: 'term-kb', rows: '1', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', 'aria-label': `Type into terminal ${sid}` });
   const keyRow = h('div', { class: 'termkeys' });
   const setInput = (st) => {
+    const allowed = st.inputAllowed !== false;
+    box.closest('.switch').hidden = !allowed;
+    kb.hidden = !allowed;
+    keyRow.hidden = !allowed;
     inputOn = st.input; box.checked = st.input; box.disabled = Boolean(st.state);
     pre.classList.toggle('live', st.input);
     note.textContent = st.paused ? 'Paused by you' : st.state ? 'Restarting session…' : st.input ? `Input on until ${new Date(st.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (extends while you type). Click or tap the screen, then type or paste.` : '';

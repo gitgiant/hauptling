@@ -16,6 +16,7 @@ import * as judge from './judge.mjs';
 import * as triage from './triage.mjs';
 import { trends } from './trends.mjs';
 import { createTerminals, HISTORY_MAX, SCREEN_MAX } from './terminal.mjs';
+import { hostSettings } from './settings.mjs';
 import { token as newToken, testTiming, timingText } from './util.mjs';
 import { formatCountdown } from './balance.mjs';
 import { buildBody, checkImage, brokerFacts, fileIssue, issueRepo, originUrl, scrubText } from './report.mjs';
@@ -252,8 +253,8 @@ export function joinLine(headers, tok) {
  * `hub`: on the hub, its satellites (src/hub.mjs), for the Hosts panel and the relayed terminal, diff and timeline.
  * `termSpawn`: starts a terminal channel's process (tests pass a fake tmux).
  */
-export function createDashboard({ db, dbPath, core, host, hub = null, local = null, hostStats = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn, publicUrl = core?.publicUrl || 'http://127.0.0.1:47800', tailnet = null }) {
-  const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn });
+export function createDashboard({ db, dbPath, core, host, hub = null, local = null, hostStats = null, updater = null, sessions = null, hostTmux, log = () => {}, slotDir = () => { throw new Error('no slots'); }, signinSlot = (slot) => slot, logins = () => [], report = {}, now = Date.now, termSpawn, workerInputEnabled = () => hostSettings({ warn: log }).get().workerTerminalInput, publicUrl = core?.publicUrl || 'http://127.0.0.1:47800', tailnet = null }) {
+  const terms = createTerminals({ db, host, slotDir, signinSlot, log, hostTmux, listDelegators: async () => (sessions ? sessions.list() : []), rpc: hub ? (name, op, args) => hub.rpc(name, op, args) : null, hold: core.holdSignin, spawn: termSpawn, workerInputEnabled });
   const localAdmin = createLocalAdmin({ local, log });
   const satellites = () => db.prepare('SELECT name, online, lost_at, paused FROM hosts ORDER BY name').all();
   /** Each joined satellite's effective role by name (`satellite.list`); the hub's role is not reported to the dashboard. */
