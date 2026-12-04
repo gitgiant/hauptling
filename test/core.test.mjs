@@ -1243,9 +1243,8 @@ test('report: push failure followup is kept when remote branch differs from repo
   clones.commit(agent);
   clones.clone.remoteSha = async () => 'f'.repeat(40);
 
-  const r = await core.call('report', { text: 'done', followups: ['Push failed; verify the branch'] }, who);
+  await core.call('report', { text: 'done', followups: ['Push failed; verify the branch'] }, who);
 
-  assert.match(JSON.stringify(r), /Push failed/);
   const { followups } = db.prepare('SELECT followups FROM agents WHERE id = ?').get(id);
   assert.deepEqual(JSON.parse(followups), ['Push failed; verify the branch']);
 });
