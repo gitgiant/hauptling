@@ -756,6 +756,7 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.match(host.state.input, /don't start duplicate watchers for the same job/);
   assert.match(host.state.input, /Use `--open` only for follow-ups outside this task or live checks of code you built/);
   assert.match(host.state.input, /If any in-scope brief deliverable is omitted, report `--status partial`/);
+  assert.match(host.state.input, /If a script owns both an HTTP handler and process startup, make its server importable before writing tests; import and request the real handler instead of copying serving logic into a test fixture/);
   assert.match(host.state.input, /do not report complete with `--open`/);
   const off = setup();
   await off.core.call('delegator.start', { repo: 'gitgiant/demo', gate: false });
@@ -765,6 +766,7 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.doesNotMatch(off.host.state.input, /whole suite/);
   assert.match(off.host.state.input, /When a shell command runs in the background/);
   assert.match(off.host.state.input, /If any in-scope brief deliverable is omitted, report `--status partial`/);
+  assert.match(off.host.state.input, /If a script owns both an HTTP handler and process startup, make its server importable before writing tests; import and request the real handler instead of copying serving logic into a test fixture/);
 });
 
 test('CodeGraph: on by default (MCP server, cache, brief line); hauptling.json turns it off and allowlists repo servers', async () => {

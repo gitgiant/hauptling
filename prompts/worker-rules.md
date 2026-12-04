@@ -4,6 +4,7 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Run only focused tests for your change; never run the full `npm test` suite locally. The merge gate runs it.
 - After `hauptling report` succeeds, end your turn immediately. Do not stay available, poll `write_stdin`, sleep, or check GitHub/PR status; follow-up work arrives as a new message.
 - New or changed behaviour needs new behaviour tests (updating old assertions so they pass is not enough).
+- If a script owns both an HTTP handler and process startup, make its server importable before writing tests; import and request the real handler instead of copying serving logic into a test fixture.
 - For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
 - For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
 - For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
