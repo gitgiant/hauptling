@@ -220,7 +220,9 @@ function probe() {
 addEventListener('DOMContentLoaded', probe); addEventListener('load', probe); addEventListener('resize', probe);
 </script>`;
 
-const server = createServer((req, res) => {
+/** Create the actual preview HTTP handler so tests can exercise the same route used by the CLI. */
+export function createPreviewServer() {
+  return createServer((req, res) => {
   const p = new URL(req.url, 'http://x').pathname;
   if (p === '/' || p.startsWith('/web/')) {
     const f = normalize(join(WEB, p === '/' ? 'index.html' : p.slice(5)));
@@ -229,7 +231,8 @@ const server = createServer((req, res) => {
     return res.end(p === '/' ? readFileSync(f, 'utf8').replace('<head>', `<head>\n${STUB}`) : readFileSync(f));
   }
   res.writeHead(404); res.end();
-});
+  });
+}
 
 // A bare command name must be on PATH (execFile does the same lookup); anything with a slash is a path.
 function onPath(cmd) {
@@ -240,6 +243,7 @@ function onPath(cmd) {
 const args = process.argv.slice(2);
 const shots = args.includes('--shots') ? resolve(args[args.indexOf('--shots') + 1] || 'shots') : null;
 const port = shots ? 0 : Number(process.env.PORT || 8411);
+const server = createPreviewServer();
 server.listen(port, '127.0.0.1', async () => {
   const base = `http://127.0.0.1:${server.address().port}/`;
   if (!shots) { console.log(`Dashboard preview on ${base}`); return; }

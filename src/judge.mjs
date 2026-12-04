@@ -503,7 +503,7 @@ export function improveBrief(p, evidence, vendors, routing = '') {
   const ev = evidence.slice(0, 8).map(e => `- ${e.agent}: ${e.excerpt}`).join('\n');
   const vendorLine = vendors?.length ? `- Affected vendors: ${vendors.join(', ')}. Verify and test against each vendor's hook payload and tool names.` : '';
   const previewSteps = /dashboard preview|preview fixture/i.test(`${p.title} ${p.failure_mode} ${p.cause} ${p.suggested}`)
-    ? `\n\nFor a dashboard preview or fixture display gap, start with this short browser loop before exploring production payload definitions:\n1. Capture the board once with \`node scripts/dash-preview.mjs --shots <dir> --only board-1366x768\` and inspect that baseline image.\n2. Make one minimal fake-data fixture edit for a concrete field the renderer reads.\n3. Rerun the exact same board shot and inspect it to confirm the display changed; then continue the wider investigation if needed.`
+    ? `\n\nFor a dashboard preview or fixture display gap, start with this short browser loop before exploring production payload definitions:\n1. Capture the board once with \`node scripts/dash-preview.mjs --shots <dir> --only board-1366x768\` and inspect that baseline image.\n2. Make one minimal fake-data fixture edit for a concrete field the renderer reads.\n3. Rerun the exact same board shot and inspect it to confirm the display changed.\n4. Test preview routes by importing \`createPreviewServer\` from \`scripts/dash-preview.mjs\` and making HTTP requests to that server; never copy its handler into the test. Prove the assertion depends on production snapshot injection by temporarily removing that injection and confirming the test fails. Then continue the wider investigation if needed.`
     : '';
   return `# Improve: ${p.title}
 

@@ -273,6 +273,8 @@ test('dashboard preview fixture proposals begin with a baseline/edit/recheck bro
   assert.match(brief, /Capture the board once with `node scripts\/dash-preview\.mjs --shots <dir> --only board-1366x768`/);
   assert.match(brief, /one minimal fake-data fixture edit for a concrete field the renderer reads/);
   assert.match(brief, /Rerun the exact same board shot and inspect it/);
+  assert.match(brief, /importing `createPreviewServer` from `scripts\/dash-preview\.mjs` and making HTTP requests to that server; never copy its handler into the test/);
+  assert.match(brief, /removing that injection and confirming the test fails/);
   assert.doesNotMatch(judge.improveBrief({ ...p, title: 'Unrelated parser improvement' }, []), /Capture the board once/);
 });
 
