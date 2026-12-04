@@ -119,6 +119,8 @@ test('extractConflictHunks and buildRebaseBrief include hunks, both PR descripti
     gateFailure: 'container tests 1 failed',
   });
   assert.match(brief, /# Rebase: Add foo/);
+  assert.match(brief, /If `\.hauptling\/decisions\.md` conflicts, merge the independent notes from both sides/);
+  assert.match(brief, /Do not choose one whole side or discard either side's intent/);
   assert.match(brief, /Used Map for O\(1\) lookup/);
   assert.match(brief, /PR #41: Refactor app/);
   assert.match(brief, /Kept sync API/);

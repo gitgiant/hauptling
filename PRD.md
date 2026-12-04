@@ -1672,3 +1672,8 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 - **Decided while building:** preview fixture regression tests must import and request the actual exported `createPreviewServer` from `scripts/dash-preview.mjs`; do not duplicate its route logic. Verify the assertion fails when production snapshot injection is removed.
 - **Built:** the preview CLI and tests share the exported server factory; dashboard preview improvement briefs require actual-handler HTTP assertions and the snapshot-injection failure check.
 - **Check:** `test/improve-judge.test.mjs` guards the generated instruction; preview route tests should request the exported server.
+
+## Rebase decisions note conflicts (2026-12-04)
+
+- **Decided while building:** When `.hauptling/decisions.md` conflicts during rebase, the generated brief tells the rebaser to combine independent notes from both sides, remove duplicates, and ask for help if notes contradict. Choosing a whole side can silently discard the other task's intent.
+- **Check:** `test/rebasebrief.test.mjs` asserts the generated brief includes this instruction.
