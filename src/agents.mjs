@@ -238,7 +238,7 @@ export function mirrorDelta(cur, fields) {
 
 // ---------- rows: create, transitions, reactors ----------
 const INSERTED = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'branch', 'brief', 'title', 'test_writer', 'state', 'container', 'token', 'created_at', 'updated_at',
-  'role', 'depends_on', 'start_from', 'effort', 'want_host', 'gpu', 'auto', 'priority', 'plan', 'task', 'difficulty'];
+  'role', 'depends_on', 'start_from', 'effort', 'want_host', 'gpu', 'auto', 'priority', 'plan', 'task', 'difficulty', 'checks'];
 
 /**
  * The agents store over `db`. `changed(id)` runs after every write (a satellite mirrors the row to its hub).

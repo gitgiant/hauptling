@@ -1,6 +1,6 @@
 import { parseArgs } from './util.mjs';
 
-const REPEAT = ['choice', 'artifacts', 'followup', 'open', 'question'];
+const REPEAT = ['choice', 'artifacts', 'followup', 'open', 'question', 'check'];
 const BOOL = ['approve-plan', 'approve-amendments', 'test-writer', 'allow-tier', 'until-event', 'all', 'gpu', 'force', 'force-vendor', 'no-host', 'no-login', 'no-mod', 'now', 'still', 'print', 'new-token', 'no-gate', 'no-automerge', 'review', 'once', 'top', 'bottom', 'check', 'console', 'fresh', 'deps-ready', 'json', 'no-rules', 'help'];
 /** Commands where `--host` is a bare switch (`test request --host`, `usage VENDOR --host`); elsewhere it names a host. */
 const BARE_HOST = ['test', 'usage'];
@@ -21,6 +21,7 @@ export function onOff(value, flag = 'approve-amendments') {
 /** The `hauptling <cmd> …` arguments after the command, parsed. */
 export function cliArgs(cmd, argv) {
   let bool = BARE_HOST.includes(cmd) ? [...BOOL, 'host'] : BOOL;
+  if (cmd === 'spawn') bool = bool.filter(k => k !== 'check');
   // `goal set ID --approve-amendments on|off` takes a value; on `goal start` it is a switch.
   if (cmd === 'goal' && argv.find(a => !a.startsWith('--')) === 'set') bool = bool.filter(k => k !== 'approve-amendments');
   return parseArgs(argv, { repeat: REPEAT, bool });

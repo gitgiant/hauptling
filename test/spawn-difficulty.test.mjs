@@ -12,6 +12,12 @@ test('spawn --difficulty numeric aliases are passed through cliArgs', () => {
   assert.deepEqual(cliArgs('spawn', ['--brief', 'b.md', '--difficulty', '3']), { _: [], difficulty: '3', brief: 'b.md' });
 });
 
+test('spawn --check accepts repeatable JSON argv values', () => {
+  assert.deepEqual(cliArgs('spawn', ['--check', '["npm","test","--","test/a.test.mjs"]', '--check', '["node","--test","test/b.test.mjs"]']), {
+    _: [], check: ['["npm","test","--","test/a.test.mjs"]', '["node","--test","test/b.test.mjs"]'],
+  });
+});
+
 /** The handler maps 1→easy, 2→normal, 3→hard; unknown values pass through. */
 test('spawn difficulty handler maps 1|2|3 → easy|normal|hard', () => {
   /** Replicates the spawn handler mapping (bin/hauptling.mjs). */

@@ -1724,3 +1724,9 @@ Decision (user): rules that workers and the delegator are only told in prose bec
 - **4. Backlog**: `hauptling backlog add --delegator D --brief F [spawn options]` stores a task that the broker spawns by itself when `[use-it]` would fire for a vendor it may run on (or a local endpoint is free, for difficulty easy). `backlog list|rm`. A spawn from the backlog is a normal `[spawned]`-style quiet event; `[use-it]` wakes only when the backlog has nothing that fits.
 - **5. Brief fields**: a brief may start with front matter (`difficulty: easy|normal|hard`, `files:`, `checks:`); `spawn` reads it: difficulty picks the model by rule when `--model` is absent, checks as in 3, files become the task's plan-style `paths`. A brief without the `# title` heading is refused.
 - **6. Handoff limits**: `hauptling handoff` refuses a note over 30 lines or 2500 characters or with a line over 200 characters (today it only warns), saying which; `npm test` checks HANDOFF.md the same way.
+
+### Part 3: checks on single spawns
+
+- **Built:** `hauptling spawn --check '<argv json>'` accepts repeatable JSON argv arrays, stores them on the agent row, and passes them through the existing gate checks runner with the task's start point. CLI help and the delegator skill document the flag.
+- **Decided while building:** standalone checks use a nullable JSON `agents.checks` field; plan tasks continue reading checks from their plan specs. This keeps check data durable across gate recovery without overloading path or plan fields.
+- **Verified:** focused CLI parser/help tests and the single-spawn gate request test pass. The full `npm test` suite remains for the merge gate.

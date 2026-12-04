@@ -20,3 +20,7 @@ test('review help names the required severities for new findings', () => {
     assert.match(run(args), /Each new finding requires severity blocking or minor\./);
   }
 });
+
+test('spawn help documents repeatable gate checks', () => {
+  assert.match(run(['spawn', '--help']), /--check/);
+});
