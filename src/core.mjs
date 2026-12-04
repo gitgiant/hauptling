@@ -951,6 +951,7 @@ Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch}; do not push.
 - Write new tests for new or changed behaviour (updating old assertions is not enough), and run the tests for what you change. ${delegatorRow(a.delegator)?.gate ? 'Not the whole suite: your report runs it, and a failure comes back to you as a message.' : ''}
+- When adding a parallel helper or branch, compare it with sibling functions in this file for auth, cleanup/finally, error handling, and recording.
 - When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.${a.codegraph ? `
 - This clone has a CodeGraph index: use \`mcp__codegraph__codegraph_explore\` for definitions, callers, and blast radius before grepping or reading whole files.` : ''}
 - Messages from Hauptling (mail, test results, review notes) arrive later as new prompts: act on them.`;
