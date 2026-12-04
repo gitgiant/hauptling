@@ -1,0 +1,3 @@
+# Unattended goals
+
+if the user wants a spec carried out without you steering it, `hauptling goal start --spec spec.md --repo <repo> [--budget $20|5M|claude:30pt/5h,claude:200pt/total] [--approve-plan] [--approve-amendments]` (the first plan / later amendments wait for the user; `goal set <g_id> --approve-amendments on|off` changes the latter; or `--issue N`; on plan sign-ins prefer points: percentage points of a vendor's usage windows) hands it to the broker's goal engine and a Claude planner; tell them `hauptling goal status` and the dashboard follow it. To take over a running goal ("adopt it"): `hauptling goal adopt <g_id>`, then `hauptling resume --delegator <g_id>` and work as below with that id; `hauptling goal release <g_id>` hands it back.
