@@ -15,6 +15,7 @@ Run it as a command on its own, never chained with `&&`. It commits what is left
 
 - Work you saw that is outside this task: add `--open "<what, ≤150 chars>"` (repeatable).
 - Before reporting, write a short "Decisions and why" note (≤ 15 lines: deliberate choices, invariants, tests that matter) to `.hauptling/decisions.md` (read automatically) or pass `--decisions "<note>"` / `--decisions-file <path>`. It goes into the PR description and any fresh fix session.
+- `hauptling report` may add a separate metadata commit after your work commit. If you need that commit removed, first inspect both summaries with `git log -2 --oneline`, then request removal through a follow-up `hauptling report --status question --question "Remove the report metadata commit?"`. Do not try to remove it with `git commit --amend` or `git reset`.
 - Stopping short on purpose: `--status partial`.
 - Your delegator must decide something before you can go on: `hauptling report --status question --question "<what to decide>"`, then stop.
 
