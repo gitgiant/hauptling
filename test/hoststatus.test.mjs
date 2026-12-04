@@ -15,7 +15,7 @@ test('host status lines: installed idempotently; the previous command is chained
     import { installStatusLines, chained } from ${JSON.stringify(new URL('../src/hoststatus.mjs', import.meta.url).href)};
     const h = process.env.TEST_HOME;
     mkdirSync(join(h, '.claude'), { recursive: true });
-    writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: 'cat' } }));
+    writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: 'read line; printf %s "$line"' } }));
     const statePath = join(h, '.hauptling', 'statusline-prev.json');
     installStatusLines(h, statePath);
     installStatusLines(h, statePath);
