@@ -707,7 +707,7 @@ test('core emit reactor order: exact registration order and live behavioral orde
 
   // 1. Exact registered reactor order.
   const core = makeCore({ db });
-  assert.deepEqual(core.emit.reactors(), ['satellite', 'failure-fallback', 'local', 'map-leftovers', 'rules', 'toast', 'wake', 'insert', 'wake-log', 'bus', 'goal']);
+  assert.deepEqual(core.emit.reactors(), ['satellite', 'failure-fallback', 'quiet-reports-merges', 'local', 'map-leftovers', 'rules', 'toast', 'wake', 'insert', 'wake-log', 'bus', 'goal']);
 
   // 2. Satellite short-circuits before rules, insert, bus and goal.
   const satDb = openDb(':memory:');

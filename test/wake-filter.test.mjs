@@ -107,17 +107,16 @@ async function setup({ no = true, sure = false, withLocal = true } = {}) {
   return { db, core, delegator, id, report, unread, done, local };
 }
 
-test('advisory: a report wakes as it did, and the model is asked and its call kept for the label', async () => {
+test('done report stays quiet and is not sent to the wake model', async () => {
   const s = await setup({ no: true, sure: false });
   const fl = s.local;
   await s.report('done');
   await settle();
   const [ev] = s.unread().filter(e => e.kind === 'report');
-  assert.equal(ev.quiet, 0, 'advisory: still wakes');
-  assert.equal(fl.asked.length, 1);
-  assert.match(fl.asked[0].state, /^Event: report/);
+  assert.equal(ev.quiet, 1, 'done report is quiet');
+  assert.equal(fl.asked.length, 0);
   const kv = s.db.prepare("SELECT value FROM kv WHERE key LIKE 'wake-call:%'").all();
-  assert.equal(kv.length, 1, 'the answer is logged against the event');
+  assert.equal(kv.length, 0, 'quiet reports do not need a wake label');
   s.done();
 });
 
@@ -127,10 +126,11 @@ test('calibrated no: a report is held quiet, and comes with the next waking even
   await s.report('done');
   await settle();
   assert.deepEqual(s.unread().filter(e => e.kind === 'report').map(e => [e.kind, e.quiet]), [['report', 1]], 'held quiet');
-  assert.equal(s.local.asked.length, 1);
+  assert.equal(s.local.asked.length, 0);
+  s.core.emit(s.delegator, null, 'ready', 'next waking event');
   const kinds = (await s.core.call('wait', { delegator: s.delegator, timeout: 0.1 })).events.map(e => e.kind);
   assert.ok(kinds.includes('report'), 'delivered with the waking event that came with it');
-  assert.ok(kinds.includes('gate-error'));
+  assert.ok(kinds.includes('ready'));
   s.done();
 });
 
@@ -148,11 +148,11 @@ test('calibrated no: the held report is delivered after the 30 min hold, when no
   s.done();
 });
 
-test('calibrated yes: a report wakes the delegator at once', async () => {
+test('calibrated yes does not override a done report being quiet', async () => {
   const s = await setup({ no: false, sure: true });
   calibrate(s.db);
   await s.report('done');
   await settle();
-  assert.deepEqual(s.unread().filter(e => e.kind === 'report').map(e => [e.kind, e.quiet]), [['report', 0]]);
+  assert.deepEqual(s.unread().filter(e => e.kind === 'report').map(e => [e.kind, e.quiet]), [['report', 1]]);
   s.done();
 });

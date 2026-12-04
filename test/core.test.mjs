@@ -184,7 +184,7 @@ test('report: the spend line counts from the previous report; a question report 
   await settle();
   const who = core.authenticate(db.prepare('SELECT token FROM agents WHERE id = ?').get(s.id).token, 'ADMIN');
   const spentSoFar = (tokens, cost, points) => db.prepare('UPDATE agents SET usage = ?, points_5h = ? WHERE id = ?').run(JSON.stringify({ tokens_in: tokens, tokens_out: 100, cost_usd: cost }), points, s.id);
-  const reported = async () => (await core.call('wait', { timeout: 1 })).events.find(e => e.kind === 'report').text;
+  const reported = async () => (await core.call('wait', { timeout: 1, all: true })).events.find(e => e.kind === 'report').text;
   spentSoFar(3000, 1, 12);
   await core.call('report', { text: 'first' }, who);
   assert.match(await reported(), /spent: 3k in\/100 out tok · \$1\.00 · 5h \+12 \(own share\) · 0 test rounds/);
@@ -240,9 +240,9 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   assert.equal(clones.tip(`hl/${s.id}`), head);
   await settle();
   assert.deepEqual(gh.log[0], ['create', 'gitgiant/demo', `hl/${s.id}`, 'main', 'Add thing']);
-  const ev = await core.call('wait', { timeout: 1 });
-  assert.equal(ev.events[0].kind, 'report');
-  assert.match(ev.events[0].text, /spent: 3k in\/400 out tok · \$1\.00 · 5h \+12 \(own share\) · 0 test rounds/, 'the delegator sees what the task spent');
+  const ev = await core.call('wait', { timeout: 1, all: true });
+  assert.ok(ev.events.some(e => e.kind === 'report'));
+  assert.match(ev.events.find(e => e.kind === 'report').text, /spent: 3k in\/400 out tok · \$1\.00 · 5h \+12 \(own share\) · 0 test rounds/, 'the delegator sees what the task spent');
 
   const runner = core.authenticate('RUN', 'ADMIN');
   const { job } = await core.call('test.claim', { wait: 0 }, runner);

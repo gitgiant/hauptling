@@ -352,7 +352,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
 
   /**
    * An event for the delegator: its prose line, and `data`, its typed fields (PRD "Software Factory" part 3). Runs
-   * registered reactors in exact order (satellite → failure-fallback → local → map-leftovers → rules → toast → insert
+   * registered reactors in exact order (satellite → failure-fallback → quiet-reports-merges → local → map-leftovers → rules → toast → insert
    * → bus → goal). Returns the rule that took it (its action runs shortly after), or null.
    */
   const eventPipe = createEmitter();
@@ -369,6 +369,14 @@ export function createCore({ db, host, github, notify = () => false, models: bas
       return;
     }
     if (ev.data?.classBy === 'decision') ev.line = `${ev.line.slice(0, 500)} (class ${ev.data.class}: decision model)`;
+  });
+  eventPipe.react('quiet-reports-merges', (ev) => {
+    if (ev.kind === 'report') ev.quiet = ev.data?.status !== 'partial';
+    if (ev.kind === 'merged') {
+      ev.quiet = Boolean(db.prepare("SELECT 1 FROM agents WHERE delegator = ? AND id != ? AND state NOT IN ('merged', 'killed', 'closed', 'handed-off', 'failed', 'exited') LIMIT 1")
+        .get(ev.delegator, ev.agent));
+      if (!ev.quiet) ev.data = { ...ev.data, wake: true };
+    }
   });
   eventPipe.react('local', (ev) => {
     // Local failures follow the escalation policy before the general failure rules.
@@ -453,7 +461,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   function emit(delegator, agent, kind, text, at = now(), data = null) {
     return eventPipe({
       delegator, agent, kind, text: String(text), at, data,
-      quiet: isQuietEvent(kind, text) && !data?.wake,
+      quiet: (isQuietEvent(kind, text) || kind === 'report' && data?.status !== 'partial') && !data?.wake,
       line: String(text),
       rule: null, ruled: null, escalation: null, lostFollowup: null, id: null, stop: false,
     });
