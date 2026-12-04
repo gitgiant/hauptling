@@ -302,6 +302,8 @@ table.grid td:hover { white-space: normal; word-break: break-all; }
 .db-query textarea { font-family: var(--mono); font-size: 12.5px; }
 .db-bar { display: flex; gap: .5rem; align-items: center; margin-bottom: .5rem; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; }
 .db-bar input { max-width: 18rem; }
+#db-grid { min-width: 0; overflow-x: auto; }
+#db-grid table.grid { width: max-content; min-width: 100%; }
 
 /* ---------- usage ---------- */
 .usage { display: grid; gap: clamp(.65rem, 1.2vw, 1rem); padding: 0 clamp(.5rem, 1.2vw, 1rem) 1rem; grid-template-columns: minmax(0, 1fr); align-items: start; width: min(100%, 76rem); margin-inline: auto; }
@@ -390,6 +392,27 @@ table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: 
   .gpu .pop button, button { min-height: 44px; }
   input, textarea, select { font-size: 16px; }
   .split { padding: 0 .5rem .5rem; }
+  #view-history, #view-db { min-width: 0; }
+  #history-list, #history-detail, .db-main { min-width: 0; max-width: 100%; }
+  #history-list { display: flex; flex-wrap: wrap; align-content: start; gap: .4rem; }
+  #history-q { flex: 1 1 12rem; min-width: 0; }
+  #history { flex: 1 1 100%; min-width: 0; }
+  #view-db { grid-template-rows: auto 1rem minmax(0, 1fr); }
+  #view-db .db-tables { display: flex; gap: .35rem; min-width: 0; max-width: 100%; overflow-x: auto; }
+  #view-db .db-tables button { flex: 0 0 auto; width: auto; min-width: 7rem; min-height: 44px; gap: .5rem; }
+  #view-db .db-main { padding: .6rem; }
+  #view-db .db-query { flex-wrap: wrap; }
+  #view-db .db-query textarea { flex: 1 1 100%; width: 100%; min-width: 0; }
+  #view-db .db-query button { min-height: 44px; }
+  #db-grid table.grid { min-width: max-content; }
+  .goal-panel, .plan-panel { min-width: 0; overflow-wrap: anywhere; }
+  .goal-controls { gap: .35rem; }
+  .goal-controls button, .goal-block button { min-height: 44px; }
+  .goal-graph-wrap { max-width: 100%; overscroll-behavior-x: contain; }
+  .goal-graph { max-width: none; }
+  .goal-tasks { max-width: 100%; overflow-x: auto; }
+  .goal-tasks table { min-width: max-content; }
+  .goal-tasks .minibtn { min-height: 44px; }
   #view-board.phone-detail { display: block; position: relative; }
   #view-board.phone-detail > #board, #view-board.phone-detail > .splitter { display: none; }
   #view-board.phone-detail > #detail { width: 100%; height: 100%; min-height: 0; overflow: auto; border: 0; border-radius: 0; padding: .5rem; }
