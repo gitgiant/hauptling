@@ -80,6 +80,15 @@ test('parseJunit: skips JS identifiers like TestContext from "at TestContext.<an
   assert.equal(r.failures[0].loc, 'test/x.test.mjs:227:10');
 });
 
+test('parseJunit: a named test frame takes precedence over a bare application frame', () => {
+  const xml = `<testsuite><testcase name="reports a result"><failure>TypeError: github.fileAt is not a function
+    at reportInner (file:///work/src/core.mjs:4137:28)
+    at file:///work/src/core.mjs:8623:18
+    at TestContext.&lt;anonymous&gt; (file:///work/test/broker-uses.test.mjs:626:3)
+    at async Test.run (node:internal/test_runner/test:1054:7)</failure></testcase></testsuite>`;
+  assert.equal(parseJunit(xml).failures[0].loc, 'test/broker-uses.test.mjs:626:3');
+});
+
 test('parseJunit: handles empty/missing failure', () => {
   const xml = `<testsuite><testcase classname="foo" name="bar"><failure message="no text"></failure></testcase></testsuite>`;
   const r = parseJunit(xml);

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import { createDashboard } from '../src/dashboard.mjs';
 import * as keyStore from '../src/keys.mjs';

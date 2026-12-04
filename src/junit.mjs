@@ -28,30 +28,12 @@ const isValidPath = (p) => p && (p.includes('/') || p.includes('\\') || /\.\w+:\
 /** Collect all raw loc candidates from a failure text, in order. */
 const collectLocs = (text) => {
   const results = [];
-  // Match "at path:line" and "at file://path:line" patterns
-  const atRe = /at\s+(file:\/\/)?([\S]*?)(?::(\d+)(?::(\d+))?)/g;
+  // Named stack frames put the file in parentheses, while anonymous frames can start with it.
+  const frame = /(?:\bat[ \t]+|\()(?:file:\/\/)?([^\s()]+?):(\d+)(?::(\d+))?(?=[)\s]|$)/g;
   let m;
-  while ((m = atRe.exec(text)) !== null) {
-    const raw = m[2] || '';
-    if (isValidPath(raw)) {
-      const loc = normaliseLoc(raw);
-      const line = m[3];
-      const col = m[4];
-      results.push(line ? `${loc}:${line}${col ? `:${col}` : ''}` : loc);
-    }
-  }
-  // If no "at"-prefixed matches, also try bare paths like (file:///work/...:line) or (path:line)
-  if (!results.length) {
-    const bareRe = /\(?(file:\/\/|\/)?([\S]*?)(?::(\d+)(?::(\d+))?)\)/g;
-    while ((m = bareRe.exec(text)) !== null) {
-      const raw = (m[1] ? m[1] : '') + (m[2] || '');
-      if (raw && isValidPath(raw)) {
-        const loc = normaliseLoc(raw);
-        const line = m[3];
-        const col = m[4];
-        results.push(line ? `${loc}:${line}${col ? `:${col}` : ''}` : loc);
-      }
-    }
+  while ((m = frame.exec(text)) !== null) {
+    const [, path, line, column] = m;
+    if (isValidPath(path)) results.push(`${normaliseLoc(path)}:${line}${column ? `:${column}` : ''}`);
   }
   return results;
 };

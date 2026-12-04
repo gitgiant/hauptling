@@ -7286,7 +7286,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (prior) return ['queued', 'running'].includes(tests.row(prior)?.state);
     const fails = failed.report.failures || [];
     const files = fails.map(f => String(f.loc || '').replace(/:\d+(:\d+)?$/, '')).filter(Boolean);
-    const selector = fails.length && files.length === fails.length && files.every(isRepoRelPath) ? [...new Set(files)].join(' ') : '';
+    // Stored reports cap the failure list, so some failing files may be missing even when every listed file is valid.
+    const allLocated = fails.length > 0 && files.length === fails.length && files.every(isRepoRelPath);
+    const selector = allLocated && fails.length >= failed.report.failed ? [...new Set(files)].join(' ') : '';
     const job = tests.request({ agent: a.id, requester: 'hauptling', sha: failed.report.sha || a.sha, purpose: 'rerun', selector });
     kvSet(db, `rerun-of:${failed.id}`, job.id);
     kvSet(db, `rerun:${job.id}`, failed.id);

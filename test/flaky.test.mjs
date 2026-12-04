@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { detect, fill } from '../src/detect.mjs';
 import { parseJunit } from '../src/junit.mjs';
 import * as keyStore from '../src/keys.mjs';
@@ -165,6 +165,15 @@ test('flaky rerun event text shows selector for targeted reruns and whole suite 
   const suiteEvent = s2.events().find(e => e.kind === 'flaky');
   assert.ok(suiteEvent, 'flaky event exists');
   assert.ok(suiteEvent.text.includes('whole suite'), `whole-suite event says whole suite: ${suiteEvent.text}`);
+});
+
+test('flaky rerun runs the whole suite when the failure list was truncated', async () => {
+  const s = await setup();
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  const failures = Array.from({ length: 21 }, (_, i) => ({ test_id: `case ${i}`, loc: `test/file-${i}.test.mjs:1` }));
+  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 0, failed: failures.length, failures } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  assert.equal(rerun.selector, '');
 });
 
 test('a rerun that fails too checks the same selector at the PR start point and passes when base reproduces it', async () => {
