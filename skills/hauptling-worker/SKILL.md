@@ -32,6 +32,21 @@ Then stop. The answer arrives as your next message.
 
 It returns at once; the result arrives later as a message. Keep working or stop; don't wait or poll.
 
+## Compare a test failure with the base revision
+
+Use the task's base commit SHA. If the task gives only a branch, resolve its common ancestor with your worker branch (for example, `git merge-base HEAD origin/main` for a task based on `main`). A stash only moves uncommitted changes, so an empty stash after a commit leaves your changes in the test run.
+
+```sh
+base_sha=$(git merge-base HEAD origin/main) # Use the task's base branch or the known base SHA.
+baseline_dir=$(mktemp -d)
+git worktree add --detach "$baseline_dir" "$base_sha" && (
+  cd "$baseline_dir" && git rev-parse HEAD && node --test test/improve-lints.test.mjs
+)
+git worktree remove "$baseline_dir"
+```
+
+Replace the example test with the same focused command that failed on your branch. Call the failure pre-existing only if the same failure reproduces at the base SHA. If you cannot verify the base, say that the baseline is unverified.
+
 ## Start with one representative case
 
 For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
