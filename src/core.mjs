@@ -4137,7 +4137,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const optOut = await baseConfig(a.repo, a.base).then(c => c?.reportNeedsTest === false);
       if (!optOut) {
         const changed = await clone.files(a).catch(() => []);
-        const codeFiles = changed.filter(f => !/\.md$/.test(f) && !/^docs\//i.test(f));
+        // Also check uncommitted (dirty) worktree files — clone.files is committed-only.
+        const dirty = await clone.dirtyFiles(a).catch(() => []);
+        const allFiles = [...new Set([...changed, ...dirty])];
+        const codeFiles = allFiles.filter(f => !/\.md$/.test(f) && !/^docs\//i.test(f));
         if (codeFiles.length) {
           const curSha = await clone.head(a).catch(() => null);
           const testRow = curSha && db.prepare(`SELECT 1 FROM tests WHERE agent = ? AND sha = ? AND state = 'done' LIMIT 1`).get(a.id, curSha);
