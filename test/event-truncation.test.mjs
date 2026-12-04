@@ -86,6 +86,31 @@ test('stored invalid JSON data does not break wait', async () => {
   s.done();
 });
 
+test('null fields in oversized payloads do not crash emit()', async () => {
+  const s = setup();
+  const { id: delegator } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
+  await settle();
+
+  // Build a payload that is oversized and has null fields (triggers the typeof null === 'object' path)
+  const hugePayload = { items: [] };
+  for (let i = 0; i < 200; i++) {
+    hugePayload.items.push({ id: i, name: `test ${i}`, description: `This is a detailed description for item number ${i} that makes the payload much larger than the limit to ensure truncation happens`, value: null });
+  }
+  hugePayload.extra = `padding string ${'x'.repeat(800)}`;
+
+  s.core.emit(delegator, 'a1', 'null-event', 'null fields in large payload', undefined, hugePayload);
+
+  const row = s.db.prepare('SELECT data FROM events WHERE kind = ?').get('null-event');
+  assert.ok(row.data, 'event data was stored');
+  assert.ok(row.data.length <= 4000, `stored data is ≤ 4000 bytes (got ${row.data.length})`);
+  const parsed = JSON.parse(row.data);
+  // The null values are preserved as-is; the key assertion is that it round-trips without crashing
+  assert.equal(typeof parsed, 'object');
+  assert.equal(parsed.items?.more, 190, 'array was truncated with more marker');
+  assert.ok(parsed.items?.items?.every(i => i.value === null), 'null values preserved in truncated array');
+  s.done();
+});
+
 test('very large object falls back to truncated marker when structure itself exceeds limit', async () => {
   const s = setup();
   const { id: delegator } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });

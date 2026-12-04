@@ -234,6 +234,7 @@ function safeJsonStringify(obj, limit = EVENT_DATA_MAX) {
     if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return val;
     if (typeof val === 'symbol' || typeof val === 'function') return undefined;
     if (val instanceof Date) return val.toISOString();
+    if (val === null) return null;
     if (Array.isArray(val)) {
       if (val.length <= 10) return val.map(truncate);
       const head = val.slice(0, 10).map(truncate);
