@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import { createDashboard } from '../src/dashboard.mjs';
+import { cliArgs } from '../src/cliargs.mjs';
 import * as keyStore from '../src/keys.mjs';
-import { loadModels, setVendorEnabled, table } from '../src/models.mjs';
+import { loadModels, setVendorEnabled, setVendorPrefer, table } from '../src/models.mjs';
 
 const settle = () => new Promise(r => setTimeout(r, 30));
 const file = () => join(mkdtempSync(join(tmpdir(), 'hl-vendor-')), 'models.json');
@@ -25,7 +26,8 @@ async function setup({ max = 6 } = {}) {
   };
   const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}), prFind: async () => null }, notify: () => true,
     keys: { ...keyStore, getKey: () => null, getBudget: () => null, getExhausted: () => null },
-    models: () => loadModels(path), saveVendor: (v, on) => setVendorEnabled(v, on, path), workerUrl: 'http://w', runnerToken: 'RUN' });
+    models: () => loadModels(path), saveVendor: (v, on) => setVendorEnabled(v, on, path),
+    saveVendorPreference: (v, value) => setVendorPrefer(v, value, path), workerUrl: 'http://w', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'gitgiant/demo', max });
   const spawn = async (args = {}) => { const r = await core.call('spawn', { brief: 'task', mode: 'cheapest', ...args }); await settle(); return r; };
   const toggle = async (vendor, enabled) => { await core.call('vendor.enable', { vendor, enabled }); await settle(); };
@@ -51,6 +53,61 @@ test('the last enabled vendor and an unknown vendor are refused', () => {
   assert.throws(() => setVendorEnabled('claude', false, path), /claude is the last enabled vendor/);
   assert.throws(() => setVendorEnabled('__proto__', false, path), /Unknown vendor/);
   setVendorEnabled('codex', false, path); // already off: fine
+});
+
+test('models prefer vendor flags set and clear the override, preserving the global setting', async () => {
+  const { core, path } = await setup();
+  writeFileSync(path, JSON.stringify({ prefer: 'balanced', vendorPrefer: { agy: 'best' } }));
+  const prefer = (argv) => {
+    const args = cliArgs('models', ['prefer', ...argv]);
+    return core.call('models.prefer', { value: args._[1], vendor: args.vendor, clear: args.clear });
+  };
+  assert.equal(await prefer(['cheap', '--vendor', 'claude']), 'cheap');
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { prefer: 'balanced', vendorPrefer: { agy: 'best', claude: 'cheap' } });
+  const listing = table(loadModels(path));
+  assert.match(listing.split('\n')[1], /claude: cheap.*codex: balanced.*global.*agy: best/);
+  assert.match(listing, /^claude\s+sonnet-5-5 .*\(above prefer\)$/m);
+  assert.doesNotMatch(listing, /^agy\s+.*\(above prefer\)$/m);
+  await assert.rejects(prefer(['local', '--vendor', 'claude']), /Vendor prefer must be/);
+  await assert.rejects(prefer(['cheap', '--vendor', 'local']), /Unknown paid vendor/);
+  await assert.rejects(prefer(['--clear']), /--vendor/);
+  assert.equal(await prefer(['--vendor', 'claude', '--clear']), null);
+  assert.deepEqual(loadModels(path).vendorPrefer, { agy: 'best' });
+  await prefer(['--vendor', 'agy', '--clear']);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { prefer: 'balanced' });
+  assert.doesNotMatch(table(loadModels(path)), /vendor caps/);
+});
+
+test('capped spawns rotate at the task tier, with an explicit model pin requiring --allow-tier', async () => {
+  const { core, path, spawn } = await setup();
+  writeFileSync(path, JSON.stringify({ vendorPrefer: { claude: 'cheap', codex: 'balanced', agy: 'cheap' } }));
+  const pair = { vendor: 'claude', model: 'opus-5-5', forceVendor: true };
+  await assert.rejects(core.call('spawn', { brief: 'task', ...pair }), /vendorPrefer\.claude=cheap.*--allow-tier/);
+  assert.equal((await spawn({ ...pair, allowTier: true })).model, 'opus-5-5');
+  for (const opts of [{ mode: 'rule', difficulty: 'normal' }, { model: 'opus-5-5' }]) {
+    const result = await spawn(opts);
+    assert.deepEqual([result.vendor, result.model], ['codex', 'gpt-6.2-sol']);
+  }
+  const withTests = await spawn({ testWriter: { vendor: 'claude', model: 'opus-5-5' } });
+  assert.deepEqual([withTests.testWriter.vendor, withTests.testWriter.model], ['codex', 'gpt-6.2-sol']);
+});
+
+test('a plan task re-ranks at its difficulty when a cap changes while it is queued', async () => {
+  const { core, db, path, row, spawn } = await setup({ max: 1 });
+  writeFileSync(path, JSON.stringify({ vendorPrefer: { claude: 'best', agy: 'cheap' } }));
+  await spawn({ vendor: 'agy', forceVendor: true });
+  const plan = await core.call('plan.submit', { plan: { tasks: [{ name: 'cap-test', brief: 'Add a test', difficulty: 'hard', paths: ['test/**'] }] } });
+  const task = plan.tasks[0];
+  assert.equal(row(task.id).vendor, 'claude');
+  assert.equal(row(task.id).state, 'queued');
+  await core.call('models.prefer', { vendor: 'claude', value: 'cheap' });
+  db.prepare('UPDATE delegators SET max_agents = 6').run();
+  await core.startAll();
+  await settle();
+  const moved = db.prepare("SELECT * FROM agents WHERE task = 'cap-test' AND vendor = 'codex'").get();
+  assert.ok(moved);
+  assert.notEqual(moved.state, 'queued');
+  assert.equal(moved.model, 'gpt-6.2-astra');
 });
 
 test('the rotation and test writers skip a disabled vendor and carry on in order', async () => {
@@ -145,4 +202,21 @@ test('POST /dash/vendor toggles a vendor; /dash/usage reports it', async (t) => 
   assert.deepEqual((await dashboard.usage()).localVendor, { vendor: 'local', enabled: false, endpoints: [] });
   assert.equal((await post({ vendor: 'local', enabled: true })).status, 200);
   assert.equal(loadModels(path).vendors.local, undefined);
+});
+
+test('Usage reads a cap set or cleared through the dashboard action', async (t) => {
+  const { db, core, host } = await setup();
+  const dashboard = createDashboard({ db, core, host, github: {}, logins: () => [] });
+  const server = createServer((req, res) => dashboard.handle(req, res, new URL(req.url, 'http://x')));
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const { dashToken } = await import('../src/dashboard.mjs');
+  const headers = { cookie: `hl_dash=${dashToken(db)}`, 'x-hauptling': '1', 'content-type': 'application/json' };
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const set = (args) => fetch(`${base}/dash/do/models.prefer`, { method: 'POST', headers, body: JSON.stringify({ vendor: 'codex', ...args }) });
+  assert.equal((await set({ value: 'cheap' })).status, 200);
+  const read = async () => (await (await fetch(`${base}/dash/usage`, { headers })).json()).vendors.find(v => v.vendor === 'codex').vendorPrefer;
+  assert.equal(await read(), 'cheap');
+  assert.equal((await set({ clear: true })).status, 200);
+  assert.equal(await read(), null);
 });

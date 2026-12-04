@@ -3,7 +3,7 @@
 import { EventEmitter } from 'node:events';
 import { kvDel, kvGet, kvSet, tx } from './db.mjs';
 import * as A from './agents.mjs';
-import { effortFor, enabledVendors, findModel, isDisabled, pick, vendorsAfter } from './models.mjs';
+import { effortFor, enabledVendors, findModel, hasVendorPrefer, isDisabled, maxTier, pick, vendorsAfter } from './models.mjs';
 import { neededTier, rankVendors as balanceRank } from './balance.mjs';
 import { MAIL_MAX, bounded, githubSlug, hex, now, sanitizeModel } from './util.mjs';
 import { BATCH_RULES } from './reviewbrief.mjs';
@@ -951,14 +951,16 @@ ${footer}`;
     return new Map(tasks.map(t => {
       const mode = t.mode || (t.difficulty ? 'rule' : 'suggest');
       const difficulty = t.difficulty || 'normal';
-      const model = (v) => { try { return (t.model ? findModel(m, v, t.model) : pick(m, v, mode, difficulty)).id; } catch { return null; } };
+      const model = (v) => { try { return (t.model ? findModel(m, v, t.model) : pick(m, v, mode, difficulty, t.allowTier)).id; } catch { return null; } };
       let vendor = t.vendor || (t.model && impliedVendor(m, t.model));
       let chosenModel = vendor ? model(vendor) : null;
+      const modelTier = !t.vendor && t.model && chosenModel && hasVendorPrefer(m) ? findModel(m, vendor, chosenModel).tier : null;
+      if (modelTier != null && !t.allowTier && modelTier > maxTier(m, vendor)) vendor = null;
       if (!vendor) {
-        const tier = neededTier(m, { mode, difficulty, allowTier: Boolean(t.allowTier) });
+        const tier = modelTier ?? neededTier(m, { mode, difficulty, allowTier: Boolean(t.allowTier) });
         const res = rankVendors({ cfg: m, tier, hard: difficulty === 'hard' || (tier != null && tier >= 3), mode, difficulty, allowTier: Boolean(t.allowTier), only: room || null, tieOrder: vendorsAfter(m, last) });
         const picked = res.chosen || res.ranked[0];
-        vendor = picked?.vendor ?? vendorsAfter(m, last)[0];
+        vendor = picked?.vendor ?? vendorsAfter(m, last, { tier, allowTier: t.allowTier })[0];
         chosenModel = picked?.model ?? (vendor ? model(vendor) : null);
         if (vendor) last = vendor;
       }
@@ -1402,8 +1404,14 @@ Find why and fix it with the smallest change; keep what that commit was for. Run
     const fin = json(g.final, {});
     const commits = fin.commits?.length ? fin.commits : await goalCommits(g);
     const m = models();
-    const rank = (exclude) => rankVendors({ cfg: m, tier: 3, hard: true, exclude, review: true, allowTier: true, exactTier: false }).chosen;
-    const choice = (quotaVendor && (rank(['claude', quotaVendor]) || rank([quotaVendor]))) || rank(['claude']);
+    const vendorCaps = hasVendorPrefer(m);
+    const rank = (exclude) => rankVendors({ cfg: m, tier: 3, hard: true, exclude, review: true, allowTier: !vendorCaps, exactTier: false });
+    let choice = (quotaVendor && (rank(['claude', quotaVendor]).chosen || rank([quotaVendor]).chosen)) || rank(['claude']).chosen;
+    if (!choice && vendorCaps) {
+      const all = rank([]);
+      choice = all.chosen || all.ranked[0];
+      if (!choice) throw new Error('No enabled vendor has a matching final reviewer model');
+    }
     const vendor = choice?.vendor || 'claude';
     const entry = choice ? findModel(m, vendor, choice.model) : plannerModel(m, null);
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
