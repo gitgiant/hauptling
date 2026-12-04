@@ -34,6 +34,9 @@ RUN npm install -g --no-audit --no-fund playwright \
  && ln -s "$BIN" /usr/local/bin/chromium \
  && chmod -R a+rX /opt/ms-playwright
 COPY --chmod=0755 agy /usr/local/bin/agy
+COPY --chmod=0755 hauptling/scripts/guard-shell /usr/local/bin/guard-shell
+RUN ln -sf /usr/local/bin/guard-shell /usr/local/bin/bash \
+ && ln -sf /usr/local/bin/guard-shell /usr/local/bin/sh
 COPY hauptling /opt/hauptling
 RUN chmod 0755 /opt/hauptling/bin/hauptling.mjs \
  && chmod -R a+rX /opt/hauptling \

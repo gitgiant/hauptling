@@ -245,12 +245,15 @@ function note(dir, line) {
 
 /** Normalizes a vendor's hook stdin. */
 export function hookInput(vendor, raw) {
+  if (vendor === 'guard') return { command: raw.command || raw.tool_input?.command || '', subagent: false };
+  if (vendor === 'claude' && raw.hook_event_name === 'PreToolUse') return { sessionId: raw.session_id, model: raw.model, cwd: raw.cwd, tool: raw.tool_name, command: raw.tool_input?.command, subagent: Boolean(raw.agent_id || raw.subagent) };
   if (vendor === 'agy') return { sessionId: raw.conversationId, model: raw.modelName, cwd: raw.workspacePaths?.[0], subagent: false };
   return { sessionId: raw.session_id, model: raw.model, cwd: raw.cwd, tool: raw.tool, subagent: Boolean(raw.agent_id || raw.subagent) };
 }
 
 /** Vendor-specific hook stdout for injected context (while working) or a stop block (mail arrived at Stop). */
 export function hookOutput(vendor, event, { context, block }) {
+  if (vendor === 'guard') return block ? { block } : null;
   if (block) {
     if (vendor === 'local' && event === 'PreToolUse') return { block }; // the pi extension blocks the tool call
     if (event !== 'Stop') return hookOutput(vendor, event, { context: block });

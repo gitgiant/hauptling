@@ -1,0 +1,17 @@
+#!/bin/sh
+# Gate commands issued through Codex/agy shell tools, then hand off to the image shell.
+target=/bin/bash
+name=${0##*/}
+[ "$name" = sh ] && target=/bin/sh
+cmd=
+want=0
+for arg do
+  if [ "$want" = 1 ]; then cmd=$arg; break; fi
+  case "$arg" in -c|-lc|-ic|-lic|-cl|-lci|-ilc) want=1;; esac
+done
+if [ -n "$cmd" ]; then
+  answer=$(printf '%s' "$cmd" | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(JSON.stringify({command:s})))' | hauptling hook guard GuardCommand 2>/dev/null)
+  refused=$(printf '%s' "$answer" | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{try{let x=JSON.parse(s);if(x.block)process.stdout.write(x.block)}catch{}})')
+  if [ -n "$refused" ]; then echo "$refused" >&2; exit 2; fi
+fi
+exec "$target" "$@"
