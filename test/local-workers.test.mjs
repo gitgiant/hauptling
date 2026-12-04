@@ -950,6 +950,7 @@ test('local worker spawn: beforeLaunch computes codegraph "Likely relevant" cont
   const finalBrief = briefs.at(-1);
   assert.match(finalBrief, /## Likely relevant/);
   assert.match(finalBrief, /mcp__codegraph__codegraph_explore/);
+  assert.match(finalBrief, /parallel helper or branch, compare it with sibling functions in this file for auth, cleanup\/finally, error handling, and recording/);
   const section = finalBrief.split('## Likely relevant\n\n')[1].split('\n\n---\n')[0];
   assert.ok(section.split('\n').length <= 400, `Likely relevant bounded to <= 400 lines (got ${section.split('\n').length})`);
   assert.match(section, /truncated at 400 lines/);
