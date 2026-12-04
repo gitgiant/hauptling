@@ -113,7 +113,7 @@ const AGENT_CALLS = new Set([
   'usage.report',
   'whoami',
 ]);
-/** Calls only a running worker makes: from an agent recorded as starting, proof that its CLI is up (PRD "Starts never stay stuck"). */
+/** Worker calls eligible as proof of life once the CLI is up (PRD "Starts never stay stuck"). */
 const PROOF_CALLS = new Set([
   'ask',
   'goal.submit',
@@ -128,8 +128,10 @@ const PROOF_CALLS = new Set([
   'test.request',
   'usage.report',
 ]);
+const CLI_LAUNCHED = new Set(['sending brief', 'resuming session']);
+const launchingCli = (step) => step?.startsWith('launching ');
 /** Steps reached only after the container ran `prepare`: continuing such a start only needs its CLI started. */
-const PREPARED = /^(preparing CodeGraph|launching |sending brief|resuming session)/;
+const preparedStep = (step) => step === 'preparing CodeGraph' || launchingCli(step) || CLI_LAUNCHED.has(step);
 /** Why a worker recorded as working has no CLI at all (`host.cliState`). */
 const NO_CLI = { missing: 'no container', stopped: 'container not running', none: 'no tmux session' };
 /** Hook events that only mean "a tool ran": the heartbeat, written at most once per HEARTBEAT_MS (PRD "No stuck agents, part 2"). */
@@ -3191,9 +3193,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   /** Proof of life: a worker call from an agent still recorded as starting moves it to `working` first. */
   async function proofOfLife(id) {
-    const a = agentRow(id);
     // A restart or compaction in flight here: the old CLI may still be talking; that flow decides.
-    if (!a || !A.starting(a) || changing.has(id) || compacting.has(id)) return;
+    const eligible = (row) => A.starting(row) && !changing.has(id) && !compacting.has(id);
+    let a = agentRow(id);
+    if (!eligible(a)) return;
+    if (!CLI_LAUNCHED.has(a.step)) {
+      // CodeGraph and other setup commands can call in through the guarded shell before tmux starts.
+      if (!launchingCli(a.step) || !(await host.tmuxAlive(a.slot, id))) return;
+      const current = agentRow(id);
+      if (!eligible(current) || (!CLI_LAUNCHED.has(current.step) && (current.step !== a.step || current.step_at !== a.step_at))) return;
+      a = current;
+    }
     const state = await promote(a);
     log(`${id} was ${A.shown(a)} (${a.step || 'no step'}) but its worker called in: now ${state}`);
     if (A.restarting(a)) await releaseHeldWork(id);
@@ -3239,7 +3249,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     } else a = { ...a, base: await baseOf(a) };
     if (await ended(a.id)) return;
     const options = await workerOptions(a, { restart, newClone });
-    const prepared = ['dead', 'none'].includes(cli) && PREPARED.test(a.step || '');
+    const prepared = ['dead', 'none'].includes(cli) && preparedStep(a.step);
     const reused = prepared && await host.restartWorker(options);
     if (!reused) await host.startWorker(options);
     if (!(await stillStarting(a))) return;
@@ -7752,7 +7762,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const unchanged = () => {
         const current = agentRow(a.id);
         const seen = db.prepare('SELECT seen_at FROM identities WHERE identity = ?').get(a.id)?.seen_at;
-        return !changing.has(a.id) && !fixWaking.has(a.id) && current.state === a.state && current.updated_at === a.updated_at && seen === a.seen_at;
+        return !launching.has(a.id) && !changing.has(a.id) && !fixWaking.has(a.id) && current.state === a.state && current.updated_at === a.updated_at && seen === a.seen_at;
       };
       try {
         if (!unchanged() || mapRunning(a)) continue; // a script map's container has no CLI to watch

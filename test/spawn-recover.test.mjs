@@ -12,7 +12,7 @@ import { settle, tempClones, waitFor } from './clone-fixture.mjs';
 
 /**
  * Fake worker host. `containers`: agent id → { cli } (up | none | dead); the clones are real (test/clone-fixture.mjs).
- * `hold()` makes the next startWorker hang until the returned function is called.
+ * `hold()` makes the next startWorker hang at a step until the returned function is called.
  */
 function fakeHost() {
   const calls = [];
@@ -20,7 +20,12 @@ function fakeHost() {
   let held = null;
   return {
     calls, containers, workRoot: '/hl/work',
-    hold() { let release; held = new Promise(r => { release = r; }); return () => release(); },
+    hold(step = 'starting container') {
+      let release;
+      const done = new Promise(r => { release = r; });
+      held = { step, done };
+      return release;
+    },
     async run(slot, argv) {
       calls.push(argv.join(' '));
       if (argv[0] === 'cat') throw new Error('no file');
@@ -28,13 +33,19 @@ function fakeHost() {
     },
     async startWorker(o) {
       calls.push(`start ${o.id}`);
-      o.onStep('starting container');
+      const pause = held;
+      held = null;
+      const at = async step => {
+        o.onStep(step);
+        if (pause?.step === step) await pause.done;
+      };
       this.containers.set(o.id, { cli: 'none' });
-      if (held) { const h = held; held = null; await h; }
-      o.onStep(`launching ${o.vendor} CLI`);
+      await at('starting container');
+      await at('preparing CodeGraph');
+      await at(`launching ${o.vendor} CLI`);
       const c = this.containers.get(o.id);
       if (c) c.cli = 'up';
-      o.onStep('sending brief');
+      await at('sending brief');
     },
     async restartWorker(o) {
       calls.push(`restartWorker ${o.id}`);
@@ -66,24 +77,24 @@ function broker(db, host, clones) {
 }
 
 /** A broker that dies mid-launch: the agent's row stays `spawning`; a new core on the same db plays the restarted broker. */
-async function cutShort({ max = 1 } = {}) {
+async function cutShort({ max = 1, step = 'starting container' } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const clones = tempClones();
   const old = broker(db, host, clones);
   await old.call('delegator.start', { repo: 'gitgiant/demo', max });
-  host.hold(); // never released: the old process is gone
+  const release = host.hold(step);
   const { id } = await old.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
   await settle();
   const row = (x = id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(x);
   assert.equal(row().state, 'spawning');
-  assert.equal(row().step, 'starting container');
+  assert.equal(row().step, step);
   host.calls.length = 0;
   clones.log.length = 0;
   const events = (x = id) => db.prepare('SELECT kind, text FROM events WHERE agent = ?').all(x);
   /** How many times the clone was made since the cut. */
   const made = () => clones.log.filter(([k]) => k === 'make').length;
-  return { db, host, clones, id, row, events, made, fresh: () => broker(db, host, clones) };
+  return { db, host, clones, id, row, events, made, old, release, fresh: () => broker(db, host, clones) };
 }
 
 test('broker restart: container and CLI up → adopted as working, no second container, no event', async () => {
@@ -170,13 +181,47 @@ test('proof of life: a report from an agent recorded as spawning is accepted', a
   const env = await cutShort();
   const core = env.fresh();
   const who = core.authenticate(env.row().token, 'ADMIN');
+  env.db.prepare("UPDATE agents SET step = 'launching claude CLI' WHERE id = ?").run(env.id);
+  env.host.containers.get(env.id).cli = 'up';
   await core.call('hook', { vendor: 'claude', event: 'PostToolUse', sessionId: 's1' }, who);
   assert.equal(env.row().state, 'working');
   assert.equal(env.row().base, 'main');
-  env.db.prepare("UPDATE agents SET state = 'spawning' WHERE id = ?").run(env.id);
+  env.db.prepare("UPDATE agents SET state = 'spawning', step = 'sending brief' WHERE id = ?").run(env.id);
   const r = await core.call('report', { text: 'did it' }, who);
   assert.ok(r);
   assert.equal(env.row().state, 'done');
+});
+
+test('proof of life: the CodeGraph shell guard leaves the start in progress', async () => {
+  const env = await cutShort({ step: 'preparing CodeGraph' });
+  const core = env.old;
+  const who = core.authenticate(env.row().token, 'ADMIN');
+  await core.call('hook', { vendor: 'guard', event: 'GuardCommand' }, who);
+  assert.equal(env.row().state, 'spawning');
+  assert.equal(env.row().step, 'preparing CodeGraph');
+  await core.watch();
+  assert.equal(env.row().state, 'spawning');
+  assert.equal(env.host.containers.get(env.id).cli, 'none');
+
+  env.db.prepare("UPDATE agents SET step = 'launching claude CLI' WHERE id = ?").run(env.id);
+  await core.call('hook', { vendor: 'guard', event: 'GuardCommand' }, who);
+  assert.equal(env.row().state, 'spawning', 'the launching step can precede the tmux pane');
+
+  env.release();
+  await waitFor(() => env.row().state === 'working', 'the worker to finish starting');
+});
+
+test('watchdog: a tracked start owns its container even after a worker call promotes it', async () => {
+  const { id, row, host, old: core, release } = await cutShort({ step: 'sending brief' });
+  const who = core.authenticate(row().token, 'ADMIN');
+  await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'session' }, who);
+  assert.equal(row().state, 'working');
+  host.containers.get(id).cli = 'none';
+  await core.watch();
+  assert.equal(row().state, 'working');
+  assert.ok(!host.calls.includes(`stop ${id}`));
+  host.containers.get(id).cli = 'up';
+  release();
 });
 
 test('watchdog: a start past its step limit fails with "stuck at …", frees the slot, and a late finish removes its container', async () => {
