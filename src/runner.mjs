@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, cpSync, existsSync, globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { buildGraph, isTest, listCode, selectTests } from './affected.mjs';
+import { buildGraph, gateSelectionConfig, listCode, selectTests } from './affected.mjs';
 import { detect, fill } from './detect.mjs';
 import { markComplete, pythonEnv, treeDirs } from './depcache.mjs';
 import { parseJunit } from './junit.mjs';
@@ -224,15 +224,17 @@ async function select(dir, cfg, changedFile, step) {
  * Gate selection (PRD "Test audit and a leaner gate", picked 3): the test files that reach the changed files through
  * the import graph; `{ selector, selected }`, or `{ selected: 'full suite: why' }` for the full suite.
  */
-export function gateSelect(dir, changedFile, gateFullOn) {
+export function gateSelect(dir, changedFile, { roots, fullOn }) {
   let changed;
   try { changed = readFileSync(changedFile, 'utf8').split('\n').map(f => f.trim()).filter(Boolean); } catch { return { selected: 'full suite: no changed list' }; }
-  const graph = buildGraph(listCode(dir), (f) => readFileSync(join(dir, f), 'utf8'));
-  const r = selectTests({ changed, graph, gateFullOn: Array.isArray(gateFullOn) ? gateFullOn : undefined, read: (f) => readFileSync(join(dir, f), 'utf8') });
-  return r.full ? { selected: `full suite: ${r.why}` } : r.tests.length ? { selector: r.tests.join(' '), selected: r.selected } : { selected: r.selected || `gate: 0 of ${graph.files.filter(isTest).length} files — no test mentions the change` };
+  const read = (f) => readFileSync(join(dir, f), 'utf8');
+  const graph = buildGraph(listCode(dir, roots), read);
+  const r = selectTests({ changed, graph, fullOn, read });
+  if (r.full) return { selected: `full suite: ${r.why}` };
+  return { selected: r.selected, ...(r.tests.length ? { selector: r.tests.join(' ') } : {}) };
 }
 
-async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false, host = false, depsReady = false, treeOut = null, shards = 1, changedFile = null, gateFullOn = null }, out, progress) {
+async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false, host = false, depsReady = false, treeOut = null, shards = 1, changedFile = null, gatePolicy = null }, out, progress) {
   const log = join(out, 'test.log');
   const t0 = Date.now();
   const base = { passed: 0, failed: 0, skipped: 0, failures: [], artifacts: [], log_path: log };
@@ -260,17 +262,17 @@ async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], 
       if (c?.code === 0) { markComplete(treeOut, dirs); base.deps = 'saved'; }
     }
   }
-  if (!selector && changedFile && !gpu && !host && gateFullOn) {
-    const picked = await Promise.resolve().then(() => gateSelect(dir, changedFile, gateFullOn)).catch(() => ({ selected: 'full suite: selection failed' }));
-    if (picked.selector) { selector = picked.selector; }
-    base.selected = picked.selected;
-  }
-  if (!selector && changedFile && !gpu && !host && base.selected?.startsWith('gate: 0 of')) {
-    // Zero tests selected (e.g. markdown-only change no test mentions): gate passes without running.
-    return finish({ ...base, status: 'pass', duration_s: 0, selected: base.selected, notes: 'no tests selected for this change' });
-  }
   if (!selector && changedFile && !gpu && !host) {
-    const picked = await select(dir, cfg, changedFile, step).catch(() => null);
+    let picked;
+    if (gatePolicy) {
+      const policy = gateSelectionConfig(gatePolicy);
+      if (!policy) picked = { selected: 'full suite: invalid gate selection policy' };
+      else if (!testArgv.some(arg => arg.includes('{selector}'))) picked = { selected: 'full suite: test command has no selector' };
+      else picked = await Promise.resolve().then(() => gateSelect(dir, changedFile, policy)).catch(() => ({ selected: 'full suite: selection failed' }));
+      if (picked.selected.startsWith('gate: 0 of')) {
+        return finish({ ...base, status: 'pass', duration_s: 0, selected: picked.selected, notes: 'no tests selected for this change' });
+      }
+    } else picked = await select(dir, cfg, changedFile, step).catch(() => null);
     if (picked) { selector = picked.selector; base.selected = picked.selected; }
     else base.selected = 'full suite';
   }

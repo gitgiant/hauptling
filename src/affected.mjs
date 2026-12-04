@@ -1,24 +1,27 @@
 /**
  * Gate test selection (PRD "Test audit and a leaner gate", picked 3): a PR's gate runs the test files reachable from
  * its changed files through the static import graph of the repo. The full suite runs instead when the change is
- * broad (`gateFullOn`), in `bin/`, a test helper, or a file nothing imports (templates, prompts, migrations, docs).
+ * listed in the repo's `gateSelect.fullOn` or outside the paths covered by the graph. Markdown-only changes
+ * run the tests that mention those files.
  * Pure over file contents, so the runner (inside the container) and the tests share it.
  */
 import { readdirSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
-/** The broad modules: a change to one of these runs the full suite. A trailing "/" matches a directory. */
-export const GATE_FULL_ON = ['src/core.mjs', 'src/db.mjs', 'src/server.mjs', 'package.json'];
-
-/** Directories the import graph covers. Anything else changed (docs, PRD.md) is "nothing imports it": the full suite. */
-const ROOTS = ['src', 'bin', 'web', 'scripts', 'test'];
 const CODE = /\.(mjs|js|cjs)$/;
 const SKIP = new Set(['node_modules', '.git', '.codegraph', '.worktrees', 'coverage']);
 
+/** The opt-in policy from the base branch, or null if it cannot be used. */
+export function gateSelectionConfig(value) {
+  const repoPath = (p) => typeof p === 'string' && p.trim() !== '' &&
+    !p.startsWith('/') && !p.includes('\\') && !p.split('/').includes('..') && !/\p{Cc}/u.test(p);
+  if (!Array.isArray(value?.roots) || !value.roots.length || !value.roots.every(repoPath) ||
+      !Array.isArray(value.fullOn) || !value.fullOn.every(repoPath)) return null;
+  return { roots: value.roots.map(p => posix.normalize(p).replace(/\/$/, '')), fullOn: value.fullOn };
+}
+
 /** A test file: `*.test.mjs` (any directory the graph covers). */
 export const isTest = (f) => /(^|\/)[^/]+\.test\.(mjs|js|cjs)$/.test(f);
-/** A test helper or fixture: anything under test/ that is not a test file. */
-export const isHelper = (f) => f.startsWith('test/') && !isTest(f);
 
 /** Whether any test file mentions `mdFile` by its repo-relative path or its basename. */
 export function testsMention(mdFile, testFiles, read) {
@@ -40,8 +43,8 @@ export function testsMention(mdFile, testFiles, read) {
 const SPEC = /(?:\bimport\s+(?:[^'"`;]*?\s+from\s+)?|\bexport\s+[^'"`;]*?\s+from\s+|\bimport\s*\(\s*|\brequire\s*\(\s*)(['"])(\.{1,2}\/[^'"\n]+)\1/g;
 
 /** Every code file the graph covers in `dir`, repo-relative and sorted. */
-export function listCode(dir) {
-  const out = [];
+export function listCode(dir, roots) {
+  const out = new Set();
   const walk = (rel) => {
     let entries;
     try { entries = readdirSync(join(dir, rel), { withFileTypes: true }); } catch { return; }
@@ -49,11 +52,11 @@ export function listCode(dir) {
       if (SKIP.has(e.name)) continue;
       const p = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) walk(p);
-      else if (CODE.test(e.name)) out.push(p);
+      else if (CODE.test(e.name)) out.add(p);
     }
   };
-  for (const r of ROOTS) walk(r);
-  return out.sort();
+  for (const r of roots) walk(r === '.' ? '' : r);
+  return [...out].sort();
 }
 
 /** The file a relative specifier names from `from`, among `known` (extension and index.* are tried), or null. */
@@ -91,17 +94,15 @@ const full = (why) => ({ full: true, why });
  * reach a change, or `{ full: true, why }` for the full suite.
  * `read` is a function to read file contents for markdown-file grep (optional).
  */
-export function selectTests({ changed, graph, gateFullOn = GATE_FULL_ON, read }) {
+export function selectTests({ changed, graph, fullOn = [], read }) {
   if (!changed.length) return full('no changed files');
   const known = new Set(graph.files);
   const testFiles = graph.files.filter(isTest);
   // First pass: check conditions that short-circuit to full suite
   for (const f of changed) {
-    const broad = gateFullOn.find(g => (g.endsWith('/') ? f.startsWith(g) : f === g));
+    const broad = fullOn.some(g => (g.endsWith('/') ? f.startsWith(g) : f === g));
     if (broad) return full(`${f} is broad`);
-    if (f.startsWith('bin/')) return full(`${f} is in bin/`);
     if (f.endsWith('.md')) continue; // skip markdown for now
-    if (isHelper(f)) return full(`${f} is a test helper`);
     if (!known.has(f)) return full(`${f} is not code the import graph covers`);
     if (!isTest(f) && !graph.importers.get(f)?.size) return full(`${f} is imported by nothing`);
   }

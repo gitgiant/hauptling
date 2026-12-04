@@ -676,8 +676,8 @@ export function createTestQueue(ctx) {
   function jobFor(t) {
     const a = t.agent ? agentRow(t.agent) : null;
     // A worker's own CPU request without a selector runs the tests for what it changed (stage 3).
-    // A gate's selection is the import graph, with the broad modules from the broker's gateFullOn (PRD "Test audit and a leaner gate").
-    const gate = a && t.purpose === 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base, gateFullOn: cfg().gateFullOn } : null;
+    // The Docker runner reads a gate's selection policy from the base ref in its checkout.
+    const gate = a && t.purpose === 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base, gate: true } : null;
     const select = a && t.requester === t.agent && t.purpose !== 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base } : gate;
     const shards = shardsFor(t);
     const checks = t.purpose === 'gate' ? json(kvGet(db, `checks:${t.id}`), null) : null;

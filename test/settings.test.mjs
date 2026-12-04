@@ -98,6 +98,17 @@ test('a file that does not parse keeps the last good values; deleting it restore
   assert.equal(s.get().maxWorkers, 6);
 });
 
+test('the legacy host gateFullOn setting is ignored with one migration note', (t) => {
+  const f = file(t);
+  const warns = [];
+  f.write({ gateFullOn: ['src/foo.mjs'] });
+  const s = createSettings({ path: f.path, warn: (m) => warns.push(m) });
+  assert.deepEqual(s.get(), defaults());
+  s.get();
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /gateFullOn.*ignored.*gateSelect\.fullOn/);
+});
+
 test('hostSettings reads $HAUPTLING_HOME/config.json; staticSettings validates what tests set', (t) => {
   const f = file(t);
   const prev = process.env.HAUPTLING_HOME;

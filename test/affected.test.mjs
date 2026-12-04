@@ -2,15 +2,90 @@
 // full-suite rules, and the [main-red] note. The runner's gateSelect reads a clone; checked on a temp tree.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GATE_FULL_ON, buildGraph, listCode, mainRedNote, mainRunOutcome, resolveSpec, selectTests } from '../src/affected.mjs';
-import { gateSelect } from '../src/runner.mjs';
+import { buildGraph, listCode, mainRedNote, mainRunOutcome, resolveSpec, selectTests } from '../src/affected.mjs';
+import { testSelectionArgs } from '../src/docker.mjs';
+import { execTests, gateSelect } from '../src/runner.mjs';
+import { parseArgs } from '../src/util.mjs';
 
 /** A graph from a { file: source } map. */
 const graphOf = (tree) => buildGraph(Object.keys(tree).sort(), (f) => tree[f]);
+const hauptlingPolicy = JSON.parse(readFileSync(new URL('../hauptling.json', import.meta.url), 'utf8')).gateSelect;
+
+function gateRepo(t, basePolicy, headPolicy) {
+  const workspace = mkdtempSync(join(tmpdir(), 'gate-policy-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const dir = join(workspace, 'repo'), art = join(workspace, 'artifacts');
+  mkdirSync(join(dir, 'lib'), { recursive: true });
+  mkdirSync(join(dir, 'spec'));
+  mkdirSync(art);
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
+  const write = (file, source) => writeFileSync(join(dir, file), source);
+  const saveConfig = (gateSelect) => write('hauptling.json', JSON.stringify({
+    test: ['env', '-u', 'NODE_TEST_CONTEXT', process.execPath, '--test', '--test-reporter=junit', '--test-reporter-destination={junit}', '{selector}'],
+    junit: '{junit}',
+    related: [process.execPath, '-e', "console.log('spec/changed.test.mjs')"],
+    gateSelect,
+  }));
+  git('init', '-q');
+  git('symbolic-ref', 'HEAD', 'refs/heads/main');
+  git('config', 'user.name', 'Gate fixture');
+  git('config', 'user.email', 'gate@example.test');
+  write('lib/value.mjs', 'export const value = 1;');
+  write('spec/changed.test.mjs', "import { value } from '../lib/value.mjs'; if (value < 1) throw Error('invalid value');");
+  write('spec/unrelated.test.mjs', "throw Error('full suite ran');");
+  saveConfig(basePolicy);
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git('checkout', '-qb', 'work');
+  write('lib/value.mjs', 'export const value = 2;');
+  saveConfig(headPolicy);
+  git('add', '.');
+  git('commit', '-qm', 'change');
+  return async () => {
+    const job = { sha: git('rev-parse', 'HEAD'), select: { base: 'main', gate: true } };
+    const flags = await testSelectionArgs(job, { dir, art });
+    const args = parseArgs(flags);
+    const report = await execTests(dir, {
+      changedFile: args.changed ? join(art, 'changed.txt') : null,
+      gatePolicy: args.gateSelect ? JSON.parse(args.gateSelect) : null,
+    }, art);
+    return { flags, report };
+  };
+}
+
+test('a gate with no base opt-in runs the full suite even when its head adds selection and related tests', async (t) => {
+  const run = gateRepo(t, undefined, { roots: ['lib', 'spec'], fullOn: [] });
+  const { flags, report } = await run();
+  assert.deepEqual(flags, []);
+  assert.equal(report.status, 'fail');
+  assert.equal(report.passed, 1);
+  assert.equal(report.failed, 1);
+  assert.match(report.failures[0].test_id, /unrelated\.test\.mjs/);
+});
+
+test('an opted-in gate selects tests under the repo’s configured roots', async (t) => {
+  const policy = { roots: ['lib', 'spec'], fullOn: [] };
+  const { flags, report } = await gateRepo(t, policy, policy)();
+  assert.deepEqual(JSON.parse(parseArgs(flags).gateSelect), policy);
+  assert.equal(report.status, 'pass');
+  assert.equal(report.selected, 'gate: 1 of 2 files');
+  assert.equal(report.passed, 1);
+});
+
+test('fullOn runs the whole suite in an opted-in gate with a related-test command', async (t) => {
+  const policy = { roots: ['lib', 'spec'], fullOn: ['lib/'] };
+  const { report } = await gateRepo(t, policy, policy)();
+  assert.equal(report.status, 'fail');
+  assert.equal(report.selected, 'full suite: lib/value.mjs is broad');
+  assert.equal(report.passed, 1);
+  assert.equal(report.failed, 1);
+});
 
 const TREE = {
   'src/a.mjs': "import { b } from './b.mjs';\nexport const a = b;",
@@ -24,10 +99,10 @@ const TREE = {
   'bin/hauptling.mjs': "import { a } from '../src/a.mjs';",
   'test/a.test.mjs': "import { a } from '../src/a.mjs';",
   'test/b.test.mjs': "import { c } from '../src/c.mjs';",
-  'test/helper.mjs': "export const h = 1;",
+  'test/clone-fixture.mjs': "export const h = 1;",
   'test/leaf.test.mjs': "import { z } from '../src/leaf.mjs';",
   'test/lazy.test.mjs': "import { load } from '../src/lazy.mjs';",
-  'test/both.test.mjs': "import { h } from './helper.mjs';",
+  'test/both.test.mjs': "import { h } from './clone-fixture.mjs';",
   'web/dashboard/app.js': "export const app = 1;",
 };
 
@@ -60,14 +135,20 @@ test('a change to a file no test reaches runs the full suite, as does nothing ch
   assert.equal(selectTests({ changed: [], graph: g }).full, true);
 });
 
-test('broad modules, bin/, test helpers, and files the graph does not cover run the full suite', () => {
+test('Hauptling policy runs the full suite for broad modules, bin/, helpers, fixtures, and files the graph does not cover', () => {
   const g = graphOf(TREE);
-  for (const f of ['src/core.mjs', 'src/db.mjs', 'src/server.mjs', 'package.json', 'bin/hauptling.mjs', 'test/helper.mjs', 'web/dashboard/app.js']) {
-    const r = selectTests({ changed: [f], graph: g });
+  for (const f of ['src/core.mjs', 'src/db.mjs', 'src/server.mjs', 'package.json', 'bin/hauptling.mjs', 'test/clone-fixture.mjs', 'test/fixtures/transcripts/codex-turns.jsonl', 'web/dashboard/app.js']) {
+    const r = selectTests({ changed: [f], graph: g, fullOn: hauptlingPolicy.fullOn });
     assert.equal(r.full, true, f);
     assert.match(r.why, new RegExp(f.replace(/[.*]/g, '\\$&')));
   }
-  assert.ok(GATE_FULL_ON.includes('src/core.mjs') && GATE_FULL_ON.includes('package.json'), 'the shipped default');
+});
+
+test('a repo can select importers of code under bin/ and of helpers under test/', () => {
+  const tree = { ...TREE, 'test/cli.test.mjs': "import '../bin/hauptling.mjs';" };
+  const graph = graphOf(tree);
+  assert.deepEqual(selectTests({ changed: ['bin/hauptling.mjs'], graph }).tests, ['test/cli.test.mjs']);
+  assert.deepEqual(selectTests({ changed: ['test/clone-fixture.mjs'], graph }).tests, ['test/both.test.mjs']);
 });
 
 test('markdown: no test mentions the file → empty selection; a test that references it → that test', () => {
@@ -104,7 +185,7 @@ test('a changed test file runs itself; a mix of test and source adds up; a broad
   assert.deepEqual(selectTests({ changed: ['test/leaf.test.mjs'], graph: g }).tests, ['test/leaf.test.mjs']);
   const mix = selectTests({ changed: ['test/leaf.test.mjs', 'src/leaf.mjs'], graph: g });
   assert.deepEqual(mix.tests, ['test/leaf.test.mjs']);
-  assert.equal(selectTests({ changed: ['test/leaf.test.mjs', 'src/core.mjs'], graph: g }).full, true);
+  assert.equal(selectTests({ changed: ['test/leaf.test.mjs', 'src/core.mjs'], graph: g, fullOn: hauptlingPolicy.fullOn }).full, true);
 });
 
 test('no test reaches the change: the full suite (a fallback, not an empty run)', () => {
@@ -112,13 +193,12 @@ test('no test reaches the change: the full suite (a fallback, not an empty run)'
   assert.equal(selectTests({ changed: ['src/only.mjs'], graph: g }).why, 'no test imports the change');
 });
 
-test('gateFullOn: a configured file or directory (trailing /) runs the full suite; the defaults are replaced by it', () => {
+test('fullOn: a configured file or directory (trailing /) runs the full suite', () => {
   const g = graphOf(TREE);
-  assert.equal(selectTests({ changed: ['src/leaf.mjs'], graph: g, gateFullOn: ['src/leaf.mjs'] }).full, true);
-  assert.equal(selectTests({ changed: ['src/leaf.mjs'], graph: g, gateFullOn: ['src/a'] }).full, false, 'a path prefix without / is not a directory');
-  assert.equal(selectTests({ changed: ['src/leaf.mjs'], graph: g, gateFullOn: ['src/'] }).full, true);
-  assert.equal(selectTests({ changed: ['src/a.mjs'], graph: g, gateFullOn: [] }).full, false, 'an empty list leaves a to the import graph');
-  assert.equal(selectTests({ changed: ['src/a.mjs'], graph: g }).full, false, 'the default list does not name a');
+  assert.equal(selectTests({ changed: ['src/leaf.mjs'], graph: g, fullOn: ['src/leaf.mjs'] }).full, true);
+  assert.equal(selectTests({ changed: ['src/leaf.mjs'], graph: g, fullOn: ['src/a'] }).full, false, 'a path prefix without / is not a directory');
+  assert.equal(selectTests({ changed: ['src/leaf.mjs'], graph: g, fullOn: ['src/'] }).full, true);
+  assert.equal(selectTests({ changed: ['src/a.mjs'], graph: g, fullOn: [] }).full, false, 'an empty list leaves a to the import graph');
 });
 
 test('a full run on main: red only when tests ran and some failed; a checkout error or no tests is an error to log', () => {
@@ -139,13 +219,15 @@ test('gateSelect on a tree: the picked files, the selection line, and the full-s
   try {
     for (const [f, text] of Object.entries(TREE)) { mkdirSync(join(dir, dirname(f)), { recursive: true }); writeFileSync(join(dir, f), text); }
     const list = join(dir, 'changed.txt');
-    const run = (files) => { writeFileSync(list, files.join('\n')); return gateSelect(dir, list, GATE_FULL_ON); };
+    const run = (files) => { writeFileSync(list, files.join('\n')); return gateSelect(dir, list, hauptlingPolicy); };
     const picked = run(['src/leaf.mjs']);
     assert.equal(picked.selector, 'test/leaf.test.mjs');
-    assert.equal(picked.selected, `gate: 1 of ${listCode(dir).filter(f => /\.test\.mjs$/.test(f)).length} files`);
+    assert.equal(picked.selected, `gate: 1 of ${listCode(dir, hauptlingPolicy.roots).filter(f => /\.test\.mjs$/.test(f)).length} files`);
     assert.equal(run(['src/core.mjs']).selector, undefined);
     assert.match(run(['src/core.mjs']).selected, /^full suite: src\/core\.mjs is broad$/);
     assert.match(run(['docs/notes.md']).selected, /no test mentions the markdown file/);
+    assert.match(run(['test/fixtures/notes.md']).selected, /no test mentions the markdown file/);
+    assert.match(run(['bin/notes.md']).selected, /^full suite: bin\/notes\.md is broad$/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -154,7 +236,7 @@ test('smoke: a change to the selection module itself selects this file in the re
   const list = join(mkdtempSync(join(tmpdir(), 'affected-')), 'changed.txt');
   writeFileSync(list, 'src/affected.mjs\n');
   try {
-    const picked = gateSelect(root, list, GATE_FULL_ON);
+    const picked = gateSelect(root, list, hauptlingPolicy);
     assert.ok(picked.selector.split(' ').includes('test/affected.test.mjs'), picked.selected);
   } finally { rmSync(dirname(list), { recursive: true, force: true }); }
 });
