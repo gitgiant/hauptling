@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore, reportFixtureFileAt } from './report-fixture.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import { createDashboard } from '../src/dashboard.mjs';
 import * as keyStore from '../src/keys.mjs';
@@ -728,7 +728,11 @@ for (const kind of ['local', 'pushToMain']) {
     if (kind === 'pushToMain') s.host.state.config = { pushToMain: true };
     const git = [];
     let tip = null;
-    s.host.hostGit = async (repo, args) => { git.push(args[0]); return args[1]?.startsWith('refs/heads/') ? tip : args[0] === 'status' ? '' : 'main'; };
+    s.host.hostGit = async (repo, args) => {
+      git.push(args[0]);
+      if (args[0] === 'show' && args[1]?.endsWith(':hauptling.json')) return reportFixtureFileAt(repo, 'hauptling.json');
+      return args[1]?.startsWith('refs/heads/') ? tip : args[0] === 'status' ? '' : 'main';
+    };
     const { id: a } = await s.core.call('spawn', { delegator: d, brief: 'a', vendor: 'claude', mode: 'cheapest' });
     await settle();
     await s.core.call('report', { text: 'did it' }, s.who(a));
