@@ -20,19 +20,28 @@ test('an empty or missing brief is quiet', () => {
   assert.equal(briefWarning(undefined), null);
 });
 
-test('a handoff of 30 lines and 2500 characters is quiet', () => {
+test('a handoff within all limits is quiet', () => {
   const lines30 = Array.from({ length: 30 }, () => 'x').join('\n');
   assert.equal(handoffWarning(lines30), null);
-  assert.equal(handoffWarning('a'.repeat(2500)), null);
+  assert.equal(handoffWarning(Array.from({ length: 25 }, (_, i) => 'a'.repeat(i === 24 ? 76 : 100)).join('\n')), null);
 });
 
-test('a handoff over 30 lines warns with both numbers', () => {
+test('a handoff over 30 lines is rejected with the violated limit', () => {
   const lines31 = Array.from({ length: 31 }, () => 'x').join('\n');
-  assert.match(handoffWarning(lines31), /31 lines/);
+  assert.match(handoffWarning(lines31), /exceeds 30 lines.*31/);
 });
 
-test('a handoff over 2500 characters warns even on one line', () => {
+test('a handoff over 2500 characters is rejected', () => {
   const w = handoffWarning('a'.repeat(2501));
-  assert.match(w, /2501 characters/);
-  assert.match(w, /1 lines/);
+  assert.match(w, /exceeds 2500 characters.*2501/);
+});
+
+test('a handoff line over 200 characters identifies the line', () => {
+  assert.match(handoffWarning(`ok\n${'x'.repeat(201)}`), /line 2 exceeds 200 characters.*201/);
+});
+
+test('the repository HANDOFF.md obeys the same limits as hauptling handoff', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const note = await readFile(new URL('../HANDOFF.md', import.meta.url), 'utf8');
+  assert.equal(handoffWarning(note), null);
 });
