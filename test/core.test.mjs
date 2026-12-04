@@ -1356,6 +1356,26 @@ test('report --status done allows docs-only changes', async () => {
   assert.ok(result.sha);
 });
 
+test('report --status done refuses when uncommitted code exists in worktree', async () => {
+  const { core, db, clones } = setup({ work: () => false });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  // Write uncommitted code changes (not committed — simulate editing without git add)
+  const dir = clones.path(agent.id);
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { dirname, join } = await import('node:path');
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'dirty.mjs'), 'uncommitted code\n');
+  // Should refuse because uncommitted code exists
+  await assert.rejects(
+    core.call('report', { text: 'done' }, who),
+    /Branch changed .* code file\(s\) without a test/
+  );
+});
+
 test('report --status done is skipped when reportNeedsTest is false', async () => {
   const { core, db, clones, gh } = setup({ work: () => false });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });

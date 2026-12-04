@@ -259,6 +259,11 @@ export function createClone(io) {
     async dirty(a, { untracked = false } = {}) {
       return Boolean(await git(a, ['status', '--porcelain', untracked ? '--untracked-files=normal' : '--untracked-files=no']));
     },
+    /** Files that are dirty in the worktree: tracked (modified/staged) and untracked. */
+    async dirtyFiles(a) {
+      const lines = (await git(a, ['status', '--porcelain', '--untracked-files=normal'])).split('\n').filter(Boolean);
+      return lines.map(l => l.slice(3));
+    },
     /** Commit `sha` merged into the checked-out branch with a merge commit; a merge that fails is aborted. */
     async mergeCommit(a, sha, message) {
       try { await git(a, ['merge', '--no-ff', '-m', message, sha]); }
