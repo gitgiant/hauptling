@@ -62,7 +62,7 @@ const CHECKS = [
     todo: `\`hauptling test get ${x.gate.id}\`; the test watchdog reruns a lost runner`,
   }],
   ['parked awaiting a gate', (a, x) => A.parked(a) && ['queued', 'running'].includes(x.gate?.state) && {
-    what: `parked awaiting its gate (${x.gate.state})`, since: Date.parse(x.gate.created_at),
+    what: `parked awaiting its gate (${x.gate.state})`, since: Math.max(Date.parse(a.updated_at), Date.parse(x.gate.state === 'running' && x.gate.claimed_at ? x.gate.claimed_at : x.gate.created_at)),
     todo: `gate job ${x.gate.id} is ${x.gate.state}: check the test queue (host info "Next test job")`,
   }],
   ['merge pending', (a, x) => {
