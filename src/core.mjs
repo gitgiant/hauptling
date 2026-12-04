@@ -41,6 +41,7 @@ import * as candidates from './candidates.mjs';
 import { decide } from './decide.mjs';
 import { brokerAsk, calibrate, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
+import { safeJsonStringify } from './event-data.mjs';
 import { buildRebaseBrief, resolveConflictText } from './rebasebrief.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, REVIEW_SEVERITIES, diffBlock } from './reviewbrief.mjs';
@@ -220,43 +221,6 @@ export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind ===
 /** Quiet events are delivered after this long at the latest. */
 export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
-const EVENT_DATA_MAX = 4000;
-/** Safely serialize event data to ≤ `limit` bytes, always producing valid JSON.
- * Shortens long strings (truncating and appending `…[cut N chars]`) and arrays (keeping first N items, appending `[+M more]`).
- * Falls back to `{ truncated: true }` if the structure itself exceeds the limit. */
-function safeJsonStringify(obj, limit = EVENT_DATA_MAX) {
-  if (obj == null) return null;
-  const raw = JSON.stringify(obj);
-  if (raw.length <= limit) return raw;
-  /** Recursively truncate values into a structure that JSON.stringify can handle. */
-  function truncate(val) {
-    if (typeof val === 'string') return val.length > 100 ? val.slice(0, 90) + `…[cut ${val.length - 90} chars]` : val;
-    if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return val;
-    if (typeof val === 'symbol' || typeof val === 'function') return undefined;
-    if (val instanceof Date) return val.toISOString();
-    if (val === null) return null;
-    if (Array.isArray(val)) {
-      if (val.length <= 10) return val.map(truncate);
-      const head = val.slice(0, 10).map(truncate);
-      return { items: head, more: val.length - 10 };
-    }
-    if (typeof val === 'object') {
-      const result = {};
-      let dropped = 0;
-      for (const k of Object.keys(val)) {
-        const v = truncate(val[k]);
-        if (v === undefined) dropped++;
-        else result[k] = v;
-      }
-      if (dropped > 0) result._dropped = dropped;
-      return result;
-    }
-    return undefined;
-  }
-  const truncated = truncate(obj);
-  const result = JSON.stringify(truncated);
-  return result.length > limit ? JSON.stringify({ truncated: true }) : result;
-}
 /** A local (pi) worker is escalated past `localTurns` (settings) turns in a round, or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
 const LOCAL_GATE_ROUNDS = 3;
 const LOCAL_LOST = 2;
@@ -477,7 +441,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   eventPipe.react('insert', (ev) => {
     if (ev.delegator === judge.DELEGATOR) ev.quiet = true; // the self-improvement loop's workers: for the dashboard, no CLI to wake
     const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(ev.delegator, ev.agent, ev.kind, ev.line.slice(0, ev.kind === 'failure-digest' ? 1200 : 600), ev.at, ev.quiet ? 1 : 0, ev.data == null ? null : safeJsonStringify(ev.data));
+      .run(ev.delegator, ev.agent, ev.kind, ev.line.slice(0, ev.kind === 'failure-digest' ? 1200 : 600), ev.at, ev.quiet ? 1 : 0, safeJsonStringify(ev.data));
     ev.id = Number(ins.lastInsertRowid);
   });
   eventPipe.react('wake-log', (ev) => {
@@ -7559,7 +7523,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       rows = take();
     }
     if (!rows.length && !untilEvent) kvSet(db, `wait_timeouts:${d}`, Number(kvGet(db, `wait_timeouts:${d}`) || 0) + 1);
-    return { events: rows.map(r => ({ kind: r.kind, agent: r.agent, text: r.text, at: r.at, ...(r.data ? (() => { try { return { data: JSON.parse(r.data) }; } catch { return {}; } })() : {}) })) };
+    return { events: rows.map(r => ({
+      kind: r.kind, agent: r.agent, text: r.text, at: r.at,
+      ...(r.data === null ? {} : { data: json(r.data, null) }),
+    })) };
   }
 
   /** What `wait` handed this delegator, per event kind: events, bytes as printed, and the wake-ups each kind caused. */

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { createSatellite } from '../src/satellite.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
@@ -47,9 +48,10 @@ test('oversized event data round-trips as valid JSON under the limit', async () 
   // Check the stored data is valid JSON and under the limit
   const row = s.db.prepare('SELECT data FROM events WHERE kind = ?').get('flaky');
   assert.ok(row.data, 'event data was stored');
-  assert.ok(row.data.length <= 4000, `stored data is ≤ 4000 bytes (got ${row.data.length})`);
+  assert.ok(Buffer.byteLength(row.data) <= 4000);
   const parsed = JSON.parse(row.data);
-  assert.equal(typeof parsed, 'object', 'stored data is valid JSON');
+  assert.equal(parsed.truncated, true);
+  assert.equal(parsed.status, payload.status);
   assert.ok(parsed.tests?.more !== undefined, 'arrays were truncated (has more marker)');
   assert.ok(parsed.tests?.items?.length < payload.tests.length, 'array was shortened');
 
@@ -61,29 +63,25 @@ test('oversized event data round-trips as valid JSON under the limit', async () 
   s.done();
 });
 
-test('stored invalid JSON data does not break wait', async () => {
+test('wait returns data: null for legacy malformed and empty JSON rows', async (t) => {
   const s = setup();
+  t.after(s.done);
   const { id: delegator } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
   await settle();
 
   // Manually insert an invalid JSON data row (simulating a pre-existing bad row)
-  s.db.prepare("INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .run(delegator, 'a1', 'bad-event', 'this event has broken data', new Date().toISOString(), 0, '{"broken": "string');
+  const insert = s.db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  insert.run(delegator, 'a1', 'bad-event', 'this event has broken data', new Date().toISOString(), 0, '{"broken": "string');
+  insert.run(delegator, 'a1', 'empty-event', 'this event has empty data', new Date().toISOString(), 0, '');
+  s.core.emit(delegator, 'a1', 'normal-event', 'all good', undefined, { status: 'ok', count: 42 });
+  s.core.emit(delegator, 'a1', 'no-data', 'no data attached');
 
   // wait should still work and return the event with data: null
   const { events } = await s.core.call('wait', { delegator, timeout: 0, all: true });
-  assert.ok(events.some(e => e.kind === 'bad-event'), 'wait returned the bad-event');
-  const badEvent = events.find(e => e.kind === 'bad-event');
-  assert.equal(badEvent.data, undefined, 'invalid JSON data yields no data property');
-
-  // Also verify a normal event alongside it still works fine
-  s.core.emit(delegator, 'a1', 'normal-event', 'all good', undefined, { status: 'ok', count: 42 });
-  const { events: events2 } = await s.core.call('wait', { delegator, timeout: 0, all: true });
-  assert.ok(events2.some(e => e.kind === 'normal-event'), 'normal events still parse correctly');
-  const normalEvent = events2.find(e => e.kind === 'normal-event');
-  assert.equal(normalEvent.data.status, 'ok');
-  assert.equal(normalEvent.data.count, 42);
-  s.done();
+  assert.equal(events.find(e => e.kind === 'bad-event').data, null);
+  assert.equal(events.find(e => e.kind === 'empty-event').data, null);
+  assert.deepEqual(events.find(e => e.kind === 'normal-event').data, { status: 'ok', count: 42 });
+  assert.equal(Object.hasOwn(events.find(e => e.kind === 'no-data'), 'data'), false);
 });
 
 test('null fields in oversized payloads do not crash emit()', async () => {
@@ -102,7 +100,7 @@ test('null fields in oversized payloads do not crash emit()', async () => {
 
   const row = s.db.prepare('SELECT data FROM events WHERE kind = ?').get('null-event');
   assert.ok(row.data, 'event data was stored');
-  assert.ok(row.data.length <= 4000, `stored data is ≤ 4000 bytes (got ${row.data.length})`);
+  assert.ok(Buffer.byteLength(row.data) <= 4000);
   const parsed = JSON.parse(row.data);
   // The null values are preserved as-is; the key assertion is that it round-trips without crashing
   assert.equal(typeof parsed, 'object');
@@ -111,8 +109,9 @@ test('null fields in oversized payloads do not crash emit()', async () => {
   s.done();
 });
 
-test('very large object falls back to truncated marker when structure itself exceeds limit', async () => {
+test('very large object keeps small fields when shortening values is insufficient', async (t) => {
   const s = setup();
+  t.after(s.done);
   const { id: delegator } = await s.core.call('delegator.start', { repo: 'gitgiant/demo', max: 1 });
   await settle();
 
@@ -121,13 +120,45 @@ test('very large object falls back to truncated marker when structure itself exc
   for (let i = 0; i < 100; i++) {
     hugePayload[`key_${i}`] = `this is a very long string value that contributes significantly to the total size of the payload object and ensures it exceeds the event data limit by a lot`;
   }
+  hugePayload.status = 'failed';
+  hugePayload.details = { check: 'tests', reason: null };
 
   s.core.emit(delegator, 'a1', 'big-event', 'huge payload', undefined, hugePayload);
 
   const row = s.db.prepare('SELECT data FROM events WHERE kind = ?').get('big-event');
   assert.ok(row.data, 'event data was stored');
-  assert.ok(row.data.length <= 4000, `stored data is ≤ 4000 bytes (got ${row.data.length})`);
+  assert.ok(Buffer.byteLength(row.data) <= 4000);
   const parsed = JSON.parse(row.data);
-  assert.ok(parsed.truncated, 'very large objects get the truncated marker');
-  s.done();
+  assert.equal(parsed.truncated, true);
+  assert.equal(parsed.status, 'failed');
+  assert.deepEqual(parsed.details, { check: 'tests', reason: null });
+});
+
+test('satellite queues and forwards valid JSON for oversized event data', async (t) => {
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  let forwarded;
+  const satellite = createSatellite({
+    db, config: { hub: 'http://127.0.0.1', host: 'sat1', key: 'key', joinedAt: 1 },
+    fetchImpl: async (_url, { body }) => {
+      forwarded = JSON.parse(body).events;
+      return Response.json({ acked: forwarded.at(-1).id });
+    },
+  });
+  const ids = ['x'.repeat(5000), '🟢'.repeat(1200)].map(output => {
+    const data = { status: 'failed', details: { reason: null, output } };
+    return satellite.queue('a1', 'flaky', 'test failed', undefined, data);
+  });
+  const rows = db.prepare('SELECT seq, data FROM outbox ORDER BY seq').all();
+  assert.deepEqual(rows.map(row => row.seq), ids);
+  for (const row of rows) {
+    assert.ok(Buffer.byteLength(row.data) <= 4000);
+    const parsed = JSON.parse(row.data);
+    assert.equal(parsed.truncated, true);
+    assert.equal(parsed.status, 'failed');
+    assert.equal(parsed.details.reason, null);
+  }
+  await satellite.flush();
+  assert.deepEqual(forwarded.map(event => event.data), rows.map(row => row.data));
+  assert.equal(satellite.status().queued, 0);
 });
