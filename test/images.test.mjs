@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildBaseImage, ensureBaseImage, imageFor, withBuildLock } from '../src/docker.mjs';
+import { buildBaseImage, ensureBaseImage, imageFor, pruneWorkerImages, withBuildLock } from '../src/docker.mjs';
 
 const checkout = () => {
   const dir = mkdtempSync(join(tmpdir(), 'hl-img-'));
@@ -45,6 +45,42 @@ test('a failed image build fails only its own job; the waiters build from their 
   assert.deepEqual(results.map(r => r.status), ['rejected', 'fulfilled', 'fulfilled']);
   assert.deepEqual(d.builds, [a, b]);
   assert.equal(d.peak(), 1);
+});
+
+test('worker image pruning keeps the newest three, current, latest, and images used by stopped containers', async () => {
+  const images = [
+    { tag: 'hauptling-worker:latest', date: '2026-01-01', id: 'id-latest' },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      tag: `hauptling-worker:hash-${i}`, date: `2026-01-0${i + 1}`, id: `id-${i}`,
+    })),
+  ];
+  const removed = [];
+  const messages = [];
+  const dk = async (args) => {
+    if (args[0] === 'image' && args[1] === 'ls') return { stdout: images.map(i => `${i.tag}\t${i.date} 00:00:00 +0000 UTC\t${i.id}`).join('\n') };
+    if (args[0] === 'ps') return { stdout: 'stopped-container\n' };
+    if (args[0] === 'inspect') return { stdout: 'id-1\n' };
+    if (args[0] === 'image' && args[1] === 'rm') { removed.push(args[2]); return {}; }
+    throw new Error(`unexpected docker call: ${args.join(' ')}`);
+  };
+  const count = await pruneWorkerImages('hauptling-worker:hash-0', { dk, log: line => messages.push(line) });
+  assert.equal(count, 1);
+  assert.deepEqual(removed, ['hauptling-worker:hash-2']);
+  assert.deepEqual(messages, ['removed 1 old worker images']);
+});
+
+test('worker image pruning logs and skips failed removals without failing', async () => {
+  const messages = [];
+  const dk = async (args) => {
+    if (args[0] === 'image' && args[1] === 'ls') return { stdout: [0, 1, 2, 3].map(i => `hauptling-worker:h${i}\t2026-01-0${4 - i} 00:00:00 +0000 UTC\tid-${i}`).join('\n') };
+    if (args[0] === 'ps') return { stdout: '' };
+    if (args[0] === 'image' && args[1] === 'rm') throw new Error('in use');
+    throw new Error(`unexpected docker call: ${args.join(' ')}`);
+  };
+  const count = await pruneWorkerImages('hauptling-worker:h0', { dk, log: line => messages.push(line) });
+  assert.equal(count, 0);
+  assert.match(messages[0], /could not remove hauptling-worker:h3: in use/);
+  assert.equal(messages.at(-1), 'removed 0 old worker images');
 });
 
 async function withTempHome(fn) {

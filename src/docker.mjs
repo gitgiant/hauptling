@@ -465,6 +465,52 @@ export async function imageFor(dir, { dk = docker, baseImage, ...opts } = {}) {
     () => dk(['build', '-f', file, '--build-arg', `BASE=${base}`, '-t', tag, dir], { timeout: 1800e3 }), opts.onBuild);
 }
 
+/** Remove old worker image tags while preserving recent, current, and container-used images. */
+export async function pruneWorkerImages(currentTag, { dk = docker, log = () => {} } = {}) {
+  let rows;
+  try {
+    const { stdout } = await dk(['image', 'ls', '--no-trunc', '--format', '{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}\t{{.ID}}', 'hauptling-worker']);
+    rows = stdout.trim().split('\n').filter(Boolean).map(line => {
+      const [tag, created, id] = line.split('\t');
+      return { tag, createdAt: Date.parse(created), id };
+    }).filter(image => /^hauptling-worker:[^<]+$/.test(image.tag));
+  } catch (e) {
+    log(`could not list worker images: ${e.message}`);
+    log('removed 0 old worker images');
+    return 0;
+  }
+
+  const candidates = rows.filter(image => image.tag !== 'hauptling-worker:latest')
+    .sort((a, b) => b.createdAt - a.createdAt || a.tag.localeCompare(b.tag));
+  const keep = new Set(candidates.slice(0, 3).map(image => image.tag));
+  keep.add(currentTag);
+  let usedIds = new Set();
+  try {
+    const { stdout } = await dk(['ps', '-aq']);
+    const ids = stdout.trim().split('\n').filter(Boolean);
+    if (ids.length) {
+      const inspected = await dk(['inspect', '--format', '{{.Image}}', ...ids]);
+      usedIds = new Set(inspected.stdout.trim().split('\n').filter(Boolean));
+    }
+  } catch (e) {
+    // If container usage cannot be determined, keep every tag rather than risk a live dependency.
+    log(`could not check worker image containers: ${e.message}`);
+    log('removed 0 old worker images');
+    return 0;
+  }
+
+  let removed = 0;
+  for (const image of candidates) {
+    if (keep.has(image.tag) || usedIds.has(image.id)) continue;
+    try {
+      await dk(['image', 'rm', image.tag]);
+      removed++;
+    } catch (e) { log(`could not remove ${image.tag}: ${e.message}`); }
+  }
+  log(`removed ${removed} old worker images`);
+  return removed;
+}
+
 // ---------- network + egress proxy ----------
 
 /**

@@ -934,8 +934,10 @@ async function main() {
       return;
     }
     case 'image': {
-      const { ensureBaseImage } = await import('../src/docker.mjs');
-      return out(await ensureBaseImage({ log: out, stdio: ['ignore', 'inherit', 'inherit'] }));
+      const { ensureBaseImage, pruneWorkerImages } = await import('../src/docker.mjs');
+      const tag = await ensureBaseImage({ log: out, stdio: ['ignore', 'inherit', 'inherit'] });
+      await pruneWorkerImages(tag, { log: out });
+      return;
     }
     case 'update': {
       if (process.env.HAUPTLING_AGENT) throw new Error('update runs on the host, not in a worker');
