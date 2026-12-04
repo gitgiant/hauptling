@@ -223,17 +223,16 @@ test('host status lines: installed idempotently; the previous command is chained
   const { installStatusLines, chained } = await import('../src/hoststatus.mjs');
   const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
   const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
-  process.env.HAUPTLING_HOME = join(h, '.hauptling');
+  const statePath = join(h, '.hauptling', 'statusline-prev.json');
   mkdirSync(join(h, '.claude'));
   writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: 'cat' } }));
-  installStatusLines(h);
-  installStatusLines(h);
+  installStatusLines(h, statePath);
+  installStatusLines(h, statePath);
   const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
   assert.equal(s.statusLine.command, 'hauptling usage claude --host');
   assert.equal(s.model, 'x');
-  assert.equal(chained('claude', 'hello'), 'hello', 'the user\'s own line still shows');
-  assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
-  process.env.HAUPTLING_HOME = HOME;
+  assert.equal(chained('claude', 'hello', statePath), 'hello', 'the user\'s own line still shows');
+  assert.equal(chained('agy', '{}', statePath), null, 'agy not installed on this host: nothing chained');
 });
 
 const row = (db, id) => ({ ...db.prepare('SELECT * FROM agents WHERE id = ?').get(id) });
