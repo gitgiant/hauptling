@@ -6496,14 +6496,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     const fixes = (a.review_fixes || 0) + 1;
     const gist = findingsSummary(list);
-    // A local implementer gets `localFixRounds` whatever the delegator's fix-rounds: it is handed to a paid worker after those.
+    // A local worker has its own fix-round limit. A blocker repeated in consecutive reviews can trigger the hand-off earlier.
     const limit = a.vendor === 'local' ? cfg().localFixRounds : rv?.rounds;
-    if (rv && fixes > limit) {
+    const repeatBlocker = a.vendor === 'local' && prevVerdict?.round === rev.round - 1
+      && list.some(f => f.still && f.severity === 'blocking');
+    if (rv && (repeatBlocker || fixes > limit)) {
+      const reason = repeatBlocker
+        ? 'still requests changes because a blocking finding remains open from the previous round'
+        : `still requests changes after ${limit} fix round(s)`;
       update(a.id, { review_state: 'stuck', review_fixes: 0 });
-      setStatus(a.id, `blocked: review still requests changes after ${limit} fix round(s)`.slice(0, STATUS_MAX));
-      emit(a.delegator, a.id, 'review-stuck', `${a.id} stuck: review: ${r.id} still requests changes after ${limit} fix round(s): ${gist}. Not merging. Reply to ${a.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${a.id}\` to merge it as it is, or kill it.`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fixes: limit, findings: list.length });
+      setStatus(a.id, `blocked: review ${reason}`.slice(0, STATUS_MAX));
+      emit(a.delegator, a.id, 'review-stuck', `${a.id} stuck: review: ${r.id} ${reason}: ${gist}. Not merging. Reply to ${a.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${a.id}\` to merge it as it is, or kill it.`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fixes: fixes - 1, findings: list.length });
       if (a.vendor === 'local') later(`review-stuck handoff ${a.id}`, () => handleReviewStuck(agentRow(a.id)));
-      return { recorded: 'changes', note: 'Recorded. The fix rounds are used up, so the delegator decides now. End your turn.' };
+      const note = repeatBlocker
+        ? 'Recorded. The task is held for a paid hand-off or a delegator decision. End your turn.'
+        : 'Recorded. The fix rounds are used up, so the delegator decides now. End your turn.';
+      return { recorded: 'changes', note };
     }
     update(a.id, { review_state: 'changes', review_fixes: fixes });
     emit(a.delegator, a.id, 'review-changes', `${a.id} changes requested by ${r.id} (round ${rev.round}, fix ${fixes}/${limit ?? '?'}): ${gist}`, now(), { reviewer: r.id, round: rev.round, sha: rev.sha, fix: fixes, findings: list.length });
