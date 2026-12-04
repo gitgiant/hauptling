@@ -1,6 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { GATE_FULL_ON } from './affected.mjs';
 import { home } from './util.mjs';
 
 /**
@@ -102,7 +101,6 @@ export const SCHEMA = {
   testConcurrency: { default: null, check: optional(integer(1)), doc: 'CPU test jobs at once (unset: one per core, 3 when scaling is fixed)' },
   testScaling: { default: 'auto', check: oneOf('auto', 'fixed'), doc: '"fixed": no resource-based admission' },
   testShards: { default: 4, check: integer(1), doc: 'Shards a long suite is split into at most' },
-  gateFullOn: { default: GATE_FULL_ON, check: strings, doc: 'Changes to these files (or dirs, with a trailing /) run the full suite at the gate, not the tests that import them' },
   testStallSec: { default: 300, check: number(1), doc: 'A local test job silent this long is lost' },
   testRetries: { default: 2, check: integer(0), doc: 'Retries of a lost test job' },
   testRoundAsk: { default: 5, check: integer(1), doc: 'Test rounds of a worker before you are asked' },
@@ -143,6 +141,10 @@ export function validate(raw) {
     return { values, problems };
   }
   for (const [key, value] of Object.entries(raw)) {
+    if (key === 'gateFullOn') {
+      if (value !== undefined) problems.push({ key, value, why: 'ignored. Set gateSelect.fullOn in the repo’s base-branch hauptling.json' });
+      continue;
+    }
     const s = SCHEMA[key];
     if (!s) { problems.push({ key, value, why: 'unknown key, ignored' }); continue; }
     if (value === undefined) continue;

@@ -29,6 +29,8 @@ The mod is read from the checkout: after an update, run `/reload-plugins` in an 
 
 Test jobs run one per repo by default, up to 3 on the host (`testConcurrency` in `~/.hauptling/config.json`). A repo whose suite is safe to run in parallel can set `"testConcurrency": N` in its `hauptling.json` (read from the base branch).
 
+The container merge gate runs the full suite by default. To opt into JavaScript import-graph selection, add `"gateSelect": { "roots": ["src", "test"], "fullOn": ["package.json", "test/fixtures/"] }` to `hauptling.json` on the base branch. Use repo-relative directories in `roots` and files or directory prefixes ending in `/` in `fullOn`. The test command uses `{selector}` to accept the selected test files. The legacy host setting `gateFullOn` is ignored.
+
 Workers run in a fresh container per task. Extra toolchains for a repo: add `hauptling.Dockerfile` at its root:
 
 ```dockerfile

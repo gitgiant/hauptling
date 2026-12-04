@@ -12,6 +12,7 @@ import { INSTALL_TIMEOUT_S } from './vendors.mjs';
 import * as codegraph from './codegraph.mjs';
 import * as depcache from './depcache.mjs';
 import { detect } from './detect.mjs';
+import { gateSelectionConfig } from './affected.mjs';
 import { runHostJob } from './host-runner.mjs';
 import * as sessions from './sessions.mjs';
 import { hostSources, slotSources } from './improve.mjs';
@@ -804,6 +805,30 @@ const mcpPath = (id) => join(home(), 'mcp', `${id}.json`);
 const maskPath = (id) => join(home(), 'mcp', `${id}.creds.json`);
 const sessionStore = (id) => join(home(), 'sessions', String(id).replace(/[^a-zA-Z0-9_-]/g, '-'));
 
+/** Prepare the changed list and runner flags for a container's test selection. */
+export async function testSelectionArgs(job, { dir, art, cfg }) {
+  if (!job.select?.base || job.selector || job.gpu || job.host) return [];
+  const git = (...args) => promisify(execFile)('git', ['-C', dir, ...args], { timeout: 600e3, maxBuffer: 16 << 20 });
+  const base = job.select.base;
+  const { stdout: ref } = await git('rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`)
+    .catch(() => git('rev-parse', '--verify', '--quiet', `refs/heads/${base}`));
+  const sha = ref.trim();
+  let policy = null;
+  if (job.select.gate) {
+    const baseConfig = await git('show', `${sha}:hauptling.json`).then(({ stdout }) => {
+      try { return JSON.parse(stdout); } catch { return null; }
+    }, () => null);
+    policy = gateSelectionConfig(baseConfig?.gateSelect);
+    if (!policy) return [];
+  }
+  const { stdout } = await git('diff', '--name-only', `${sha}...${job.sha}`, '--');
+  writeFileSync(join(art, 'changed.txt'), stdout);
+  if (!job.select.gate && !cfg.related && job.repo) await codegraph.seed(codegraph.cacheDir(job.repo), dir);
+  const flags = ['--changed', '/artifacts/changed.txt'];
+  if (policy) flags.push('--gate-select', JSON.stringify(policy));
+  return flags;
+}
+
 export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) {
   const exec = (id, args, opts) => docker(['exec', container(id), ...args], opts);
   const workRoot = join(home(), 'work');
@@ -878,17 +903,8 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
         if (d.save) writeFileSync(join(art, 'deps.json'), JSON.stringify(d.save));
       } catch (e) { log(`dependency cache ${job.id}: ${e.message}`); }
     }
-    if (job.select?.base && !job.selector && !job.gpu && !job.host) {
-      try {
-        const ref = await run(null, ['git', '-C', dir, 'rev-parse', '--verify', '--quiet', `origin/${job.select.base}`]).then(() => `origin/${job.select.base}`, () => job.select.base);
-        const { stdout } = await run(null, ['git', '-C', dir, 'diff', '--name-only', `${ref}...${job.sha}`]);
-        writeFileSync(join(art, 'changed.txt'), stdout);
-        // A gate's selection is the import graph (PRD "Test audit and a leaner gate"): no CodeGraph index needed.
-        if (!job.select.gateFullOn && !cfg.related && job.repo) await codegraph.seed(codegraph.cacheDir(job.repo), dir);
-        exec.push('--changed', '/artifacts/changed.txt');
-        if (job.select.gateFullOn) exec.push('--gate-full-on', JSON.stringify(job.select.gateFullOn));
-      } catch (e) { log(`test selection ${job.id}: ${e.message}`); }
-    }
+    try { exec.push(...await testSelectionArgs(job, { dir, art, cfg })); }
+    catch (e) { log(`test selection ${job.id}: ${e.message}`); }
     const shards = Array.isArray(cfg.shard) && !job.selector && !job.host && job.shards > 1 ? Math.floor(job.shards) : 1;
     if (shards > 1) exec.push('--shards', String(shards));
     // A plan task's checks (PRD "Software Factory" part 4): run after the suite, on the head and on its start point.
