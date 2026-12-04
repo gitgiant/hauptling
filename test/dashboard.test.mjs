@@ -209,6 +209,18 @@ test('dashboard board includes idle active delegators and drops them when ended'
   assert.deepEqual(after.delegators, initial.delegators.filter(d => d.id !== id));
 });
 
+test('dashboard snapshot groups a live Improve worker under Improve', async (t) => {
+  const s = await setup();
+  t.after(s.done);
+  s.db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, created_at, updated_at, slot)
+    SELECT 'improve_worker', 'improve', vendor, model, repo, base, 'hl/improve_worker', 'improve brief', 'Improve: dashboard', 'working', 'improve-token', created_at, updated_at, slot FROM agents WHERE id = ?`).run(s.id);
+  const board = (await s.req('/dash/board')).json;
+  assert.equal(board.agents.find(a => a.id === 'improve_worker').delegator, 'improve');
+  assert.deepEqual(board.delegators.filter(d => d.id === 'improve'), [{ id: 'improve', repo: 'Improve', kind: 'improve', session: null }]);
+  s.db.prepare("UPDATE agents SET state = 'merged', updated_at = datetime('now') WHERE id = 'improve_worker'").run();
+  assert.ok(!(await s.req('/dash/board')).json.delegators.some(d => d.id === 'improve'));
+});
+
 test('SQLite explorer: browse + read-only SQL, secrets masked even under an alias', async () => {
   const s = await setup();
   const agentTok = s.db.prepare('SELECT token FROM agents WHERE id = ?').get(s.id).token;
