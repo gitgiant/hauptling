@@ -1645,3 +1645,8 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 ## Codex worker test and PTY polling (2026-12-04)
 - **Decided while building:** Codex implementers run only focused local tests; the merge gate runs the full `npm test` suite. A repeated empty `write_stdin` on the same PTY is linted after three calls; any intervening tool call resets the streak. Only Codex impl transcripts match.
 - **Unverified live:** restart the broker to load the updated Codex rules and lint.
+
+## Dashboard preview fixture investigations (2026-12-04)
+
+- **Decided while building:** `improveBrief` adds a three-step browser loop only when proposal text identifies a dashboard preview/fixture issue: capture and inspect `board-1366x768`, make one minimal fake-data edit for a field the renderer reads, then recapture that same shot before widening the investigation. This targets the repeated failure while keeping unrelated improvement briefs unchanged.
+- **Check:** `test/improve-judge.test.mjs` verifies the steps and that an unrelated proposal does not receive them.

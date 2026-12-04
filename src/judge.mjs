@@ -481,6 +481,9 @@ export function showProposal(db, id) {
 export function improveBrief(p, evidence, vendors) {
   const ev = evidence.slice(0, 8).map(e => `- ${e.agent}: ${e.excerpt}`).join('\n');
   const vendorLine = vendors?.length ? `- Affected vendors: ${vendors.join(', ')}. Verify and test against each vendor's hook payload and tool names.` : '';
+  const previewSteps = /dashboard preview|preview fixture/i.test(`${p.title} ${p.failure_mode} ${p.cause} ${p.suggested}`)
+    ? `\n\nFor a dashboard preview or fixture display gap, start with this short browser loop before exploring production payload definitions:\n1. Capture the board once with \`node scripts/dash-preview.mjs --shots <dir> --only board-1366x768\` and inspect that baseline image.\n2. Make one minimal fake-data fixture edit for a concrete field the renderer reads.\n3. Rerun the exact same board shot and inspect it to confirm the display changed; then continue the wider investigation if needed.`
+    : '';
   return `# Improve: ${p.title}
 
 Hauptling's self-improvement loop judged agents' transcripts and found this failure ${p.count} time(s) (rubric: ${p.rubric}${p.role ? `, agents in role ${p.role}` : ''}${p.repo ? ` on ${p.repo}` : ''}). Proposal ${p.id}.
@@ -492,7 +495,7 @@ ${vendorLine}
 Evidence:
 ${ev}
 
-Make the change in this repo (or a better one that removes the same cause): small and targeted, where the next agent will actually meet it (a rule, a prompt or brief line, a lint or check, an AGENTS.md line). Where it can be checked mechanically, add the check or a test. Record a design decision where this repo records them. Don't widen the scope beyond this failure.`;
+Make the change in this repo (or a better one that removes the same cause): small and targeted, where the next agent will actually meet it (a rule, a prompt or brief line, a lint or check, an AGENTS.md line). Where it can be checked mechanically, add the check or a test. Record a design decision where this repo records them. Don't widen the scope beyond this failure.${previewSteps}`;
 }
 
 /** Approve: open or reopened → approved (the broker spawns the worker and calls `setWorker`). */
