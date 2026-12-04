@@ -10,7 +10,7 @@ import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
-import { movable, canDrop, dropSide, keyMove } from '../web/dashboard/queue.js';
+import { movable, canDrop, dropSide, keyMove, selectionAllowsCardOpen } from '../web/dashboard/queue.js';
 import * as A from '../src/agents.mjs';
 
 // Pausing queued agents and queue priority (PRD "Queue priority"): Docker and gh stubbed.
@@ -194,6 +194,14 @@ test('board: which cards trade places, the drop side and the keyboard moves', ()
   assert.equal(keyMove(rows, 'a', 'up'), null);
   assert.equal(keyMove(rows, 'a', 'top'), null);
   assert.equal(keyMove(rows, 'r', 'up'), null);
+});
+
+test('a selection inside a card does not open its detail; plain and outside selections still do', () => {
+  const inside = {}, outside = {};
+  const card = { contains: (node) => node === inside };
+  assert.equal(selectionAllowsCardOpen({ toString: () => 'selected words', anchorNode: inside, focusNode: inside }, card), false);
+  assert.equal(selectionAllowsCardOpen({ toString: () => '', anchorNode: inside, focusNode: inside }, card), true);
+  assert.equal(selectionAllowsCardOpen({ toString: () => 'other text', anchorNode: outside, focusNode: outside }, card), true);
 });
 
 test('rework skips max_agents while new tasks, reviewers, unpaused and quota-parked wait; running rework counts toward the cap', async () => {
