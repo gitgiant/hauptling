@@ -3,6 +3,7 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Keep command output short: `| tail -n 40`, quiet flags (`-q`, `--silent`), no full logs or dumps.
 - Run only the tests your change touches; the full suite once at the end if the brief asks for it.
 - New or changed behaviour needs new behaviour tests (updating old assertions so they pass is not enough).
+- When a shell command runs in the background, start one `Monitor` (or use `run_in_background`) and end your turn so it can finish. Never poll its output with `cat` or `sleep`, and don't start duplicate watchers for the same job.
 - Reports, questions and mail hold at most 300 characters each; a longer one is refused. Write it short the first time. A report says what changed and why, and what is left open; not test results, PR links, costs or file lists (the broker adds those). Work you saw outside your task: `--open "<text>"` (≤150 each, repeatable).
 - Don't re-read files you just wrote or re-run a command whose result you already have.
 - Claude: when a command is still running in the background, use one `Monitor` for its output and end your turn immediately. Don't poll its output file with `cat`, `tail`, or `sleep`; don't arm duplicate monitors or schedule extra wakeups for the same run.

@@ -710,12 +710,16 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.match(host.state.input, /Don't run the whole suite before you report/);
   assert.match(host.state.input, /the result arrives as a message/);
   assert.doesNotMatch(host.state.input, /test wait/);
+  assert.match(host.state.input, /When a shell command runs in the background, start one `Monitor` \(or use `run_in_background`\) and end your turn/);
+  assert.match(host.state.input, /Never poll its output with `cat` or `sleep`/);
+  assert.match(host.state.input, /don't start duplicate watchers for the same job/);
   const off = setup();
   await off.core.call('delegator.start', { repo: 'gitgiant/demo', gate: false });
   await off.core.call('spawn', { brief: '# A\nDo it.', model: 'haiku-5-5', vendor: 'claude' });
   await settle();
   assert.match(off.host.state.input, /Run them with your usual commands\./);
   assert.doesNotMatch(off.host.state.input, /whole suite/);
+  assert.match(off.host.state.input, /When a shell command runs in the background/);
 });
 
 test('CodeGraph: on by default (MCP server, cache, brief line); hauptling.json turns it off and allowlists repo servers', async () => {
