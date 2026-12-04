@@ -27,7 +27,7 @@
 
 ## Importable server test guidance (2026-12-04)
 
-- **Decided while building:** shared worker rules and local worker briefs tell agents to guard server startup so tests can import the real handler instead of copying handler logic into a fixture.
+- **Decided while building:** shared worker rules and local worker briefs tell agents to guard server startup and import the real handler in tests instead of copying it into fixtures.
 - Generated-brief assertions guard that the guidance reaches Claude and local workers.
 
 ## Old worker images pruned (2026-12-04)
