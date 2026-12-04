@@ -9,7 +9,7 @@ import { createEndpoints } from './endpoints.js';
 import { testProgress } from './progress.js';
 import { updateView, afterHello } from './update.js';
 import { ROLE_PINS, HOST_METRICS, roleLabel, roleClass, pinButtons, pctText, tempText, historyPoints, hostGauges, switcherRows } from './hostmenu.js';
-import { movable, canDrop, dropSide, keyMove } from './queue.js';
+import { movable, canDrop, dropSide, keyMove, selectionAllowsCardOpen } from './queue.js';
 import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
 import { newStuck, stuckLines } from './stuck.js';
 import { dotState, byDelegator, stripGroup } from './strip.js';
@@ -799,7 +799,9 @@ function card(a) {
   const titleEl = wh
     ? h('span', { class: 'title', title: a.headline || a.title }, wh.prefix, wh.resets_at ? cdSpan(wh.resets_at) : null)
     : h('span', { class: 'title', title: a.headline || a.title, text: a.headline || a.title });
-  const el = h('div', { class: `card ${dotState(a)}${state.selected === a.id ? ' selected' : ''}`, 'data-id': a.id, role: 'button', tabindex: '0', onclick: () => select(a.id), onkeydown: (e) => e.key === 'Enter' && select(a.id) },
+  const el = h('div', { class: `card ${dotState(a)}${state.selected === a.id ? ' selected' : ''}`, 'data-id': a.id, role: 'button', tabindex: '0', onclick: (e) => {
+    if (selectionAllowsCardOpen(window.getSelection(), el)) select(a.id);
+  }, onkeydown: (e) => e.key === 'Enter' && select(a.id) },
     h('span', { class: `dot ${dotState(a)}`, title: a.host_state ? `host ${a.host_state}` : a.shown }),
     titleEl,
     h('span', { class: 'elapsed', title: `started ${clock(a.created_at)}`, text: ago(a.created_at) }),
@@ -842,16 +844,8 @@ async function moveQueued(id, to) {
   catch (e) { toast(`move: ${e.message}`, true); }
 }
 function dragSource(el, a) {
-  el.draggable = true;
   el.classList.add('movable');
   el.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown Alt+Home');
-  el.addEventListener('dragstart', (e) => {
-    if (drag) { e.preventDefault(); return; } // a touch drag owns it
-    e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setData('text/plain', a.id); // Firefox starts no drag without data
-    dragStart(el, a);
-  });
-  el.addEventListener('dragend', () => dragEnd(false));
   el.addEventListener('keydown', (e) => {
     const key = e.altKey && { ArrowUp: 'up', ArrowDown: 'down', Home: 'top' }[e.key];
     if (!key) return;
@@ -862,8 +856,15 @@ function dragSource(el, a) {
 }
 /** "#2": the card's place in its delegator's queue, and the handle for dragging it by touch or pen. */
 function queueBadge(a, card) {
-  return h('span', { class: 'qpos', title: `#${a.queue} in ${a.delegator}'s queue. Drag to reorder, or Alt+↑/↓/Home on the card.`, text: `⠿ #${a.queue}`,
+  return h('span', { class: 'qpos', draggable: 'true', title: `#${a.queue} in ${a.delegator}'s queue. Drag to reorder, or Alt+↑/↓/Home on the card.`, text: `⠿ #${a.queue}`,
     onclick: (e) => e.stopPropagation(),
+    ondragstart: (e) => {
+      if (drag) { e.preventDefault(); return; } // a touch drag owns it
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', a.id); // Firefox starts no drag without data
+      dragStart(card(), a);
+    },
+    ondragend: () => dragEnd(false),
     onpointerdown: (e) => {
       if (e.pointerType === 'mouse' || drag) return; // the mouse uses native drag and drop
       e.preventDefault();

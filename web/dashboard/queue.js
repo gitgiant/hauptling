@@ -2,6 +2,8 @@
 
 /** Can this board row be moved? (`queue`: its position in the delegator's queue on the hub, else null.) */
 export const movable = (a) => a.queue != null && !a.ended;
+/** Keep card navigation from swallowing a text selection made inside that card. */
+export const selectionAllowsCardOpen = (selection, card) => !(selection?.toString() && card.contains(selection.anchorNode) && card.contains(selection.focusNode));
 /** May `a` be dropped next to `b`? Same delegator; unparking agents form a group of their own at the front. */
 export const canDrop = (a, b) => a.id !== b.id && movable(a) && movable(b) && a.delegator === b.delegator && Boolean(a.unpark) === Boolean(b.unpark);
 /** A pointer over a card's box drops before it (upper half; left half when cards sit side by side) or after it. */
