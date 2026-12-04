@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { detect } from './detect.mjs';
@@ -248,7 +248,7 @@ export function hookInput(vendor, raw) {
   if (vendor === 'guard') return { command: raw.command || raw.tool_input?.command || '', subagent: false };
   if (vendor === 'claude' && raw.hook_event_name === 'PreToolUse') return { sessionId: raw.session_id, model: raw.model, cwd: raw.cwd, tool: raw.tool_name, command: raw.tool_input?.command, subagent: Boolean(raw.agent_id || raw.subagent) };
   if (vendor === 'agy') return { sessionId: raw.conversationId, model: raw.modelName, cwd: raw.workspacePaths?.[0], subagent: false };
-  return { sessionId: raw.session_id, model: raw.model, cwd: raw.cwd, tool: raw.tool, subagent: Boolean(raw.agent_id || raw.subagent) };
+  return { sessionId: raw.session_id, model: raw.model, cwd: raw.cwd, tool: raw.tool_name ?? raw.tool, subagent: Boolean(raw.agent_id || raw.subagent) };
 }
 
 /** Vendor-specific hook stdout for injected context (while working) or a stop block (mail arrived at Stop). */
@@ -256,6 +256,9 @@ export function hookOutput(vendor, event, { context, block }) {
   if (vendor === 'guard') return block ? { block } : null;
   if (block) {
     if (vendor === 'local' && event === 'PreToolUse') return { block }; // the pi extension blocks the tool call
+    if (vendor === 'claude' && event === 'PreToolUse') {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: block } };
+    }
     if (event !== 'Stop') return hookOutput(vendor, event, { context: block });
     return vendor === 'agy' ? { decision: 'continue', reason: block } : vendor === 'local' ? { block } : { decision: 'block', reason: block };
   }
@@ -268,6 +271,233 @@ export function hookOutput(vendor, event, { context, block }) {
   }
   if (event === 'Stop') return null;
   return { hookSpecificOutput: { hookEventName: event, additionalContext: context } };
+}
+
+const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.[^/]+$|(?:^|\/)test_[^/]+\.py$/i;
+const CLAUDE_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+
+/** A path glob as a regex: `**` any depth, `*` and `?` within one directory; a plain path also covers what is under it. */
+export function globRegex(g) {
+  const clean = String(g).trim().replace(/^\.\//, '').replace(/\/+$/, '');
+  let r = '';
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (c === '*' && clean[i + 1] === '*') { i++; if (clean[i + 1] === '/') { i++; r += '(?:.*/)?'; } else r += '.*'; }
+    else if (c === '*') r += '[^/]*';
+    else if (c === '?') r += '[^/]';
+    else r += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${r}(?:/.*)?$`);
+}
+
+function cleanPathToken(tok) {
+  let s = String(tok || '').trim();
+  if (s.startsWith('**') && s.endsWith('**') && s.length > 4) s = s.slice(2, -2);
+  s = s.replace(/^[`'"(\[]+/, '').replace(/[`'")\].,;:]+$/, '');
+  if (s.startsWith('**') && s.endsWith('**') && s.length > 4) s = s.slice(2, -2);
+  s = s.replace(/^[`'"]+|[`'"]+$/g, '');
+  s = s.replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!s || /\s/.test(s)) return null;
+  if (/^(?:https?|file):\/\//i.test(s) || s.startsWith('/') || s.startsWith('-') || s.split('/').includes('..')) return null;
+  if (/^(?:e\.g|i\.e)$/i.test(s)) return null;
+  const hasSlash = s.includes('/');
+  const hasGlob = /[*?]/.test(s);
+  const hasExt = /^[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_-]*$/.test(s);
+  return hasSlash || hasGlob || hasExt ? s : null;
+}
+
+const ALLOW_TESTS_RE = /\(\s*and\s+tests(?:\s+for\s+[^)]+)?\s*\)|\band\s+(?:its|their|corresponding|related)\s+tests?\b|\btests?\s+for\s+(?:them|it|these|the\s+above)\b/i;
+const LEADING_CONNECTORS = new Set(['and', '&', 'or', 'files', 'file', 'paths', 'path', 'in', 'under', 'within', 'the', 'only', 'a', 'an']);
+
+function extractLeadingPaths(line) {
+  const s = String(line || '').trim();
+  const allowTests = ALLOW_TESTS_RE.test(s);
+  // Stop before descriptions, parentheticals, next sentence, or negative clauses (e.g. "do not edit src/core.mjs").
+  const cut = s
+    .split(/\s+[—–-]\s+|:\s+|;\s*|\.\s+|\(|\s+(?:do\s+not|don't|never|not|except|outside|instead\s+of|rather\s+than)\b/i)[0]
+    .trim();
+  const paths = [];
+  for (const part of cut.split(/[\s,]+/)) {
+    if (!part) continue;
+    const p = cleanPathToken(part);
+    if (p) { paths.push(p); continue; }
+    const word = part.replace(/^[`'"*]+|[`'"*.,;:]+$/g, '').toLowerCase();
+    if (LEADING_CONNECTORS.has(word)) continue;
+    if (paths.length) break; // reached trailing prose description
+  }
+  return { paths, allowTests };
+}
+
+function parseFrontMatterPaths(text) {
+  const blocks = [];
+  const top = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (top) blocks.push(top[1]);
+  const wrapped = text.match(/\r?\n---\r?\n\r?\n---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (wrapped) blocks.push(wrapped[1]);
+  const out = [];
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/);
+    if (lines.some(l => /^#+\s/.test(l))) continue;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(files|paths)\s*:\s*(.*)$/i);
+      if (!m) continue;
+      const rest = m[2].trim();
+      if (rest) {
+        const inner = rest.startsWith('[') && rest.endsWith(']') ? rest.slice(1, -1) : rest;
+        for (const part of inner.split(',')) {
+          const p = cleanPathToken(part);
+          if (p) out.push(p);
+        }
+      } else {
+        while (i + 1 < lines.length && /^\s+-\s+/.test(lines[i + 1])) {
+          i++;
+          const p = cleanPathToken(lines[i].replace(/^\s+-\s+/, ''));
+          if (p) out.push(p);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const PLAN_SCOPE_RE = /Other tasks of the plan run at the same time:\s*change only\s+(.+?)(?:\s*(\(and tests for them\)))?(?:\.\s+If the task needs more|\.\s*$|$)/gim;
+const ALLOWED_HEADING_RE = /^#{1,6}\s+(?:allowed\s+(?:files?|paths?|file\s+list|scope)|editable\s+(?:files?|paths?)|files?\s+(?:allowed|to\s+(?:edit|change|modify|touch)|you\s+may\s+(?:edit|change|modify|touch)))\s*:?\s*$/i;
+const INLINE_LABEL_RE = /^(?:[-*+]\s+)?(?:\*\*)?(?:allowed\s+(?:files?|paths?|file\s+list)|editable\s+(?:files?|paths?)|files?\s+(?:allowed|to\s+(?:edit|change|modify|touch)|you\s+may\s+(?:edit|change|modify|touch))|(?:only\s+(?:edit|change|touch|modify)|(?:edit|change|touch|modify)\s+only))(?:\*\*)?\s*:\s*(?:\*\*)?(.*)$/i;
+const INLINE_ONLY_RE = /^(?:[-*+]\s+)?(?:\*\*)?(?:scope\s*:\s*)?(?:only\s+(?:edit|change|touch|modify)|(?:edit|change|touch|modify)\s+only)(?:\*\*)?\s+(.*)$/i;
+
+/**
+ * Extracts an explicit allowed-paths restriction from `.hauptling/brief.md`:
+ * plan task scope (`change only ...`), YAML front matter `files:`/`paths:`, explicit headings
+ * (`## Allowed files`, `## Files to edit`), or explicit inline directives (`Allowed files:`, `Only edit ...`).
+ * Ignores informational sections (`## Relevant files`), fenced code blocks, and prose mentions.
+ * @returns {{ paths: string[], allowTests: boolean } | null}
+ */
+export function parseBriefAllowedPaths(briefText) {
+  const raw = String(briefText || '');
+  if (!raw.trim()) return null;
+  const paths = [];
+  const seen = new Set();
+  let allowTests = false;
+  const add = (p) => { if (p && !seen.has(p)) { seen.add(p); paths.push(p); } };
+
+  for (const p of parseFrontMatterPaths(raw)) add(p);
+
+  const body = raw
+    .replace(/\r?\n---\r?\nHauptling worker notes[\s\S]*$/, '')
+    .replace(/^```[^\n]*\r?\n[\s\S]*?^```/gm, '');
+
+  for (const m of body.matchAll(PLAN_SCOPE_RE)) {
+    if (m[2]) allowTests = true;
+    const got = extractLeadingPaths(m[1]);
+    if (got.allowTests) allowTests = true;
+    for (const p of got.paths) add(p);
+  }
+
+  const lines = body.split(/\r?\n/);
+  const readBullets = (startIdx) => {
+    let i = startIdx;
+    let foundAny = false;
+    while (i < lines.length) {
+      const l = lines[i].trim();
+      if (!l) {
+        if (foundAny) break;
+        i++;
+        continue;
+      }
+      if (/^#{1,6}\s/.test(l) || /^---+\s*$/.test(l)) break;
+      const bullet = l.match(/^[-*+]\s+(.*)$/);
+      if (bullet) {
+        const got = extractLeadingPaths(bullet[1]);
+        if (got.allowTests) allowTests = true;
+        for (const p of got.paths) { add(p); foundAny = true; }
+        if (got.allowTests) foundAny = true;
+        i++;
+        continue;
+      }
+      if (!foundAny) {
+        const got = extractLeadingPaths(l);
+        if (got.allowTests) allowTests = true;
+        for (const p of got.paths) { add(p); foundAny = true; }
+        i++;
+      }
+      break;
+    }
+    return i - 1;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (ALLOWED_HEADING_RE.test(line)) {
+      i = readBullets(i + 1);
+      continue;
+    }
+    const label = line.match(INLINE_LABEL_RE);
+    if (label) {
+      const rest = label[1].trim();
+      if (rest) {
+        const got = extractLeadingPaths(rest);
+        if (got.allowTests) allowTests = true;
+        for (const p of got.paths) add(p);
+      } else {
+        i = readBullets(i + 1);
+      }
+      continue;
+    }
+    const only = line.match(INLINE_ONLY_RE);
+    if (only) {
+      const got = extractLeadingPaths(only[1]);
+      if (got.paths.length) {
+        if (got.allowTests) allowTests = true;
+        for (const p of got.paths) add(p);
+      }
+    }
+  }
+
+  return paths.length ? { paths, allowTests } : null;
+}
+
+function findBriefRoot(startDir) {
+  let dir = resolve(startDir);
+  while (true) {
+    if (existsSync(join(dir, '.hauptling', 'brief.md'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * PreToolUse scope guard for Claude workers: blocks `Edit`/`Write`/`MultiEdit`/`NotebookEdit` when the
+ * target file is inside the clone, outside `.hauptling/**`, and outside the brief's declared allowed paths.
+ * Returns a denial reason string, or null when allowed / no allowed paths are declared.
+ * @returns {string|null}
+ */
+export function pathGuard(vendor, event, raw, { cwd = null } = {}) {
+  if (vendor !== 'claude' || event !== 'PreToolUse') return null;
+  const tool = raw?.tool_name ?? raw?.tool;
+  if (!CLAUDE_EDIT_TOOLS.has(tool)) return null;
+  const input = raw?.tool_input;
+  const target = tool === 'NotebookEdit'
+    ? (input?.notebook_path ?? input?.file_path ?? input?.path)
+    : (input?.file_path ?? input?.path);
+  if (typeof target !== 'string' || !target.trim()) return null;
+  const baseDir = raw?.cwd || cwd;
+  if (!baseDir) return null;
+  const repoRoot = findBriefRoot(baseDir);
+  if (!repoRoot) return null;
+  const absTarget = resolve(baseDir, target);
+  const rel = relative(repoRoot, absTarget).replace(/\\/g, '/');
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
+  if (rel === '.hauptling' || rel.startsWith('.hauptling/')) return null;
+  let briefText;
+  try { briefText = readFileSync(join(repoRoot, '.hauptling', 'brief.md'), 'utf8'); } catch { return null; }
+  const scope = parseBriefAllowedPaths(briefText);
+  if (!scope) return null;
+  if (scope.allowTests && TEST_FILE_RE.test(rel)) return null;
+  if (scope.paths.some(g => globRegex(g).test(rel))) return null;
+  const shown = [...scope.paths.slice(0, 6), ...(scope.paths.length > 6 ? [`+${scope.paths.length - 6} more`] : [])].join(', ');
+  return `Blocked: ${rel} is outside this brief's allowed paths (${shown}${scope.allowTests ? ' and tests' : ''}). Keep edits within the allowed paths; if the task requires other files, note it in your report or ask.`;
 }
 
 /** A tool result this long (JSON chars) makes a paid worker's PostToolUse hook say how to read less (PRD "Decided while building", tool-result hint). */

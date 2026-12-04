@@ -1186,23 +1186,42 @@ async function stuckReport(call) {
   out(['\nStuck agents (`hauptling unstick <agent>` checks and repairs one):', ...rows.flatMap(r => r.stuck.map(x => `  ${r.id} (${r.state}): ${x.text} since ${x.since.slice(0, 16).replace('T', ' ')}`))].join('\n'));
 }
 
+/**
+ * Core hook logic, importable for tests: evaluates local PreToolUse guards, forwards the hook event
+ * to the broker, and returns the vendor-specific JSON payload (or null when nothing should be printed).
+ */
+export async function runHook(vendor, event, raw, call, { env = process.env, cwd = process.cwd(), onError = (m) => console.error(m) } = {}) {
+  const { hookInput, hookOutput, sizeHint, pathGuard } = await import('../src/vendors.mjs');
+  const { guardCommand } = await import('../src/guard.mjs');
+  const ev = event || raw?.hook_event_name;
+  const input = hookInput(vendor, raw || {});
+  const commandGuard = (vendor === 'guard' || (vendor === 'claude' && ev === 'PreToolUse')) ? guardCommand(input.command) : null;
+  const guard = pathGuard(vendor, ev, raw, { cwd });
+  if (input.subagent) {
+    return (commandGuard || guard) ? hookOutput(vendor, ev, { block: commandGuard || guard }) : null;
+  }
+  // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
+  const r = await call('hook', { vendor, event: ev, ...input, ...(commandGuard ? { guardRule: commandGuard.rule, guardReason: commandGuard.reason } : {}), ...(env.HAUPTLING_DELEGATOR_SESSION ? { tmux: env.HAUPTLING_DELEGATOR_SESSION } : {}) }).catch((e) => {
+    if (!guard && !commandGuard) throw e;
+    onError(`hauptling hook: ${e.message}`);
+    return {};
+  });
+  if (commandGuard) return hookOutput(vendor, ev, { ...r, block: commandGuard });
+  if (guard) return hookOutput(vendor, ev, { ...r, block: guard });
+  // A big tool result is hinted beside any mail (the broker answers with mail or nothing).
+  const hint = sizeHint(vendor, ev, raw);
+  const o = hookOutput(vendor, ev, hint ? { ...r, context: [r?.context, hint].filter(Boolean).join('\n\n') } : r || {});
+  if (o) return o;
+  if (vendor === 'agy' && ev === 'PostToolUse') return {};
+  return null;
+}
+
 /** Hook entry: never breaks the agent. Errors go to stderr; exit code stays 0. */
 async function hook(vendor, event, call) {
   try {
-    const { hookInput, hookOutput, sizeHint } = await import('../src/vendors.mjs');
-    const { guardCommand } = await import('../src/guard.mjs');
     const raw = JSON.parse(readFileSync(0, 'utf8') || '{}');
-    event ||= raw.hook_event_name;
-    const input = hookInput(vendor, raw);
-    if (input.subagent) return;
-    const guard = (vendor === 'guard' || (vendor === 'claude' && event === 'PreToolUse')) ? guardCommand(input.command) : null;
-    // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
-    const r = await call('hook', { vendor, event, ...input, ...(guard ? { guardRule: guard.rule, guardReason: guard.reason } : {}), ...(process.env.HAUPTLING_DELEGATOR_SESSION ? { tmux: process.env.HAUPTLING_DELEGATOR_SESSION } : {}) });
-    // A big tool result is hinted beside any mail (the broker answers with mail or nothing).
-    const hint = sizeHint(vendor, event, raw);
-    const o = hookOutput(vendor, event, hint ? { ...r, context: [r?.context, hint].filter(Boolean).join('\n\n') } : r || {});
+    const o = await runHook(vendor, event, raw, call);
     if (o) out(JSON.stringify(o));
-    else if (vendor === 'agy' && event === 'PostToolUse') out('{}');
   } catch (e) {
     console.error(`hauptling hook: ${e.message}`);
   }
