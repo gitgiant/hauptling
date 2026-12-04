@@ -316,7 +316,7 @@ async function agyBinaryAsync() {
 }
 
 /** The checkout's paths the golden image is built from (`hauptling update` rebuilds it when one changed). */
-export const IMAGE_INPUTS = ['bin', 'src', 'skills', 'docker', 'models.json', 'package.json'];
+export const IMAGE_INPUTS = ['bin', 'src', 'skills', 'scripts', 'docker', 'models.json', 'package.json'];
 
 /** Checkout paths copied into the worker build context under `hauptling/`. */
 export const BUILD_CONTEXT_INPUTS = ['bin', 'src', 'skills', 'scripts', 'models.json', 'package.json'];
