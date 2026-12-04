@@ -38,9 +38,9 @@ export function installStatusLines(h = homedir()) {
 }
 
 /** Runs the user's previous status-line command with the same stdin; null when there is none or it fails. */
-export function chained(vendor, stdin) {
+export function chained(vendor, stdin, run = spawnSync) {
   const cmd = readJson(prevPath())[vendor];
   if (!cmd) return null;
-  const r = spawnSync('sh', ['-c', cmd], { input: stdin, encoding: 'utf8', timeout: 2000 });
+  const r = run('sh', ['-c', cmd], { input: stdin, encoding: 'utf8', timeout: 2000 });
   return r.status === 0 ? r.stdout.replace(/\n$/, '') : null;
 }

@@ -1737,6 +1737,11 @@ Decision (user): rules that workers and the delegator are only told in prose bec
 - **5. Brief fields**: a brief may start with front matter (`difficulty: easy|normal|hard`, `files:`, `checks:`); `spawn` reads it: difficulty picks the model by rule when `--model` is absent, checks as in 3, files become the task's plan-style `paths`. A brief without the `# title` heading is refused.
 - **6. Handoff limits**: `hauptling handoff` refuses a note over 30 lines or 2500 characters or with a line over 200 characters (today it only warns), saying which; `npm test` checks HANDOFF.md the same way.
 
+### Part 5: brief front matter
+
+- **Decided while building:** `spawn` accepts a strict YAML subset with `difficulty`, `files`, and `checks`; list items may use JSON-style inline arrays. Front matter is stripped before workers receive the task body. The first Markdown heading must be an H1 and supplies the default task title. Explicit CLI title/difficulty/mode/model win; metadata difficulty selects rule mode only when no model or mode was specified, and front matter checks append to repeatable `--check` values.
+- **Built:** CLI front matter parsing and task option wiring, plus delegator skill guidance and focused parser/precedence tests.
+
 ### Part 3: checks on single spawns
 
 - **Built:** `hauptling spawn --check '<argv json>'` accepts repeatable JSON argv arrays, stores them on the agent row, and passes them through the existing gate checks runner with the task's start point. CLI help and the delegator skill document the flag.
