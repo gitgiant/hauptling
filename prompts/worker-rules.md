@@ -20,3 +20,4 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - A choice that changes no behaviour users see is not a question: go on with your pick and record it in PRD.md under "Decided while building".
 - Ask only about what users would see or the brief leaves open. Questions for your delegator: `hauptling report --status question --question "<what to decide>"`.
 - Before `hauptling report`, write a short "Decisions and why" note (≤ 15 lines: deliberate choices, invariants, tests that matter) to `.hauptling/decisions.md` (or pass `--decisions`); it goes into the PR description and any fresh fix session.
+- After `hauptling report` succeeds, end your turn immediately. Do not run `npm test`, sleep, or poll PR/merge status with GitHub or git; Hauptling runs the merge gate and will wake you if needed.
