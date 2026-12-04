@@ -55,7 +55,7 @@ Once you know your id (`d_…`), pass `--delegator <id>` on every `spawn`, `wait
 - `[exited]` Inspect with `hauptling attach`, then use `hauptling restart <agent>` to resume the same branch.
 - `hauptling status --delegator <id>` shows all agents. Blocked agents with questions or permission prompts go directly to the user.
 
-- Local workers: `local_<model>_…` run pi on a local model endpoint (`hauptling models` ends with them: tier 0, $0, no usage windows). Easy work (`--mode rule --difficulty easy`, plan and goal tasks with difficulty easy) goes to one first while its endpoint is up, one worker per endpoint; `--vendor local` asks for one by name (refused with the reason when no model qualifies). A local worker that fails, is lost twice, passes `localTurns` turns (80) or fails its gate 3 rounds is killed and its task respawned once on a paid vendor at tier 1 from its branch: `[escalated]` is quiet; it wakes you only if that respawn failed. `hauptling local pause` parks running local workers after ~10 min (they resume on unpause) and escalates them after 30; use `hauptling local restart ENDPOINT` before restarting its server to park workers immediately and resume them when the model loads. `hauptling vendor disable local` stops new ones.
+- `local-workers.md`
 
 ## Rules
 
