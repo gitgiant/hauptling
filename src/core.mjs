@@ -4132,6 +4132,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'verify') throw new Error('The final reviewer gives a verdict instead of a report: `hauptling goal verdict --file .hauptling/verdict.json`');
     if (a.role === 'score') throw new Error('A Score worker submits scores instead of a report: `hauptling improve submit .hauptling/scores.json`');
     if (fields.status === 'question') return reportQuestion(a, body, fields);
+    // PRD "Enforce in code, not prose" part 2: refuse `--status done` when code changed without a test.
+    if (a.role === 'impl' && fields.status === 'done') {
+      const optOut = await baseConfig(a.repo, a.base).then(c => c?.reportNeedsTest === false);
+      if (!optOut) {
+        const changed = await clone.files(a).catch(() => []);
+        const codeFiles = changed.filter(f => !/\.md$/.test(f) && !/^docs\//i.test(f));
+        if (codeFiles.length) {
+          const curSha = await clone.head(a).catch(() => null);
+          const testRow = curSha && db.prepare(`SELECT 1 FROM tests WHERE agent = ? AND sha = ? AND state = 'done' LIMIT 1`).get(a.id, curSha);
+          if (!testRow) {
+            const cmd = await repoConfig(a).then(c => Array.isArray(c?.test) ? c.test.join(' ') : 'npm test');
+            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. Run \`${cmd}\` (or equivalent) and report again.`);
+          }
+        }
+      }
+    }
     labelBrief(a.id, 'yes');
     padCheck(a, 'report', body, sizeId);
     if (a.role === 'rebaser') return reportRebaser(a, body, fields);
