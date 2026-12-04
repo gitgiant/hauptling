@@ -219,6 +219,23 @@ test('host usage: the delegator\'s own CLI drives handoff-due; once it reports, 
   await assert.rejects(core.call('usage.host', { vendor: 'claude', payload: CLAUDE }, who), /not allowed for workers/);
 });
 
+test('host status lines: installed idempotently; the previous command is chained with the same stdin', async () => {
+  const { installStatusLines, chained } = await import('../src/hoststatus.mjs');
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
+  const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
+  process.env.HAUPTLING_HOME = join(h, '.hauptling');
+  mkdirSync(join(h, '.claude'));
+  writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: 'cat' } }));
+  installStatusLines(h);
+  installStatusLines(h);
+  const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
+  assert.equal(s.statusLine.command, 'hauptling usage claude --host');
+  assert.equal(s.model, 'x');
+  assert.equal(chained('claude', 'hello'), 'hello', 'the user\'s own line still shows');
+  assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
+  process.env.HAUPTLING_HOME = HOME;
+});
+
 const row = (db, id) => ({ ...db.prepare('SELECT * FROM agents WHERE id = ?').get(id) });
 const usageOf = (db, id) => JSON.parse(row(db, id).usage);
 async function send(core, db, id, { cost, tokens = [1000, 100], session = 's1' }) {

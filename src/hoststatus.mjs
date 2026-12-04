@@ -13,13 +13,13 @@ import { home } from './util.mjs';
 
 const OURS = (v) => `hauptling usage ${v} --host`;
 const SETTINGS = { claude: (h) => join(h, '.claude', 'settings.json'), agy: (h) => join(h, '.gemini', 'antigravity-cli', 'settings.json') };
-const prevPath = (base = home()) => join(base, 'statusline-prev.json');
+const prevPath = () => join(home(), 'statusline-prev.json');
 const readJson = (p) => (existsSync(p) ? JSON.parse(readFileSync(p, 'utf8') || '{}') : {});
 const writeJson = (p, v) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, JSON.stringify(v, null, 2) + '\n'); };
 
 /** Points the host's Claude and agy status lines at hauptling, keeping any previous command to chain. Idempotent. */
-export function installStatusLines(h = homedir(), statePath = prevPath()) {
-  const prev = readJson(statePath);
+export function installStatusLines(h = homedir()) {
+  const prev = readJson(prevPath());
   const done = [];
   for (const [vendor, path] of Object.entries(SETTINGS)) {
     const p = path(h);
@@ -33,13 +33,13 @@ export function installStatusLines(h = homedir(), statePath = prevPath()) {
     }
     done.push(`${vendor}: ${p}${prev[vendor] ? ` (chains: ${prev[vendor]})` : ''}`);
   }
-  writeJson(statePath, prev);
+  writeJson(prevPath(), prev);
   return done;
 }
 
 /** Runs the user's previous status-line command with the same stdin; null when there is none or it fails. */
-export function chained(vendor, stdin, statePath = prevPath()) {
-  const cmd = readJson(statePath)[vendor];
+export function chained(vendor, stdin) {
+  const cmd = readJson(prevPath())[vendor];
   if (!cmd) return null;
   const r = spawnSync('sh', ['-c', cmd], { input: stdin, encoding: 'utf8', timeout: 2000 });
   return r.status === 0 ? r.stdout.replace(/\n$/, '') : null;
