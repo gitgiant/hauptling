@@ -32,6 +32,18 @@ Then stop. The answer arrives as your next message.
 
 It returns at once; the result arrives later as a message. Keep working or stop; don't wait or poll.
 
+## Start with one representative case
+
+For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
+
+## Start with one representative case
+
+For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
+
+## Start with one representative case
+
+For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
+
 ## The same operation over many items
 
 More than about 10 files, records or calls: write a script and run it with `hauptling flow run` (`hauptling flow help` shows how). Only a short digest comes back.
