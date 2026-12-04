@@ -41,6 +41,6 @@ export function installStatusLines(h = homedir()) {
 export function chained(vendor, stdin, run = spawnSync) {
   const cmd = readJson(prevPath())[vendor];
   if (!cmd) return null;
-  const r = run('sh', ['-c', cmd], { input: stdin, encoding: 'utf8', timeout: 2000 });
+  const r = run('/bin/sh', ['-c', cmd], { input: stdin, encoding: 'utf8', timeout: 2000 });
   return r.status === 0 ? r.stdout.replace(/\n$/, '') : null;
 }

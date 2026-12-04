@@ -221,37 +221,24 @@ test('host usage: the delegator\'s own CLI drives handoff-due; once it reports, 
 
 test('host status lines: installed idempotently; the previous command is chained with the same stdin', async () => {
   const { installStatusLines, chained } = await import('../src/hoststatus.mjs');
-  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } = await import('node:fs');
+  const { mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
   const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
-  const hHome = join(h, '.hauptling');
   const saved = process.env.HAUPTLING_HOME;
-  process.env.HAUPTLING_HOME = hHome;
+  process.env.HAUPTLING_HOME = join(h, '.hauptling');
   try {
     mkdirSync(join(h, '.claude'));
-    const echoStdin = 'user status-line command';
-    writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: echoStdin } }));
+    writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: 'cat' } }));
     installStatusLines(h);
     installStatusLines(h);
     const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
     assert.equal(s.statusLine.command, 'hauptling usage claude --host');
     assert.equal(s.model, 'x');
-    // Verify prev file exists and has the right content
-    const prevPath = join(hHome, 'statusline-prev.json');
-    assert.ok(existsSync(prevPath), 'prev file exists');
-    const prev = JSON.parse(readFileSync(prevPath, 'utf8'));
-    assert.ok(prev.claude, 'prev has claude entry');
-    assert.equal(prev.claude, echoStdin, 'prev claude is the original command');
-    // chained reads HAUPTLING_HOME via prevPath(); restore it in case another test changed it
-    process.env.HAUPTLING_HOME = hHome;
-    let invocation;
-    assert.equal(chained('claude', 'hello', (...args) => {
-      invocation = args;
-      return { status: 0, stdout: 'hello\n' };
-    }), 'hello', 'the user\'s own line still shows');
-    assert.deepEqual(invocation, ['sh', ['-c', echoStdin], { input: 'hello', encoding: 'utf8', timeout: 2000 }], 'the saved command receives the same stdin');
+    assert.equal(chained('claude', 'hello'), 'hello', 'the user\'s own line still shows');
     assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
   } finally {
-    process.env.HAUPTLING_HOME = saved;
+    if (saved === undefined) delete process.env.HAUPTLING_HOME;
+    else process.env.HAUPTLING_HOME = saved;
+    rmSync(h, { recursive: true, force: true });
   }
 });
 
