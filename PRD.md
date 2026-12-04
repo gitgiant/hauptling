@@ -1286,6 +1286,8 @@ Decided by the user, 2026-12-03. `localTurns` (default 80) counted every turn of
 
 **Decided while building (2026-12-03):** The broker stores the report's turn count with the pi session ID in the local worker's existing state. A different session ID starts at zero. If the transcript is unreadable at report time, the watchdog uses the report time once the transcript is readable. Workers without a recorded mark count from the start of their session.
 
+**Decided while building (2026-12-04):** Pi local workers receive `localTurns` and get turn-end wrap-up nudges at 75% and 90% of that budget. Each nudge says how many turns remain and directs the worker to stop extra exploration/tests, commit, and report (partial if unfinished). A report resets the worker-side counter for the next round. The broker remains the escalation authority.
+
 ## Local workers run smoother (2026-12-03)
 
 Decided by the user, 2026-12-03, from today's eight local workers (items numbered as proposed; 7 not taken for now).

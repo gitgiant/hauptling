@@ -10,7 +10,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { askUser, submitReport } from '../worker-actions.mjs';
 import {
   ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, createReadTracker, createSerialReadTracker,
-  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput,
+  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput, createTurnBudgetTracker,
   unchangedMessage, usagePayload, wrap,
 } from './worker.mjs';
 
@@ -197,6 +197,7 @@ export function detectCodegraph(env = process.env, home = homedir()) {
 export function hauptlingExtension(pi, {
   run = runCli, now = Date.now, readRange = null, readFile = null, stat = fileSig,
   readManyMax = READ_MANY_MAX, hasCodegraph = detectCodegraph(),
+  turnBudget = Number(process.env.HAUPTLING_LOCAL_TURNS) || 0,
 } = {}) {
   const effectiveReadRange = readRange ?? (readFile ? null : readFileRange);
   let pending = []; // SessionStart context, given with the first prompt
@@ -223,6 +224,7 @@ export function hauptlingExtension(pi, {
   };
   const reads = createReadTracker();
   const serialReads = createSerialReadTracker({ hasCodegraph });
+  const turnBudgetTracker = createTurnBudgetTracker({ budget: turnBudget });
 
   const raw = (event, ctx, tool = null) => hookRaw({
     event, tool, cwd: ctx?.cwd ?? null, model: ctx?.model?.id ?? null,
@@ -333,11 +335,13 @@ export function hauptlingExtension(pi, {
     const calls = turnCalls.length ? turnCalls : (e?.toolResults || []).map(r => ({ toolName: r?.toolName }));
     turnCalls = [];
     const nudge = serialReads.onTurnEnd(calls);
-    if (!nudge) return undefined;
+    const budgetNudge = turnBudgetTracker.onTurnEnd(calls);
+    if (!nudge && !budgetNudge) return undefined;
     return {
       entries: [
         ...(e?.entries || []),
-        { type: 'custom_message', customType: 'hauptling', content: wrap(nudge), display: true },
+        ...(nudge ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(nudge), display: true }] : []),
+        ...(budgetNudge ? [{ type: 'custom_message', customType: 'hauptling', content: wrap(budgetNudge), display: true }] : []),
       ],
     };
   });

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, piMcpConfig, prepare } from '../src/vendors.mjs';
 import {
   BRIEF_GUARD_MAX, GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, READ_MANY_MAX, READ_MANY_SCHEMA,
-  SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, formatReadMany, guardContent, guardMaxFor, guardText,
+  SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, createTurnBudgetTracker, formatReadMany, guardContent, guardMaxFor, guardText,
   hookRaw, isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap,
 } from '../src/pi/worker.mjs';
 import { detectCodegraph, hauptlingExtension, readFileRange } from '../src/pi/hauptling.mjs';
@@ -613,6 +613,17 @@ test('serial single-read nudge: injects after 4 consecutive single read-only tur
   assert.equal(st.onTurnEnd([{ toolName: 'read' }]), null);
   assert.equal(st.onTurnEnd([{ toolName: 'edit' }]), null); // edit resets
   assert.equal(st.streak, 0);
+});
+
+test('local turn budget nudges at 75% and 90%, and starts a fresh count after report', () => {
+  const tracker = createTurnBudgetTracker({ budget: 10 });
+  for (let i = 0; i < 7; i++) assert.equal(tracker.onTurnEnd([]), null);
+  assert.match(tracker.onTurnEnd([]), /8 of 10 turns used[\s\S]*2 remain[\s\S]*commit[\s\S]*hauptling report/);
+  assert.match(tracker.onTurnEnd([]), /9 of 10 turns used[\s\S]*1 remain/);
+  assert.equal(tracker.onTurnEnd([{ toolName: 'report' }]), null);
+  for (let i = 0; i < 7; i++) assert.equal(tracker.onTurnEnd([]), null);
+  assert.match(tracker.onTurnEnd([]), /8 of 10 turns used/);
+  assert.match(tracker.onTurnEnd([]), /9 of 10 turns used/);
 });
 
 test('brief context: extracts paths/symbols, bounds lines+chars closing fences, rejects all-term misses and keeps partial-match notes', async () => {
