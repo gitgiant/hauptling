@@ -94,12 +94,33 @@ test('flaky rerun event text shows selector for targeted reruns and whole suite 
   assert.ok(suiteEvent.text.includes('whole suite'), `whole-suite event says whole suite: ${suiteEvent.text}`);
 });
 
-test('a rerun that fails too fails the gate as before; no second rerun', async () => {
+test('a rerun that fails too checks the same selector at the PR start point and passes when base reproduces it', async () => {
+  const s = await setup();
+  const start = s.clones.tip();
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...s.fail } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  s.clones.land({ 'other.txt': 'unrelated change' });
+  await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, ...s.fail } });
+  const { job: base } = await s.core.call('test.claim', { wait: 0 });
+  assert.notEqual(job.sha, start);
+  assert.equal(base?.sha, start);
+  assert.equal(base.selector, rerun.selector);
+  await s.core.call('test.report', { id: base.id, report: { sha: base.sha, ...s.fail } });
+  await settle();
+  assert.deepEqual(s.merged, [5]);
+  assert.match(s.events().find(e => e.kind === 'gate-passed')?.text ?? '', /fails on base too: net › retries/);
+  assert.equal((await s.core.call('flaky.list', {}))[0].base_hits, 1);
+});
+
+test('a test that passes on base fails the gate as before', async () => {
   const s = await setup();
   const { job } = await s.core.call('test.claim', { wait: 0 });
   await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...s.fail } });
   const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
   await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, ...s.fail } });
+  const { job: base } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: base.id, report: { sha: base.sha, status: 'pass', passed: 10, failed: 0 } });
   await settle();
   assert.equal(s.row().state, 'working', 'back to work');
   assert.ok(s.events().some(e => e.kind === 'gate-failed'));

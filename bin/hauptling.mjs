@@ -458,10 +458,10 @@ async function main() {
     case 'flaky': {
       if (args.help) return out('flaky list [--repo R] | flaky clear [--repo R] [--test T]');
       const sub = args._[0] || 'list';
-      if (sub === 'clear') { const r = await call('flaky.clear', { repo: args.repo, test: args.test }); return out(`Cleared ${r.cleared} flaky test record(s).`); }
+      if (sub === 'clear') { const r = await call('flaky.clear', { repo: args.repo, test: args.test }); return out(`Cleared ${r.cleared} test record(s).`); }
       if (sub !== 'list') throw new Error('flaky list [--repo R] | flaky clear [--repo R] [--test T]');
       const rows = await call('flaky.list', { repo: args.repo });
-      return out(rows.length ? rows.map(r => `${r.known ? 'known flaky' : '           '}  ${String(r.recent).padStart(2)} in 14 d (${r.hits} total)  ${r.repo}  ${r.test}  last ${r.last}`).join('\n') : 'No flaky tests recorded.');
+      return out(rows.length ? rows.map(r => `${r.known ? 'known flaky' : '           '}  ${String(r.recent).padStart(2)} flaky in 14 d (${r.hits} total)  ${r.base_recent ?? 0} on base in 14 d (${r.base_hits ?? 0} total)  ${r.repo}  ${r.test}  last ${r.last}`).join('\n') : 'No flaky or base failures recorded.');
     }
     case 'status': {
       if (args.help) return out('status [--all] [AGENT] [--delegator ID]');

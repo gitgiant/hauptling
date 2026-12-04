@@ -8,6 +8,8 @@
  * Follows the reconcile.mjs ctx pattern: core injects what Landing needs; Landing never reaches into core.
  */
 
+import { baseFailureNote } from './test-queue.mjs';
+
 /** Landing row columns and the kv key family each was migrated from (`<family>:<agent id>`). */
 export const KV_FAMILIES = {
   held: 'held-merge', // brought back after its report: {sha, why} JSON; nothing merges until it reports again
@@ -258,6 +260,7 @@ export function createLanding(ctx) {
       pr: Boolean(a.pr_number),
       gate: Boolean(d.gate),
       automerge: Boolean(d.automerge),
+      baseNote: baseFailureNote(round),
       review: rv ? { order: rv.order, approved: ctx.approved(a), requested: atHead && ['reviewing', 'stuck'].includes(a.review_state), stuck: atHead && a.review_state === 'stuck' } : null,
       round: !round.length || (!asked && trigger !== 'merge' && trigger !== 'rule') ? 'none' : round.some(x => x.report && x.report.status !== 'pass') ? 'failed' : round.every(x => x.report) ? 'passed' : 'running',
       clear: Boolean(a.plan && a.role === 'impl' && a.sha && row.cleared !== a.sha),
@@ -312,9 +315,9 @@ export function createLanding(ctx) {
         }
         return { step: 'wait-protect' };
       }
-      case 'ready': emitReady(a, s.suffix); return { step: 'ready' };
+      case 'ready': emitReady(a, `${s.suffix}${f.baseNote}`); return { step: 'ready' };
       case 'announce':
-        emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`, now(), { sha: a.sha, local: true });
+        emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed${f.baseNote}; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`, now(), { sha: a.sha, local: true });
         return { step: 'announce' };
       case 'merge': {
         if (s.auto && await ctx.reportHeld(a)) return { step: 'held' }; // a report check holds it (it said so)
@@ -322,7 +325,7 @@ export function createLanding(ctx) {
         const manual = f.trigger === 'merge' || f.trigger === 'rule';
         if (!failed && f.github) {
           // Hauptling's own gate passed on a PR: say so; poll then ends the agent (a manual merge always polls).
-          if (!manual && a.gate === 'tests' && f.round === 'passed') emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
+          if (!manual && a.gate === 'tests' && f.round === 'passed') emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed${f.baseNote}; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
           if (manual || (a.gate !== 'ci' && a.gate !== 'push')) await ctx.poll();
         }
         return { step: 'merge', failed: failed || null };
@@ -393,7 +396,8 @@ export function createLanding(ctx) {
       const note = ctx.unreadNote(a);
       const resolvedBy = ctx.conflictResolvedBy?.(a.id) || null;
       await ctx.cleanup(a, 'merged');
-      const mergedText = resolvedBy ? `${r.merged} (conflict resolved by ${resolvedBy})` : r.merged;
+      const mergedText = r.merged + (resolvedBy ? ` (conflict resolved by ${resolvedBy})` : '')
+        + (a.gate === 'push' ? baseFailureNote(ctx.gateRound(a.id, a.sha)) : '');
       emit(a.delegator, a.id, 'merged', mergedText, now(), { sha: a.sha, base: a.base, ...(resolvedBy ? { resolvedBy } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
       ctx.mainRun?.(a, r.sha);
       ctx.emitUnread(a, note);
