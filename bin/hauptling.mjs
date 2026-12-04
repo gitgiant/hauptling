@@ -342,9 +342,9 @@ async function main() {
     }
     case 'handoff': {
       const t = args.file ? readFileSync(args.file, 'utf8') : text();
-      const r = await call('handoff', { delegator: args.delegator, text: t });
       const warn = handoffWarning(t);
-      if (warn) out(warn);
+      if (warn) throw new Error(warn);
+      const r = await call('handoff', { delegator: args.delegator, text: t });
       return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
