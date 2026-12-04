@@ -203,6 +203,24 @@ export function hauptlingExtension(pi, {
   let lastUsage = 0;
   let turn = 0;
   let turnCalls = [];
+  const commandGuard = (command) => {
+    const text = String(command ?? '');
+    // Shell operators delimit commands; inspect each command's leading words so
+    // prose such as `echo 'git push'` does not trigger the guard.
+    const parts = text.split(/(?:&&|\|\||[;\n]|\|(?!=))/);
+    for (const part of parts) {
+      const s = part.trim().replace(/^(?:\([^)]*\)|\{[^}]*\})\s*/, '');
+      if (/^(?:\w+=\S*\s+)*git\s+(?:-C\s+\S+\s+)?(?:-[^\s]+\s+)*push(?:\s|$)/.test(s)) {
+        return 'Do not push from a worker; use `hauptling report` so the broker can commit and push.';
+      }
+      const npmFull = /^(?:\w+=\S*\s+)*npm\s+test(?:\s|$)/.test(s);
+      const nodeFull = /^(?:\w+=\S*\s+)*node\s+--test(?:\s|$)/.test(s);
+      if ((npmFull || nodeFull) && !/(?:^|\s)(?:test\/|\.\/test\/|[^\s;&|]+\.test\.[cm]?js)(?:\s|$)/.test(s)) {
+        return 'Run only the touched test file(s), for example `node --test test/foo.test.mjs`; the merge gate runs the full suite.';
+      }
+    }
+    return null;
+  };
   const reads = createReadTracker();
   const serialReads = createSerialReadTracker({ hasCodegraph });
 
@@ -280,6 +298,10 @@ export function hauptlingExtension(pi, {
   });
   pi.on('tool_call', async (e, ctx) => {
     turnCalls.push({ toolName: e?.toolName, input: e?.input });
+    if (e?.toolName === 'bash') {
+      const blocked = commandGuard(e?.input?.command);
+      if (blocked) return { block: true, reason: blocked };
+    }
     const r = await hook('tool_call', ctx, e?.toolName);
     return r?.block ? { block: true, reason: String(r.block) } : undefined;
   });
