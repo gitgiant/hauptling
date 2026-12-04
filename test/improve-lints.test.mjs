@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadLints, runLints, parseTranscript } from '../src/improve.mjs';
@@ -19,7 +19,7 @@ const byId = async () => Object.fromEntries((await loadLints()).map(l => [l.id, 
 
 test('the shipped lints load, each with an id, a description and detect', async () => {
   const lints = await loadLints();
-  assert.deepEqual(lints.map(l => l.id).sort(), ['long-command-output', 'repeated-failing-command', 'reread-whole-file', 'serial-reads', 'test-rerun-no-edit']);
+  assert.deepEqual(lints.map(l => l.id).sort(), readdirSync(new URL('../transcript-lints/', import.meta.url)).filter(f => f.endsWith('.mjs')).map(f => f.replace(/\.mjs$/, '')).sort());
   for (const l of lints) assert.ok(l.description && typeof l.detect === 'function', l.id);
 });
 
@@ -64,6 +64,17 @@ test('long-command-output: 3 shell commands printing 12k+ chars', async () => {
   assert.equal(l.detect(transcript([loud('npm test'), loud('git log'), loud('cat x | grep y')].map((c, i) => (i === 2 ? { ...c, read: null } : c)))).length, 1);
   assert.deepEqual(l.detect(transcript([loud('a'), loud('b')])), []);
   assert.equal(l.detect(transcript([0, 1, 2].map(i => sh('c' + i, { resultChars: 12000 })))).length, 1);
+});
+
+test('background-output-polling: repeated reads and duplicate Claude monitors', async () => {
+  const l = (await import('../transcript-lints/background-output-polling.mjs')).default;
+  const monitor = (name) => call({ name, kind: 'mcp' });
+  const repeated = transcript([sh('cat /tmp/run.output'), sh('sleep 1'), sh('tail -n 5 /tmp/run.output')]);
+  assert.equal(l.detect(repeated).length, 1);
+  assert.match(l.detect(repeated)[0].note, /one Monitor and end the turn/);
+  assert.equal(l.detect(transcript([monitor('Monitor'), monitor('Monitor'), monitor('ScheduleWakeup')])).length, 1);
+  assert.deepEqual(l.detect({ ...repeated, vendor: 'codex' }), [], 'other vendors are unaffected');
+  assert.deepEqual(l.detect(transcript([sh('cat /tmp/a.output'), sh('cat /tmp/b.output')])), [], 'isolated reads are not a polling loop');
 });
 
 test('role-scoped lints and a lint that throws', async () => {
