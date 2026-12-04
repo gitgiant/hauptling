@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/db.mjs';
-import { parseTranscript, mergeTranscripts, transcriptMetrics, turnCount, measure, backfillTurns, outliers, stats, loadLints, runLints } from '../src/improve.mjs';
+import { parseTranscript, parseCodex, mergeTranscripts, transcriptMetrics, turnCount, measure, backfillTurns, outliers, stats, loadLints, runLints } from '../src/improve.mjs';
 import { condense } from '../src/judge.mjs';
 
 // Fewer, smaller turns, measures: turns, context per turn, parallel calls, big outputs, the serial-reads lint.
@@ -23,6 +23,26 @@ test('Codex: one turn per token_count with new totals; the request in progress i
   assert.deepEqual(t.turns.map(u => u.ctx), [1000, 2000, 3000, 4000, 5000]);
   assert.deepEqual(t.tools.map(c => c.turn), [0, 0, 1, 2, 3, null]);
   assert.deepEqual(pick(transcriptMetrics(t)), [5, 3000, 5000, 0.25, 1]);
+});
+
+test('Codex impl lint catches repeated empty write_stdin polls from rollout tool payloads', async () => {
+  const rows = [
+    { type: 'session_meta', payload: { id: 's', cwd: '/work' } },
+    ...[1000, 1001, 1002].map((yield_time_ms, n) => ({
+      timestamp: `2026-12-02T10:00:0${n + 1}.000Z`, type: 'response_item',
+      payload: { type: 'function_call', name: 'write_stdin', call_id: `c${n}`, arguments: JSON.stringify({ session_id: 75297, chars: '', yield_time_ms }) },
+    })),
+  ].map(x => JSON.stringify(x)).join('\n');
+  const t = parseCodex(rows);
+  assert.deepEqual(t.tools.map(c => [c.name, c.args.session_id, c.args.chars]), [
+    ['write_stdin', 75297, ''], ['write_stdin', 75297, ''], ['write_stdin', 75297, ''],
+  ]);
+  const lint = (await loadLints()).find(x => x.id === 'codex-pty-polling');
+  assert.equal(runLints([lint], t, 'impl').length, 1);
+  assert.equal(runLints([lint], t, 'review').length, 0);
+  assert.deepEqual(lint.detect({ ...t, vendor: 'claude' }), []);
+  const withWait = { ...t, tools: [t.tools[0], { ...t.tools[1], name: 'exec_command' }, t.tools[2]] };
+  assert.deepEqual(lint.detect(withWait), [], 'a non-poll call breaks the repeated polling run');
 });
 
 test('no usage data: the turn measures are null, big outputs are still counted', () => {
