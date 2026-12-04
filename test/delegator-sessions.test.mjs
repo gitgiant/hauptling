@@ -335,7 +335,7 @@ async function dashRig() {
 }
 const events = (body, kind) => body.split('\n\n').filter(b => b.startsWith(`event: ${kind}\n`)).map(b => JSON.parse(b.slice(b.indexOf('data: ') + 6)));
 
-test('dashboard: options, create with progress, board pairing, terminal frames, keys only with input on', async (t) => {
+test('dashboard: options, create with progress, board pairing, delegator terminal is watch-only', async (t) => {
   const r = await dashRig();
   t.after(r.done);
   const opts = (await r.req('/dash/delegators/options')).json;
@@ -367,18 +367,18 @@ test('dashboard: options, create with progress, board pairing, terminal frames, 
   assert.equal(b.delegators.find(d => d.id === id).session.sid, p.sid);
   assert.equal(b.delegators.find(d => d.repo === 'me/plain').session, null);
 
-  // The terminal: frames from the host tmux, keys refused until input is on, then sent to the session.
+  // The terminal: frames from the host tmux; both input routes refuse delegator sessions.
   const tmuxSession = r.tmux.sessions.get(p.sid);
   tmuxSession.screen = '\x1b[1m> \x1b[0mdelegating\n';
   const st = await r.req(`/dash/term/${p.sid}/stream`, { wait: 60 });
   assert.equal(events(st.body, 'frame')[0].text, '\x1b[1m> \x1b[0mdelegating\n');
   assert.equal(events(st.body, 'history')[0].text, 'older\n');
   assert.equal(events(st.body, 'input')[0].input, false);
+  assert.equal(events(st.body, 'input')[0].inputAllowed, false);
   assert.equal((await r.req(`/dash/term/${p.sid}/keys`, { method: 'POST', body: { keys: [{ t: 'lit', v: 'x' }] } })).code, 403);
-  assert.match((await r.post(`/dash/term/${p.sid}/keys`, { keys: [{ t: 'lit', v: 'x' }] })).json.error, /Input is off/);
-  assert.equal((await r.post(`/dash/term/${p.sid}/input`, { on: true })).json.input, true);
-  await r.post(`/dash/term/${p.sid}/keys`, { keys: [{ t: 'lit', v: 'go on' }, { t: 'key', v: 'Enter' }] });
-  assert.deepEqual(tmuxSession.keys, [['-l', '--', 'go on'], ['Enter']], 'text after --: a leading - is not a flag');
+  assert.match((await r.post(`/dash/term/${p.sid}/keys`, { keys: [{ t: 'lit', v: 'x' }] })).json.error, /disabled/);
+  assert.match((await r.post(`/dash/term/${p.sid}/input`, { on: true })).json.error, /disabled/);
+  assert.deepEqual(tmuxSession.keys, [], 'no input reaches the host tmux session');
   assert.match((await r.post(`/dash/term/${p.sid}/keys`, { keys: [{ t: 'key', v: 'kill-server' }] })).json.error, /Bad key/);
   // Its window follows a web viewer (the size lease), like an agent's.
   const viewer = events(st.body, 'viewer')[0].id;

@@ -108,7 +108,7 @@ export function clampSize(size) {
  * for a session in the host tmux (sign-in, delegator). By default that is the host's `tmux -L hauptling`, except
  * for a kind whose tmux a test replaced (`loginTmux`, `hostTmux`).
  */
-export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot, loginTmux = tmux, hostTmux = tmux, listDelegators = async () => [], hold = () => () => {}, rpc = null, log = () => {}, now = () => Date.now(), later = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); }, spawn, hostControlArgv = null }) {
+export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot, loginTmux = tmux, hostTmux = tmux, listDelegators = async () => [], hold = () => () => {}, rpc = null, log = () => {}, now = () => Date.now(), later = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); }, spawn, hostControlArgv = null, workerInputEnabled = () => false }) {
   const inputUntil = new Map(); // session → epoch ms
   /** session → { views: viewer → size|null, sent: last applied key, held: a web size may be in force, at, busy, cancel, fails } */
   const sizing = new Map();
@@ -267,25 +267,30 @@ export function createTerminals({ db, host, slotDir, signinSlot = (slot) => slot
 
   function input(sid, on) {
     const s = resolve(sid);
+    if (on && !inputAllowed(s)) throw new Error('Input is disabled for this session');
     if (on && s.waits) throw new Error(`Session is ${s.state}`);
     if (on) inputUntil.set(sid, now() + INPUT_IDLE_MS); else inputUntil.delete(sid);
     if (on && s.kind !== 'remote') lease(sid);
     return inputState(sid);
   }
   function inputState(sid) {
+    const s = resolve(sid);
+    const allowed = inputAllowed(s);
     const a = agentRow(sid);
     if (A.pausedOrRestarting(a)) {
       inputUntil.delete(sid);
-      return { input: false, until: null, state: A.shown(a), paused: A.paused(a) };
+      return { input: false, until: null, inputAllowed: allowed, state: A.shown(a), paused: A.paused(a) };
     }
     const until = inputUntil.get(sid) || 0;
     if (until && until <= now()) inputUntil.delete(sid);
-    return { input: until > now(), until: until > now() ? new Date(until).toISOString() : null };
+    return { input: allowed && until > now(), until: allowed && until > now() ? new Date(until).toISOString() : null, inputAllowed: allowed };
   }
+  const inputAllowed = (s) => s.kind === 'login' || (s.kind === 'agent' || s.kind === 'remote') && Boolean(workerInputEnabled()) && s.kind !== 'delegator';
 
   async function keys(sid, batch) {
     const s = resolve(sid);
     checkKeys(batch);
+    if (!inputAllowed(s)) throw new Error('Input is disabled for this session');
     if (!inputState(sid).input) throw new Error('Input is off for this session: switch it on first');
     inputUntil.set(sid, now() + INPUT_IDLE_MS);
     if (s.kind === 'remote') {
