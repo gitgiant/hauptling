@@ -237,7 +237,7 @@ test('host status lines: installed idempotently; the previous command is chained
     let invocation;
     assert.equal(chained('claude', 'hello', (...args) => {
       invocation = args;
-      return { status: 0, stdout: 'hello\\n' };
+      return { status: 0, stdout: 'hello\n' };
     }), 'hello', 'the user\'s own line still shows');
     assert.deepEqual(invocation, ['sh', ['-c', echoStdin], { input: 'hello', encoding: 'utf8', timeout: 2000 }], 'the saved command receives the same stdin');
     assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
