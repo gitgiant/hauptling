@@ -205,6 +205,8 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   assert.equal(a.state, 'working');
   assert.equal(a.slot, 'hl-w1');
   const tmux = host.calls.find(c => c[0] === 'tmux');
+  assert.match(host.state.input, /explicit fallback.*authorization, not a question/i);
+  assert.match(host.state.input, /Don't stop with a partial report or ask a follow-up about that fallback/);
   const argv = tmux[4];
   assert.equal(argv[0], 'claude');
   assert.equal(argv[argv.indexOf('--model') + 1], 'claude-haiku-5-5');
