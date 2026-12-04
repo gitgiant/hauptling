@@ -43,6 +43,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
         --force-vendor: keep a pinned vendor even in its reserve; --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
                                            --check: repeat a JSON argv array; the gate runs each beside the suite, failing on start point and passing on head
+  backlog add --delegator ID --brief FILE [spawn options] | backlog list [--json] | backlog rm ID
   review show AGENT                        a task's review verdicts and findings
   plan submit PLAN.json [--delegator ID]   a task graph: {"title", "tasks": [{"name", "brief" | "briefFile", "dependsOn": [..],
                                            "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
