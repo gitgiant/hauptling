@@ -46,6 +46,26 @@ test('which events are quiet: no-action kinds, and gate-passed only when the PR 
   assert.equal(isQuietEvent('gate-passed', 'a1 tests passed; run `hauptling merge a1` to merge b into main'), false);
 });
 
+test('done reports are quiet, partial reports wake, sibling merges are quiet, and the last merge wakes', async () => {
+  const s = await setup();
+  const events = () => s.db.prepare('SELECT kind, quiet, data FROM events ORDER BY id').all();
+  s.core.emit(s.delegator, s.ids[0], 'report', 'done', undefined, { status: 'done' });
+  assert.equal(events().find(e => e.kind === 'report')?.quiet, 1);
+  s.core.emit(s.delegator, s.ids[1], 'report', 'partial', undefined, { status: 'partial' });
+  const partial = events().filter(e => e.kind === 'report').at(-1);
+  assert.equal(partial.quiet, 0);
+  // Model the broker's merged row transition before its event, as the landing flow does.
+  s.db.prepare("UPDATE agents SET state = 'merged' WHERE id = ?").run(s.ids[0]);
+  s.core.emit(s.delegator, s.ids[0], 'merged', 'first merged');
+  assert.equal(events().filter(e => e.kind === 'merged').at(-1).quiet, 1);
+  s.db.prepare("UPDATE agents SET state = 'merged' WHERE id = ?").run(s.ids[1]);
+  s.core.emit(s.delegator, s.ids[1], 'merged', 'last merged');
+  const last = events().filter(e => e.kind === 'merged').at(-1);
+  assert.equal(last.quiet, 0);
+  assert.equal(JSON.parse(last.data).wake, true);
+  s.done();
+});
+
 test('quiet events do not end a wait; they come with the next waking event, in order', async () => {
   const s = await setup();
   await s.quiet();
@@ -80,16 +100,17 @@ test('quiet events are delivered once the oldest has waited the hold time, also 
 test('delegator stats: events, bytes and wake-ups per kind; an empty timeout counts unless --until-event', async () => {
   const s = await setup();
   await s.quiet();
-  await s.core.call('report', { text: 'done' }, { role: 'agent', agent: s.ids[0] });
+  s.core.emit(s.delegator, s.ids[0], 'report', 'done', undefined, { status: 'done' });
+  s.core.emit(s.delegator, s.ids[0], 'ready', 'ready');
   const got = (await s.core.call('wait', { delegator: s.delegator, timeout: 1 })).events;
-  let returned = 1; // what the report set off (its gate) may follow
+  let returned = 1;
   await settle(4);
   while ((await s.core.call('wait', { delegator: s.delegator, timeout: 0.01, untilEvent: true })).events.length) returned++;
   await s.core.call('wait', { delegator: s.delegator, timeout: 0.01 });
   await s.quiet();
   const r = await s.core.call('delegator.stats', { delegator: s.delegator });
   const by = Object.fromEntries(r.kinds.map(k => [k.kind, k]));
-  assert.deepEqual([by.paused.events, by.paused.wakes, by.report.events, by.report.wakes], [1, 0, 1, 1]);
+  assert.deepEqual([by.paused?.events ?? 0, by.paused?.wakes ?? 0, by.report?.events ?? 0, by.report?.wakes ?? 0, by.ready?.wakes ?? 0], [1, 0, 1, 0, 1]);
   const bytes = (kind) => got.filter(e => e.kind === kind).reduce((n, e) => n + Buffer.byteLength(`[${e.kind}] ${e.text}\n`), 0);
   assert.equal(by.paused.bytes, bytes('paused'));
   assert.equal(r.kinds.reduce((n, k) => n + k.wakes, 0), returned, 'one wake-up per wait that returned events');
