@@ -1783,6 +1783,7 @@ On 2026-12-04 a timing-dependent test (status-line chaining, 2 s subprocess time
 
 - **Base check:** when gate tests still fail after the rerun, the gate runs just those tests on the PR's start point (its base commit). Fail there too: the change didn't cause it. The PR is not sent back for them (it passes if nothing else failed), the event says "fails on base too: <tests>", and the test is recorded as broken on base. Pass on base: sent back to the worker as today.
 - **Finicky tests:** a test recorded as broken on base for 2 or more PRs, or flaky (failed, passed on rerun) 2 or more times in 14 days, wakes the delegator once with `[test-broken]` naming it, so one worker fixes it instead of every implementer.
+- **Counting finicky tests (delegator, 2026-12-04):** a test counts once per PR, not per gate run; a run where more than 5 tests fail and then pass on rerun is one suite-level event (logged, `[flaky]` names the PR), not a flake for each test, so it never raises `[test-broken]` alone. Seen: one PR's change failed the same 20 tests twice and flagged all 20.
 - **Flaky sweep (one-off):** tests that failed gates since 2026-12-02 and touch real timers, subprocesses, ports or wall-clock waits are made deterministic (injected clock/runner, no sleeps), or deleted when they test nothing of ours.
 
 ## Built for any repo (user, 2026-12-04)
