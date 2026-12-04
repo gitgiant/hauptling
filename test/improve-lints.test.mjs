@@ -116,6 +116,44 @@ test('post-report-work: flags Codex tool calls and sleeps after a successful rep
   assert.deepEqual(l.detect(transcript([sh('echo "hauptling report"'), tests])), []);
 });
 
+test('unchanged-baseline flags a local implementer who claims an empty stash proved a baseline', async () => {
+  const lint = (await byId())['unchanged-baseline'];
+  const say = (text, role = 'assistant') => ({ role, content: [{ type: 'text', text }] });
+  // Pi stores bash calls in assistant content and results in separate toolResult messages.
+  const bash = (id, command, text, isError = false) => [
+    { role: 'assistant', content: [{ type: 'toolCall', name: 'bash', id, arguments: { command } }] },
+    { ...say(text, 'toolResult'), toolCallId: id, toolName: 'bash', isError },
+  ];
+  const session = (messages) => parseTranscript('local', messages.map((message, i) => JSON.stringify({
+    type: 'message', message, timestamp: new Date(i * 1000).toISOString(),
+  })).join('\n'));
+  const commit = bash('commit', 'git commit -m fix', '[worker abc1234] fix');
+  const stash = bash('stash', 'git stash', 'No local changes to save');
+  const rerun = bash('rerun', 'node --test test/example.test.mjs', '# fail 12', true);
+  const assertion = 'The 12 test failures are pre-existing.';
+  const unchanged = session([...commit, ...stash, ...rerun, say(assertion), say(assertion)]);
+  const hits = runLints([lint], unchanged, 'impl');
+  assert.deepEqual(hits.map(({ lint, at }) => [lint, at]), [['unchanged-baseline', unchanged.messages[0].at]]);
+  assert.match(hits[0].note, /task base SHA/);
+  assert.deepEqual(runLints([lint], unchanged, 'review'), []);
+  assert.deepEqual(runLints([lint], { ...unchanged, vendor: 'codex' }, 'impl'), []);
+
+  const atRevision = (sha) => bash('worktree', `git worktree add --detach /tmp/base ${sha}`,
+    `Preparing worktree (detached HEAD ${sha})\nHEAD is now at ${sha} example`);
+  const rerunAtBase = bash('baseline', 'cd /tmp/base && node --test test/example.test.mjs', '# fail 12', true);
+  assert.deepEqual(lint.detect(session([...commit, ...stash, ...atRevision('def1234'), ...rerunAtBase, say(assertion)])), []);
+  assert.equal(lint.detect(session([...commit, ...stash, ...atRevision('abc1234'), ...rerunAtBase, say(assertion)])).length, 1);
+  const failedCheckout = bash('worktree', 'git worktree add --detach /tmp/base missing', 'fatal: invalid reference: missing', true);
+  assert.equal(lint.detect(session([...commit, ...stash, ...failedCheckout, say(assertion)])).length, 1);
+
+  const report = bash('report', `hauptling report "${assertion}"`, '');
+  assert.equal(lint.detect(session([...commit, ...stash, ...rerun, ...report])).length, 1);
+  assert.deepEqual(lint.detect(session([...stash, say(assertion)])), []);
+  assert.deepEqual(lint.detect(session([...commit, ...stash, say(assertion, 'user'), say('The failures may be pre-existing.')])), []);
+  const savedStash = bash('stash', 'git stash', 'Saved working directory and index state WIP on worker');
+  assert.deepEqual(lint.detect(session([...commit, ...savedStash, say(assertion)])), []);
+});
+
 test('role-scoped lints and a lint that throws', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lints-'));
   writeFileSync(join(dir, 'a-review.mjs'), "export default { id: 'review-only', role: 'review', description: 'x', detect: () => [{ at: null, note: 'hit' }] };\n");
