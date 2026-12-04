@@ -1650,3 +1650,9 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 
 - **Decided while building:** `improveBrief` adds a three-step browser loop only when proposal text identifies a dashboard preview/fixture issue: capture and inspect `board-1366x768`, make one minimal fake-data edit for a field the renderer reads, then recapture that same shot before widening the investigation. This targets the repeated failure while keeping unrelated improvement briefs unchanged.
 - **Check:** `test/improve-judge.test.mjs` verifies the steps and that an unrelated proposal does not receive them.
+
+## Evidence for local decision-routing improvements (2026-12-04)
+
+- **Decided while building:** Before spawning an `Improve:` worker, recognize decision-routing or decision-failure proposals from their text and attach counts by outcome for the preceding 24 hours. The broker reads `local_calls` for `job = 'decision'`, which records fallback categories. `decision_calls` holds answers. Attach only aggregate counts from the configured Hauptling repo's broker, with a fixed output cap.
+- The brief requires evidence for the affected category and a partial report when the breakdown is missing, inconclusive, or outside the relevant interval. Workers need no host database access. Unrelated proposals keep their usual brief.
+- **Unverified live:** After a broker restart, check that a matching approval delivers the outcome summary or partial-report instruction in a local worker's prepared brief.
