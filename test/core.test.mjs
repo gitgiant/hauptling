@@ -302,6 +302,45 @@ test('a newer report supersedes the agent\'s older gate jobs; only the newest sh
   assert.equal(db.prepare('SELECT state FROM agents WHERE id = ?').get(id).state, 'merged');
 });
 
+test('mail sent before a report does not hold its merge', async () => {
+  const { db, core, clones } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  clones.started(id);
+  const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(row().token, 'ADMIN');
+  await core.call('mail.send', { from: 'user', to: id, text: 'please check this' });
+  await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'mail-race' }, who);
+  await core.call('report', { text: 'done' }, who);
+  await settle();
+  assert.equal(row().state, 'done');
+  assert.equal(db.prepare('SELECT held FROM landing WHERE agent = ?').get(id)?.held ?? null, null);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE agent = ? AND kind = 'held'").get(id).n, 0);
+});
+
+test('brought-back worker that ends its turn unchanged resumes its report gate once', async () => {
+  const { db, core, clones } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  clones.started(id);
+  const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(row().token, 'ADMIN');
+  await core.call('report', { text: 'done' }, who);
+  await settle();
+  const before = row();
+  const start = db.prepare('SELECT COALESCE(MAX(id), 0) id FROM mail').get().id;
+  await core.call('reply', { agent: id, text: 'one more look' });
+  db.prepare('UPDATE mail SET seen_at = ? WHERE id > ? AND recipient = ?').run(new Date().toISOString(), start, id);
+  db.prepare('UPDATE agents SET state = ?, container = ?, paused_at = NULL WHERE id = ?').run(before.state, before.container, id);
+  db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(JSON.stringify({ sha: before.sha, report: before.report, gate: before.gate, report_status: before.report_status, followups: before.followups, questions: before.questions }), `peer-woken-mail:${id}`);
+  await core.call('hook', { vendor: 'claude', event: 'Stop' }, who);
+  await settle();
+  assert.equal(row().state, 'done');
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'gate'").get(id).n, 1);
+});
+
 test('required checks → auto-merge; queue beyond 3; ask → toast → answer; round 5 blocks', async () => {
   const { db, core, gh, host, toasts } = setup(fakeGithub({ required: ['ci'] }));
   await core.call('delegator.start', { repo: 'gitgiant/demo', rules: false });
