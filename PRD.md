@@ -1742,3 +1742,12 @@ Decision (user): rules that workers and the delegator are only told in prose bec
 - **Built:** `hauptling spawn --check '<argv json>'` accepts repeatable JSON argv arrays, stores them on the agent row, and passes them through the existing gate checks runner with the task's start point. CLI help and the delegator skill document the flag.
 - **Decided while building:** standalone checks use a nullable JSON `agents.checks` field; plan tasks continue reading checks from their plan specs. This keeps check data durable across gate recovery without overloading path or plan fields.
 - **Verified:** focused CLI parser/help tests and the single-spawn gate request test pass. The full `npm test` suite remains for the merge gate.
+
+## Local endpoint restarts keep workers (2026-12-04)
+
+Decision (user): restarting the desktop's llama.cpp (here: `--parallel 2` → 3) must not strand local workers. Seen live: `local pause` answered worker requests 503 at once, pi gave up after 3 retries ("Retry failed after 3 attempts", later 502 ECONNRESET and 400 "model is not loaded" while the router reloaded), its turn ended and the worker sat idle while the broker and `unstick` still called it working ("nothing wrong").
+
+- **Hold, don't refuse**: while an endpoint is paused or down, and while its worker model is loading, the proxy holds worker requests (the queue, up to its 10-min wait) instead of 503/502; a held request goes on when the endpoint is back. Broker jobs (decision, triage, summary, decide, digest) keep failing over to their fallbacks at once.
+- **Planned restart**: `hauptling local restart ENDPOINT` parks the endpoint's working local workers now (not after 10 min), pauses it and says when it is safe to stop the server; when the endpoint is up again with its worker model loaded, it unpauses and unparks them (front of the queue, session resumed). `local pause` alone keeps today's parking timing.
+- **Dead turn detection**: a local worker whose pi turn ended on a model error (pi's "Retry failed" / provider error, no tool call running) is stuck, not working: the watchdog restarts it with its session once the endpoint answers (rules, once per cause), and `unstick` does the same instead of "nothing wrong".
+- **Unverified live:** with a local worker mid-turn, `hauptling local restart desktop`, kill and restart llama.cpp: the worker parks, unparks after the model loads and goes on in the same session; a worker whose turn died on a 400 is restarted by the watchdog.
