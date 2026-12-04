@@ -51,7 +51,7 @@ async function startBroker(t, name, opts = {}) {
   }
   core = createCore({ db, host, settings, clone: clones.clone, github, notify, hub, satellite: sat, parkDelayMs: 0, log, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://127.0.0.1:1', runnerToken: 'RUN' });
   // The real dashboard (part 3): the hub's has its hub, a satellite's none (as in runBroker).
-  dash = createDashboard({ db, dbPath: join(homeDir, 'hauptling.db'), core, host, hub: joinTo ? null : hub, log });
+  dash = createDashboard({ db, dbPath: join(homeDir, 'hauptling.db'), core, host, hub: joinTo ? null : hub, log, workerInputEnabled: () => settings.get().workerTerminalInput });
   const server = createServer(brokerHandler({ core, hub, dash, adminToken: `ADMIN-${name}`, log }));
   server.requestTimeout = 0;
   const listen = (port = 0) => new Promise(r => server.listen(port, '127.0.0.1', r));
@@ -434,7 +434,7 @@ async function twoHosts(t) {
   const toasts = [];
   const satToasts = [];
   const clones = tempClones();
-  const hub = await startBroker(t, 'hub', { host: fakeHost(), settings: staticSettings({ maxWorkers: 1 }), github: fakeGithub(), notify: (n) => toasts.push(n), clones });
+  const hub = await startBroker(t, 'hub', { host: fakeHost(), settings: staticSettings({ maxWorkers: 1, workerTerminalInput: true }), github: fakeGithub(), notify: (n) => toasts.push(n), clones });
   const sat = await startBroker(t, 'sat1', { joinTo: hub, host: fakeHost(), github: fakeGithub(), notify: (n) => satToasts.push(n), clones });
   sat.sat.start();
   await waitFor(() => hub.hub.list()[0]?.capabilities, 'satellite state');
