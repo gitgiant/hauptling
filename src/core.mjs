@@ -1644,7 +1644,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       : a.vendor !== 'local' && billingFor(a.vendor, a.model) !== 'api' && exhausted(a.vendor, a.model));
     if (!heldForUsage) return false;
     quotaWaitRefreshAt = nowMs;
-    await refreshAllUsage().catch(e => { if (e.status !== 429) log(`usage before quota wait: ${e.message}`); });
+    await refreshAllUsage({ wakeQueue: false }).catch(e => { if (e.status !== 429) log(`usage before quota wait: ${e.message}`); });
     return true;
   }
 
@@ -2783,7 +2783,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /** One vendor: the first signed-in slot nobody else is using, its CLI asked once, the windows stored on that slot. */
-  async function refreshVendor(vendor, timeoutMs) {
+  async function refreshVendor(vendor, timeoutMs, { wakeQueue = true } = {}) {
     const skipped = (note) => ({ vendor, status: 'skipped', note });
     // A running Codex worker's session log is free to read, whether or not a slot is free to ask.
     if (vendor === 'codex') await refreshUsage({ force: true });
@@ -2805,7 +2805,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         probe = Promise.resolve(host.usageProbe(slot, vendor, { timeoutMs }));
       } catch (e) { release(); throw e; }
       // The slot stays held until the CLI has really ended, even when we stop waiting for it.
-      probe.finally(() => { release(); later('start queued after a usage refresh', startAll); }).catch(() => {});
+      probe.finally(() => {
+        release();
+        if (wakeQueue) later('start queued after a usage refresh', startAll);
+      }).catch(() => {});
       let timer;
       const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error(`timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs); });
       const limits = parseProbe(vendor, await Promise.race([probe, late]).finally(() => clearTimeout(timer)));
@@ -2904,11 +2907,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const lastRefresh = (vendor) => refreshed.get(vendor) || null;
   const refreshing = new Map();
   /** The Usage page and the reset timer share an in-flight probe for a vendor. */
-  function refreshReading(vendor, timeoutMs) {
+  function refreshReading(vendor, timeoutMs, { wakeQueue = true } = {}) {
     if (!refreshing.has(vendor)) {
       const probe = (async () => {
         let r;
-        try { r = await refreshVendor(vendor, timeoutMs); }
+        try { r = await refreshVendor(vendor, timeoutMs, { wakeQueue }); }
         catch (e) { r = { vendor, status: 'failed', note: shortError(e.message) }; log(`usage refresh ${vendor}: ${r.note}`); }
         refreshed.set(vendor, { status: r.status, note: r.note || null, at: now() });
         return r;
@@ -2918,11 +2921,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return refreshing.get(vendor);
   }
   /** Asks every vendor for its current 5h/week usage, in parallel; at most once per `REFRESH_GAP_MS`. */
-  async function refreshAllUsage({ timeoutMs = REFRESH_TIMEOUT_MS } = {}) {
+  async function refreshAllUsage({ timeoutMs = REFRESH_TIMEOUT_MS, wakeQueue = true } = {}) {
     const wait = Math.ceil((refreshedAt + REFRESH_GAP_MS - Date.now()) / 1000);
     if (wait > 0) throw Object.assign(new Error(`Usage was just refreshed; try again in ${wait} s`), { status: 429 });
     refreshedAt = Date.now();
-    const vendors = await Promise.all(['claude', 'codex', 'agy'].map(v => refreshReading(v, timeoutMs)));
+    const vendors = await Promise.all(['claude', 'codex', 'agy'].map(v => refreshReading(v, timeoutMs, { wakeQueue })));
     return { vendors };
   }
 

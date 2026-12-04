@@ -411,14 +411,19 @@ test('core: a reset refresh moves queued spawns and plan tasks even at the worke
 
 test('core: a winning near reset keeps a task queued, names the window, and wakes it', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  let probeFails = true;
   const { core, d, reading, row } = await setupCore({
-    usageProbe: async () => JSON.stringify({ bucket: { id: 'gemini-5h', window: '5h', remaining_fraction: 1, reset_time: isoAfter(5 * H) } }),
+    usageProbe: async () => {
+      if (probeFails) throw new Error('usage probe unavailable');
+      return JSON.stringify({ bucket: { id: 'gemini-5h', window: '5h', remaining_fraction: 1, reset_time: isoAfter(5 * H) } });
+    },
   });
   reading('claude', 60, { resets: 4 * H });
   reading('codex', 60, { resets: 4 * H });
   reading('agy', 90, { resets: 15 * 60e3 });
   await core.recover();
   const q = await core.call('spawn', { delegator: d, brief: 'wait for Gemini', mode: 'rule' });
+  probeFails = false;
   assert.equal(q.vendor, 'agy');
   assert.equal(q.state, 'queued');
   assert.equal(q.waiting, 'waits for agy Gemini 5h reset · 15m');
@@ -700,8 +705,12 @@ test('fits-until-reset: headroom used before a reset, wait when nothing fits, no
 
 test('core: fits-until-reset waits with reason/countdown, wakes at reset, and start-now / wait-reset overrides work', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  let probeFails = true;
   const { db, core, d, reading, row } = await setupCore({
-    usageProbe: async () => ({ rateLimits: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: (Date.now() + 5 * H) / 1000 } } }),
+    usageProbe: async () => {
+      if (probeFails) throw new Error('usage probe unavailable');
+      return { rateLimits: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: (Date.now() + 5 * H) / 1000 } } };
+    },
   });
 
   // Seed finished (merged) agent history with own-share points and 36 min run time (0.5 pts/min).
@@ -724,6 +733,7 @@ test('core: fits-until-reset waits with reason/countdown, wakes at reset, and st
   await core.recover();
 
   const q = await core.call('spawn', { delegator: d, brief: '# Task\nWork', mode: 'rule', difficulty: 'normal' });
+  probeFails = false;
   assert.equal(q.vendor, 'codex');
   assert.equal(q.state, 'queued');
   assert.equal(q.waiting, 'waits for codex 5h reset · 1h 36m (needs ~18 pts, 8 left above reserve)');

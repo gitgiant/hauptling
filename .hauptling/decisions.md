@@ -8,5 +8,5 @@ Decisions and why
 - A fresh complete pool under 100% clears only older quota notices; newer hub windows supersede stale satellite quota rows.
 - Host usage joins routing only when stable vendor account IDs match; unknown identities stay separate.
 - Near-past clock-only resets within ten minutes resolve to now, avoiding a false next-day wait.
-- Pre-wait refreshes suppress the separate probe queue wake; startQueued rechecks and avoids stale readings after a failed probe.
-- Verified node --test test/usage-refresh.test.mjs and node --test test/balance.test.mjs; report runs the full merge gate.
+- Pre-wait refreshes suppress the separate probe queue wake; `startQueued` rechecks itself and avoids starting from stale readings after a failed probe.
+- Verified `node --test test/usage-refresh.test.mjs` and `node --test test/balance.test.mjs`; report runs the full merge gate.
