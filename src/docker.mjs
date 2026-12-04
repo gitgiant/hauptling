@@ -675,6 +675,44 @@ export function slotPlan(slot, vendor, dir = vendorRoot(slot, vendor)) {
   } catch { return null; }
 }
 
+/** Stable account identifier from vendor auth metadata; never returns tokens, emails or other profile data. */
+export function credentialAccountId(vendor, value) {
+  let root = value;
+  if (typeof value === 'string') {
+    try { root = JSON.parse(value); } catch { root = null; }
+  }
+  if (!root || typeof root !== 'object') return null;
+  const candidates = vendor === 'claude' ? ['accountUuid', 'accountUUID', 'accountId', 'account_id']
+    : vendor === 'codex' ? ['chatgpt_account_id', 'account_id', 'accountId']
+      : vendor === 'agy' ? ['user_id', 'userId', 'account_id', 'accountId', 'sub'] : [];
+  const find = (obj, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 4) return null;
+    for (const key of candidates) if (typeof obj[key] === 'string' && obj[key].trim()) return obj[key].trim();
+    for (const [key, child] of Object.entries(obj)) {
+      if (typeof child === 'string' && /^(?:id_token|idToken)$/.test(key)) {
+        try {
+          const payload = JSON.parse(Buffer.from(child.split('.')[1] || '', 'base64url').toString());
+          const id = find(payload, depth + 1);
+          if (id) return id;
+        } catch {}
+      }
+      if (child && typeof child === 'object') { const id = find(child, depth + 1); if (id) return id; }
+    }
+    return null;
+  };
+  return find(root);
+}
+
+/** Account identity for a slot (`null` means this host's own vendor sign-in). Unknown or unreadable never matches. */
+export function usageAccountId(slot, vendor) {
+  if (!CREDS[vendor]) return null;
+  const p = slot ? join(vendorRoot(slot, vendor), CREDS[vendor])
+    : vendor === 'claude' ? join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), '.credentials.json')
+      : vendor === 'codex' ? join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json')
+        : join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  try { return credentialAccountId(vendor, readFileSync(p, 'utf8')); } catch { return null; }
+}
+
 /**
  * Signs a slot out of a vendor: removes its credential file (nothing else; settings and sessions stay), so the
  * next sign-in asks for an account. Returns whether it was signed in.
@@ -1116,6 +1154,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       try { return JSON.parse(readFileSync(join(live.art, 'progress.json'), 'utf8')); } catch { return null; }
     },
     signinSlot: (slot, vendor) => signinSlot(slot, vendor),
+    usageAccountId: (slot, vendor) => usageAccountId(slot, vendor),
     /** When the credential file a worker slot uses was last written (ms), or null when it is missing or empty. */
     signinStamp: (slot, vendor) => signinStamp(slot, vendor),
     /** Plan type detected from a signed-in slot's credential file (claude/codex), or null. */

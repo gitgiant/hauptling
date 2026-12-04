@@ -10,7 +10,7 @@ import { createDashboard, dashToken } from '../src/dashboard.mjs';
 import { loadModels } from '../src/models.mjs';
 import { claudeReset, parseProbe, shortError } from '../src/usage-refresh.mjs';
 import { noReset, normalizeUsage } from '../src/usage.mjs';
-import { codexRateLimits } from '../src/docker.mjs';
+import { codexRateLimits, credentialAccountId } from '../src/docker.mjs';
 
 const NOW = Date.parse('2026-11-27T08:00:00Z');
 // Shapes: claude 2.1.332 (seen), codex 0.172.0 app-server bindings, agy 1.5.16 struct tags.
@@ -35,6 +35,7 @@ test('probe parsers: each vendor answer → 5h and week windows', () => {
   assert.deepEqual(parseProbe('agy', AGY_REAL), [{ window: 'week', used_pct: 48.7, resets_at: '2026-12-03T07:45:43Z' }, { window: '5h', used_pct: 13.3, resets_at: '2026-11-28T00:32:53Z' },
     { window: '3p-week', used_pct: 0, resets_at: null }, { window: '3p-5h', used_pct: 0, resets_at: null }], 'Gemini and Claude/GPT are separate windows');
   assert.equal(claudeReset('3:05pm (UTC)', NOW), '2026-11-27T15:05:00.000Z');
+  assert.equal(claudeReset('1:22 PM (UTC)', Date.parse('2026-12-03T13:24:00Z')), '2026-12-03T13:24:00.000Z');
   assert.equal(claudeReset('1am (UTC)', NOW), '2026-11-28T01:00:00.000Z');
   assert.equal(claudeReset('Jan 2, 3am (UTC)', Date.parse('2026-12-30T00:00:00Z')), '2027-01-02T03:00:00.000Z');
   assert.equal(claudeReset('Nov 28, 3am (Europe/Berlin)', NOW), null);
@@ -63,7 +64,7 @@ test('codex app-server exchange: initialize, then rate limits; errors surface', 
   await assert.rejects(codexRateLimits([process.execPath, '-e', ''], { timeoutMs: 10e3 }), /without an answer/);
 });
 
-async function setup({ probe = async (_s, v) => OUTPUT[v], signingIn = async () => false } = {}) {
+async function setup({ probe = async (_s, v) => OUTPUT[v], signingIn = async () => false, usageAccountId, hub = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-refresh-'));
   const dbPath = join(dir, 'hauptling.db');
   const db = openDb(dbPath);
@@ -72,16 +73,24 @@ async function setup({ probe = async (_s, v) => OUTPUT[v], signingIn = async () 
     workRoot: '/hl/work', async run() { return { stdout: '' }; }, async startWorker() {}, async stopWorker() {}, async tmuxType() {}, async hostGit() { return 'main'; },
     signedIn: async (slots) => slots,
     signingIn,
+    usageAccountId,
     stopSignin: (slot, vendor) => { stopped.push(`${slot}:${vendor}`); },
     signOut: (slot, vendor) => { signedOut.push(`${slot}:${vendor}`); return true; },
     usageProbe: (slot, vendor, o) => { probes.push(`${slot}:${vendor}`); return probe(slot, vendor, o); },
   };
-  const core = createCore({ db, host, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800' });
+  const core = createCore({ db, host, hub, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800' });
   const dash = createDashboard({ db, dbPath, core, host });
   const { delegator } = await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const readings = () => db.prepare('SELECT slot, vendor, window, used_pct FROM slot_usage ORDER BY vendor, window').all().map(r => `${r.slot} ${r.vendor} ${r.window} ${r.used_pct}`);
   return { db, core, dash, probes, signedOut, stopped, delegator, readings, done: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
+
+test('credential account matching accepts stable vendor ids and ignores emails and token strings', () => {
+  assert.equal(credentialAccountId('claude', { claudeAiOauth: { accountUuid: 'acct-1', email: 'person@example.com' } }), 'acct-1');
+  const id = Buffer.from(JSON.stringify({ chatgpt_account_id: 'acct-2' })).toString('base64url');
+  assert.equal(credentialAccountId('codex', { tokens: { id_token: `a.${id}.c` } }), 'acct-2');
+  assert.equal(credentialAccountId('agy', { email: 'person@example.com', access_token: 'secret' }), null);
+});
 const byVendor = (r) => Object.fromEntries(r.vendors.map(v => [v.vendor, v]));
 const tick = () => new Promise(r => setTimeout(r, 20));
 
@@ -100,6 +109,68 @@ test('refresh records readings per vendor, warns at 90%, and is rate limited', a
   await s.core.call('usage.refresh');
   assert.equal(s.probes.length, 6);
   assert.equal(s.db.prepare("SELECT COUNT(*) n FROM events WHERE kind = 'usage-high'").get().n, 1);
+  s.done();
+});
+
+test('broker usage timer refreshes all vendors every 15 minutes', async () => {
+  const s = await setup();
+  let tickRefresh, ms;
+  const timer = s.core.startUsageRefreshTimer({ setIntervalFn: (fn, every) => { tickRefresh = fn; ms = every; return { unref() {} }; } });
+  assert.ok(timer);
+  assert.equal(ms, 15 * 60e3);
+  await tickRefresh();
+  assert.equal(s.probes.length, 3);
+  s.done();
+});
+
+test('fresh usage under 100% clears an older quota notice', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const s = await setup();
+  const { id } = await s.core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await tick();
+  const a = s.db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  assert.ok(a.slot, `expected a slot, got ${a.state}`);
+  s.db.prepare('INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, 100, ?, ?)')
+    .run(a.slot, 'claude', 'quota', '2026-11-28T00:00:00Z', new Date(NOW - 1).toISOString());
+  s.core.recordUsage(a, { rate_limits: { five_hour: { used_percentage: 35 }, seven_day: { used_percentage: 91 } } });
+  assert.equal(s.db.prepare("SELECT 1 FROM slot_usage WHERE vendor = 'claude' AND window = 'quota'").get(), undefined);
+  s.done();
+});
+
+test('matching host account usage participates in routing and avoids a fresh probe', async () => {
+  const s = await setup({ usageAccountId: (_slot, vendor) => `account-${vendor}` });
+  s.db.prepare('INSERT INTO host_usage (vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?)')
+    .run('codex', '5h', 22, null, new Date().toISOString());
+  assert.equal(s.core.usageSummary().vendors.find(v => v.vendor === 'codex').limits[0].used_pct, 22);
+  const r = byVendor(await s.core.refreshAllUsage());
+  assert.equal(r.codex.status, 'skipped');
+  assert.match(r.codex.note, /host usage reading is fresh/);
+  assert.ok(!s.probes.some(p => p.endsWith(':codex')));
+  s.done();
+});
+
+test('newer hub readings hide an older satellite quota notice', async () => {
+  const s = await setup({ hub: { bind() {} } });
+  const old = new Date(Date.now() - 60e3).toISOString();
+  s.db.prepare('INSERT INTO hosts (name, key_hash, created_at, online, capabilities) VALUES (?, ?, ?, ?, ?)')
+    .run('old', 'hash-old', old, 1, JSON.stringify({ usage: [{ vendor: 'claude', window: 'quota', used_pct: 100, resets_at: null, at: old }] }));
+  s.db.prepare('INSERT INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('hl-w1', 'claude', '5h', 25, null, new Date().toISOString());
+  assert.ok(!s.core.usageSummary().vendors.find(v => v.vendor === 'claude').limits.some(r => r.window === 'quota'));
+  s.done();
+});
+
+test('a queued task refreshes usage before a quota wait', async () => {
+  const s = await setup();
+  const first = await s.core.call('spawn', { brief: 'first', vendor: 'claude', mode: 'cheapest' });
+  await tick();
+  const a = s.db.prepare('SELECT * FROM agents WHERE id = ?').get(first.id);
+  const reset = new Date(Date.now() + 3600e3).toISOString();
+  for (const vendor of ['claude', 'codex', 'agy']) s.db.prepare('INSERT OR REPLACE INTO slot_usage (slot, vendor, window, used_pct, resets_at, at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(a.slot, vendor, '5h', 100, reset, new Date().toISOString());
+  await s.core.call('spawn', { brief: 'queued behind quota', mode: 'cheapest' });
+  await assert.rejects(s.core.refreshAllUsage(), /try again in/);
+  await new Promise(r => setTimeout(r, 3200)); // let probe-release queue callbacks finish before closing SQLite
   s.done();
 });
 

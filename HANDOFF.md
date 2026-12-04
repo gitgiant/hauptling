@@ -1,4 +1,4 @@
-# Handoff — 2026-12-03
+# Handoff — 2026-12-04
 
 ## State
 - Last recorded image `4b3f7ba13da5` (4.19 GB, chromium + rg/fd) and broker restart at `9e5610d` (2026-12-03). Satellites did not restart.
@@ -7,7 +7,7 @@
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
 - Browser, layout: Dashboard layout, Host info (+ debug), Start progress, favicon.
-- Browser, controls: Queue priority, Update from the dashboard, Unstick, gate/automerge, host gate chip, Usage refresh, Sign in/out, Disabling a vendor.
+- Browser, controls: Queue priority, dashboard update, Unstick, gate/automerge, host gate chip, Usage refresh (timer, pre-wait, account match), Sign in/out, vendor disable.
 - Browser, other: Several hosts part 3, Delegators on the dashboard, Typing feels instant, Web terminal size, Scrollback, Parking screen, Local worker stats.
 - Real TUIs/Docker: Parking, Paused workers give way, Starts never stay stuck, Standing checks, No stuck agents, lifecycle controls.
 - Real TUIs: vendor autonomy and agy Claude models (no such agy worker run), Slots per vendor, `--effort`, Codex `mcp_servers={}`, API keys.
