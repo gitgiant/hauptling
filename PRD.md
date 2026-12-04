@@ -1,5 +1,11 @@
 # PRD: Hauptling agent delegator
 
+## Local pi early-test nudge (2026-12-04)
+
+- **Decided while building:** after three distinct successful edits to source files without a recognized test command, pi appends a one-shot reminder to run a targeted test file before further edits. A test command resets the count for later work in the session. The tracker is process-local and receives tool results directly.
+- **Built:** `src/pi/worker.mjs` tracker and `src/pi/hauptling.mjs` tool-result wiring; focused tracker and extension tests in `test/pi-worker.test.mjs`.
+- **Unverified live:** requires `hauptling image` and `hauptling broker restart`; confirm local pi receives the nudge after three source file edits and that a test command resets it.
+
 ## Old worker images pruned (2026-12-04)
 
 - `hauptling image` removes worker hash tags beyond the newest three by Docker creation time.

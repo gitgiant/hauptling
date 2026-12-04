@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, piMcpConfig, prepare } from '../src/vendors.mjs';
 import {
-  BRIEF_GUARD_MAX, GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, READ_MANY_MAX, READ_MANY_SCHEMA,
+  BRIEF_GUARD_MAX, EARLY_TEST_EDIT_LIMIT, GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, READ_MANY_MAX, READ_MANY_SCHEMA,
   SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, createTurnBudgetTracker, createTurnCheckpoint, formatReadMany, guardContent, guardMaxFor, guardText,
-  hookRaw, isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap,
+  hookRaw, isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap, createEarlyTestTracker,
 } from '../src/pi/worker.mjs';
 import { detectCodegraph, hauptlingExtension, readFileRange } from '../src/pi/hauptling.mjs';
 import contextGuard from '../src/pi/context-guard.mjs';
@@ -201,6 +201,26 @@ test('the pi extension maps events to hooks: mail at the prompt and after tools,
   assert.deepEqual(usage, { session_id: 'sess-1', model: 'Qwen3.6-35B-A3B', tokens_in: 3000, tokens_out: 100, cache_read: 1200, context_tokens: 2000, context_window: 65536, context_pct: 3.05 });
   assert.deepEqual(sent, [wrap('Mail arrived: more')]);
   assert.deepEqual(status.at(-1), ['hauptling', 'ctx 3% local']);
+});
+
+test('local early-test tracker nudges after three distinct source edits and resets on a test command', () => {
+  const tracker = createEarlyTestTracker();
+  assert.equal(EARLY_TEST_EDIT_LIMIT, 3);
+  assert.equal(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/a.mjs' } }), null);
+  assert.equal(tracker.onToolResult({ toolName: 'write', input: { path: 'src/b.js' } }), null);
+  assert.match(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/c.ts' } }), /targeted test file now/);
+  assert.equal(tracker.onToolCall({ toolName: 'bash', input: { command: 'node --test test/a.test.mjs' } }), null);
+  assert.equal(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/d.mjs' } }), null);
+  assert.equal(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/e.mjs' } }), null);
+  assert.match(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/f.mjs' } }), /targeted test file now/);
+});
+
+test('pi extension appends an early-test reminder after the third source file edit', async () => {
+  const { pi, fire } = fakePi();
+  hauptlingExtension(pi, { run: async () => '' });
+  for (const path of ['src/a.mjs', 'src/b.mjs']) assert.equal(await fire('tool_result', { toolName: 'edit', input: { path }, content: [{ type: 'text', text: 'ok' }] }), undefined);
+  const result = await fire('tool_result', { toolName: 'write', input: { path: 'src/c.mjs' }, content: [{ type: 'text', text: 'ok' }] });
+  assert.match(result.content.at(-1).text, /3 source files.*targeted test file now/);
 });
 
 test('the extension never breaks pi when the CLI fails', async () => {

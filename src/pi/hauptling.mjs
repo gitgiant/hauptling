@@ -10,7 +10,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { askUser, submitReport } from '../worker-actions.mjs';
 import {
   ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, createReadTracker, createSerialReadTracker,
-  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput, createTurnBudgetTracker, createTurnCheckpoint,
+  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput, createTurnBudgetTracker, createTurnCheckpoint, createEarlyTestTracker,
   unchangedMessage, usagePayload, wrap,
 } from './worker.mjs';
 
@@ -226,6 +226,7 @@ export function hauptlingExtension(pi, {
   const serialReads = createSerialReadTracker({ hasCodegraph });
   const turnBudgetTracker = createTurnBudgetTracker({ budget: turnBudget });
   const turnCheckpoint = createTurnCheckpoint(turnBudget);
+  const earlyTests = createEarlyTestTracker();
   let checkpointSent = false;
 
   const raw = (event, ctx, tool = null) => hookRaw({
@@ -302,6 +303,7 @@ export function hauptlingExtension(pi, {
   });
   pi.on('tool_call', async (e, ctx) => {
     turnCalls.push({ toolName: e?.toolName, input: e?.input });
+    earlyTests.onToolCall({ toolName: e?.toolName, input: e?.input });
     if (e?.toolName === 'bash') {
       const blocked = commandGuard(e?.input?.command);
       if (blocked) return { block: true, reason: blocked };
@@ -311,6 +313,7 @@ export function hauptlingExtension(pi, {
   });
   pi.on('tool_result', async (e, ctx) => {
     const name = e?.toolName;
+    const earlyTestNudge = earlyTests.onToolResult({ toolName: name, input: e?.input, isError: e?.isError });
     const cwd = ctx?.cwd || '/';
     let deduped = null;
     if (e?.input?.path) {
@@ -329,7 +332,7 @@ export function hauptlingExtension(pi, {
     }
     const r = await hook('tool_result', ctx, name);
     const base = deduped ?? e?.content ?? [];
-    if (r?.context) return { content: [...base, { type: 'text', text: `\n${wrap(r.context)}` }] };
+    if (r?.context || earlyTestNudge) return { content: [...base, { type: 'text', text: `\n${wrap([r?.context, earlyTestNudge].filter(Boolean).join('\n'))}` }] };
     return deduped ? { content: deduped } : undefined;
   });
   pi.on('turn_end', (e, ctx) => {
