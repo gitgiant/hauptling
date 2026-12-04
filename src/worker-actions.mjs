@@ -12,7 +12,7 @@ export async function submitReport({ summary, status = 'done', followups = [], q
   const warn = r.warning ? `\n${r.warning}` : '';
   if (r.note) return r.note + warn;
   if (r.status === 'partial') return `Reported as partial. Pushed ${r.branch} at ${r.sha.slice(0, 8)}; a PR is opened but nothing merges. Your delegator replies with what to do next.` + warn;
-  return (r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. Stay available for follow-up messages.` : 'Reported (no commits ahead of base, nothing pushed).') + warn;
+  return (r.pushed ? `Reported.${r.committed ? ' Committed your leftover changes.' : ''} Pushed ${r.branch} at ${r.sha.slice(0, 8)}; hauptling opens the PR and gates the merge. End your turn now; follow-up work arrives as a new message.` : 'Reported (no commits ahead of base, nothing pushed). End your turn now.') + warn;
 }
 
 /** Ask the user and return the broker's next steps for the worker. */
