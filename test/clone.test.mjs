@@ -260,6 +260,19 @@ test('lsFiles lists tracked files and diff defaults to changeRange', async () =>
   assert.match(patch, /\+test\("a"/);
 });
 
+test('dirtyFiles preserves an unstaged path, both rename paths and individual untracked files', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('dirty-paths');
+  await started(c, a);
+  c.commit(a, { 'src/first.mjs': 'old value', 'src/old → name.mjs': 'renamed file' });
+  c.dirty(a, 'src/first.mjs', 'new value');
+  git(c.path(a), 'mv', 'src/old → name.mjs', 'test renamed.mjs');
+  c.dirty(a, 'test/nested/new\nfile.test.mjs', 'test content');
+  assert.deepEqual((await c.clone.dirtyFiles(a)).sort(), [
+    'src/first.mjs', 'src/old → name.mjs', 'test renamed.mjs', 'test/nested/new\nfile.test.mjs',
+  ]);
+});
+
 test('hostAdapter: git in the slot\'s container with the repo\'s auth env; fresh clones the repo\'s URL; remove and ls-remote', async () => {
   const calls = [];
   const host = { workRoot: '/hl/work', async run(slot, argv, opts = {}) { calls.push([slot, argv.join(' '), opts.env?.TOKEN, ...(opts.env?.GIT_EDITOR ? [opts.env.GIT_EDITOR, opts.timeout] : [])]); if (argv[0] === 'test') throw new Error('absent'); return { stdout: argv[1] === 'ls-remote' ? `${'a'.repeat(40)}\trefs/heads/main\n` : ' out \n' }; } };

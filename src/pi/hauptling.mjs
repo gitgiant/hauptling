@@ -230,9 +230,12 @@ export function hauptlingExtension(pi, {
     event, tool, cwd: ctx?.cwd ?? null, model: ctx?.model?.id ?? null,
     sessionId: ctx?.sessionManager?.getSessionId?.() ?? null, sessionFile: ctx?.sessionManager?.getSessionFile?.() ?? null,
   });
-  const hook = async (piEvent, ctx, tool = null) => {
+  const hook = async (piEvent, ctx, tool = null, bash = null) => {
     const event = HOOK_EVENT[piEvent];
-    return parseHookOutput(await run(['hook', 'local', event], JSON.stringify(raw(event, ctx, tool))));
+    return parseHookOutput(await run(['hook', 'local', event], JSON.stringify({
+      ...raw(event, ctx, tool),
+      ...(bash ? { tool_use_id: bash.toolCallId, tool_input: bash.input } : {}),
+    })));
   };
   const reportUsage = async (ctx, force = false) => {
     if (!force && now() - lastUsage < USAGE_EVERY_MS) return;
@@ -305,7 +308,7 @@ export function hauptlingExtension(pi, {
       const blocked = commandGuard(e?.input?.command, ctx?.cwd);
       if (blocked) return { block: true, reason: blocked };
     }
-    const r = await hook('tool_call', ctx, e?.toolName);
+    const r = await hook('tool_call', ctx, e?.toolName, e?.toolName === 'bash' ? e : null);
     return r?.block ? { block: true, reason: String(r.block) } : undefined;
   });
   pi.on('tool_result', async (e, ctx) => {
@@ -327,7 +330,7 @@ export function hauptlingExtension(pi, {
         else if (sig != null && !isTruncatedRead(e?.content, e?.details)) reads.record(file, key, Math.max(1, turn), sig);
       }
     }
-    const r = await hook('tool_result', ctx, name);
+    const r = await hook('tool_result', ctx, name, name === 'bash' ? e : null);
     const base = deduped ?? e?.content ?? [];
     if (r?.context || earlyTestNudge) return { content: [...base, { type: 'text', text: `\n${wrap([r?.context, earlyTestNudge].filter(Boolean).join('\n'))}` }] };
     return deduped ? { content: deduped } : undefined;

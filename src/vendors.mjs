@@ -19,7 +19,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 /** Events each vendor's hooks call `hauptling hook` on; every call is the worker's activity heartbeat. */
 export const HOOK_EVENTS = {
-  claude: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'],
+  claude: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop'],
   codex: ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'],
   agy: ['SessionStart', 'PreInvocation', 'PostToolUse', 'Stop'],
   local: ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'],
@@ -252,8 +252,8 @@ export function hookInput(vendor, raw) {
 }
 
 /** Vendor-specific hook stdout for injected context (while working) or a stop block (mail arrived at Stop). */
-export function hookOutput(vendor, event, { context, block }) {
-  if (vendor === 'guard') return block ? { block } : null;
+export function hookOutput(vendor, event, { context, block, trackTest }) {
+  if (vendor === 'guard') return block ? { block } : trackTest ? { trackTest } : null;
   if (block) {
     if (vendor === 'local' && event === 'PreToolUse') return { block }; // the pi extension blocks the tool call
     if (vendor === 'claude' && event === 'PreToolUse') {

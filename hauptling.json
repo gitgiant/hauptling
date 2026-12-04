@@ -41,6 +41,5 @@
       "test/fake-tmux.mjs",
       "test/goal-fakes.mjs"
     ]
-  },
-  "reportNeedsTest": false
+  }
 }
