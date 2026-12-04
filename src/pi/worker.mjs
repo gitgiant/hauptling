@@ -33,6 +33,35 @@ export const READ_MANY_MAX = 8000;
 export const BRIEF_GUARD_MAX = 24000;
 /** Consecutive turns with a single read-only call before injecting a batching nudge. */
 export const SERIAL_READ_NUDGE = 4;
+/** Distinct source files edited before a local worker gets an early-test reminder. */
+export const EARLY_TEST_EDIT_LIMIT = 3;
+
+/** Tracks source edits until a test command is run in the local pi session. */
+export function createEarlyTestTracker(limit = EARLY_TEST_EDIT_LIMIT) {
+  const files = new Set();
+  let nudged = false;
+  const isSource = (path) => /\.(?:[cm]?js|ts|tsx|jsx|mjs|cjs)$/.test(String(path || ''));
+  const isTestCommand = (command) => /(?:^|[\s;&|])(?:node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|(?:npx\s+)?vitest|(?:npx\s+)?jest|(?:npx\s+)?mocha)(?:\s|$)/m.test(String(command || ''));
+  return {
+    onToolCall({ toolName, input } = {}) {
+      if (toolName === 'bash' && isTestCommand(input?.command)) {
+        files.clear();
+        nudged = false;
+      }
+      return null;
+    },
+    onToolResult({ toolName, input, isError = false } = {}) {
+      if (!isError && ['edit', 'write'].includes(toolName) && isSource(input?.path)) {
+        files.add(String(input.path));
+      }
+      if (!nudged && files.size >= limit) {
+        nudged = true;
+        return 'You have edited at least 3 source files without running a test command. Run a targeted test file now before making more edits.';
+      }
+      return null;
+    },
+  };
+}
 
 /** One-shot reminder before a local worker reaches its per-round turn cap. */
 export function createTurnCheckpoint(limit) {
