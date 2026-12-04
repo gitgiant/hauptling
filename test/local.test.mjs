@@ -12,24 +12,22 @@ import { brokerHandler } from '../src/server.mjs';
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
 
 /** A fake llama.cpp router: qwen loaded (ctx from /props), gemma unloaded (ctx from its args). */
-async function fakeLlama({ delayMs = 0, hang = false } = {}) {
+async function fakeLlama({ beforeChat = async () => {} } = {}) {
   const seen = [];
   const s = createServer(async (req, res) => {
     let raw = '';
     for await (const c of req) raw += c;
     const url = new URL(req.url, 'http://x');
-    if (hang) return; // never answers
     const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (url.pathname === '/v1/models') return json(200, { data: [{ id: 'qwen', status: { value: 'loaded', args: ['--ctx-size', '0'] } }, { id: 'gemma', status: { value: 'unloaded', args: ['-c', '8192'] } }] });
     if (url.pathname === '/props') return json(200, url.searchParams.get('model') === 'qwen' ? { default_generation_settings: { n_ctx: 65536 } } : {});
     if (url.pathname === '/v1/chat/completions') {
       const body = JSON.parse(raw);
       seen.push({ body, auth: req.headers.authorization, tag: body.messages?.[0]?.content });
-      await wait(Number(body.messages?.[0]?.delay ?? delayMs));
+      await beforeChat(body.messages?.[0]?.content);
       if (body.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'O' } }] })}\n\n`);
-        await wait(10);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'K' } }], usage: { prompt_tokens: 7, completion_tokens: 2 }, timings: { prompt_ms: 30, predicted_ms: 70 } })}\n\n`);
         return res.end('data: [DONE]\n\n');
       }
@@ -41,10 +39,10 @@ async function fakeLlama({ delayMs = 0, hang = false } = {}) {
   return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
 }
 
-function setup(endpoint, extra = {}) {
+function setup(endpoint, extra = {}, options = {}) {
   const db = openDb(':memory:');
   const cfg = { local: { endpoints: [{ name: 'desk', url: endpoint, ...extra }] } };
-  const local = createLocal({ db, config: () => cfg, checkTimeoutMs: 300 });
+  const local = createLocal({ db, config: () => cfg, ...options });
   return { db, cfg, local };
 }
 const msg = (content, delay) => [{ role: 'user', content, ...(delay != null ? { delay } : {}) }];
@@ -61,17 +59,19 @@ test('discovery: models, loaded state and real context; up', async (t) => {
   assert.deepEqual(local.chips().map(c => [c.name, c.state, c.models]), [['desk', 'up', ['qwen']]]);
 });
 
-test('health: an unreachable or silent endpoint is down, and calls take the down fallback', async (t) => {
-  const f = await fakeLlama({ hang: true });
-  t.after(f.close);
-  const { local } = setup(f.url);
-  const e = (await local.refresh()).endpoints[0];
+test('health: an unreachable or silent endpoint is down, and calls take the down fallback', async () => {
+  const silent = setup('http://silent', {}, {
+    fetch: async () => { throw new DOMException('probe expired', 'TimeoutError'); },
+  }).local;
+  const e = (await silent.refresh()).endpoints[0];
   assert.equal(e.up, false);
   assert.match(e.error, /no answer/);
-  assert.deepEqual(await local.call('triage', { messages: msg('x') }), { fallback: 'down' });
-  const closed = setup('http://127.0.0.1:1');
-  assert.equal((await closed.local.call('triage', { messages: msg('x') })).fallback, 'down');
-  assert.equal((await setup('http://127.0.0.1:1').local.call('triage', { messages: msg('x'), endpoint: 'nope' })).fallback, 'no endpoint');
+  assert.deepEqual(await silent.call('triage', { messages: msg('x') }), { fallback: 'down' });
+  const closed = setup('http://closed', {}, {
+    fetch: async () => { throw new Error('fetch failed', { cause: { code: 'ECONNREFUSED' } }); },
+  }).local;
+  assert.equal((await closed.call('triage', { messages: msg('x') })).fallback, 'down');
+  assert.equal((await closed.call('triage', { messages: msg('x'), endpoint: 'nope' })).fallback, 'no endpoint');
 });
 
 test('model choice: the job list in order, loaded or load: true; else no model', async (t) => {
@@ -113,13 +113,22 @@ test('call: final text only, thinking off, tokens and GPU time recorded per job 
 });
 
 test('queue: one request at a time, decide and digest before summary before triage before workers', async (t) => {
-  const f = await fakeLlama();
-  t.after(f.close);
+  const arrived = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = await fakeLlama({ beforeChat: async tag => {
+    if (tag !== 'first') return;
+    arrived.resolve();
+    await release.promise;
+  } });
+  t.after(() => { release.resolve(); f.close(); });
   const { local } = setup(f.url);
   await local.refresh();
-  const first = local.call('worker', { messages: msg('first', 150) });
-  await wait(30);
-  const rest = [['worker', 'w'], ['triage', 't'], ['summary', 's'], ['digest', 'g'], ['decide', 'd']].map(([job, tag]) => local.call(job, { messages: msg(tag, 0) }));
+  const first = local.call('worker', { messages: msg('first') });
+  await arrived.promise;
+  const rest = [['worker', 'w'], ['triage', 't'], ['summary', 's'], ['digest', 'g'], ['decide', 'd']].map(([job, tag]) => local.call(job, { messages: msg(tag) }));
+  await new Promise(setImmediate); // choose/acquire runs in microtasks once the endpoint is known
+  assert.equal(local.list().endpoints[0].queued, rest.length);
+  release.resolve();
   await Promise.all([first, ...rest]);
   assert.deepEqual(f.seen.map(s => s.tag), ['first', 'g', 'd', 's', 't', 'w']);
 });
@@ -163,32 +172,52 @@ test('simultaneous broker calls spread over eligible per-model job lists and fre
 });
 
 test('timeouts: queued past the timeout → busy; no answer in time → timeout', async (t) => {
-  const f = await fakeLlama();
-  t.after(f.close);
-  const { local, db } = setup(f.url);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const arrived = Promise.withResolvers();
+  const fetch = async (url, { signal } = {}) => {
+    const path = new URL(url).pathname;
+    if (path === '/v1/models') return Response.json({ data: [{ id: 'qwen', status: { value: 'loaded' } }] });
+    if (path === '/props') return Response.json({});
+    assert.equal(path, '/v1/chat/completions');
+    arrived.resolve();
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  };
+  const { local, db } = setup('http://fixture', {}, { fetch });
   await local.refresh();
-  // Wide margins: under a loaded host (parallel test files) a 100 ms timer can fire before the queued call is made.
-  const long = local.call('triage', { messages: msg('long', 2000), timeoutMs: 500 });
-  await wait(20);
-  assert.deepEqual(await local.call('decide', { messages: msg('x'), timeoutMs: 50 }), { fallback: 'busy' });
+  const long = local.call('triage', { messages: msg('long'), timeoutMs: 500 });
+  await arrived.promise;
+  const queued = local.call('decide', { messages: msg('x'), timeoutMs: 50 });
+  await new Promise(setImmediate);
+  assert.equal(local.list().endpoints[0].queued, 1);
+  t.mock.timers.tick(50);
+  assert.deepEqual(await queued, { fallback: 'busy' });
+  t.mock.timers.tick(450);
   assert.deepEqual(await long, { fallback: 'timeout' });
   assert.deepEqual(db.prepare('SELECT outcome FROM local_calls ORDER BY id').all().map(r => r.outcome), ['busy', 'timeout']);
 });
 
 test('pause: queued and new calls take the fallback at once; job off likewise', async (t) => {
-  const f = await fakeLlama();
-  t.after(f.close);
+  const arrived = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = await fakeLlama({ beforeChat: async tag => {
+    if (tag !== 'first') return;
+    arrived.resolve();
+    await release.promise;
+  } });
+  t.after(() => { release.resolve(); f.close(); });
   const { local } = setup(f.url);
   await local.refresh();
-  const first = local.call('worker', { messages: msg('first', 100) });
-  await wait(20);
+  const first = local.call('worker', { messages: msg('first') });
+  await arrived.promise;
   const queued = local.call('decide', { messages: msg('q') });
-  await wait(10);
+  await new Promise(setImmediate);
+  assert.equal(local.list().endpoints[0].queued, 1);
   local.setPaused('desk', true);
   assert.deepEqual(await queued, { fallback: 'paused' });
   assert.deepEqual(await local.call('decide', { messages: msg('x') }), { fallback: 'paused' });
   assert.deepEqual(await local.call('triage', { messages: msg('x') }), { fallback: 'paused' }, 'broker jobs fall back immediately while paused');
   assert.equal(local.chips()[0].state, 'paused');
+  release.resolve();
   await first;
   local.setPaused(undefined, false);
   assert.equal((await local.call('decide', { messages: msg('x') })).text, 'OK');
