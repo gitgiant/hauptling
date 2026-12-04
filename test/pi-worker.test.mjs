@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, piMcpConfig, prepare } from '../src/vendors.mjs';
 import {
   BRIEF_GUARD_MAX, GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, READ_MANY_MAX, READ_MANY_SCHEMA,
-  SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, createTurnBudgetTracker, formatReadMany, guardContent, guardMaxFor, guardText,
+  SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, createTurnBudgetTracker, createTurnCheckpoint, formatReadMany, guardContent, guardMaxFor, guardText,
   hookRaw, isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap,
 } from '../src/pi/worker.mjs';
 import { detectCodegraph, hauptlingExtension, readFileRange } from '../src/pi/hauptling.mjs';
@@ -627,6 +627,23 @@ test('local turn budget nudges at 75% and 90%, and starts a fresh count after re
   for (let i = 0; i < 7; i++) assert.equal(tracker.onTurnEnd([]), null);
   assert.match(tracker.onTurnEnd([]), /8 of 10 turns used/);
   assert.match(tracker.onTurnEnd([]), /9 of 10 turns used/);
+});
+
+test('pi turn checkpoint injects a one-shot brief verification and partial report reminder at 80 percent', async () => {
+  const { pi, fire } = fakePi();
+  hauptlingExtension(pi, { run: async () => '', turnBudget: 5 });
+  for (let i = 0; i < 3; i++) {
+    await fire('turn_start');
+    assert.equal(await fire('turn_end', { entries: [] }), undefined);
+  }
+  await fire('turn_start');
+  const checkpoint = await fire('turn_end', { entries: [] });
+  assert.match(checkpoint.entries[0].content, /1 turns remain.*Verify every brief requirement.*targeted tests.*commit\/report partial/i);
+  await fire('turn_start');
+  assert.equal(await fire('turn_end', { entries: [] }), undefined, 'the checkpoint is sent once');
+  const tracker = createTurnCheckpoint(10);
+  for (let i = 0; i < 7; i++) assert.equal(tracker.onTurnEnd(), null);
+  assert.match(tracker.onTurnEnd(), /2 turns remain/);
 });
 
 test('brief context: extracts paths/symbols, bounds lines+chars closing fences, rejects all-term misses and keeps partial-match notes', async () => {

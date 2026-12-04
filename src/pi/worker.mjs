@@ -34,6 +34,22 @@ export const BRIEF_GUARD_MAX = 24000;
 /** Consecutive turns with a single read-only call before injecting a batching nudge. */
 export const SERIAL_READ_NUDGE = 4;
 
+/** One-shot reminder before a local worker reaches its per-round turn cap. */
+export function createTurnCheckpoint(limit) {
+  const budget = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 120;
+  const at = Math.max(1, Math.floor(budget * 0.8));
+  let turns = 0;
+  let sent = false;
+  return {
+    onTurnEnd() {
+      turns++;
+      if (sent || turns < at) return null;
+      sent = true;
+      return `Turn budget checkpoint: about ${Math.max(0, budget - turns)} turns remain. Verify every brief requirement, run the targeted tests now, and commit/report partial work before the local turn limit if anything remains.`;
+    },
+  };
+}
+
 /** The broker owns status and text limit validation so pi receives the same errors as the CLI. */
 export const REPORT_SCHEMA = {
   type: 'object',
