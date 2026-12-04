@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS delegators (
   handoff TEXT, handoff_at TEXT, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
   gate INTEGER NOT NULL DEFAULT 1, automerge INTEGER NOT NULL DEFAULT 1
 );
+-- Tasks waiting for spare usage headroom or an idle local worker endpoint.
+CREATE TABLE IF NOT EXISTS backlog (
+  id INTEGER PRIMARY KEY, delegator TEXT NOT NULL, brief TEXT NOT NULL, options TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS backlog_oldest ON backlog (created_at, id);
 -- A spawned worker. id is its mailbox identity.
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY, delegator TEXT NOT NULL, vendor TEXT NOT NULL, model TEXT NOT NULL,

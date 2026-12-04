@@ -796,6 +796,43 @@ test('core: fits-until-reset waits with reason/countdown, wakes at reset, and st
   assert.equal(row(q3.id).state, 'working');
 });
 
+test('backlog: add, list and remove tasks in FIFO order', async () => {
+  const { core, d } = await setupCore();
+  const parsed = cliArgs('backlog', ['add', '--delegator', d, '--brief', 'task.md', '--vendor', 'codex', '--difficulty', 'easy', '--gpu']);
+  assert.equal(parsed._[0], 'add');
+  assert.equal(parsed.delegator, d);
+  assert.equal(parsed.gpu, true);
+  const one = await core.call('backlog.add', { delegator: d, brief: '# One\nWork', options: { vendor: 'codex', difficulty: 'easy' } });
+  const two = await core.call('backlog.add', { delegator: d, brief: '# Two\nWork' });
+  assert.deepEqual((await core.call('backlog.list')).map(x => [x.id, x.brief, x.options]), [
+    [one.id, '# One\nWork', { vendor: 'codex', difficulty: 'easy' }], [two.id, '# Two\nWork', {}],
+  ]);
+  assert.deepEqual(await core.call('backlog.rm', { id: one.id }), { id: one.id });
+  assert.deepEqual((await core.call('backlog.list')).map(x => x.id), [two.id]);
+});
+
+test('backlog: oldest matching vendor task spawns on expiring headroom and emits a quiet event', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
+  const { db, core, d, reading } = await setupCore();
+  const start = new Date(NOW - 90 * MIN).toISOString(), end = new Date(NOW - 60 * MIN).toISOString();
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, container, token, created_at, updated_at, role, difficulty, billing, points_5h)
+    VALUES ('h_backlog', ?, 'codex', 'gpt-6.2-sol', 'gitgiant/demo', 'main', 'hl/h_backlog', 'b', 't', 'merged', 'none', 'tok_backlog', ?, ?, 'impl', 'normal', 'plan', 18)`).run(d, start, end);
+  reading('codex', 45, { resets: 40 * MIN });
+  reading('claude', 85, { resets: 3 * H });
+  reading('agy', 85, { resets: 3 * H });
+  const first = await core.call('backlog.add', { delegator: d, brief: '# First\nWork', options: { vendor: 'claude', mode: 'rule' } });
+  const fit = await core.call('backlog.add', { delegator: d, brief: '# Fits\nWork', options: { vendor: 'codex', mode: 'rule' } });
+  await core.poll();
+  assert.equal((await core.call('backlog.list')).some(x => x.id === first.id), true, 'incompatible item stays queued');
+  assert.equal((await core.call('backlog.list')).some(x => x.id === fit.id), false, 'spawned item is consumed');
+  const spawned = db.prepare("SELECT id, vendor FROM agents WHERE brief = '# Fits\nWork'").get();
+  assert.equal(spawned.vendor, 'codex');
+  const event = db.prepare("SELECT kind, quiet FROM events WHERE delegator = ? AND kind = 'backlog-spawn'").get(d);
+  assert.equal(event.kind, 'backlog-spawn');
+  assert.equal(event.quiet, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM events WHERE delegator = ? AND kind = 'use-it'").get(d).n, 0);
+});
+
 test('core: unused headroom emits waking [use-it] once per window and shows on usage summary', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
   const { db, core, d, reading } = await setupCore();
@@ -824,6 +861,7 @@ test('core: unused headroom emits waking [use-it] once per window and shows on u
   reading('codex', 45, { resets: 40 * MIN });
   reading('claude', 85, { resets: 3 * H });
   reading('agy', 85, { resets: 3 * H });
+  const incompatible = await core.call('backlog.add', { delegator: d, brief: '# Other vendor\nWork', options: { vendor: 'claude' } });
 
   const summary = core.usageSummary();
   const codex = summary.vendors.find(v => v.vendor === 'codex');
@@ -837,6 +875,7 @@ test('core: unused headroom emits waking [use-it] once per window and shows on u
   assert.equal(events1.length, 1);
   assert.equal(events1[0].quiet, 0, '[use-it] wakes the delegator');
   assert.equal(events1[0].text, 'codex 25 pts unused, resets in 40m');
+  assert.equal((await core.call('backlog.list')).some(x => x.id === incompatible.id), true, 'no-fit backlog item remains queued');
   assert.equal(db.prepare("SELECT COUNT(*) n FROM agents WHERE delegator = ? AND state != 'merged'").get(d).n, 0, 'nothing starts by itself');
 
   // Polling again in the same window does NOT emit a second [use-it].

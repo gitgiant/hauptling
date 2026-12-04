@@ -18,7 +18,7 @@
 - Improve: ip_69dfd5 has 7 cases since its fix (fix not working); ip_7bbfaf's worker fd8ed is gone.
 - Local Qwen workers can loop for hours re-writing a file that never lands; check `git status` in the clone.
 
-- Building PRD "Enforce in code, not prose" 1-6 (delegator d_5b39bc); part 5 waits for part 3; part 1 needs `hauptling image` after merge.
+- Building PRD "Enforce in code, not prose" parts 1-3 and 5-6 (delegator d_5b39bc); part 5 waits for part 3; part 1 needs `hauptling image` after merge.
 - Over SSH the band's H can't open a browser; OSC 52 copy in flight (PRD "H link over SSH").
 
 ## This machine

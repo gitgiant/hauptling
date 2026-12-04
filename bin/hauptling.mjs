@@ -371,6 +371,36 @@ async function main() {
       for (const note of new Set([briefNote, r.moved, r.testWriter?.moved, r.warning, r.testWriter?.warning, r.waiting, r.testWriter?.waiting].filter(Boolean))) out(note);
       return;
     }
+    case 'backlog': {
+      const sub = args._[0];
+      if (args.help) return out('backlog add --delegator ID --brief FILE [spawn options] | backlog list [--json] | backlog rm ID');
+      if (sub === 'add') {
+        if (!args.delegator || !args.brief) throw new Error('backlog add requires --delegator ID and --brief FILE');
+        const briefText = readFileSync(args.brief, 'utf8');
+        const difficulty = args.difficulty == null ? null : ({ 1: 'easy', 2: 'normal', 3: 'hard' }[String(args.difficulty)] ?? args.difficulty);
+        const options = {
+          vendor: args.vendor, model: args.model, mode: args.mode, difficulty, repo: args.repo && normalizeRepo(args.repo),
+          base: args.base, title: args.title, effort: args.effort, host: args.host, gpu: Boolean(args.gpu),
+          allowTier: Boolean(args.allowTier), forceVendor: Boolean(args.forceVendor), review: Boolean(args.review),
+          reviewVendor: args.reviewVendor, reviewModel: args.reviewModel,
+          testWriter: args.testWriter || args.testWriterModel ? { vendor: args.testWriterVendor, model: args.testWriterModel } : false,
+        };
+        const r = await call('backlog.add', { delegator: args.delegator, brief: briefText, options });
+        return out(`Backlog item ${r.id} added.`);
+      }
+      if (sub === 'list') {
+        const rows = await call('backlog.list');
+        return out(args.json ? JSON.stringify(rows, null, 2) : rows.length
+          ? rows.map(r => `${r.id}  ${r.delegator}  ${r.options.vendor || 'auto'}  ${r.brief.split(/\r?\n/, 1)[0]}`).join('\n')
+          : 'Backlog is empty.');
+      }
+      if (sub === 'rm') {
+        if (!args._[1]) throw new Error('backlog rm requires an item ID');
+        const r = await call('backlog.rm', { id: args._[1] });
+        return out(`Backlog item ${r.id} removed.`);
+      }
+      throw new Error('backlog add|list|rm');
+    }
     case 'wait': {
       if (args.help) return out('wait [--delegator ID] [--timeout S] [--until-event] [--json]');
       // --until-event: for delegators whose CLI runs it in the background and wakes on exit (Claude Code); no empty turns.
