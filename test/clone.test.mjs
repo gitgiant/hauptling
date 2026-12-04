@@ -63,6 +63,72 @@ test('commitAll leaves the decisions handoff note in the checkout but out of the
   assert.deepEqual(await c.clone.files(a), ['src/kept.mjs']);
 });
 
+test('commitAll excludes decisions.md when .hauptling is ignored', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('ignored-hauptling');
+  await started(c, a);
+  writeFileSync(join(c.path(a), '.gitignore'), '.hauptling\n');
+  mkdirSync(join(c.path(a), '.hauptling'), { recursive: true });
+  const note = join(c.path(a), '.hauptling', 'decisions.md');
+  writeFileSync(note, 'keep out of commit\n');
+  c.dirty(a, 'f', 'tracked by commit\n');
+
+  assert.equal(await c.clone.commitAll(a, 'report leftovers'), true);
+  assert.equal(readFileSync(note, 'utf8'), 'keep out of commit\n');
+  assert.deepEqual(await c.clone.files(a), ['.gitignore', 'f']);
+});
+
+test('commitAll excludes decisions.md when only the note is ignored', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('ignored-note');
+  await started(c, a);
+  writeFileSync(join(c.path(a), '.gitignore'), '.hauptling/decisions.md\n');
+  mkdirSync(join(c.path(a), '.hauptling'), { recursive: true });
+  writeFileSync(join(c.path(a), '.hauptling', 'decisions.md'), 'keep out\n');
+  c.dirty(a, 'f', 'tracked\n');
+
+  assert.equal(await c.clone.commitAll(a, 'report leftovers'), true);
+  assert.deepEqual(await c.clone.files(a), ['.gitignore', 'f']);
+});
+
+test('commitAll excludes decisions.md with no ignore rules', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('no-ignore');
+  await started(c, a);
+  mkdirSync(join(c.path(a), '.hauptling'), { recursive: true });
+  writeFileSync(join(c.path(a), '.hauptling', 'decisions.md'), 'keep out\n');
+  c.dirty(a, 'f', 'tracked\n');
+
+  assert.equal(await c.clone.commitAll(a, 'report leftovers'), true);
+  assert.deepEqual(await c.clone.files(a), ['f']);
+});
+
+test('commitAll drops a tracked decisions.md from the index and leaves the checkout copy', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('tracked-note');
+  await started(c, a);
+  const note = join(c.path(a), '.hauptling', 'decisions.md');
+  mkdirSync(join(c.path(a), '.hauptling'), { recursive: true });
+  writeFileSync(note, 'tracked handoff note\n');
+  c.git(a, 'add', '-A');
+  c.git(a, 'commit', '--quiet', '-m', 'track decisions note');
+  c.dirty(a, 'f', 'tracked by report\n');
+
+  assert.equal(await c.clone.commitAll(a, 'report leftovers'), true);
+  assert.equal(readFileSync(note, 'utf8'), 'tracked handoff note\n');
+  assert.deepEqual(await c.clone.files(a), ['f']);
+});
+
+test('commitAll works when decisions.md is absent', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('no-note');
+  await started(c, a);
+  c.dirty(a, 'f', 'tracked\n');
+
+  assert.equal(await c.clone.commitAll(a, 'report leftovers'), true);
+  assert.deepEqual(await c.clone.files(a), ['f']);
+});
+
 test('the fixture: a new impl branch carries one commit of work; checkout of the agent\'s own branch adds none', async () => {
   const c = tempClones();
   const a = agent('w1');
