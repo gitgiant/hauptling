@@ -20,6 +20,8 @@
 
 ## Decided while building (2026-12-04)
 
+- **Report remote-SHA followup filter:** acceptance requires both report-fake cases: when `remoteSha(branch)` equals the report's pushed SHA, drop push-failure followups; when it differs (or lookup fails), preserve them. Run the matching-SHA end-to-end fake case before editing report truncation/filter logic; then add and run the differing-SHA case. Keep truncation behavior covered independently.
+
 - Shared worker briefs define `--open` for out-of-scope follow-ups or live checks of built code; omission of an in-scope deliverable requires `report --status partial`.
 - Dashboard snapshots share derived model/local discovery inputs and prepared per-agent queries; `loadModels` reuses unchanged override-file contents by mtime. Live file edits still invalidate the cache, and dashboard fields stay unchanged.
 - Worker procedure rules tell agents to await any background shell command by arming a single `Monitor` (or `run_in_background`) and ending the turn; never poll output with `cat`/`sleep` or duplicate watchers. The shared rule applies to worker roles and is tested in generated briefs.

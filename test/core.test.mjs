@@ -1232,3 +1232,20 @@ test('report: followup claiming push failed is dropped when branch exists at rep
   const followups = JSON.parse(agentRow.followups);
   assert.ok(!followups.some(f => f.toLowerCase().includes('push failed')), 'Push failed followup should be dropped');
 });
+
+test('report: push failure followup is kept when remote branch differs from reported sha', async () => {
+  const { core, db, clones } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  clones.commit(agent);
+  clones.clone.remoteSha = async () => 'f'.repeat(40);
+
+  const r = await core.call('report', { text: 'done', followups: ['Push failed; verify the branch'] }, who);
+
+  assert.match(JSON.stringify(r), /Push failed/);
+  const { followups } = db.prepare('SELECT followups FROM agents WHERE id = ?').get(id);
+  assert.deepEqual(JSON.parse(followups), ['Push failed; verify the branch']);
+});
