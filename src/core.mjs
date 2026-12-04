@@ -5,7 +5,7 @@ import { recordMessageSize, messageSizeStats, setMessageFlags } from './message-
 import * as A from './agents.mjs';
 import { createRoleTracker, endpointLoadOn, ROLE_PINS } from './host-roles.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
-import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
+import { changeRange, createClone, hostAdapter, isReportCode, repoAdapter } from './clone.mjs';
 import { baseFailureNote, createLanding, mergeTargets } from './landing.mjs';
 import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
@@ -15,7 +15,7 @@ import { checkTier, disabledMessage, effortFor, effortRank, enabledVendors, find
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, reportSpendLine, spendMark, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
 import { detectAgyPlan, difficultyTier, findUnusedHeadroom, formatCountdown, formatResetWait, formatScores, formatUseIt, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, resetClock as clock, scorePool } from './balance.mjs';
@@ -3975,7 +3975,26 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- worker calls ----------
-  async function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool, guardRule, guardReason }) {
+  const pendingFocusedTests = new Map();
+  async function trackFocusedTest(a, { vendor, event, sessionId, toolUseId, testStart, cwd }) {
+    if (a.role !== 'impl' || !a.dir || typeof toolUseId !== 'string' || !toolUseId) return false;
+    const key = JSON.stringify([a.id, vendor, sessionId, toolUseId]);
+    const sha = pendingFocusedTests.get(key);
+    pendingFocusedTests.delete(key);
+    if (['GuardResult', 'PostToolUse', 'PostToolUseFailure'].includes(event) && sha) {
+      db.prepare('INSERT OR IGNORE INTO focused_test_runs (agent, sha) VALUES (?, ?)').run(a.id, sha);
+    }
+    if (!testStart || !['GuardCommand', 'PreToolUse'].includes(event) || typeof cwd !== 'string') return false;
+    const from = resolve(cwd);
+    if (![a.dir, '/work'].some(root => from === root || from.startsWith(`${root}/`))) return false;
+    const head = await clone.head(a).catch(() => null);
+    if (!head) return false;
+    if (pendingFocusedTests.size >= 1024) pendingFocusedTests.delete(pendingFocusedTests.keys().next().value);
+    pendingFocusedTests.set(key, head);
+    return true;
+  }
+
+  async function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool, guardRule, guardReason, toolUseId, testStart }) {
     let identity;
     if (who.agent) {
       identity = who.agent;
@@ -3988,7 +4007,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         update(identity, { usage: JSON.stringify(usage) });
         return { block: guardReason || `Refused by ${guardRule} guard.` };
       }
-      if (vendor === 'guard') return {};
+      const trackTest = toolUseId && await trackFocusedTest(a, { vendor, event, sessionId, toolUseId, testStart, cwd });
+      if (vendor === 'guard' || event === 'PostToolUseFailure') return trackTest ? { trackTest } : {};
       if (A.paused(a)) return {};
       const comp = compacting.get(identity);
       if (comp && event === 'SessionStart') comp.sessionStartedAt = Date.now();
@@ -4136,19 +4156,19 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'impl' && fields.status === 'done') {
       const optOut = await baseConfig(a.repo, a.base).then(c => c?.reportNeedsTest === false);
       if (!optOut) {
-        const changed = await clone.files(a).catch(() => []);
+        const changed = await clone.reportCodeFiles(a).catch(() => []);
         // Also check uncommitted (dirty) worktree files — clone.files is committed-only.
         const dirty = await clone.dirtyFiles(a).catch(() => []);
-        const allFiles = [...new Set([...changed, ...dirty])];
-        const codeFiles = allFiles.filter(f => !/\.md$/.test(f) && !/^docs\//i.test(f));
+        const dirtyCode = dirty.filter(isReportCode);
+        const codeFiles = [...new Set([...changed, ...dirtyCode])];
         if (codeFiles.length) {
           const [head, lastCodeCommit] = await Promise.all([
             clone.head(a).catch(() => null),
             clone.lastCodeCommit(a).catch(() => null),
           ]);
-          const hasDirtyCode = dirty.some((f) => !/\.md$/i.test(f) && !/^docs\//i.test(f));
-          const candidates = head && lastCodeCommit && !hasDirtyCode
-            ? db.prepare(`SELECT sha FROM tests WHERE agent = ? AND state = 'done'`).all(a.id)
+          const candidates = head && lastCodeCommit && !dirtyCode.length
+            ? db.prepare(`SELECT sha FROM focused_test_runs WHERE agent = ?
+                UNION SELECT sha FROM tests WHERE agent = ? AND requester = agent AND purpose = 'agent' AND state = 'done'`).all(a.id, a.id)
             : [];
           let testRow = false;
           for (const { sha } of candidates) {
@@ -4158,8 +4178,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
             }
           }
           if (!testRow) {
-            const cmd = await repoConfig(a).then(c => Array.isArray(c?.test) ? c.test.join(' ') : 'npm test');
-            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. Run \`${cmd}\` (or equivalent) and report again.`);
+            const focused = dirtyCode.length ? 'Commit the code changes, then run a focused test of the changed code' : 'Run a focused test of the changed code';
+            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. ${focused}, or use \`hauptling test request --selector <test files>\`. Report again after the test runs.`);
           }
         }
       }
