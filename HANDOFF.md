@@ -19,7 +19,6 @@
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`; discard main's `.mcp.json`, `.codex/hooks.json` edits, then sync.
 - Unknown: can Codex/agy drop a repo's MCP servers; agy's bare config, `context_pct`, API key vs OAuth.
 - Rebaser start can fail: `could not lock config file …/work/<id>/.git/config: No such file` (implementer idles until mailed).
-
 - `old` keeps a misparsed codex quota row (reset 2026-12-04 13:22 UTC); its queued codex task waits till then. Hub: manual 0% codex `quota` row (harmless).
 
 ## This machine
@@ -28,3 +27,8 @@
 - `.wslconfig` `memory=10GB` waits for `wsl --shutdown` (stops all).
 - Tailscale serve: `https://old.tailff0f31.ts.net/`. GPU jobs wait for 6144 MiB.
 - Host has `codegraph` (telemetry on unless `CODEGRAPH_TELEMETRY=0`), `uv`, `graphify`.
+
+- Reviewer brief now says the merge gate runs the full suite; reviewers should use its facts and only run targeted single-file tests for a suspected bug.
+- `review-full-suite` transcript lint flags full `npm test` commands for review-role agents; normalized shell commands cover Claude and Codex.
+- Targeted tests pass: `test/improve-lints.test.mjs`, `test/review-briefs.test.mjs`.
+- Live rollout remains: worker image rebuild and broker restart to update reviewer briefs in running workers.

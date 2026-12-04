@@ -48,6 +48,19 @@ test('test-rerun-no-edit: the same test command 3 times with no edit between', a
   assert.deepEqual(l.detect(transcript([sh('git status'), sh('git status'), sh('git status')])), [], 'not a test command');
 });
 
+test('review-full-suite flags npm test for reviewers across normalized vendor command names only', async () => {
+  const { 'review-full-suite': l } = await byId();
+  for (const vendor of ['claude', 'codex']) {
+    const hits = l.detect({ ...transcript([
+      sh('npm test'),
+      sh('npm test -- --test-concurrency=8'),
+      sh('npm test -- test/review.test.mjs'),
+    ]), vendor });
+    assert.equal(hits.length, 2, vendor);
+  }
+  assert.deepEqual(runLints([l], transcript([sh('npm test')]), 'impl'), [], 'implementers are outside this lint');
+});
+
 test('repeated-failing-command: the same command failing 3 times with no edit between', async () => {
   const { 'repeated-failing-command': l } = await byId();
   const fail = (c) => sh(c, { error: true, result: '\nError: nope\n' });
