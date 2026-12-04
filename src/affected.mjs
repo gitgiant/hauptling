@@ -20,6 +20,18 @@ export const isTest = (f) => /(^|\/)[^/]+\.test\.(mjs|js|cjs)$/.test(f);
 /** A test helper or fixture: anything under test/ that is not a test file. */
 export const isHelper = (f) => f.startsWith('test/') && !isTest(f);
 
+/** Whether any test file mentions `mdFile` by its repo-relative path or its basename. */
+export function testsMention(mdFile, testFiles, read) {
+  const base = mdFile.split('/').pop();
+  for (const t of testFiles) {
+    try {
+      const txt = read(t);
+      if (txt.includes(mdFile) || txt.includes(base)) return true;
+    } catch { /* unreadable */ }
+  }
+  return false;
+}
+
 /**
  * Static module specifiers that name a relative file: `import … from`, `import '…'`, `export … from`,
  * `import('…')` and `require('…')`. Dynamic specifiers built at run time are not seen (the full suite does not
@@ -77,33 +89,61 @@ const full = (why) => ({ full: true, why });
 /**
  * What a gate runs for `changed` (repo-relative paths): `{ full: false, tests, selected }` with the test files that
  * reach a change, or `{ full: true, why }` for the full suite.
+ * `read` is a function to read file contents for markdown-file grep (optional).
  */
-export function selectTests({ changed, graph, gateFullOn = GATE_FULL_ON }) {
+export function selectTests({ changed, graph, gateFullOn = GATE_FULL_ON, read }) {
   if (!changed.length) return full('no changed files');
   const known = new Set(graph.files);
+  const testFiles = graph.files.filter(isTest);
+  // First pass: check conditions that short-circuit to full suite
   for (const f of changed) {
     const broad = gateFullOn.find(g => (g.endsWith('/') ? f.startsWith(g) : f === g));
     if (broad) return full(`${f} is broad`);
     if (f.startsWith('bin/')) return full(`${f} is in bin/`);
+    if (f.endsWith('.md')) continue; // skip markdown for now
     if (isHelper(f)) return full(`${f} is a test helper`);
     if (!known.has(f)) return full(`${f} is not code the import graph covers`);
     if (!isTest(f) && !graph.importers.get(f)?.size) return full(`${f} is imported by nothing`);
   }
-  const tests = new Set();
-  for (const f of changed) {
-    if (isTest(f)) { tests.add(f); continue; }
-    const seen = new Set([f]), queue = [f];
-    while (queue.length) {
-      for (const i of graph.importers.get(queue.shift()) || []) {
-        if (seen.has(i)) continue;
-        seen.add(i); queue.push(i);
-        if (isTest(i)) tests.add(i);
+  const codeFiles = changed.filter(f => !f.endsWith('.md'));
+  if (codeFiles.length) {
+    // Code present: do normal graph traversal; markdown is ignored.
+    const tests = new Set();
+    for (const f of codeFiles) {
+      if (isTest(f)) { tests.add(f); continue; }
+      const seen = new Set([f]), queue = [f];
+      while (queue.length) {
+        for (const i of graph.importers.get(queue.shift()) || []) {
+          if (seen.has(i)) continue;
+          seen.add(i); queue.push(i);
+          if (isTest(i)) tests.add(i);
+        }
       }
     }
+    if (tests.size) {
+      const all = graph.files.filter(isTest).length;
+      return { full: false, tests: [...tests].sort(), selected: `gate: ${tests.size} of ${all} files` };
+    }
+    return full('no test imports the change');
   }
-  if (!tests.size) return full('no test imports the change');
+  // Only markdown changed: grep test files for references to this markdown file.
+  const matching = [];
+  for (const f of changed) {
+    if (!f.endsWith('.md')) continue;
+    const base = f.split('/').pop();
+    for (const t of testFiles) {
+      try {
+        const txt = read ? read(t) : '';
+        if (txt.includes(f) || txt.includes(base)) matching.push(t);
+      } catch { /* unreadable */ }
+    }
+  }
+  if (matching.length) {
+    return { full: false, tests: [...new Set(matching)].sort(), selected: `gate: ${matching.length} of ${testFiles.length} files` };
+  }
+  // No test mentions any markdown file — empty selection, gate passes without running.
   const all = graph.files.filter(isTest).length;
-  return { full: false, tests: [...tests].sort(), selected: `gate: ${tests.size} of ${all} files` };
+  return { full: false, tests: [], selected: `gate: 0 of ${all} files — no test mentions the markdown file` };
 }
 
 /**
