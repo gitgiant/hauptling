@@ -1,5 +1,12 @@
 # PRD: Hauptling agent delegator
 
+## Old worker images pruned (2026-12-04)
+
+- `hauptling image` removes worker hash tags beyond the newest three by Docker creation time.
+- Always retain `latest`, the just resolved current image, and images used by running or stopped containers.
+- Docker cleanup failures are logged and skipped; image build success is unaffected. The command prints `removed N old worker images`.
+- Tests use a fake Docker adapter; no real Docker calls are made by tests.
+
 ## decision_calls.state migration (2026-12-04)
 
 - **Decided while building:** migrate pre-existing `decision_calls` tables by adding nullable `state TEXT`, matching the current schema; preserve existing rows unchanged.
