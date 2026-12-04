@@ -214,6 +214,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   bound();
   await recovery;
   setInterval(() => core.poll().catch(e => log(`poll: ${e.message}`)), 60e3).unref();
+  core.startUsageRefreshTimer();
   setInterval(() => { try { hub.tick(); } catch (e) { log(`hub tick: ${e.message}`); } }, 30e3).unref();
   core.tests.pump().catch(e => log(`test pump: ${e.message}`));
   local?.start();

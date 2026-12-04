@@ -18,7 +18,7 @@ export const PROBE = {
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
 /** Claude's "Nov 27, 10:40am (UTC)" (date optional, no year) → ISO of the next such time; null if not UTC or unreadable. */
-export function claudeReset(text, now = Date.now(), slack = 3600e3) {
+export function claudeReset(text, now = Date.now(), slack = 10 * 60e3) {
   const m = /^(?:([A-Za-z]{3})[a-z]* (\d{1,2})(?:, (\d{4}))?(?:,| at) )?(\d{1,2})(?::(\d\d))?\s*([ap]m) \((?:UTC|Etc\/UTC)\)/i.exec(String(text).trim());
   if (!m) return null;
   const [, mon, day, year, h, min = '0', ap] = m;
@@ -27,6 +27,7 @@ export function claudeReset(text, now = Date.now(), slack = 3600e3) {
   if (!mon) {
     let t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hour, Number(min));
     if (t < now - slack) t += 86400e3;
+    else if (t < now) t = now;
     return new Date(t).toISOString();
   }
   const month = MONTHS.indexOf(mon.toLowerCase());

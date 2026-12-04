@@ -1623,6 +1623,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         return { ...a, ...agentRow(a.id), auto: a.auto };
       });
       if (!next) {
+        if (await refreshBeforeQuotaWait(d)) continue;
         if (await giveWay(d, hubGpu, rescore)) continue;
         announceHeadroom(d);
         return started;
@@ -1631,6 +1632,20 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (next.remote) { log(`placed ${next.id} on ${next.remote}`); continue; }
       tracked(next, () => (next.unpark ? unparkLaunch(next) : launch(next)));
     }
+  }
+
+  let quotaWaitRefreshAt = 0;
+  async function refreshBeforeQuotaWait(delegator) {
+    const nowMs = Date.now();
+    if (nowMs - quotaWaitRefreshAt < REFRESH_GAP_MS) return false;
+    const queuedRows = db.prepare(`SELECT * FROM agents WHERE delegator = ? AND ${A.sql.queued()} AND host = 'hub' ORDER BY ${A.sql.queueOrder()}`).all(delegator);
+    const heldForUsage = queuedRows.some(a => headroomGated(a)
+      ? Boolean(headroomNote(a)) || exhausted(a.vendor, a.model)
+      : a.vendor !== 'local' && billingFor(a.vendor, a.model) !== 'api' && exhausted(a.vendor, a.model));
+    if (!heldForUsage) return false;
+    quotaWaitRefreshAt = nowMs;
+    await refreshAllUsage({ wakeQueue: false }).catch(e => { if (e.status !== 429) log(`usage before quota wait: ${e.message}`); });
+    return true;
   }
 
   // ---------- usage (phase 4b) ----------
@@ -1671,6 +1686,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return spendLine({ usage, start: a.usage_start ? JSON.parse(a.usage_start) : null, now: windowSnapshot(db, a.vendor, a.model), rounds });
   }
   const live = (at) => !at || Date.parse(at) > Date.now();
+  const hostUsageMatches = (vendor) => {
+    const id = host.usageAccountId?.(null, vendor);
+    return Boolean(id && slots().some(slot => host.usageAccountId?.(slot, vendor) === id));
+  };
   /** One account per vendor across slots and hosts: take the newest reading of each window. */
   function allReadings() {
     const latest = new Map();
@@ -1684,6 +1703,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       }
     };
     for (const r of db.prepare('SELECT vendor, window, used_pct, resets_at, at, slot FROM slot_usage ORDER BY slot').all()) add(r);
+    // Host CLI readings count against routing only when its credential identifies the same vendor account.
+    for (const vendor of ['claude', 'codex', 'agy']) {
+      if (!hostUsageMatches(vendor)) continue;
+      for (const r of db.prepare('SELECT vendor, window, used_pct, resets_at, at FROM host_usage WHERE vendor = ?').all(vendor)) add({ ...r, host: 'hub' });
+    }
     if (hub && !satellite) {
       for (const { name, capabilities } of db.prepare('SELECT name, capabilities FROM hosts WHERE key_hash IS NOT NULL AND capabilities IS NOT NULL ORDER BY name').all()) {
         const limits = JSON.parse(capabilities)?.usage;
@@ -1695,7 +1719,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         }
       }
     }
-    return [...latest.values()].map(r => r.reading);
+    const values = [...latest.values()];
+    // A satellite can still advertise an old quota notice after the hub has observed a reset.
+    return values.filter(({ reading: q }) => {
+      const pool = q.window === '3p-quota' ? '3p' : q.window === 'quota' ? '' : null;
+      if (pool == null) return true;
+      const windows = values.filter(({ reading: r }) => r.vendor === q.vendor && windowPool(r.window) === pool && r.window !== 'quota' && r.window !== '3p-quota');
+      return !windows.length || windows.some(w => w.at <= Date.parse(q.at)) || windows.some(w => w.reading.used_pct >= 100);
+    }).map(r => r.reading);
   }
   const readings = (vendor) => allReadings().filter(r => r.vendor === vendor);
   /** The windows `model` draws from (agy's Claude/GPT models have their own) at `pct` or more that haven't reset yet. */
@@ -2346,6 +2377,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       // Only the windows the delegator's own model draws from (agy's Claude/GPT models have their own).
       if (l.used_pct >= HANDOFF_PCT && windowPool(l.window) === poolOf(vendor, u.model)) handoffDue(vendor, l);
     }
+    clearQuotaNotices(vendor, u.limits);
     return u;
   }
 
@@ -2533,9 +2565,30 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       toast(a?.id ?? null, { title: `${vendor} usage ${Math.round(l.used_pct)}%`, body: text, choices: [], links: null, dashboard: `${publicUrl}/#usage` });
       log(`usage-high ${text}`);
     }
+    clearQuotaNotices(vendor, limits);
     if (limits.length) {
       armUsageReset();
       checkUnusedHeadroom();
+    }
+  }
+
+  /** A fresh complete pool reading below 100% supersedes an older screen quota notice. */
+  function clearQuotaNotices(vendor, limits) {
+    for (const pool of new Set(limits.map(l => windowPool(l.window)))) {
+      const windows = limits.filter(l => windowPool(l.window) === pool);
+      if (!windows.length || windows.some(l => Number(l.used_pct) >= 100)) continue;
+      const quota = pool ? `${pool}-quota` : 'quota';
+      const notices = db.prepare('SELECT slot, at FROM slot_usage WHERE vendor = ? AND window = ?').all(vendor, quota);
+      for (const notice of notices) {
+        const newer = windows.every(l => {
+          const rows = db.prepare('SELECT at, used_pct FROM slot_usage WHERE vendor = ? AND window = ?').all(vendor, l.window);
+          if (hostUsageMatches(vendor)) rows.push(...db.prepare('SELECT at, used_pct FROM host_usage WHERE vendor = ? AND window = ?').all(vendor, l.window));
+          const s = rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
+          return s && Number(s.used_pct) < 100 && Date.parse(s.at) > Date.parse(notice.at);
+        });
+        if (newer) db.prepare('DELETE FROM slot_usage WHERE slot = ? AND vendor = ? AND window = ? AND at = ?')
+          .run(notice.slot, vendor, quota, notice.at);
+      }
     }
   }
 
@@ -2730,11 +2783,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   /** One vendor: the first signed-in slot nobody else is using, its CLI asked once, the windows stored on that slot. */
-  async function refreshVendor(vendor, timeoutMs) {
+  async function refreshVendor(vendor, timeoutMs, { wakeQueue = true } = {}) {
     const skipped = (note) => ({ vendor, status: 'skipped', note });
     // A running Codex worker's session log is free to read, whether or not a slot is free to ask.
     if (vendor === 'codex') await refreshUsage({ force: true });
     if (getKey(vendor) && !getBudget(vendor) && !getUpTo(vendor)) return skipped('billed on an API key: no plan windows');
+    const hostReading = hostUsageMatches(vendor) ? db.prepare('SELECT MAX(at) at FROM host_usage WHERE vendor = ?').get(vendor)?.at : null;
+    if (hostReading && Date.now() - Date.parse(hostReading) < 15 * 60e3) {
+      return { vendor, status: 'skipped', note: 'host usage reading is fresh', source: 'host' };
+    }
     const signed = await host.signedIn(slots(), vendor);
     if (!signed.length) return skipped('not signed in on any slot');
     let why = null;
@@ -2748,7 +2805,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         probe = Promise.resolve(host.usageProbe(slot, vendor, { timeoutMs }));
       } catch (e) { release(); throw e; }
       // The slot stays held until the CLI has really ended, even when we stop waiting for it.
-      probe.finally(() => { release(); later('start queued after a usage refresh', startAll); }).catch(() => {});
+      probe.finally(() => {
+        release();
+        if (wakeQueue) later('start queued after a usage refresh', startAll);
+      }).catch(() => {});
       let timer;
       const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error(`timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs); });
       const limits = parseProbe(vendor, await Promise.race([probe, late]).finally(() => clearTimeout(timer)));
@@ -2847,11 +2907,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const lastRefresh = (vendor) => refreshed.get(vendor) || null;
   const refreshing = new Map();
   /** The Usage page and the reset timer share an in-flight probe for a vendor. */
-  function refreshReading(vendor, timeoutMs) {
+  function refreshReading(vendor, timeoutMs, { wakeQueue = true } = {}) {
     if (!refreshing.has(vendor)) {
       const probe = (async () => {
         let r;
-        try { r = await refreshVendor(vendor, timeoutMs); }
+        try { r = await refreshVendor(vendor, timeoutMs, { wakeQueue }); }
         catch (e) { r = { vendor, status: 'failed', note: shortError(e.message) }; log(`usage refresh ${vendor}: ${r.note}`); }
         refreshed.set(vendor, { status: r.status, note: r.note || null, at: now() });
         return r;
@@ -2861,12 +2921,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return refreshing.get(vendor);
   }
   /** Asks every vendor for its current 5h/week usage, in parallel; at most once per `REFRESH_GAP_MS`. */
-  async function refreshAllUsage({ timeoutMs = REFRESH_TIMEOUT_MS } = {}) {
+  async function refreshAllUsage({ timeoutMs = REFRESH_TIMEOUT_MS, wakeQueue = true } = {}) {
     const wait = Math.ceil((refreshedAt + REFRESH_GAP_MS - Date.now()) / 1000);
     if (wait > 0) throw Object.assign(new Error(`Usage was just refreshed; try again in ${wait} s`), { status: 429 });
     refreshedAt = Date.now();
-    const vendors = await Promise.all(['claude', 'codex', 'agy'].map(v => refreshReading(v, timeoutMs)));
+    const vendors = await Promise.all(['claude', 'codex', 'agy'].map(v => refreshReading(v, timeoutMs, { wakeQueue })));
     return { vendors };
+  }
+
+  let usageRefreshTimer = null;
+  function startUsageRefreshTimer({ setIntervalFn = setInterval } = {}) {
+    if (usageRefreshTimer) return usageRefreshTimer;
+    usageRefreshTimer = setIntervalFn(() => {
+      return refreshAllUsage().catch(e => { if (e.status !== 429) log(`scheduled usage refresh: ${e.message}`); });
+    }, 15 * 60e3);
+    usageRefreshTimer.unref?.();
+    return usageRefreshTimer;
   }
 
   async function cloneWorker(a, { restart = false } = {}) {
@@ -8260,5 +8330,5 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   if (satellite) tests.sync();
 
-  return { call, placements, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };
+  return { call, placements, tests, goals: goalEngine, authenticate, emit, clone, goalPanel: goalEngine.panel, planPanel, vendorOff, keyOut, reconcile, ceiling, command, startAll, freeSlots, headroomNote, resetWaitInfo, blockerNote, planWaits, mapPanel, spend, repoCosts, hostCounts, poll, watch, startQueued, startUsageRefreshTimer, bus, askForPage, answer, recover, refreshUsage, refreshAllUsage, usageSummary, lastRefresh, holdSignin, recordUsage, budgetState, billingFor, rotateDue, rotateWorker, localWatch, escalate, matchProposals, reportMergeLabels, calibrateNightly, publicUrl };
 }
