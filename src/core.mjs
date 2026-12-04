@@ -6100,6 +6100,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const how = (c) => (c.head !== 'pass' ? 'fails on the head' : c.zero ? 'ran zero tests: proves nothing' : c.start === 'pass' ? 'passes on the start point too: proves nothing' : c.start === 'fail' ? 'fails on the start point, passes on the head: proves the change' : 'not run on the start point');
       parts.push(`## The task's checks (the planner's tests for it)\n${cr.checks.map(c => `- \`${c.argv.join(' ')}\`: ${how(c)}`).join('\n')}${cr.checks_changed?.length ? `\nCheck files the implementer changed (were they weakened?): ${cr.checks_changed.join(', ')}` : ''}${cr.checks_error ? `\n(${cr.checks_error})` : ''}`);
     }
+    parts.push(`## Acceptance coverage\nMap every explicit acceptance requirement to a behavior test. For replay storage limits, name and verify all three cases: replay enabled stores input, opt-out stores no input, and overflow evicts records beyond the cap.`);
     parts.push(`## Debug leftovers added by the diff\n${hits.length ? hits.slice(0, 20).join('\n') + (hits.length > 20 ? `\n… and ${hits.length - 20} more` : '') : 'none'}`);
     const files = await clone.files(r, range).catch(() => []);
     if (codegraph.enabled(cfg) && host.workerExec && files.length) {
