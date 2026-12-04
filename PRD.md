@@ -1682,3 +1682,8 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 
 - **Decided while building:** When `.hauptling/decisions.md` conflicts during rebase, the generated brief tells the rebaser to combine independent notes from both sides, remove duplicates, and ask for help if notes contradict. Choosing a whole side can silently discard the other task's intent.
 - **Check:** `test/rebasebrief.test.mjs` asserts the generated brief includes this instruction.
+
+## Importable servers in worker tests (2026-12-04)
+
+- **Decided while building:** When a script owns both an HTTP handler and process startup, worker guidance requires making its server importable and testing the real handler with HTTP requests instead of copying serving logic into a fixture.
+- **Check:** `test/core.test.mjs` asserts the shared implementation brief includes this rule with gate enabled and disabled.
