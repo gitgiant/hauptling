@@ -116,6 +116,13 @@ test('rotation: easy work goes to a local worker first while its endpoint can ta
   assert.match(listText(l), new RegExp(`up\\s+worker: ${a.id}[\\s\\S]*tier 1`));
 });
 
+test('the local implementation brief asks for acceptance tests as each changed path lands', async () => {
+  const { host, row, easy } = await setup();
+  const a = await easy('# Review handling\nUpdate the fix-up and hand-off paths.');
+  const brief = await waitFor(() => host.briefs.get(`${row(a.id).dir}/.hauptling/brief.md`), 'local implementation brief');
+  assert.match(brief, /Add and run a new acceptance test as each changed behaviour path lands/);
+});
+
 test('one local worker per endpoint: a second easy task goes to the paid rotation; an explicit one queues', async () => {
   const { core, d, row, easy, db } = await setup();
   const a = await easy();

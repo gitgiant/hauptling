@@ -22,7 +22,7 @@ import { detectAgyPlan, difficultyTier, findUnusedHeadroom, formatCountdown, for
 import { parseProbe, shortError } from './usage-refresh.mjs';
 import { dashToken } from './dashboard.mjs';
 import { checkKeys } from './terminal.mjs';
-import { mainRedNote, mainRunOutcome } from './affected.mjs';
+import { isTest, mainRedNote, mainRunOutcome } from './affected.mjs';
 import { SESSION_RE } from './delegators.mjs';
 import { WORKER_MIN_CTX, withLocalVendor, workerLocalEnv } from './local.mjs';
 import { localRelevantContext } from './pi/brief-context.mjs';
@@ -963,7 +963,7 @@ Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch}; do not push.
-- Write new tests for new or changed behaviour (updating old assertions is not enough), and run the tests for what you change. ${delegatorRow(a.delegator)?.gate ? 'Not the whole suite: your report runs it, and a failure comes back to you as a message.' : ''}
+- Add and run a new acceptance test as each changed behaviour path lands. Assertion edits alone do not count. ${delegatorRow(a.delegator)?.gate ? 'Run focused tests; your report runs the full suite and sends you failures.' : ''}
 - When adding a parallel helper or branch, compare it with sibling functions in this file for auth, cleanup/finally, error handling, and recording.
 - When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.${a.codegraph ? `
 - This clone has a CodeGraph index: use \`mcp__codegraph__codegraph_explore\` for definitions, callers, and blast radius before grepping or reading whole files.` : ''}
@@ -6184,9 +6184,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const how = (c) => (c.head !== 'pass' ? 'fails on the head' : c.zero ? 'ran zero tests: proves nothing' : c.start === 'pass' ? 'passes on the start point too: proves nothing' : c.start === 'fail' ? 'fails on the start point, passes on the head: proves the change' : 'not run on the start point');
       parts.push(`## The task's checks (the planner's tests for it)\n${cr.checks.map(c => `- \`${c.argv.join(' ')}\`: ${how(c)}`).join('\n')}${cr.checks_changed?.length ? `\nCheck files the implementer changed (were they weakened?): ${cr.checks_changed.join(', ')}` : ''}${cr.checks_error ? `\n(${cr.checks_error})` : ''}`);
     }
-    parts.push(`## Acceptance coverage\nMap every explicit acceptance requirement to a behavior test. For replay storage limits, name and verify all three cases: replay enabled stores input, opt-out stores no input, and overflow evicts records beyond the cap.`);
-    parts.push(`## Debug leftovers added by the diff\n${hits.length ? hits.slice(0, 20).join('\n') + (hits.length > 20 ? `\n… and ${hits.length - 20} more` : '') : 'none'}`);
     const files = await clone.files(r, range).catch(() => []);
+    const perPathTests = /\b(?:add|write|include)\s+(?:[\w-]+\s+){0,4}tests?\s+for\s+(?:each|both)\b[^\n.!?]{0,80}\b(?:paths?|branches?)\b/i;
+    const missingPerPathTests = a && perPathTests.test(a.brief) && files.length && !files.some(isTest);
+    parts.push(`## Acceptance coverage\nMap every explicit acceptance requirement to a behavior test. For replay storage limits, name and verify all three cases: replay enabled stores input, opt-out stores no input, and overflow evicts records beyond the cap.${missingPerPathTests ? '\nThe brief requests tests for each path. No changed file matches *.test.{mjs,js,cjs}. Verify coverage for each path.' : ''}`);
+    parts.push(`## Debug leftovers added by the diff\n${hits.length ? hits.slice(0, 20).join('\n') + (hits.length > 20 ? `\n… and ${hits.length - 20} more` : '') : 'none'}`);
     if (codegraph.enabled(cfg) && host.workerExec && files.length) {
       const seen = [];
       for (const f of files.slice(0, 5)) {
