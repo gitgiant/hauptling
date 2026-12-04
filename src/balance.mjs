@@ -1,5 +1,5 @@
 import { bareWindow, noReset, poolOf, THIRD_PARTY, windowLabel, windowPool } from './usage.mjs';
-import { enabledVendors, isDisabled, maxTier } from './models.mjs';
+import { clampVendorTier, enabledVendors, hasVendorPrefer, isDisabled, isLocalPrefer, maxTier } from './models.mjs';
 import { DEFAULT_HARD, DEFAULT_RESERVE } from './settings.mjs';
 
 /**
@@ -264,7 +264,7 @@ export function modelForVendor(cfg, vendor, {
   const all = (cfg?.vendors?.[vendor]?.models || []).filter(m => poolOf(vendor, m.id) === pool);
   let list = all.filter(m => (!hard || hardAllowed(hardList, vendor, m.id)) && (!excludeModel || m.id !== excludeModel));
   if (!allowTier) {
-    const cap = maxTier(cfg);
+    const cap = maxTier(cfg, vendor);
     list = list.filter(m => m.tier <= cap);
   }
   if (!list.length) return null;
@@ -292,22 +292,18 @@ export function modelForVendor(cfg, vendor, {
   return list[0];
 }
 
-/** The tier a difficulty's rule gives (capped by `prefer` unless `allowTier`), or null when there is no rule. */
+/** The requested tier. When vendor caps are configured, ranking applies them after local routing. */
 export function difficultyTier(cfg, { difficulty = 'normal', allowTier = false } = {}) {
   const ruled = cfg?.rules?.[difficulty];
   if (ruled == null) return null;
-  return allowTier ? ruled : Math.min(ruled, maxTier(cfg));
+  return allowTier || (hasVendorPrefer(cfg) && !isLocalPrefer(cfg)) ? ruled : Math.min(ruled, maxTier(cfg));
 }
 
 /** Needed tier for a spawn's mode + difficulty (capped by `prefer` unless `allowTier`). */
 export function neededTier(cfg, { mode = 'suggest', difficulty = 'normal', allowTier = false, tier = null } = {}) {
   if (tier != null) return tier;
   if (mode === 'cheapest') return 1;
-  if (mode === 'rule') {
-    const ruled = cfg?.rules?.[difficulty];
-    if (ruled == null) return null;
-    return allowTier ? ruled : Math.min(ruled, maxTier(cfg));
-  }
+  if (mode === 'rule') return difficultyTier(cfg, { difficulty, allowTier });
   return null;
 }
 
@@ -400,7 +396,7 @@ export function rankVendors({
   localDownOverflow = false,
   localAllowed = true,
 } = {}) {
-  const tier = wantTier ?? pin?.tier ?? neededTier(cfg, { mode, difficulty, allowTier });
+  let tier = wantTier ?? pin?.tier ?? neededTier(cfg, { mode, difficulty, allowTier });
   const hard = wantHard != null ? Boolean(wantHard) : (difficulty === 'hard' || (tier != null && tier >= 3));
   const hardList = hardListOf(settings);
   const excluded = new Set(exclude || []);
@@ -440,7 +436,10 @@ export function rankVendors({
     return { ...res, scoresText: formatScores(res) };
   }
 
-  const enabled = enabledVendors(cfg).filter(v => !excluded.has(v) && (!onlySet || onlySet.has(v)));
+  const capped = !allowTier && hasVendorPrefer(cfg);
+  if (capped && tier != null) tier = clampVendorTier(cfg, tier);
+  const enabled = enabledVendors(cfg).filter(v => !excluded.has(v) && (!onlySet || onlySet.has(v))
+    && (!capped || tier == null || maxTier(cfg, v) >= tier));
   const order = Array.isArray(tieOrder) && tieOrder.length ? tieOrder : enabled;
   const tieRank = (v) => { const i = order.indexOf(v); return i < 0 ? order.length + enabled.indexOf(v) : i; };
 
@@ -466,8 +465,10 @@ export function rankVendors({
     }
   }
 
-  const pinBillEarly = pin?.vendor ? billing(pin.vendor, pin.model) : null;
-  const pinEst = pin?.vendor && !ignoreFit && !forceVendor && pinBillEarly === 'plan'
+  const pinTier = cfg.vendors[pin?.vendor]?.models?.find(m => m.id === pin.model)?.tier ?? pin?.tier;
+  const keepPin = pin?.vendor && (!capped || !(pinTier > maxTier(cfg, pin.vendor)));
+  const pinBillEarly = keepPin ? billing(pin.vendor, pin.model) : null;
+  const pinEst = keepPin && !ignoreFit && !forceVendor && pinBillEarly === 'plan'
     ? estimateTaskCost(history, { vendor: pin.vendor, model: pin.model, difficulty })
     : null;
   // Escalations track the earliest reset; reserve waits and history enable fits-until-reset.
@@ -543,7 +544,7 @@ export function rankVendors({
   };
 
   // Pinned paid vendor.
-  if (pin?.vendor) {
+  if (keepPin) {
     const pinPool = poolOf(pin.vendor, pin.model);
     const pinBill = pinBillEarly;
     const pinRefused = Boolean(refused(pin.vendor, pin.model));

@@ -701,6 +701,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       const sv = bySummary.get(vendor);
       return {
         vendor,
+        vendorPrefer: sv?.vendorPrefer ?? null,
         enabled: !core.vendorOff(vendor), // off: no new workers (PRD "Disabling a vendor")
         plan: sv?.plan || null,
         reserve: sv?.reserve ?? null,

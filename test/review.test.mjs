@@ -374,6 +374,11 @@ test('balanced prefer: a tier-2 implementer gets a tier-2 reviewer', async () =>
   assert.deepEqual(await reviewerFor({ model: 'sonnet-5-5' }, { prefer: 'balanced' }), ['codex', 'gpt-6.2-sol'], 'tier 2 implementer → tier 2 when prefer=balanced');
 });
 
+test('reviewer selection skips lower vendor caps and clamps when every cap is lower', async () => {
+  const caps = { claude: 'cheap', codex: 'cheap', agy: 'balanced' };
+  assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, { vendorPrefer: caps }), ['agy', 'claude-sonnet-5-5-medium']);
+});
+
 test('prefer cap: no reviewer exceeds the prefer tier', async () => {
   assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, { prefer: 'cheap' }), ['codex', 'gpt-6-luna'], 'tier 3 implementer → tier 1 when prefer=cheap');
   assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, { prefer: 'balanced' }), ['codex', 'gpt-6.2-sol'], 'tier 3 implementer → tier 2 when prefer=balanced');

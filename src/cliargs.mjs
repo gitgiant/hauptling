@@ -22,6 +22,7 @@ export function onOff(value, flag = 'approve-amendments') {
 export function cliArgs(cmd, argv) {
   let bool = BARE_HOST.includes(cmd) ? [...BOOL, 'host'] : BOOL;
   if (cmd === 'spawn') bool = bool.filter(k => k !== 'check');
+  if (cmd === 'models') bool = [...bool, 'clear'];
   // `goal set ID --approve-amendments on|off` takes a value; on `goal start` it is a switch.
   if (cmd === 'goal' && argv.find(a => !a.startsWith('--')) === 'set') bool = bool.filter(k => k !== 'approve-amendments');
   return parseArgs(argv, { repeat: REPEAT, bool });
