@@ -3,6 +3,8 @@
 target=/bin/bash
 name=${0##*/}
 [ "$name" = sh ] && target=/bin/sh
+# Only guard commands inside worker containers; test and job containers have no worker broker env.
+[ -n "${HAUPTLING_AGENT:-}" ] && [ -n "${HAUPTLING_TOKEN:-}" ] && [ -n "${HAUPTLING_BROKER:-}" ] || exec "$target" "$@"
 cmd=
 want=0
 for arg do
