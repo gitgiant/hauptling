@@ -55,6 +55,8 @@ const goalTasks = [
   ['docs', [], 'killed', 'claude', 'old', { kind: 'failed', label: 'killed', since: ago(15) }, { retries: 1 }],
 ];
 goalTasks.forEach(([task, , st, vendor], i) => agents.push({ ...agent(10 + i, 'g_4b1c2e', 'example/shop'), vendor, state: st, ended: st === 'merged', title: `Task ${task}` }));
+agents.unshift({ ...agent(14, 'improve', '/home/me/hauptling'), title: 'Improve: show approved workers on the board', state: 'working', headline: 'Inspecting dashboard group rendering' });
+delegators.push({ id: 'improve', repo: 'Improve', kind: 'improve', session: null });
 const goalTask = ([task, dependsOn, st, vendor, host, activity, extra], i) => ({
   task, agent: agents[10 + i].id, state: st, dependsOn, covers: [`R${i + 1}`],
   vendor, host, activity, pr: extra.pr ?? null, ...(extra.prNumber ? { prNumber: extra.prNumber } : {}),

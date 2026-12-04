@@ -1011,13 +1011,13 @@ function renderBoard(b) {
       : (shut ? 'Show the cards' : 'Hide the cards (keep the status dots)');
     out.push(h('div', { class: `group${shut ? ' shut' : ''}`, 'data-key': key },
       h('h2', {}, h('button', { class: 'gtoggle', type: 'button', 'aria-expanded': String(!shut), title: toggleTitle, onclick: () => toggleGroup(key) },
-        h('span', { class: 'caret', 'aria-hidden': 'true', text: '▾' }), h('span', { class: 'mono', text: repo || 'No repo' }), ' · ', h('span', { class: 'mono', text: d }), shut && !idle ? h('span', { class: 'count', text: ` (${list.length})` }) : null),
-      delegator ? h('span', { class: 'count', title: delegator.auto_max_agents ? '3 workers per joined host' : 'Fixed worker cap', text: `max ${delegator.effective_max_agents}${delegator.auto_max_agents ? ' (3 per host)' : ''}` }) : null,
-      mergeToggle(d, delegator, 'gate'),
-      mergeToggle(d, delegator, 'review'),
-      mergeToggle(d, delegator, 'automerge'),
-      mergeToggle(d, delegator, 'rules'),
-      delegator?.kind === 'goal' ? null : terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
+        h('span', { class: 'caret', 'aria-hidden': 'true', text: '▾' }), h('span', { class: 'mono', text: delegator?.kind === 'improve' ? 'Improve' : repo || 'No repo' }), delegator?.kind === 'improve' ? null : [' · ', h('span', { class: 'mono', text: d })], shut && !idle ? h('span', { class: 'count', text: ` (${list.length})` }) : null),
+      delegator?.kind === 'improve' ? null : delegator ? h('span', { class: 'count', title: delegator.auto_max_agents ? '3 workers per joined host' : 'Fixed worker cap', text: `max ${delegator.effective_max_agents}${delegator.auto_max_agents ? ' (3 per host)' : ''}` }) : null,
+      delegator?.kind === 'improve' ? null : mergeToggle(d, delegator, 'gate'),
+      delegator?.kind === 'improve' ? null : mergeToggle(d, delegator, 'review'),
+      delegator?.kind === 'improve' ? null : mergeToggle(d, delegator, 'automerge'),
+      delegator?.kind === 'improve' ? null : mergeToggle(d, delegator, 'rules'),
+      delegator?.kind === 'goal' || delegator?.kind === 'improve' ? null : terminalButton(h, delegator, { selected: delegatorView(state.board, state.selected)?.d?.id === d, onclick: () => select(`${DLG}${d}`) })),
       // A goal's panel: state, blocks, budget, planner, task graph and controls (PRD "Software Factory" part 4).
       delegator?.kind === 'goal' && b.goals?.find(x => x.id === d) && !shut ? goalPanel(h, b.goals.find(x => x.id === d), { act, select, selected: state.selected }) : null,
       // An interactive delegator's unfinished plans: task graph, tasks and controls.
