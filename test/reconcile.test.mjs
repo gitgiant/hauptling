@@ -569,3 +569,53 @@ test('no [stuck] for the real reset-wait, paused-endpoint and busy-endpoint stri
     assert.equal(row.noStuck, !quiet, blocker);
   }
 });
+
+// PRD "Stuck timer from gate start": parked awaiting a gate should measure from the gate's actual state change.
+test('parked awaiting a gate: running gate uses claimed_at, not created_at', async () => {
+  // Gate queued long ago (160 min) but started running only 2 min ago → no [stuck].
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const gateCreatedAt = new Date(now - 160 * MIN); // 160 min ago
+  const gateClaimedAt = new Date(now - 2 * MIN); // 2 min ago
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p1', 'd1', 'claude', 'm', 'r', 'main', 'hl/p1', 'b', 't', 'done', 'abc123', '/hl/work/p1', 'none', 'tok', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')`).run();
+
+  const gateOf = (id, sha) => (id === 'p1' && sha === 'abc123') ? { state: 'running', created_at: gateCreatedAt.toISOString(), claimed_at: gateClaimedAt.toISOString(), id: 'g1' } : null;
+  const emitted = [];
+  const rec = createReconciler({
+    db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
+    agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
+    busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [],
+    blocker: () => null, heldMerge: () => null, gateOf, gatePending: () => true, delegatorRow: () => ({ gate: 1, automerge: 1 }),
+    github: () => true, clone: { presence: async () => 'missing' },
+  });
+  await rec.reconcile(now);
+  const r2 = await rec.reconcile(now + 16 * MIN); // 15 min budget + 1 min; should NOT emit because claimed_at is recent
+  for (const x of r2.relaunched) await x.run();
+  assert.equal(emitted.length, 0, 'no [stuck]: running gate started only 2 min ago');
+});
+
+test('parked awaiting a gate: running gate past budget → [stuck]', async () => {
+  // Gate started 100 min ago, budget is 120 min → [stuck] after 20+1 min. Gate running budget (45 min) not yet exceeded.
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const gateCreatedAt = new Date(now - 100 * MIN);
+  const gateClaimedAt = new Date(now - 100 * MIN); // same as created_at (running for 100 min)
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p2', 'd1', 'claude', 'm', 'r', 'main', 'hl/p2', 'b', 't', 'done', 'def456', '/hl/work/p2', 'none', 'tok', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')`).run();
+
+  const gateOf = (id, sha) => (id === 'p2' && sha === 'def456') ? { state: 'running', created_at: gateCreatedAt.toISOString(), claimed_at: gateClaimedAt.toISOString(), id: 'g2' } : null;
+  const emitted = [];
+  const rec = createReconciler({
+    db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
+    agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
+    busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [],
+    blocker: () => null, heldMerge: () => null, gateOf, gatePending: () => true, delegatorRow: () => ({ gate: 1, automerge: 1 }),
+    github: () => true, clone: { presence: async () => 'missing' },
+  });
+  await rec.reconcile(now);
+  const r2 = await rec.reconcile(now + 21 * MIN); // 120 min budget passed since claimed_at (100 + 21 = 121)
+  for (const x of r2.relaunched) await x.run();
+  assert.equal(emitted.length, 2, 'both [stuck] fired: parked gate past 120 min + gate running past 45 min');
+  const causes = emitted.map(e => e[5]?.cause);
+  assert.ok(causes.includes('parked awaiting a gate'), 'parked awaiting a gate stuck emitted');
+  assert.ok(causes.includes('gate running'), 'gate running stuck emitted');
+});
