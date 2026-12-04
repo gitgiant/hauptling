@@ -11,6 +11,7 @@ import { qualityText } from '../src/triage.mjs';
 import { candidatesText } from '../src/candidates.mjs';
 import { toolSummary } from '../src/improve.mjs';
 import { REVIEW_SEVERITIES } from '../src/reviewbrief.mjs';
+import { parseSpawnBrief, spawnBriefOptions } from '../src/spawn-brief.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -349,23 +350,17 @@ async function main() {
     case 'spawn': {
       if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier N] [--effort N] [--gpu] [--test-writer [VENDOR]] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
       if (!args.brief) throw new Error('--brief FILE is required');
-      const briefText = readFileSync(args.brief, 'utf8');
+      const parsedBrief = parseSpawnBrief(readFileSync(args.brief, 'utf8'));
+      const briefOptions = spawnBriefOptions(parsedBrief, args);
+      const briefText = briefOptions.brief;
       const briefNote = briefWarning(briefText);
-      /** `--difficulty 1|2|3` → easy|normal|hard. */
-      const difficulty = args.difficulty == null ? null : { 1: 'easy', 2: 'normal', 3: 'hard' }[String(args.difficulty)] ?? args.difficulty;
-      const checks = (args.check || []).map((raw) => {
-        let argv;
-        try { argv = JSON.parse(raw); } catch (e) { throw new Error(`--check must be a JSON argv array: ${e.message}`); }
-        if (!Array.isArray(argv) || !argv.length || argv.some(x => typeof x !== 'string' || !x)) throw new Error('--check must be a non-empty JSON argv array of non-empty strings');
-        return argv;
-      });
       const r = await call('spawn', {
-        delegator: args.delegator, vendor: args.vendor, model: args.model, mode: args.mode, difficulty,
-        repo: args.repo && normalizeRepo(args.repo), base: args.base, title: args.title, allowTier: args.allowTier, effort: args.effort,
+        delegator: args.delegator, vendor: args.vendor, model: args.model, mode: briefOptions.mode, difficulty: briefOptions.difficulty,
+        repo: args.repo && normalizeRepo(args.repo), base: args.base, title: briefOptions.title, allowTier: args.allowTier, effort: args.effort,
         forceVendor: Boolean(args.forceVendor),
         testWriter: args.testWriter || args.testWriterModel ? { vendor: args.testWriterVendor, model: args.testWriterModel } : false,
-        brief: briefText, host: args.host, gpu: Boolean(args.gpu),
-        review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel, checks,
+        brief: briefText, paths: briefOptions.paths, host: args.host, gpu: Boolean(args.gpu),
+        review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel, checks: briefOptions.checks,
       });
       out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}${r.scores ? ` [${r.scores}]` : ''}${r.difficultyBy ? ` — difficulty ${r.difficulty} (decision model)` : ''}`);
       if (r.testWriter) out(`${r.testWriter.id} (${r.testWriter.vendor} ${r.testWriter.model}${bill(r.testWriter)}) ${r.testWriter.state}${r.testWriter.scores ? ` [${r.testWriter.scores}]` : ''} — writes spec tests first`);
