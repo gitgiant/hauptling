@@ -26,7 +26,7 @@ function fakeHost() {
   };
 }
 
-async function setup() {
+async function setup({ beforeMerge = () => {}, log } = {}) {
   const db = openDb(':memory:');
   const clones = tempClones();
   const merged = [];
@@ -37,23 +37,90 @@ async function setup() {
       const number = nextPr++;
       return { url: `https://github.com/${slug}/pull/${number}`, number };
     },
-    requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async (s, n) => merged.push(n),
+    requiredChecks: async () => [], prAutoMerge: async () => {},
+    prMerge: async (_slug, number) => { beforeMerge(); merged.push(number); },
     prView: async (_slug, number) => ({ state: merged.includes(number) ? 'MERGED' : 'OPEN', statusCheckRollup: [] }),
   };
-  const core = createCore({ db, host: fakeHost(), github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone });
+  const core = createCore({ db, host: fakeHost(), github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone, log });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   async function start() {
     const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
     await settle();
     const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
-    await core.call('report', { text: 'done' }, core.authenticate(row().token, 'ADMIN'));
-    await settle();
-    return { id, row };
+    const reportWork = async () => {
+      await core.call('report', { text: 'done' }, core.authenticate(row().token, 'ADMIN'));
+      await settle();
+    };
+    await reportWork();
+    return { id, row, reportWork };
   }
   const events = () => db.prepare('SELECT kind, text, data FROM events ORDER BY id').all();
   const fail = { status: 'fail', passed: 9, failed: 1, failures: [{ test_id: 'net › retries', loc: 'test/net.test.mjs:40', message: 'timeout' }] };
   return { db, core, clones, ...await start(), start, merged, events, fail };
 }
+
+async function passRerun(s, failure = s.fail) {
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { ...failure, sha: job.sha } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, status: 'pass', passed: 10, failed: 0 } });
+  await settle();
+  return job;
+}
+
+test('a flaky test counts once across two gated heads of the same PR', async () => {
+  let attempts = 0;
+  const s = await setup({ beforeMerge: () => { if (++attempts === 1) throw new Error('merge temporarily unavailable'); } });
+  const first = await passRerun(s);
+  assert.equal(s.row().state, 'working');
+  assert.equal(s.row().pr_number, 5);
+  s.clones.commit(s.id);
+  await s.reportWork();
+  const second = await passRerun(s);
+  assert.notEqual(second.sha, first.sha);
+  assert.deepEqual(s.merged, [5]);
+  assert.equal(s.events().filter(e => e.kind === 'flaky').length, 2);
+  const [row] = await s.core.call('flaky.list', {});
+  assert.equal(row.hits, 1);
+  assert.equal(row.recent, 1);
+  assert.equal(s.events().filter(e => e.kind === 'test-broken').length, 0);
+});
+
+test('a rerun that clears six failures records one suite-level flake', async () => {
+  const logs = [];
+  const s = await setup({ log: line => logs.push(line) });
+  // The failure total includes tests that the runner omitted from its details.
+  const failures = Array.from({ length: 5 }, (_, i) => ({ ...s.fail.failures[0], test_id: `case ${i + 1}` }));
+  await passRerun(s, { ...s.fail, failed: 6, failures });
+  assert.deepEqual(s.merged, [5]);
+  assert.deepEqual(await s.core.call('flaky.list', {}), []);
+  const events = s.events().filter(e => e.kind === 'flaky' || e.kind === 'test-broken');
+  assert.deepEqual(events.map(e => e.kind), ['flaky']);
+  assert.match(events[0].text, /PR #5: 6 test\(s\) failed.*suite-level flake/);
+  assert.equal(JSON.parse(events[0].data).suite, true);
+  assert.equal(logs.filter(line => line.includes(events[0].text)).length, 1);
+});
+
+test('distinct PRs alert once on the second flaky hit and mark the third known flaky', async () => {
+  const s = await setup();
+  const alerts = () => s.events().filter(e => e.kind === 'test-broken');
+  await passRerun(s);
+  assert.equal(alerts().length, 0);
+
+  await s.start();
+  await passRerun(s);
+  assert.deepEqual(alerts().map(e => e.text), ['net › retries: flaky on 2 PRs in 14 d; one fix task, not every implementer']);
+  const [second] = await s.core.call('flaky.list', {});
+  assert.equal(second.recent, 2);
+  assert.equal(second.known, false);
+
+  await s.start();
+  await passRerun(s);
+  assert.equal(alerts().length, 1);
+  const [third] = await s.core.call('flaky.list', {});
+  assert.equal(third.recent, 3);
+  assert.equal(third.known, true);
+});
 
 test('a failed gate job reruns its failing test files once; a pass there passes the gate and records the test as flaky', async () => {
   const s = await setup();
@@ -182,7 +249,7 @@ test('two distinct PRs with the same base failure wake the delegator once per re
   assert.equal((await s.core.call('flaky.list', {}))[0].base_recent, 2);
 });
 
-test('the second flaky hit wakes the delegator while the known-flaky label still requires three', async () => {
+test('a legacy timestamp-only hit counts toward the delegator alert', async () => {
   const s = await setup();
   const now = new Date().toISOString();
   s.db.prepare('INSERT INTO flaky (repo, test_id, hits, last_at) VALUES (?, ?, ?, ?)').run('gitgiant/demo', 'net › retries', JSON.stringify([now]), now);
@@ -190,7 +257,7 @@ test('the second flaky hit wakes the delegator while the known-flaky label still
   await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...s.fail } });
   const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
   await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, status: 'pass', passed: 10, failed: 0 } });
-  assert.match(s.events().find(e => e.kind === 'test-broken').text, /flaky 2 times in 14 d/);
+  assert.match(s.events().find(e => e.kind === 'test-broken').text, /flaky on 2 PRs in 14 d/);
   const [row] = await s.core.call('flaky.list', {});
   assert.equal(row.known, false);
   assert.equal(row.base_hits, 0);

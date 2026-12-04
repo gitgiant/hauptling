@@ -118,8 +118,8 @@ CREATE TABLE IF NOT EXISTS reviews (
   verdict TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', findings TEXT NOT NULL DEFAULT '[]', at TEXT NOT NULL, submitted_findings TEXT
 );
 CREATE INDEX IF NOT EXISTS reviews_agent ON reviews (agent, id);
--- Flaky tests (PRD "Software Factory" part 3): a gate test that failed, then passed when rerun. hits: JSON list of
--- ISO times (latest 20); "known flaky" = 3 or more in the last 14 days.
+-- Flaky tests (PRD "Software Factory" part 3): a gate test that failed, then passed when rerun. hits: latest 20
+-- {pr, at} objects or legacy ISO timestamps; "known flaky" = 3 or more in the last 14 days.
 CREATE TABLE IF NOT EXISTS flaky (
   repo TEXT NOT NULL, test_id TEXT NOT NULL, hits TEXT NOT NULL DEFAULT '[]', last_at TEXT NOT NULL,
   PRIMARY KEY (repo, test_id)
