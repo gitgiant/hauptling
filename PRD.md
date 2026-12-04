@@ -1661,3 +1661,9 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 - **Decided while building:** Before spawning an `Improve:` worker, recognize decision-routing or decision-failure proposals from their text and attach counts by outcome for the preceding 24 hours. The broker reads `local_calls` for `job = 'decision'`, which records fallback categories. `decision_calls` holds answers. Attach only aggregate counts from the configured Hauptling repo's broker, with a fixed output cap.
 - The brief requires evidence for the affected category and a partial report when the breakdown is missing, inconclusive, or outside the relevant interval. Workers need no host database access. Unrelated proposals keep their usual brief.
 - **Unverified live:** After a broker restart, check that a matching approval delivers the outcome summary or partial-report instruction in a local worker's prepared brief.
+
+## Preview regression tests use the actual handler (2026-12-04)
+
+- **Decided while building:** preview fixture regression tests must import and request the actual exported `createPreviewServer` from `scripts/dash-preview.mjs`; do not duplicate its route logic. Verify the assertion fails when production snapshot injection is removed.
+- **Built:** the preview CLI and tests share the exported server factory; dashboard preview improvement briefs require actual-handler HTTP assertions and the snapshot-injection failure check.
+- **Check:** `test/improve-judge.test.mjs` guards the generated instruction; preview route tests should request the exported server.
