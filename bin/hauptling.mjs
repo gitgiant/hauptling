@@ -1239,17 +1239,21 @@ async function stuckReport(call) {
  */
 export async function runHook(vendor, event, raw, call, { env = process.env, cwd = process.cwd(), onError = (m) => console.error(m) } = {}) {
   const { hookInput, hookOutput, sizeHint, pathGuard } = await import('../src/vendors.mjs');
-  const { guardCommand } = await import('../src/guard.mjs');
+  const { focusedTestCommand, guardCommand } = await import('../src/guard.mjs');
   const ev = event || raw?.hook_event_name;
   const input = hookInput(vendor, raw || {});
-  const commandGuard = (vendor === 'guard' || (vendor === 'claude' && ev === 'PreToolUse')) ? guardCommand(input.command, { cwd: input.cwd || cwd }) : null;
-  const commandBlock = vendor === 'claude' ? commandGuard?.reason : commandGuard;
+  const before = ev === 'GuardCommand' || ev === 'PreToolUse';
+  const toolUseId = raw?.tool_use_id;
+  const commandGuard = before && (vendor === 'guard' || vendor === 'claude') ? guardCommand(input.command, { cwd: input.cwd || cwd }) : null;
+  const commandBlock = commandGuard?.reason;
   const guard = pathGuard(vendor, ev, raw, { cwd });
   if (input.subagent) {
     return (commandBlock || guard) ? hookOutput(vendor, ev, { block: commandBlock || guard }) : null;
   }
   // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
-  const r = await call('hook', { vendor, event: ev, ...input, ...(commandGuard ? { guardRule: commandGuard.rule, guardReason: commandGuard.reason } : {}), ...(env.HAUPTLING_DELEGATOR_SESSION ? { tmux: env.HAUPTLING_DELEGATOR_SESSION } : {}) }).catch((e) => {
+  const testCommand = vendor === 'local' ? raw?.tool_input?.command : input.command;
+  const testStart = before && !guard && !commandGuard && toolUseId && focusedTestCommand(testCommand, input.cwd || cwd);
+  const r = await call('hook', { vendor, event: ev, ...input, ...(toolUseId ? { toolUseId } : {}), ...(testStart ? { testStart, cwd: input.cwd || cwd } : {}), ...(commandGuard ? { guardRule: commandGuard.rule, guardReason: commandGuard.reason } : {}), ...(env.HAUPTLING_DELEGATOR_SESSION ? { tmux: env.HAUPTLING_DELEGATOR_SESSION } : {}) }).catch((e) => {
     if (!guard && !commandGuard) throw e;
     onError(`hauptling hook: ${e.message}`);
     return {};

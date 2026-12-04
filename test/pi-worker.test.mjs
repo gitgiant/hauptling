@@ -256,6 +256,19 @@ test('pi bash guard blocks pushes and unscoped full-suite tests, while allowing 
   assert.equal(calls.length, 3, 'only allowed commands reach the hook');
 });
 
+test('pi forwards the focused Bash call and its matching result to the test recorder', async () => {
+  const { pi, fire } = fakePi();
+  const hooks = [];
+  hauptlingExtension(pi, { run: async (args, stdin) => { hooks.push([args[2], JSON.parse(stdin)]); return '{}'; } });
+  const tool = { toolName: 'bash', toolCallId: 'test-call', input: { command: 'node --test test/util.test.mjs' } };
+  await fire('tool_call', tool);
+  await fire('tool_result', { ...tool, content: [] });
+  assert.deepEqual(hooks.map(([event, raw]) => [event, raw.tool_use_id, raw.tool_input.command]), [
+    ['PreToolUse', 'test-call', tool.input.command],
+    ['PostToolUse', 'test-call', tool.input.command],
+  ]);
+});
+
 test('pi bash guard reads the test argv from the worker checkout and allows pytest selectors', async (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'hl-pi-pytest-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));

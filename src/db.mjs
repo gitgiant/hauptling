@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS tests (
   timeout_s INTEGER NOT NULL, round INTEGER NOT NULL, purpose TEXT NOT NULL DEFAULT 'agent',
   state TEXT NOT NULL, report TEXT, created_at TEXT NOT NULL, claimed_at TEXT, done_at TEXT
 );
+CREATE TABLE IF NOT EXISTS focused_test_runs (
+  agent TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (agent, sha)
+);
 -- Rate-limit windows per slot account and vendor (phase 4b); latest reading only.
 CREATE TABLE IF NOT EXISTS slot_usage (
   slot TEXT NOT NULL, vendor TEXT NOT NULL, window TEXT NOT NULL, used_pct REAL NOT NULL,

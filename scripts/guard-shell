@@ -10,8 +10,14 @@ for arg do
   case "$arg" in -c|-lc|-ic|-lic|-cl|-lci|-ilc) want=1;; esac
 done
 if [ -n "$cmd" ]; then
-  answer=$(printf '%s' "$cmd" | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(JSON.stringify({command:s})))' | hauptling hook guard GuardCommand 2>/dev/null)
+  answer=$(printf '%s' "$cmd" | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(JSON.stringify({command:s,tool_use_id:process.argv[1]})))' "$$" | hauptling hook guard GuardCommand 2>/dev/null)
   refused=$(printf '%s' "$answer" | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{try{let x=JSON.parse(s);if(x.block)process.stdout.write(x.block)}catch{}})')
   if [ -n "$refused" ]; then echo "$refused" >&2; exit 2; fi
+  if [ "$answer" = '{"trackTest":true}' ]; then
+    "$target" "$@"
+    status=$?
+    printf '{"tool_use_id":"%s"}' "$$" | hauptling hook guard GuardResult >/dev/null 2>&1
+    exit "$status"
+  fi
 fi
 exec "$target" "$@"
