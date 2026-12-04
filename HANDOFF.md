@@ -14,7 +14,9 @@
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`; discard main MCP edits, then sync.
 - Rebaser can fail locking `.git/config`; mail the implementer if it idles.
 - `old` accepts codex spawns (3 slots free) but never starts them; respawn with `--host hub`. Hub manual 0% quota row is harmless.
-- Desktop local endpoint (Qwen) hung 2026-12-04 ~05:00 UTC: `local test desktop` timed out; local workers sat 2 h at Working.
+- Desktop local endpoint hung 2026-12-04 ~05:00 UTC (local workers sat 2 h at Working), answered again ~06:15; `local test desktop` first.
+- Improve/Score workers (owner `improve`, active=0) are missing from the board; fix in flight (codex_gpt-6-luna_3dd2d).
+- Improve: ip_69dfd5 has 7 cases since its fix (fix not working); ip_7bbfaf's worker fd8ed is gone.
 - Local Qwen workers can loop for hours re-writing a file that never lands; check `git status` in the clone.
 
 ## This machine
