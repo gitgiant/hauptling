@@ -149,7 +149,7 @@ if (process.argv.includes('--hosts')) {
 }
 const FAKE = { board, host, usage, tables, screen,
   history: agents.map(a => ({ ...a, state: 'merged', report: 'Merged after review.' })),
-  table: { offset: 0, total: 3, columns: ['id', 'state', 'repo', 'title'], rows: agents.slice(0, 3).map(a => [a.id, a.state, a.repo, a.title]) } };
+  table: { offset: 0, total: 3, columns: ['agent_id_with_a_long_name', 'state', 'repo', 'title', 'updated_at', 'report'], rows: agents.slice(0, 3).map(a => [a.id, a.state, a.repo, a.title, a.updated_at, a.report || '']) } };
 const STUB = `<script>
 if (new URLSearchParams(location.search).get('theme') === 'light') localStorage.setItem('hl-theme', 'light');
 const FAKE = ${JSON.stringify(FAKE).replace(/</g, '\\u003c')};
@@ -177,6 +177,35 @@ window.fetch = async (url) => {
   const d = route(new URL(url, location.href));
   return { ok: d != null, statusText: 'not in the preview', json: async () => d ?? { error: 'not in the preview' } };
 };
+addEventListener('DOMContentLoaded', () => {
+  const view = new URLSearchParams(location.search).get('preview');
+  if (view === 'plans' || view === 'goals') {
+    setTimeout(() => {
+      const group = document.querySelector('.group[data-key^="g_4b1c2e|"]');
+      group?.querySelector('.gtoggle')?.click();
+      const board = document.getElementById('view-board');
+      board?.classList.remove('phone-detail'); board?.removeAttribute('hidden');
+      document.getElementById('view-history')?.setAttribute('hidden', '');
+      const panels = [...document.querySelectorAll(view === 'plans' ? '.plan-panel' : '.goal-panel')];
+      panels.forEach((panel) => { panel.open = true; });
+      panels[0]?.scrollIntoView({ block: 'start' });
+    }, 150);
+  }
+  if (new URLSearchParams(location.search).get('preview') === 'db') {
+    const q = new URLSearchParams(location.search);
+    history.replaceState({}, '', location.pathname + location.search + '#db');
+    document.getElementById('view-db')?.removeAttribute('hidden');
+    document.getElementById('view-board')?.setAttribute('hidden', '');
+    document.getElementById('view-history')?.setAttribute('hidden', '');
+    const tablesEl = document.getElementById('db-tables');
+    for (const t of FAKE.tables) {
+      const b = document.createElement('button'); b.textContent = t.name + ' ' + t.rows; tablesEl?.append(b);
+    }
+    const table = document.createElement('table'); table.className = 'grid';
+    table.innerHTML = '<thead><tr>' + FAKE.table.columns.map(c => '<th>' + c + '</th>').join('') + '</tr></thead><tbody>' + FAKE.table.rows.map(r => '<tr>' + r.map(c => '<td>' + c + '</td>').join('') + '</tr>').join('') + '</tbody>';
+    document.getElementById('db-grid')?.append(table);
+  }
+});
 // Size label (bottom left): red when the page or a card, pane or header item sticks out on the right.
 function probe() {
   const w = innerWidth, sw = document.documentElement.scrollWidth;
@@ -224,7 +253,7 @@ server.listen(port, '127.0.0.1', async () => {
   mkdirSync(shots, { recursive: true });
   const sizes = [[360, 780], [390, 844], [768, 1024], [1366, 768], [1920, 1080]];
   const themes = ['dark', 'light'];
-  const views = { board: `#agent=${agents[1].id}`, history: '#history', db: '#db', usage: '#usage' };
+  const views = { board: `#agent=${agents[1].id}`, history: '#history', db: '#db', plans: '#board', goals: '#board', usage: '#usage' };
   const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
   for (const [w, h] of sizes) {
     for (const [name, hash] of Object.entries(views)) {
@@ -236,7 +265,7 @@ server.listen(port, '127.0.0.1', async () => {
           // Linux Chromium in a container can't start its sandbox (it aborts); the page is our own fake data.
           const sandbox = win ? [] : ['--no-sandbox'];
           await runShot(browser, ['--headless', ...sandbox, '--disable-gpu', '--hide-scrollbars', `--user-data-dir=${winPath(profile)}`, `--window-size=${w},${h}`,
-            `--screenshot=${winPath(out)}`, base + `?theme=${theme}` + hash]);
+            `--screenshot=${winPath(out)}`, base + `?theme=${theme}` + hash + (name === 'plans' || name === 'goals' || name === 'db' ? '&preview=' + name : '')]);
           console.log(out);
         } catch (e) { console.error(`${theme} ${name} ${w}x${h}: ${e.message}`); }
         finally { rmSync(profile, { recursive: true, force: true }); }
