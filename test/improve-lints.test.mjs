@@ -115,7 +115,6 @@ test('post-report-work: flags Codex tool calls and sleeps after a successful rep
   assert.deepEqual(l.detect(transcript([report])), []);
   assert.deepEqual(l.detect(transcript([sh('echo "hauptling report"'), tests])), []);
 });
-});
 
 test('role-scoped lints and a lint that throws', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lints-'));
