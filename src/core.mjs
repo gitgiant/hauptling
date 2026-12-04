@@ -3696,6 +3696,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * whatever state that puts it. Cleared when its turn ends, and by anything that voids the report.
    */
   const peerWoken = (id) => kvGet(db, `peer-woken:${id}`);
+  const peerWokenMail = (id) => kvGet(db, `peer-woken-mail:${id}`);
   /** Its report's gate and merge may go on: reported, or woken by a peer since. */
   const reportStands = (a) => A.reported(a) || Boolean(peerWoken(a.id));
   /** Reported, its gate and merge still to come: `done`, `parked`, or paused from either. */
@@ -3719,6 +3720,27 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (slug && a.gate === 'ci' && a.pr_number) {
       await Promise.resolve(github.prAutoMergeOff?.(slug, a.pr_number)).catch(e => log(`auto-merge off ${id}: ${e.message}`));
     }
+  }
+
+  /** A delegator's reply sent before the report cannot hold the later report. */
+  function mailPredatesReport(id, at) {
+    const reportAt = db.prepare("SELECT at FROM events WHERE agent = ? AND kind = 'report' ORDER BY id DESC LIMIT 1").get(id)?.at;
+    return Boolean(reportAt && Date.parse(at) < Date.parse(reportAt));
+  }
+
+  /** A brought-back worker may end its turn without acting on the mail. Restore its prior report once. */
+  async function restorePeerReport(id) {
+    const raw = peerWokenMail(id);
+    if (!raw) return false;
+    kvDel(db, `peer-woken-mail:${id}`);
+    let snapshot;
+    try { snapshot = JSON.parse(raw); } catch { return false; }
+    const a = agentRow(id);
+    if (!a || !A.working(a) || a.sha !== snapshot.sha || a.report !== snapshot.report || await clone.head(a) !== snapshot.sha) return false;
+    agents.report(id, { report: snapshot.report, sha: snapshot.sha, idle: 0, gate: snapshot.gate, report_status: snapshot.report_status, followups: snapshot.followups, questions: snapshot.questions });
+    setStatus(id, `done: ${a.title}`.slice(0, STATUS_MAX));
+    await advanceReport(id, 'report');
+    return true;
   }
 
   /**
@@ -3845,8 +3867,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         return [to];
       }
     }
+    const mailStart = db.prepare('SELECT COALESCE(MAX(id), 0) id FROM mail').get().id;
     const sent = mail.send(db, from, to, text);
     for (const r of sent) {
+      const mailRow = db.prepare('SELECT id, at FROM mail WHERE recipient = ? AND id > ? ORDER BY id LIMIT 1').get(r, mailStart);
       const a = agentRow(r);
       if (a && a.host !== 'hub' && hub) {
         if (!hostAcceptsWork(a.host) && hub.isPaused(a.host) && (A.parked(a) || A.parkedBlocked(a))) {
@@ -3861,8 +3885,16 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           if (a.role === 'impl' && A.reportedRunning(a) && !fixWaking.has(r) && !compacting.has(r) && !kvGet(db, `fix-wake:${r}`)) kvSet(db, `fix-wake:${r}`, JSON.stringify({ why: 'mail arrived' }));
           const why = `mail from ${from}: "${String(text).slice(0, 120)}"`;
           // Another worker has no say over a merge: its mail only wakes (PRD "Brought back after its report").
-          if (!worker && hold) await holdMerge(r, why);
-          else if (awaitingMerge(a) && !heldMerge(r)) kvSet(db, `peer-woken:${r}`, JSON.stringify({ why }));
+          const beforeReport = a.role === 'impl' && mailRow && mailPredatesReport(r, mailRow.at);
+          let heldSha = null;
+          if (heldMerge(r)) try { heldSha = JSON.parse(heldMerge(r)).sha; } catch {}
+          const restoreReport = !worker && hold && (beforeReport || heldSha === a.sha);
+          if (!worker && hold && !beforeReport) await holdMerge(r, why);
+          if (restoreReport && awaitingMerge(a)) {
+            kvSet(db, `peer-woken-mail:${r}`, JSON.stringify({ sha: a.sha, report: a.report, gate: a.gate, report_status: a.report_status, followups: a.followups, questions: a.questions }));
+          } else if (awaitingMerge(a) && !heldMerge(r)) {
+            kvSet(db, `peer-woken:${r}`, JSON.stringify({ why }));
+          }
         }
         await wake(r).catch(e => log(`wake ${r} failed: ${e.message}`));
       }
@@ -3871,7 +3903,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- worker calls ----------
-  function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool }) {
+  async function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool }) {
     let identity;
     if (who.agent) {
       identity = who.agent;
@@ -3909,7 +3941,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           return {};
         }
         if (!mail.unread(db, identity)) {
+          if (await restorePeerReport(identity)) return {};
           update(identity, { idle: 1 });
+          if (A.reportedRunning(agentRow(identity))) kvDel(db, `peer-woken-mail:${identity}`);
           // A goal's planner whose turn ended with its plan in (or waiting for approval) parks until it is needed (part 4).
           if (a.role === 'plan' && A.working(a) && goalEngine.plannerDone(a)) {
             agents.report(identity, { gate: 'none' });
