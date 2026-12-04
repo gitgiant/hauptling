@@ -1775,3 +1775,11 @@ From one day's events: 24 refused merges (most were conflicts in `PRD.md` and `s
 
 - **Core plus references:** SKILL.md keeps what every session uses (start, split and spawn basics, the loop's common events, rules), at most 8 KB. Plans and map tasks, goals, review, local workers, the less common events, and the GPU/host-test notes move to reference files in `skills/delegator/` (e.g. `plans.md`, `events.md`). SKILL.md names each one and when to read it. Nothing is dropped; setup already copies the whole directory.
 - **Check:** a test keeps SKILL.md under 8 KB and checks that every reference file it names exists.
+
+## A test that fails on base doesn't bounce the change (user, 2026-12-04)
+
+On 2026-12-04 a timing-dependent test (status-line chaining, 2 s subprocess timeout) failed the gate of unrelated PRs again and again, rerun included; each worker spent rounds "fixing" a test its change never touched.
+
+- **Base check:** when gate tests still fail after the rerun, the gate runs just those tests on the PR's start point (its base commit). Fail there too: the change didn't cause it. The PR is not sent back for them (it passes if nothing else failed), the event says "fails on base too: <tests>", and the test is recorded as broken on base. Pass on base: sent back to the worker as today.
+- **Finicky tests:** a test recorded as broken on base for 2 or more PRs, or flaky (failed, passed on rerun) 2 or more times in 14 days, wakes the delegator once with `[test-broken]` naming it, so one worker fixes it instead of every implementer.
+- **Flaky sweep (one-off):** tests that failed gates since 2026-12-02 and touch real timers, subprocesses, ports or wall-clock waits are made deterministic (injected clock/runner, no sleeps), or deleted when they test nothing of ours.
