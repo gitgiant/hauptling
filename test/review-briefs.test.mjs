@@ -112,6 +112,7 @@ test('reviewer brief: the implementer\'s brief, the review facts (run before the
   const b = brief();
   assert.match(b, /## Task brief\n\n# Add thing\nDo the thing carefully\./);
   assert.match(b, new RegExp(`## Review facts\\n\\nFacts for \\S+ at ${head.slice(0, 8)}[\\s\\S]*## lint: passed\\nlint clean`));
+  assert.match(b, /## Acceptance coverage[\s\S]*Map every explicit acceptance requirement to a behavior test[\s\S]*replay enabled stores input, opt-out stores no input, and overflow evicts records beyond the cap/);
   assert.match(b, /src\/x\.mjs: console\.log/);
   assert.match(b, /## The change \(`git diff origin\/main\.\.\.HEAD`\)\n\n```diff\ndiff --git a\/src\/x\.mjs/);
   assert.ok(b.includes(BATCH_RULES), 'the batching rules');
