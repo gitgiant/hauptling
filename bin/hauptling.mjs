@@ -1176,12 +1176,14 @@ async function stuckReport(call) {
 async function hook(vendor, event, call) {
   try {
     const { hookInput, hookOutput, sizeHint } = await import('../src/vendors.mjs');
+    const { guardCommand } = await import('../src/guard.mjs');
     const raw = JSON.parse(readFileSync(0, 'utf8') || '{}');
     event ||= raw.hook_event_name;
     const input = hookInput(vendor, raw);
     if (input.subagent) return;
+    const guard = (vendor === 'guard' || (vendor === 'claude' && event === 'PreToolUse')) ? guardCommand(input.command) : null;
     // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
-    const r = await call('hook', { vendor, event, ...input, ...(process.env.HAUPTLING_DELEGATOR_SESSION ? { tmux: process.env.HAUPTLING_DELEGATOR_SESSION } : {}) });
+    const r = await call('hook', { vendor, event, ...input, ...(guard ? { guardRule: guard.rule, guardReason: guard.reason } : {}), ...(process.env.HAUPTLING_DELEGATOR_SESSION ? { tmux: process.env.HAUPTLING_DELEGATOR_SESSION } : {}) });
     // A big tool result is hinted beside any mail (the broker answers with mail or nothing).
     const hint = sizeHint(vendor, event, raw);
     const o = hookOutput(vendor, event, hint ? { ...r, context: [r?.context, hint].filter(Boolean).join('\n\n') } : r || {});

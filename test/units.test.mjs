@@ -12,6 +12,7 @@ import { reportSpendLine, spendLine, spendMark } from '../src/usage.mjs';
 import { detect, fill } from '../src/detect.mjs';
 import { parseJunit } from '../src/junit.mjs';
 import { hookOutput, managedFiles, prepare, sizeHint } from '../src/vendors.mjs';
+import { guardCommand } from '../src/guard.mjs';
 import { toastXml } from '../src/platform/toast.mjs';
 import { collectArtifacts, execTests, heartbeat } from '../src/runner.mjs';
 
@@ -91,7 +92,19 @@ test('vendors: a big tool result gets a hint on paid workers\' PostToolUse only'
   assert.equal(sizeHint('local', 'PostToolUse', big), null);
 });
 
+test('worker guard matcher refuses full tests, long sleeps, sleep loops, and repeated output reads', (t) => {
+  assert.equal(guardCommand('npm test')?.rule, 'full-test');
+  assert.equal(guardCommand('npm test -- --test-name-pattern=hook') , null);
+  assert.equal(guardCommand('sleep 20')?.rule, 'sleep');
+  assert.equal(guardCommand('while true; do sleep 1; done')?.rule, 'sleep');
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'hlguard-')), 'reads.json');
+  assert.equal(guardCommand('cat /tmp/run.output', { now: 1000, stateFile }), null);
+  assert.equal(guardCommand('tail -n 5 /tmp/run.output', { now: 2000, stateFile })?.rule, 'repeat-output');
+  assert.equal(guardCommand('cat /tmp/run.output', { now: 32_000, stateFile }), null);
+});
+
 test('vendors: hook output shapes and prepare is idempotent', (t) => {
+  assert.deepEqual(hookOutput('guard', 'GuardCommand', { block: 'Refusing test.' }), { block: 'Refusing test.' });
   assert.deepEqual(hookOutput('claude', 'Stop', { block: 'mail' }), { decision: 'block', reason: 'mail' });
   assert.deepEqual(hookOutput('agy', 'Stop', { block: 'mail' }), { decision: 'continue', reason: 'mail' });
   assert.deepEqual(hookOutput('agy', 'PreInvocation', { context: 'x' }), { injectSteps: [{ ephemeralMessage: 'x' }] });

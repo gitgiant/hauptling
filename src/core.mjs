@@ -2516,7 +2516,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const reading = normalizeUsage(a.vendor, payload, priceOf(a), { api: a.billing === 'api' });
     const prev = agentRow(a.id).usage;
     const u = accumulate(prev ? JSON.parse(prev) : null, reading, { vendor: a.vendor, sessionId, reported: reportedCost(a.vendor, payload) });
-    update(a.id, { usage: JSON.stringify({ ...u, at: now() }) });
+    const guardStats = (() => { try { return Object.fromEntries(Object.entries(JSON.parse(prev || '{}')).filter(([k]) => k.startsWith('guard:'))); } catch { return {}; } })();
+    update(a.id, { usage: JSON.stringify({ ...u, ...guardStats, at: now() }) });
     if (a.billing === 'api') budgetWarn(a);
     if (a.slot) recordSlotUsage(a.slot, a.vendor, u.limits, a);
     workerContext(a, reading.context_pct).catch(e => log(`context ${a.id}: ${e.message}`));
@@ -3913,11 +3914,20 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- worker calls ----------
-  async function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool }) {
+  async function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool, guardRule, guardReason }) {
     let identity;
     if (who.agent) {
       identity = who.agent;
       const a = agentRow(identity);
+      if (guardRule) {
+        let usage = {};
+        try { usage = JSON.parse(a.usage || '{}'); } catch {}
+        const stat = `guard:${guardRule}`;
+        usage[stat] = (usage[stat] || 0) + 1;
+        update(identity, { usage: JSON.stringify(usage) });
+        return { block: guardReason || `Refused by ${guardRule} guard.` };
+      }
+      if (vendor === 'guard') return {};
       if (A.paused(a)) return {};
       const comp = compacting.get(identity);
       if (comp && event === 'SessionStart') comp.sessionStartedAt = Date.now();
