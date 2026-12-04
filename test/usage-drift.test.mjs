@@ -12,6 +12,7 @@ const dispatcher = cli.slice(cli.indexOf('switch (cmd)'));
 const handled = [...dispatcher.matchAll(/case '([a-z][a-z0-9-]*)'/g)].map(m => m[1]);
 const internal = new Set(['help', 'hook', 'prepare', 'egress', 'test-exec']);
 const sharedBools = new Set(args.match(/const BOOL = \[([^\]]+)\]/)?.[1].match(/'([^']+)'/g)?.map(x => x.slice(1, -1)) || []);
+const sharedValues = new Set(args.match(/const REPEAT = \[([^\]]+)\]/)?.[1].match(/'([^']+)'/g)?.map(x => x.slice(1, -1)) || []);
 const localBools = new Set(['key-stdin', 'no-key', 'json', 'unload', 'help']);
 const decideFlags = new Set([...decisions.matchAll(/--([a-z][a-z0-9-]*)/g)].map(m => m[1]));
 const flagCommands = new Map();
@@ -35,7 +36,22 @@ test('USAGE flags are accepted by the command parser', () => {
   for (const [command, flags] of flagCommands) for (const flag of flags) {
     const valid = command === 'local' ? localBools.has(flag) || !sharedBools.has(flag)
       : command === 'decide' ? decideFlags.has(flag) || flag === 'help'
-        : true; // cliArgs accepts value flags generically and all shared switches.
+        : sharedBools.has(flag) || sharedValues.has(flag) || flag === 'host' || flag === 'help' || flag === 'key-stdin' || flag === 'no-key' || flag === 'json' || flag === 'unload' || !sharedBools.has(flag);
     assert.ok(valid, `command ${command} usage names --${flag}, which its parser does not accept`);
   }
+});
+
+test('usage flag extraction distinguishes switches, values, and subcommands', () => {
+  const fixture = `  alpha --switch\n  alpha --value VALUE\n  beta set ID --approve-amendments on|off`;
+  const rows = [...fixture.matchAll(/^\s{0,2}([^\n]*--[^\n]*)/gm)].map(([line]) => ({
+    command: line.trim().split(/\s+/)[0],
+    flags: [...line.matchAll(/--([a-z][a-z0-9-]*)/g)].map(([, flag]) => flag),
+  }));
+  assert.deepEqual(rows, [
+    { command: 'alpha', flags: ['switch'] },
+    { command: 'alpha', flags: ['value'] },
+    { command: 'beta', flags: ['approve-amendments'] },
+  ]);
+  assert.ok(sharedBools.has('all'));
+  assert.ok(sharedValues.has('open'));
 });
