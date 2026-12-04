@@ -6,7 +6,7 @@ import * as A from './agents.mjs';
 import { createRoleTracker, endpointLoadOn, ROLE_PINS } from './host-roles.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
 import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
-import { createLanding, mergeTargets } from './landing.mjs';
+import { baseFailureNote, createLanding, mergeTargets } from './landing.mjs';
 import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
@@ -3331,9 +3331,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (a && outcome === 'error') log(`main run ${id} on ${String(t.sha).slice(0, 8)} did not test: ${report.notes || report.status}`);
       if (a && outcome === 'red') emit(a.delegator, a.id, 'main-red', mainRedNote({ repo: t.repo, branch: t.branch, sha: t.sha, job: id, summary: gateSummary(report) }), now(), { wake: true, sha: t.sha, job: id });
     }
-    if (t.purpose === 'gate' && t.agent) {
+    if (['gate', 'base-check'].includes(t.purpose) && t.agent) {
+      const gate = t.gate_job ? tests.row(t.gate_job) : t;
+      if (!gate) return;
       // The job is done and can't be reported again: a gate that breaks here would leave the worker waiting with no one told.
-      await gateResult(agentRow(t.agent), t, report).catch(e => {
+      await gateResult(agentRow(t.agent), gate, report).catch(e => {
         const a = agentRow(t.agent);
         log(`gate ${t.agent} after ${id}: ${e.stack || e.message}`);
         emit(a.delegator, a.id, 'gate-error', `${a.id}: its gate job ${id} ended (${report.status}), but handling the result failed: ${String(e.message).slice(0, 200)}. \`hauptling unstick ${a.id}\` or \`hauptling restart ${a.id}\`.`);
@@ -3766,7 +3768,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!a || !awaitingMerge(a) || heldMerge(id)) return;
     landing.store.set(id, { held: JSON.stringify({ sha: a.sha, why: String(why).slice(0, 160) }), held_gate: null, held_land: null });
     kvDel(db, `peer-woken:${id}`);
-    tests.cancelFor(id, 'worker brought back', { purposes: ['gate', 'rerun'] });
+    tests.cancelFor(id, 'worker brought back', { purposes: ['gate', 'rerun', 'base-check'] });
     if (!refused && landing.merging(id)) return; // too late to stop: the merge wins (it is pinned to the reported commit)
     if (refused) emit(a.delegator, a.id, 'merge-failed', `${a.id} not merged: ${why}. The worker was told to report again.`);
     else emit(a.delegator, a.id, 'held', `${a.id}: merge held, the worker was given more work; it merges after its next report`);
@@ -5564,7 +5566,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const tw = a?.depends_on && A.waiting(a) ? agentRow(a.depends_on) : null;
     const gateJobs = a?.sha ? tests.gateRound(a.id, a.sha) : [];
     const openGateJob = a
-      ? db.prepare(`SELECT * FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running')
+      ? db.prepare(`SELECT * FROM tests WHERE agent = ? AND purpose IN ('gate', 'rerun', 'base-check') AND state IN ('queued', 'running')
           ORDER BY CASE WHEN state = 'running' THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT 1`).get(a.id) ?? null
       : null;
     const openAgentJob = a
@@ -6857,6 +6859,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
     if (!reportStands(a)) return; // back at work (a sibling job failed the gate first)
     const round = tests.gateRound(a.id, t.sha);
+    if (!round.some(x => x.id === t.id)) return;
     const failed = round.find(x => x.id === t.id && x.report && x.report.status !== 'pass') || round.find(x => x.report && x.report.status !== 'pass');
     // Its class (decision model, PRD "Decision models"): labelled by the flaky rerun; a calibrated flaky/infra answer reruns it.
     const cls = failed ? await gateClass(a, failed) : null;
@@ -6870,11 +6873,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const infra = Boolean(cls?.acts && bd.RERUN_CLASSES.includes(cls.answer) && failed.report.status !== 'fail' && !failed.gpu && !failed.on_host
       && !kvGet(db, `rerun-of:${failed.id}`) && takeRule(a.delegator, a.id, 'gate-failed', { class: cls.answer, classBy: 'decision' }));
     // A failed container job reruns its failing tests once first (PRD "Software Factory" part 3, flaky tests).
-    if (failed && await flakyRerun(a, failed, { infra })) return;
+    if (failed && flakyRerun(a, failed, { infra })) return;
+    if (failed && await checkGateBase(a, failed)) return;
     if (failed) {
-      const pending = round.filter(x => !x.report);
-      if (pending.length) tests.cancel(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
-      const kind = gateKind(failed), summary = gateSummary(failed.report);
+      tests.cancelFor(a.id, `the ${gateKind(failed)} job ${failed.id} failed`, { purposes: ['gate', 'rerun', 'base-check'] });
+      const kind = gateKind(failed), summary = gateSummary(failed.report) + baseFailureNote(round);
       // Cheap rebases: a gate failure after broker union resolution goes to a fresh rebaser;
       // after a rebaser's resolution, a first failure gets another fresh rebaser and a second wakes the implementer.
       const rs = getRebaseState(a.id);
@@ -7224,7 +7227,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    */
   /** Check if a file path is a valid repo-relative path (not node:, not absolute outside /work, not empty). */
   const isRepoRelPath = (p) => p && !p.startsWith('node:') && !p.startsWith('/') && !p.includes('\\');
-  async function flakyRerun(a, failed, { infra = false } = {}) {
+  function flakyRerun(a, failed, { infra = false } = {}) {
     if (failed.gpu || failed.on_host || (failed.report.status !== 'fail' && !infra) || failed.report.flaky) return false;
     if (!cfg().flakyRerun) return false; // config.json "flakyRerun": false turns reruns off
     const prior = kvGet(db, `rerun-of:${failed.id}`);
@@ -7242,6 +7245,77 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Known flaky: 3 or more hits in the last 14 days. */
   const FLAKY_DAYS = 14, FLAKY_HITS = 3;
   const recentHits = (hits, at = Date.now()) => hits.filter(h => at - Date.parse(h) < FLAKY_DAYS * 864e5).length;
+
+  /** Record a hit and wake the current delegator once per repo/test until it has a 14-day gap. */
+  function recordTestHit(a, id, kind) {
+    const row = db.prepare('SELECT * FROM flaky WHERE repo = ? AND test_id = ?').get(a.repo, id);
+    const at = now(), time = Date.parse(at);
+    const hits = JSON.parse(row?.hits || '[]');
+    let base = JSON.parse(row?.base_hits || '[]');
+    if (kind === 'base') {
+      const pr = a.pr_number ? `pr:${a.pr_number}` : a.id;
+      base = [...base.filter(hit => hit.pr !== pr), { pr, at }];
+    } else {
+      hits.push(at);
+    }
+    const flaky = recentHits(hits, time), broken = recentHits(base.map(hit => hit.at), time);
+    const notified = row?.notified_at && recentHits([row.last_at], time) ? row.notified_at : null;
+    const alert = !notified && (broken >= 2 || flaky >= 2);
+    db.prepare(`INSERT INTO flaky (repo, test_id, hits, base_hits, last_at, notified_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (repo, test_id) DO UPDATE SET hits = excluded.hits, base_hits = excluded.base_hits,
+      last_at = excluded.last_at, notified_at = excluded.notified_at`)
+      .run(a.repo, id, JSON.stringify(hits.slice(-20)), JSON.stringify(base), at, alert ? at : notified);
+    if (alert) {
+      const reasons = [broken >= 2 && `failed on base for ${broken} PRs`, flaky >= 2 && `flaky ${flaky} times`].filter(Boolean);
+      emit(a.delegator, a.id, 'test-broken', `${id}: ${reasons.join(' / ')} in 14 d; one fix task, not every implementer`, at,
+        { repo: a.repo, test: id, base: broken, flaky });
+    }
+    return flaky >= FLAKY_HITS;
+  }
+
+  /** Hold the gate until the rerun's failures have been compared to the same selector on the PR base. */
+  async function checkGateBase(a, failed) {
+    if (failed.report.base_check || failed.report.status !== 'fail') return false;
+    const rerun = tests.row(kvGet(db, `rerun-of:${failed.id}`));
+    const result = rerun?.report && JSON.parse(rerun.report);
+    if (result?.status !== 'fail' || !result.failures?.some(f => f.test_id)) return false;
+    let check = tests.baseCheck(failed.id);
+    if (!check) {
+      const sha = a.stack_base || await clone.forkPoint(a, a.sha).catch(e => {
+        log(`gate ${a.id}: cannot find base for ${failed.id}: ${e.message}`);
+        return null;
+      });
+      const current = agentRow(a.id);
+      if (!current || current.sha !== a.sha || heldMerge(a.id) || !reportStands(current)) return true;
+      const latest = tests.gateRound(a.id, a.sha).find(job => job.id === failed.id);
+      if (!latest || latest.report?.base_check) return true;
+      if (A.pausedOrRestarting(current)) {
+        landing.store.set(a.id, { held_gate: failed.id });
+        return true;
+      }
+      check = tests.baseCheck(failed.id);
+      if (!check && sha && sha !== a.sha) {
+        tests.request({ agent: a.id, requester: 'hauptling', sha, purpose: 'base-check', gateJob: failed.id, selector: rerun.selector });
+        setStatus(a.id, 'gate: checking failures on base');
+        return true;
+      }
+    }
+    if (!check) return false;
+    if (check.state !== 'done') return true;
+    const base = JSON.parse(check.report);
+    const baseIds = new Set(base?.status === 'fail' ? base.failures.map(f => f.test_id).filter(Boolean) : []);
+    const reproduced = result.failures.filter(f => baseIds.has(f.test_id));
+    if (!reproduced.length) return false;
+    const ids = [...new Set(reproduced.map(f => f.test_id))];
+    const failures = result.failures.filter(f => !baseIds.has(f.test_id));
+    const count = Math.max(failures.length, result.failed - reproduced.length);
+    const report = { ...failed.report, status: count === 0 ? 'pass' : 'fail', failed: count, failures,
+      base_check: check.id, base_failures: ids };
+    tests.amend(failed.id, report);
+    for (const id of ids) recordTestHit(a, id, 'base');
+    await gateResult(agentRow(a.id), { id: failed.id, sha: a.sha }, report);
+    return true;
+  }
   /** A rerun job ended: passing turns its original job into a pass (its failures recorded as flaky); either way the gate goes on.
    *  Zero-tests rerun (passed+failed=0) is treated as uninformative: try a whole-suite rerun once. */
   async function rerunResult(t, report) {
@@ -7263,17 +7337,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (gc?.call && ['pass', 'fail'].includes(report.status)) label(gc.call, bd.gateTruth(gc.answer, report.status === 'pass'));
     } catch {}
     if (report.status === 'pass') {
-      const ids = (r.failures || []).map(f => f.test_id).filter(Boolean);
-      const known = [];
-      for (const id of ids) {
-        const row = db.prepare('SELECT hits FROM flaky WHERE repo = ? AND test_id = ?').get(orig.repo, id);
-        const hits = [...(row ? JSON.parse(row.hits) : []), now()].slice(-20);
-        db.prepare('INSERT INTO flaky (repo, test_id, hits, last_at) VALUES (?, ?, ?, ?) ON CONFLICT (repo, test_id) DO UPDATE SET hits = excluded.hits, last_at = excluded.last_at').run(orig.repo, id, JSON.stringify(hits), now());
-        if (recentHits(hits) >= FLAKY_HITS) known.push(id);
-      }
+      const ids = [...new Set((r.failures || []).map(f => f.test_id).filter(Boolean))];
+      const a = agentRow(orig.agent);
+      const known = a ? ids.filter(id => recordTestHit(a, id, 'flaky')) : [];
       r = { ...r, status: 'pass', flaky: ids, notes: `failed, then passed when rerun (${t.id}): ${ids.length ? ids.slice(0, 5).join('; ') : 'whole suite'}`.slice(0, 300) };
       tests.amend(orig.id, r);
-      const a = agentRow(orig.agent);
       if (a) emit(a.delegator, a.id, 'flaky', `${a.id}: ${ids.length || 'the'} test(s) failed, then passed when rerun: ${t.selector || 'whole suite'}${known.length ? ` (known flaky: ${known.slice(0, 5).join('; ')})` : ''}`, now(), { job: orig.id, rerun: t.id, tests: ids, known });
     }
     const a = agentRow(orig.agent);
@@ -7281,7 +7349,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   function flakyList({ repo } = {}) {
     const rows = db.prepare(`SELECT * FROM flaky ${repo ? 'WHERE repo = ?' : ''} ORDER BY last_at DESC`).all(...(repo ? [repo] : []));
-    return rows.map(r => { const hits = JSON.parse(r.hits); return { repo: r.repo, test: r.test_id, hits: hits.length, recent: recentHits(hits), known: recentHits(hits) >= FLAKY_HITS, last: r.last_at }; });
+    return rows.map(r => {
+      const hits = JSON.parse(r.hits), base = JSON.parse(r.base_hits);
+      const recent = recentHits(hits);
+      return { repo: r.repo, test: r.test_id, hits: hits.length, recent, known: recent >= FLAKY_HITS,
+        base_hits: base.length, base_recent: recentHits(base.map(hit => hit.at)), last: r.last_at };
+    });
   }
   function flakyClear({ repo, test } = {}) {
     const where = [repo && 'repo = ?', test && 'test_id = ?'].filter(Boolean);
@@ -8046,7 +8119,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (nudge != null) db.prepare('UPDATE delegators SET nudge = ? WHERE id = ?').run(nudge ? 1 : 0, d);
     if (gate === false) {
       for (const id of tests.gating(d)) {
-        tests.cancelFor(id, 'merge gate turned off', { purposes: ['gate', 'rerun'] });
+        tests.cancelFor(id, 'merge gate turned off', { purposes: ['gate', 'rerun', 'base-check'] });
         if (agentRow(id).gate === 'tests') update(id, { gate: 'off' }); // pushToMain stays push: it pushes to base
         await landing.advance(id, 'gate-off').catch(e => emit(d, id, 'gate-error', `${id}: ${e.message}`));
       }

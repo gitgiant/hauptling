@@ -346,6 +346,8 @@ const ADDED_COLUMNS = [
   ['reviews', ['submitted_findings TEXT']],
   // error: the failed call's error text (≤300 chars, src/local.mjs `record`); null for ok calls.
   ['local_calls', ['error TEXT']],
+  ['tests', ['gate_job TEXT']], // Base checks point to the gate job on the reported head.
+  ['flaky', ["base_hits TEXT NOT NULL DEFAULT '[]'", 'notified_at TEXT']],
 ];
 
 /** Adds the ADDED_COLUMNS a table lacks (checked with PRAGMA table_info, so a real ALTER failure is no longer swallowed). */

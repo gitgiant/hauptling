@@ -13,7 +13,7 @@ import { testLimits } from './settings.mjs';
 /** A queued job may start: its agent (if any) is neither paused nor restarting. `q` is the tests row's alias. */
 export const ELIGIBLE = `NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = q.agent AND ${A.sql.pausedOrRestarting('a')})`;
 /** The columns a satellite mirrors to the hub for its agents' jobs. */
-export const FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note'];
+export const FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note', 'gate_job'];
 
 const json = (s, d) => { try { return s == null ? d : JSON.parse(s); } catch { return d; } };
 const median = (xs) => { const s = xs.filter(n => n != null && Number.isFinite(n)).sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null; };
@@ -115,13 +115,13 @@ export function createTestQueue(ctx) {
    * ({ checks, from }), run by the container job. `gpuMemMB`: the repo's own VRAM need for a GPU job. Both are
    * stored before the queue moves, since a job may start within this call.
    */
-  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false, reuse = null, checks = null, gpuMemMB = null }) {
+  function requestTest({ agent, requester, sha, branch, selector = '', gpu = false, artifacts = [], timeout_s = 1800, purpose = 'agent', repo, onHost = false, reuse = null, checks = null, gpuMemMB = null, gateJob = null }) {
     const a = agent ? agentRow(agent) : null;
     const round = a && purpose === 'agent' ? rounds(a.id) + 1 : 1;
     if (a && purpose === 'gate') supersedeGates(a.id, sha);
     const id = `t_${hex(4)}`;
-    db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at, on_host)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`).run(id, a?.id ?? null, requester, repo || a.repo, sha, branch || a?.branch || null, selector, gpu ? 1 : 0, JSON.stringify(artifacts), Number(timeout_s), round, purpose, now(), onHost ? 1 : 0);
+    db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, branch, selector, gpu, artifacts, timeout_s, round, purpose, state, created_at, on_host, gate_job)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`).run(id, a?.id ?? null, requester, repo || a.repo, sha, branch || a?.branch || null, selector, gpu ? 1 : 0, JSON.stringify(artifacts), Number(timeout_s), round, purpose, now(), onHost ? 1 : 0, gateJob);
     if (checks) kvSet(db, `checks:${id}`, JSON.stringify(checks));
     if (gpu && Number(gpuMemMB) > 0) kvSet(db, `gpu:need:${id}`, Number(gpuMemMB));
     if (reuse) {
@@ -157,7 +157,9 @@ export function createTestQueue(ctx) {
   }
   /** A newer report supersedes the agent's gate jobs for other shas. */
   function supersedeGates(agentId, sha) {
-    cancelTests(db.prepare("SELECT id, state FROM tests WHERE agent = ? AND purpose = 'gate' AND state IN ('queued', 'running') AND sha != ?").all(agentId, sha), 'superseded by a newer report');
+    cancelTests(db.prepare(`SELECT q.id, q.state FROM tests q LEFT JOIN tests g ON g.id = q.gate_job
+      WHERE q.agent = ? AND q.purpose IN ('gate', 'rerun', 'base-check') AND q.state IN ('queued', 'running')
+      AND COALESCE(g.sha, q.sha) != ?`).all(agentId, sha), 'superseded by a newer report');
   }
 
   /**
@@ -751,17 +753,19 @@ export function createTestQueue(ctx) {
 
   /** The latest full-suite job (no selector) of this kind that passed on exactly this commit, or null. */
   function passedOn(repo, sha, gpu, onHost) {
-    const rows = db.prepare("SELECT id, report FROM tests WHERE repo = ? AND sha = ? AND gpu = ? AND on_host = ? AND COALESCE(selector, '') = '' AND state = 'done' AND report IS NOT NULL ORDER BY done_at DESC, rowid DESC").all(repo, sha, gpu ? 1 : 0, onHost ? 1 : 0);
-    for (const r of rows) { const report = json(r.report, null); if (report?.status === 'pass') return { id: r.id, report }; }
+    const rows = db.prepare("SELECT id, report FROM tests WHERE repo = ? AND sha = ? AND gpu = ? AND on_host = ? AND COALESCE(selector, '') = '' AND state = 'done' AND purpose != 'base-check' AND report IS NOT NULL ORDER BY done_at DESC, rowid DESC").all(repo, sha, gpu ? 1 : 0, onHost ? 1 : 0);
+    for (const r of rows) { const report = json(r.report, null); if (report?.status === 'pass' && !report.base_failures?.length) return { id: r.id, report }; }
     return null;
   }
   /** The agent's latest finished container gate job on `sha` (its row: report and checks), or null. */
   const lastGate = (agent, sha) => db.prepare("SELECT * FROM tests WHERE agent = ? AND sha = ? AND purpose = 'gate' AND gpu = 0 AND on_host = 0 AND report IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(agent, sha) ?? null;
   /** The agent's newest gate job on `sha`, finished or not (the reconciler's "gate queued/running" checks), or null. */
   const gateOf = (agent, sha) => db.prepare("SELECT * FROM tests WHERE agent = ? AND purpose = 'gate' AND sha = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(agent, sha) ?? null;
-  /** Any queued or running gate job or gate rerun for this head. */
-  const gatePending = (agent, sha) => Boolean(db.prepare(`SELECT 1 FROM tests WHERE agent = ? AND sha = ?
-    AND purpose IN ('gate', 'rerun') AND state IN ('queued', 'running') LIMIT 1`).get(agent, sha));
+  const baseCheck = (gateJob) => db.prepare("SELECT * FROM tests WHERE gate_job = ? AND purpose = 'base-check' ORDER BY rowid DESC LIMIT 1").get(gateJob);
+  /** Any queued or running gate job, rerun or base check for this head. */
+  const gatePending = (agent, sha) => Boolean(db.prepare(`SELECT 1 FROM tests q LEFT JOIN tests g ON g.id = q.gate_job
+    WHERE q.agent = ? AND COALESCE(g.sha, q.sha) = ? AND q.purpose IN ('gate', 'rerun', 'base-check')
+    AND q.state IN ('queued', 'running') LIMIT 1`).get(agent, sha));
   /** Queued and running jobs ([{ id, state }]), of one agent and/or of some purposes. */
   function open({ agent = null, purposes = null } = {}) {
     const where = ["state IN ('queued', 'running')"], args = [];
@@ -775,8 +779,11 @@ export function createTestQueue(ctx) {
   }
   /** A worker's own test rounds so far. */
   const rounds = (agent) => db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'agent'").get(agent).n;
-  /** The delegator's reported agents on the hub whose gate job for their head is still queued or running. */
-  const gating = (delegator) => db.prepare(`SELECT DISTINCT a.id FROM agents a JOIN tests t ON t.agent = a.id WHERE a.delegator = ? AND a.host = 'hub' AND ${A.sql.reported('a')} AND t.purpose = 'gate' AND t.state IN ('queued', 'running') AND t.sha = a.sha`).all(delegator).map(r => r.id);
+  /** The delegator's reported agents on the hub with queued or running gate work for their head. */
+  const gating = (delegator) => db.prepare(`SELECT DISTINCT a.id FROM agents a JOIN tests q ON q.agent = a.id
+    LEFT JOIN tests g ON g.id = q.gate_job WHERE a.delegator = ? AND a.host = 'hub' AND ${A.sql.reported('a')}
+    AND q.purpose IN ('gate', 'rerun', 'base-check') AND q.state IN ('queued', 'running')
+    AND COALESCE(g.sha, q.sha) = a.sha`).all(delegator).map(r => r.id);
   /** A finished job's report replaced (a passing rerun turns its original into a pass). */
   function amend(id, report) {
     db.prepare('UPDATE tests SET report = ? WHERE id = ?').run(JSON.stringify(report), id);
@@ -849,7 +856,7 @@ export function createTestQueue(ctx) {
     pump, claim, report: testReport, heartbeat: testHeartbeat, runNow: testRunNow, watch: watchTests, runnerLost, recover,
     gpu: { pause: gpuPause, resume: gpuResume, status: gpuStatus, ready: gpuReady, sample: gpuSample },
     // queries
-    get: testGet, wait: testWait, row: view.row, times: testTimes, passedOn, gateRound, lastGate, gateOf, gatePending, rounds, gating, amend,
+    get: testGet, wait: testWait, row: view.row, times: testTimes, passedOn, gateRound, lastGate, gateOf, gatePending, baseCheck, rounds, gating, amend,
     // host info
     scale: testScale, waits: testWaits, progress: testProgress, costs: repoTestCosts, counts: testCounts, shardsFor,
     // satellites
