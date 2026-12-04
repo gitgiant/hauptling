@@ -7,6 +7,7 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Reports, questions and mail hold at most 300 characters each; a longer one is refused. Write it short the first time. A report says what changed and why, and what is left open; not test results, PR links, costs or file lists (the broker adds those). Work you saw outside your task: `--open "<text>"` (≤150 each, repeatable).
 - Don't re-read files you just wrote or re-run a command whose result you already have.
 - Claude: when a command is still running in the background, use one `Monitor` for its output and end your turn immediately. Don't poll its output file with `cat`, `tail`, or `sleep`; don't arm duplicate monitors or schedule extra wakeups for the same run.
+- Codex: for implementation work, run only focused tests while iterating; never run the full `npm test` suite locally because the merge gate runs it. For a background PTY command, do not repeatedly call `write_stdin` with empty `chars` to poll it; use the available monitor/wait mechanism once, then end the turn.
 - Batch: gather what you need in one turn with parallel tool calls (several reads, greps, commands at once), not one per turn.
   - Never issue a single read-only tool (read, grep, find, ls) when you already know another read you need — call them in parallel, or combine into one shell command.
   - If the system sends a PostToolUse nudge about serial reads, act on it immediately: batch your next reads.

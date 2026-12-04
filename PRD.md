@@ -1610,3 +1610,7 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 - **Decided while building:** one phone query is `(max-width: 640px), (pointer: coarse) and (max-width: 800px)` for both CSS and `STACKED_QUERY`; the phone menu reuses the existing details popover and adds Usage, while only the worst usage chip remains in the row.
 - **Decided while building (2026-12-04):** Usage refresh runs from a broker-owned 15-minute timer and before a queued plan task is held for reserve/quota/exhaustion (30-second shared throttle). Fresh readings clear only older quota rows when all pool windows are below 100%; satellite quota rows are hidden by newer hub readings. Account matching uses stable vendor account IDs from credential files; unknown IDs never match. Host readings newer than 15 minutes suppress probes for that vendor.
 - Pre-wait refreshes suppress the probe's separate queue wake; the waiting `startQueued` call rechecks readings itself, avoiding a concurrent start on stale readings after a failed probe.
+
+## Codex worker test and PTY polling (2026-12-04)
+- **Decided while building:** Codex implementers run only focused local tests; the merge gate runs the full `npm test` suite. A repeated empty `write_stdin` on the same PTY is linted after three calls; any intervening tool call resets the streak. Only Codex impl transcripts match.
+- **Unverified live:** restart the broker to load the updated Codex rules and lint.

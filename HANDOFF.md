@@ -1,7 +1,7 @@
 # Handoff — 2026-12-04
 
 ## State
-- Image `9b69573fe2c0` and broker restart at #227 (decisions.md out of git), 2026-12-04. Satellites did not restart: `old` runs older code.
+- Image `9b69573fe2c0` / broker #227; decisions.md out of git. Pending restart for Codex rules/lint; `old` runs older code.
 - Skill changes wait for `setup --no-host --no-login`. Never run live: Flows v1, test loop 1, Leaner sessions A, C, Factory 1–4.
 - Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
 
