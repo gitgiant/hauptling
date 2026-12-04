@@ -169,8 +169,8 @@ test('proposals: new, a match attaches (count +1), pins; approve, merged → wat
   // Approve → worker; it merges → watching.
   assert.throws(() => judge.reject(db, 'ip_missing'), /No proposal/);
   judge.approve(db, id);
-  assert.throws(() => judge.approve(db, id), /approved: only an open/);
   judge.setWorker(db, id, 'claude_fix_00001');
+  assert.throws(() => judge.approve(db, id), /approved: only an open/);
   assert.deepEqual(judge.workerEnded(db, 'claude_fix_00001', 'merged', later(3)), { id, title: 'Re-reads', state: 'watching' });
   assert.equal(judge.workerEnded(db, 'someone_else', 'merged'), null);
 
@@ -219,8 +219,10 @@ test('verified after 20 clean judged agents of its role started after the merge;
   const v2 = judge.validateSubmission({ scores: allScores([b.agent], { [`${b.agent} code`]: 0.4 }), proposals: [{ agents: [b.agent], rubric: 'code', title: 'Scope creep', failure_mode: 'f', cause: 'c', suggested: 's', target: 'gitgiant/hauptling', difficulty: 'hard', evidence: [{ agent: b.agent, excerpt: 'x' }] }] }, { batch: [b.agent] });
   const id2 = judge.recordSubmission(db, { id: 'j1', vendor: 'agy', model: 'g' }, v2, { newId }).events[0].proposal;
   judge.approve(db, id2);
-  judge.setWorker(db, id2, 'w2');
-  assert.equal(judge.workerEnded(db, 'w2', 'killed').state, 'open');
+  const worker = agent('claude_fix_00002').agent;
+  db.prepare('UPDATE agents SET report = ? WHERE id = ?').run('Sent a fix', worker);
+  judge.setWorker(db, id2, worker);
+  assert.equal(judge.workerEnded(db, worker, 'killed').state, 'open');
   judge.reject(db, id2);
   assert.equal(db.prepare('SELECT pinned FROM transcripts WHERE agent = ?').get(b.agent).pinned, 0);
   assert.deepEqual(judge.listProposals(db).map(p => p.id), [], 'closed proposals leave the default list');

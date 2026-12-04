@@ -34,13 +34,14 @@ function fakeHost(root, written) {
   };
 }
 
-async function setup({ cap, local = null } = {}) {
+async function setup({ cap, local = null, vendorPrefer } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'improve-score-'));
   const db = openDb(':memory:');
   const written = new Map();
   const host = fakeHost(root, written);
   const cfg = loadModels(join(tmpdir(), 'none.json'));
   cfg.vendors.codex.enabled = false; // as on the user's host
+  if (vendorPrefer) cfg.vendorPrefer = vendorPrefer;
   const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', headRefOid: 'abc1234def', statusCheckRollup: [] }) };
   const settings = staticSettings({ flakyRerun: false });
   const clones = tempClones();
@@ -97,7 +98,7 @@ test('a full batch of claude agents starts one agy Score worker on the Hauptling
   assert.equal(scorers().length, 1);
 });
 
-test('submit: refused with the problems listed, then stored; quiet proposal events; the worker closes; approve and reject', async () => {
+test('submit stores scores and opens a proposal whose lost worker can be replaced with a chosen model', async () => {
   const { db, core, row, who, ended, scorers } = await setup();
   const ids = ended(judge.BATCH);
   await core.call('improve.set', {});
@@ -136,12 +137,28 @@ test('submit: refused with the problems listed, then stored; quiet proposal even
   const shownP = await core.call('improve.proposal', { proposal: p.id });
   assert.deepEqual([shownP.state, shownP.worker], ['approved', a.worker]);
   await assert.rejects(core.call('improve.approve', { proposal: p.id }), /only an open or reopened/);
-  // Its worker ends without merging: the proposal is open again; then rejected.
+  // Killing the worker before it reports keeps the approval and its evidence.
   await core.call('kill', { agent: a.worker });
   await settle();
-  assert.equal((await core.call('improve.proposal', { proposal: p.id })).state, 'open');
-  assert.equal((await core.call('improve.reject', { proposal: p.id })).state, 'rejected');
-  assert.equal(db.prepare('SELECT pinned FROM transcripts WHERE agent = ?').get(ids[0]).pinned, 0);
+  const lost = await core.call('improve.proposal', { proposal: p.id });
+  assert.deepEqual([lost.state, lost.worker], ['approved', null]);
+  assert.equal(db.prepare('SELECT pinned FROM transcripts WHERE agent = ?').get(ids[0]).pinned, 1);
+  await assert.rejects(core.call('improve.approve', { proposal: p.id, vendor: 'claude', model: 'missing' }), /No claude model/);
+  const retryable = await core.call('improve.proposal', { proposal: p.id });
+  assert.deepEqual([retryable.state, retryable.worker], ['approved', null]);
+  const override = { proposal: p.id, vendor: 'claude', model: 'sonnet-5-5', effort: 'high' };
+  const approvals = await Promise.allSettled([core.call('improve.approve', override), core.call('improve.approve', override)]);
+  assert.equal(approvals.filter(x => x.status === 'fulfilled').length, 1);
+  assert.match(approvals.find(x => x.status === 'rejected').reason.message, /only an open or reopened/);
+  const replacement = approvals.find(x => x.status === 'fulfilled').value;
+  assert.notEqual(replacement.worker, a.worker);
+  const fix = row(replacement.worker);
+  assert.deepEqual([fix.vendor, fix.model, fix.effort], ['claude', 'sonnet-5-5', 'high']);
+  assert.equal((await core.call('improve.proposal', { proposal: p.id })).worker, fix.id);
+  const event = db.prepare("SELECT text, data FROM events WHERE delegator = 'improve' AND kind = 'proposal' ORDER BY id DESC LIMIT 1").get();
+  assert.match(event.text, /approved: .* \(claude sonnet-5-5\)/);
+  assert.deepEqual(JSON.parse(event.data), { proposal: p.id, state: 'approved', worker: fix.id, vendor: 'claude', model: 'sonnet-5-5' });
+  await core.call('kill', { agent: fix.id });
 });
 
 test('approval attaches recent decision outcomes to the spawned improvement worker brief', async () => {
@@ -160,6 +177,24 @@ test('approval attaches recent decision outcomes to the spawned improvement work
   assert.doesNotMatch(brief, /private endpoint error/);
   await core.call('kill', { agent: worker });
   await settle();
+});
+
+test('automatic approval and the model picker honor vendor tier caps', async () => {
+  const { db, core, row } = await setup({ vendorPrefer: { claude: 'cheap', agy: 'cheap' } });
+  const at = new Date().toISOString();
+  const proposal = 'ip_capped';
+  db.prepare(`INSERT INTO proposals (id, title, rubric, failure_mode, cause, suggested, target, difficulty, state, created_at, updated_at)
+    VALUES (?, 'Fix a hard problem', 'code', 'f', 'c', 's', ?, 'hard', 'open', ?, ?)`)
+    .run(proposal, judge.HAUPTLING_REPO, at, at);
+  const cfg = loadModels(join(tmpdir(), 'none.json'));
+  const catalog = await core.call('improve.models');
+  assert.deepEqual(catalog, ['claude', 'agy'].map(vendor => ({
+    vendor, models: cfg.vendors[vendor].models.filter(m => m.tier <= 1).map(m => m.id),
+  })));
+  const { worker } = await core.call('improve.approve', { proposal });
+  const { vendor, model } = row(worker);
+  assert.equal(cfg.vendors[vendor].models.find(m => m.id === model).tier, 1);
+  await core.call('kill', { agent: worker });
 });
 
 test('a Score worker that ends without submitting hands its batch back', async () => {

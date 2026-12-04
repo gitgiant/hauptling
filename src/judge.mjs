@@ -519,10 +519,12 @@ ${ev}
 Make the change in this repo (or a better one that removes the same cause): small and targeted, where the next agent will actually meet it (a rule, a prompt or brief line, a lint or check, an AGENTS.md line). Where it can be checked mechanically, add the check or a test. Record a design decision where this repo records them. Don't widen the scope beyond this failure.${previewSteps}${routing}`;
 }
 
-/** Approve: open or reopened → approved (the broker spawns the worker and calls `setWorker`). */
+/** Approve an open or reopened proposal, or replace its lost worker. */
 export function approve(db, id, at = new Date().toISOString()) {
   const p = mustProposal(db, id);
-  if (!['open', 'reopened'].includes(p.state)) throw new Error(`${id} is ${p.state}: only an open or reopened proposal can be approved`);
+  if (!['open', 'reopened'].includes(p.state) && !(p.state === 'approved' && !p.worker)) {
+    throw new Error(`${id} is ${p.state}: only an open or reopened proposal, or one with a lost worker, can be approved`);
+  }
   db.prepare("UPDATE proposals SET state = 'approved', updated_at = ? WHERE id = ?").run(at, id);
   return proposalRow(db, id);
 }
@@ -538,12 +540,16 @@ export function reject(db, id, at = new Date().toISOString()) {
 }
 
 /**
- * The fixing worker ended: merged → watching (from its merge time); otherwise back to open. Returns the proposal's
- * new state, or null when the agent fixes none.
+ * The fixing worker ended: merged → watching, killed before reporting → approved with no worker,
+ * otherwise back to open. Returns the proposal's new state, or null when the agent fixes none.
  */
 export function workerEnded(db, worker, state, at = new Date().toISOString()) {
   const p = db.prepare("SELECT * FROM proposals WHERE worker = ? AND state = 'approved'").get(worker);
   if (!p) return null;
+  if (state === 'killed' && db.prepare('SELECT report FROM agents WHERE id = ?').get(worker)?.report == null) {
+    setWorker(db, p.id, null, at);
+    return { id: p.id, title: p.title, state: 'approved' };
+  }
   const next = state === 'merged' ? 'watching' : 'open';
   db.prepare('UPDATE proposals SET state = ?, merged_at = ?, updated_at = ? WHERE id = ?').run(next, next === 'watching' ? at : null, at, p.id);
   return { id: p.id, title: p.title, state: next };

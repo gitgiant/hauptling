@@ -1857,7 +1857,9 @@ function renderProposals() {
     const shown = inbox(list, imp.filter);
     put($('#imp-proposals'), shown.length ? shown.map(p => h('li', { class: 'imp-proposal' },
       h('button', { type: 'button', class: 'imp-row', 'aria-expanded': String(imp.open === p.id), onclick: () => { imp.open = imp.open === p.id ? null : p.id; imp.detail = null; renderProposals(); loadImprove(); } },
-        h('b', { title: 'Times seen', text: countLabel(p) }), h('span', { class: `chip imp-state s-${p.state}`, text: p.state }), h('span', { class: 'imp-title', text: p.title })),
+        h('b', { title: 'Times seen', text: countLabel(p) }),
+        h('span', { class: `chip imp-state s-${p.state}`, text: p.state === 'approved' && !p.worker ? 'approved · worker lost' : p.state }),
+        h('span', { class: 'imp-title', text: p.title })),
       imp.open === p.id && imp.detail?.id === p.id ? proposalDetail(h, imp.detail, { act: async (...x) => { await act(...x); loadImprove(); }, open: openAgent }) : null))
       : h('li', { class: 'empty', text: list.length ? 'No proposals in this state.' : 'No proposals yet: they come from judged transcripts.' }));
   });
