@@ -142,6 +142,7 @@ Setup:
   image                                    build the worker image if hauptling changed
   update [--check]                         update this checkout to origin/main, rebuild the image if needed, restart
                                            the broker (--check: only report)
+  clip URL                                 copy URL to the terminal client clipboard (OSC 52)
   key set VENDOR | key rm VENDOR | key list   API key instead of slot sign-ins (one key for all slots; billed per token)
   key set claude --console                 use this host's Claude Console sign-in as the API account (no key to paste)
   key budget VENDOR USD|off [--resets-on DAY] API first up to USD a month (new API spawns stop at 90%), then slot sign-ins
@@ -856,6 +857,15 @@ async function main() {
       const { platform } = await import('../src/platform/index.mjs');
       (await platform()).openUrl(link);
       return out(`Opening ${base}/ (sign-in link: hauptling dashboard --print)`);
+    }
+    case 'clip': {
+      const url = args._[0];
+      if (!url || args._.length !== 1 || !/^https?:\/\/[^\s\u001b]+$/i.test(url)) throw new Error('clip <http(s) URL>');
+      const osc = `\x1b]52;c;${Buffer.from(url).toString('base64')}\x07`;
+      process.stdout.write(process.env.TMUX
+        ? `\x1bPtmux;${osc.replace(/\x1b/g, '\x1b\x1b')}\x1b\\`
+        : osc);
+      return;
     }
     case 'host-tests': {
       // PRD "Host tests in the gate": the host's own allowlist, written here, never by a repo or a worker.

@@ -19,15 +19,16 @@ const band = (bodyColumns: number) => ({
   },
 } as const)
 
-type World = { board: Board | null; remote: string; fetched: { url: string; headers: Record<string, string> }[]; toasts: string[]; opened: string[] }
+type World = { board: Board | null; remote: string; fetched: { url: string; headers: Record<string, string> }[]; toasts: string[]; opened: string[]; clips: string[][]; clipExit: number }
 
 /** The engine and broker beneath the mod. `w.board` null: the broker does not answer. */
 function world(on: On, b: Board | null, remote = 'git@github.com:acme/app.git'): World {
-  const w: World = { board: b, remote, fetched: [], toasts: [], opened: [] }
+  const w: World = { board: b, remote, fetched: [], toasts: [], opened: [], clips: [], clipExit: 0 }
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: { command: 'h' } }))
   on('process.run', (_, e) => {
     const argv = e.argv.join(' ')
+    if (e.argv[0] === 'hauptling' && e.argv[1] === 'clip') { w.clips.push(e.argv.slice(1)); return { value: { exitCode: w.clipExit, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } }
     if (argv === 'git remote get-url origin') return { value: { exitCode: 0, stdout: `${w.remote}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     if (argv === 'git rev-parse --show-toplevel') return { value: { exitCode: 0, stdout: '/home/me/app\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     if (argv === 'hauptling dashboard --print') return { value: { exitCode: 0, stdout: `http://127.0.0.1:47800/?k=${TOKEN}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -81,6 +82,23 @@ test('wide: name, model, ctx % and circle per agent; signed in with the cookie',
   await ui.unmount()
 })
 
+test('SSH dashboard button reports a failed clipboard command', async ($, on) => {
+  const oldSsh = process.env.SSH_TTY
+  process.env.SSH_TTY = '/dev/pts/3'
+  const w = world(on, board(two(), [delegator()]))
+  w.clipExit = 1
+  await start($, on)
+  try {
+    const ui = await $.ui.mount(band(200))
+    await ui.press({ key: 'Hauptling dashboard' })
+    expect(w.toasts.join(' ')).toContain('Could not copy')
+    await ui.unmount()
+  } finally {
+    if (oldSsh === undefined) delete process.env.SSH_TTY
+    else process.env.SSH_TTY = oldSsh
+  }
+})
+
 test('dashboard link: falls back to loopback when no tailnet URL is reported, and never holds the token', async ($, on) => {
   world(on, board(two()))
   await start($, on)
@@ -90,6 +108,24 @@ test('dashboard link: falls back to loopback when no tailnet URL is reported, an
   expect(link?.props.label).toBe('Hauptling dashboard')
   expect(link?.props.href).not.toContain(TOKEN)
   await ui.unmount()
+})
+
+test('SSH dashboard button invokes the clipboard CLI with the sanitized URL and confirms it', async ($, on) => {
+  const oldSsh = process.env.SSH_CONNECTION
+  process.env.SSH_CONNECTION = 'client 123 server 22'
+  const w = world(on, board(two(), [delegator()], { dashboard_url: 'https://box.tail1.ts.net/?k=SECRET' }))
+  await start($, on)
+  try {
+    const ui = await $.ui.mount(band(200))
+    expect(await ui.findAll({ type: 'Link' })).toHaveLength(0)
+    await ui.press({ key: 'Hauptling dashboard' })
+    expect(w.clips).toEqual([['clip', 'https://box.tail1.ts.net']])
+    expect(w.toasts.join(' ')).toContain('copied')
+    await ui.unmount()
+  } finally {
+    if (oldSsh === undefined) delete process.env.SSH_CONNECTION
+    else process.env.SSH_CONNECTION = oldSsh
+  }
 })
 
 test('finished agents: only a count; a merged one leaves on the next board and the numbers close up', async ($, on) => {

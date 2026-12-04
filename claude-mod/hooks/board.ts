@@ -220,6 +220,11 @@ export function dashboardHref(url: string | null | undefined, fallback = DEFAULT
   return DEFAULT_DASHBOARD_URL
 }
 
+/** SSH sessions cannot open the host browser; copy the dashboard origin to the client terminal instead. */
+export function isSshSession(env: Record<string, string | undefined>): boolean {
+  return Boolean(env.SSH_CONNECTION || env.SSH_TTY)
+}
+
 /** Cells the leading H takes, plus the gap after it when anything follows. */
 export const brandWidth = (hasAfter: boolean): number => cellWidth(BRAND_TEXT) + (hasAfter ? GAP.length : 0)
 

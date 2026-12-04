@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import {
-  BRAND_TEXT, alertsOf, bandModel, brandWidth, cellSize, circleOf, ctxText, dashboardHref, fit, isEnded, isListed, listed, newAlerts, parseSignIn,
+  BRAND_TEXT, alertsOf, bandModel, brandWidth, cellSize, circleOf, ctxText, dashboardHref, fit, isEnded, isListed, isSshSession, listed, newAlerts, parseSignIn,
   hostLine, hostLines, repoMatches, repoSlug, shortNames, sseParser, titleWord,
 } from '../hooks/board'
 import { NOW, agent, board, delegator, iso, merged } from './fixtures'
@@ -184,6 +184,12 @@ describe('collapse to fit', () => {
     expect(tailnet.href).toBe('https://box.tail1.ts.net')
     const local = bandModel(board(agents), HERE, { now: NOW, columns: 200, fallbackUrl: 'http://127.0.0.1:47801' })!
     expect(local.href).toBe('http://127.0.0.1:47801')
+  })
+
+  test('SSH detection requires either SSH marker', async () => {
+    expect(isSshSession({})).toBe(false)
+    expect(isSshSession({ SSH_CONNECTION: 'client server' })).toBe(true)
+    expect(isSshSession({ SSH_TTY: '/dev/pts/1' })).toBe(true)
   })
 
   test('no delegator for this repo: no band; several: one tab each', async () => {
