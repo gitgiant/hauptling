@@ -55,6 +55,8 @@ Once you know your id (`d_…`), pass `--delegator <id>` on every `spawn`, `wait
 - `[exited]` Inspect with `hauptling attach`, then use `hauptling restart <agent>` to resume the same branch.
 - `hauptling status --delegator <id>` shows all agents. Blocked agents with questions or permission prompts go directly to the user.
 
+- `local-workers.md`
+
 ## Rules
 
 - After changing Hauptling, run `hauptling image` if worker code changed, then `hauptling broker restart` to load broker changes.

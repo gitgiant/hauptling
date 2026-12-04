@@ -1388,6 +1388,20 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     try { if (await parkPaused(a.id, null, `${why}; it resumes when the endpoint is back`)) setLocalState(a.id, { parked: true }); }
     finally { changing.delete(a.id); }
   }
+  async function restartLocalEndpoint(endpoint) {
+    if (!local || satellite) throw new Error('Local endpoint restart is available on the hub only');
+    const ep = local.list().endpoints.find(x => x.name === endpoint);
+    if (!ep) throw new Error(`No local endpoint "${endpoint}"`);
+    const cfg = models();
+    const workers = db.prepare(`SELECT * FROM agents WHERE vendor = 'local' AND role = 'impl' AND host = 'hub' AND escalated IS NULL AND ${A.sql.midTask()}`).all()
+      .filter(a => localEndpoint(a, cfg) === endpoint);
+    for (const a of workers) {
+      if (!changing.has(a.id)) await parkLocal(a, `planned restart of local endpoint ${endpoint}`);
+    }
+    await local.setPaused(endpoint, true);
+    log(`local: ${endpoint} safe to restart; parked ${workers.length} worker(s)`);
+    return { endpoint, parked: workers.length };
+  }
   /**
    * Every minute (hub): a local worker whose endpoint is down or paused waits (its requests queue in the proxy) up to
    * the proxy's wait, is parked after it and escalated after LOCAL_DOWN_MS; parked ones resume once it is back. A local
@@ -1425,7 +1439,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const e of eps) {
       const key = `local:unavail:${e.name}`;
       const mine = running.filter(a => localEndpoint(a, cfg) === e.name);
-      if (!e.paused && e.up !== false) {
+      const ready = mine.every(a => e.models.some(m => m.id === a.model && m.loaded === true));
+      if (!e.paused && e.up !== false && ready) {
         kvDel(db, key);
         for (const a of mine.filter(x => A.paused(x))) {
           setLocalState(a.id, { parked: false });
@@ -7601,6 +7616,23 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       return result();
     }
     const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
+    if (a.vendor === 'local' && a.session_id && host.transcriptSources) {
+      const file = localTranscript(a);
+      if (file) {
+        let last = null;
+        try { const lines = readFileSync(file, 'utf8').trim().split('\n'); last = JSON.parse(lines.at(-1)); } catch {}
+        const msg = last?.type === 'message' ? last.message : null;
+        const errorText = msg?.role === 'assistant'
+          ? [msg.stopReason, msg.error?.message, msg.error, ...(Array.isArray(msg.content) ? msg.content.filter(c => c?.type === 'text').map(c => c.text) : [])].join(' ')
+          : '';
+        if (msg?.role === 'assistant' && msg.stopReason === 'error' && /retry failed|provider|model|status(?:\s+code)?\s*4\d\d/i.test(errorText)) {
+          found.push('pi turn ended on a model error');
+          await restart({ agent: a.id, resumeSession: true });
+          did.push(`restarted with its session: now ${agentRow(a.id).state}`);
+          return result();
+        }
+      }
+    }
     if (!screen && watched(a)?.cause === 'prompt on screen') {
       found.push('could not read the screen');
       return result();
@@ -7648,7 +7680,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     .map(r => ({ id: r.id, state: A.shown(r), vendor: r.vendor, stuck: JSON.parse(r.stuck) })).filter(r => r.stuck.length);
 
   /** `fresh`: a context rotation, so the vendor session is not resumed and the brief asks for the progress note. */
-  const restart = ({ agent, fresh = false, reason }) => lifecycle(agent, async a => {
+  const restart = ({ agent, fresh = false, reason, resumeSession = false }) => lifecycle(agent, async a => {
     noScriptMap(a, 'restarted');
     await holdMerge(a.id, 'restart');
     if (A.parked(a) || (A.held(a) && (!A.pausedQueued(a) || a.unpark))) {
@@ -7687,7 +7719,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const options = await workerOptions({ ...a, slot }, { restart: true, newClone, fresh: Boolean(fresh) });
       if (a.slot !== slot) options.resumeArgv = undefined; // vendor sessions are stored in the original slot
       if (a.vendor === 'local') keepTranscript(a);
-      update(a.id, { session_id: null });
+      if (fresh || !resumeSession) update(a.id, { session_id: null });
       attempted = true;
       const reused = a.slot === slot && await host.restartWorker(options);
       if (!reused) await host.startWorker(options);
@@ -7881,6 +7913,27 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         }
         const view = readScreen(a.vendor, screen, at);
         const quiet = at - lastActive(a);
+        if (a.vendor === 'local' && a.session_id && host.transcriptSources) {
+          const file = localTranscript(a);
+          if (file) {
+            let last = null;
+            try { last = JSON.parse(readFileSync(file, 'utf8').trim().split('\n').at(-1)); } catch {}
+            const msg = last?.type === 'message' ? last.message : null;
+            const errorText = msg?.role === 'assistant'
+              ? [msg.stopReason, msg.error?.message, msg.error, ...(Array.isArray(msg.content) ? msg.content.filter(c => c?.type === 'text').map(c => c.text) : [])].join(' ')
+              : '';
+            if (msg?.role === 'assistant' && msg.stopReason === 'error' && /retry failed|provider|model|status(?:\s+code)?\s*4\d\d/i.test(errorText)) {
+              if (!kvGet(db, `pi-error:${a.id}:${a.session_id}`)) {
+                kvSet(db, `pi-error:${a.id}:${a.session_id}`, a.seen_at);
+                const min = (ms) => Math.max(0, Math.floor(ms / 60e3));
+                stuckBlock(a, 'pi model error', { what: 'pi turn ended on a model error', todo: `\`hauptling unstick ${a.id}\` restarts with its session`, since: lastActive(a), minutes: min(quiet) },
+                  'pi turn ended on a model error', `The local model ended its turn with an error. Restarting ${a.id} with its pi session.`);
+                await restart({ agent: a.id, resumeSession: true });
+              }
+              continue;
+            }
+          }
+        }
         if (view.prompt === 'limit' && quiet >= QUIET_BUDGETS.prompt * 60e3 && a.billing !== 'api') {
           await quotaStop(a, view, at);
           continue;
@@ -8426,6 +8479,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'test.claim': tests.claim, 'test.report': tests.report, 'test.heartbeat': tests.heartbeat,
     'usage.report': (a, who) => usageReport(who, a),
     'flow.beat': (a, who) => flowBeat(who, a), 'flow.done': (a, who) => flowDone(who, a),
+    'local.restart': ({ endpoint }) => restartLocalEndpoint(endpoint),
     'flow.decide': (a, who) => decide(local, a, { agent: flowWorker(who).id }),
     'decision.ask': (a, who) => brokerAsk(local, a, { agent: who.role === 'agent' ? agentRow(who.agent).id : null }),
     'review.submit': (a, who) => { if (who.role !== 'agent') throw new Error('review approve|changes is for reviewer workers'); return reviewSubmit(who, a); },

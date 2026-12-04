@@ -187,6 +187,7 @@ test('pause: queued and new calls take the fallback at once; job off likewise', 
   local.setPaused('desk', true);
   assert.deepEqual(await queued, { fallback: 'paused' });
   assert.deepEqual(await local.call('decide', { messages: msg('x') }), { fallback: 'paused' });
+  assert.deepEqual(await local.call('triage', { messages: msg('x') }), { fallback: 'paused' }, 'broker jobs fall back immediately while paused');
   assert.equal(local.chips()[0].state, 'paused');
   await first;
   local.setPaused(undefined, false);
@@ -200,7 +201,7 @@ test('pause: queued and new calls take the fallback at once; job off likewise', 
   assert.match(testText(await local.test()), /desk: qwen \(\w+\) answered "OK" in \d+ ms/);
 });
 
-test('proxy: worker token required; JSON and streams pass through; usage per agent; paused → 503', async (t) => {
+test('proxy: worker token required; JSON and streams pass through; usage per agent; paused worker waits', async (t) => {
   const f = await fakeLlama();
   t.after(f.close);
   const { local, db } = setup(f.url);
@@ -232,9 +233,13 @@ test('proxy: worker token required; JSON and streams pass through; usage per age
 
   assert.equal((await fetch(base.replace('/desk/', '/nope/'), { headers: { authorization: 'Bearer wtok' } })).status, 404);
   local.setPaused('desk', true);
-  const p = await post({ model: 'qwen', messages: msg('z') });
-  assert.equal(p.status, 503);
-  assert.match((await p.json()).error.message, /paused/);
+  const p = post({ model: 'qwen', messages: msg('z') });
+  await wait(30);
+  assert.equal(f.seen.length, 2, 'paused request is held');
+  local.setPaused('desk', false);
+  const resumed = await p;
+  assert.equal(resumed.status, 200);
+  assert.equal(f.seen.length, 3);
 });
 
 test('config: checkEndpoint and the override file', () => {

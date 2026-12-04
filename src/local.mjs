@@ -202,7 +202,7 @@ function usageOf(j, into) {
  * @param {() => object} o.config  models.json (the `local` part is read on every check and call)
  * @param {typeof fetch} [o.fetch]
  */
-export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000, catalogueDir = decisions.CATALOGUE_DIR, secret = getSecret }) {
+export function createLocal({ db, config, log = () => {}, fetch: get = globalThis.fetch, now = Date.now, checkMs = 60e3, checkTimeoutMs = 5e3, proxyWaitMs = 600e3, proxyIdleMs = 300e3, loadMs = 60e3, loadPollMs = 1000, catalogueDir = decisions.CATALOGUE_DIR, secret = getSecret, restart = null }) {
   /** name → {up, checkedAt, error, models, active, waiters, ctx} */
   const states = new Map();
   let seq = 0, timer = null;
@@ -393,13 +393,16 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   /** Fill newly available request slots from the priority/FIFO queue. Re-read the limit after config edits. */
   function drain(name, st) {
     const capacity = find(name)?.workers ?? 0;
-    while (st.waiters.length && st.active < capacity) st.waiters[0].grant();
+    while (st.waiters.length && st.active < capacity) {
+      if (paused(name) && st.waiters[0].prio === PRIORITY.worker) break;
+      st.waiters[0].grant();
+    }
   }
 
   function acquire(name, prio, waitMs, signal) {
     const st = stateOf(name);
     if (signal?.aborted) return Promise.resolve({ ok: false, reason: 'gone' });
-    if (paused(name)) return Promise.resolve({ ok: false, reason: 'paused' });
+    if (paused(name) && prio !== PRIORITY.worker) return Promise.resolve({ ok: false, reason: 'paused' });
     const claim = () => {
       st.active++;
       let held = true;
@@ -566,7 +569,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const agent = who.agent || null;
     const t0 = now();
     const fb = (code, reason, extra = {}) => { record({ job, agent, endpoint: ep.name, outcome: reason, ms: now() - t0, ...extra }); send(code, `local endpoint ${ep.name}: ${reason}${extra.detail ? ` (${extra.detail})` : ''}`); };
-    if (paused(ep.name)) return fb(503, 'paused');
+    const hold = job === 'worker';
     if (job !== 'worker' && job !== 'test' && !jobOn(job)) return fb(503, 'off');
     const chunks = [];
     let size = 0;
@@ -579,10 +582,23 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     const slot = await acquire(ep.name, PRIORITY[job], proxyWaitMs, gone.signal);
     if (!slot.ok) return slot.reason === 'gone' ? undefined : fb(503, slot.reason, { model });
     const { release } = slot;
-    if (model) {
-      if (stateOf(ep.name).up === null) await check(ep);
-      const unready = await load(ep, model, now() + loadMs, gone.signal);
-      if (unready) { release(); return unready.reason === 'gone' ? undefined : fb(503, unready.reason, { model, detail: unready.detail }); }
+    const deadline = now() + proxyWaitMs;
+    while (true) {
+      if (gone.signal.aborted) { release(); return; }
+      await check(ep);
+      if (paused(ep.name) || !stateOf(ep.name).up) {
+        if (!hold || now() >= deadline) { release(); return fb(503, paused(ep.name) ? 'paused' : 'down', { model }); }
+        await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - now())));
+        continue;
+      }
+      if (!model) break;
+      const unready = await load(ep, model, Math.min(deadline, now() + loadMs), gone.signal);
+      if (!unready) break;
+      if (!hold || unready.reason === 'gone' || now() >= deadline) {
+        release();
+        return unready.reason === 'gone' ? undefined : fb(503, unready.reason, { model, detail: unready.detail });
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - now())));
     }
     const target = new URL(`${ep.url}${m[2]}${url.search}`);
     const headers = {};
@@ -819,6 +835,10 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       case 'local.refresh': return refresh(args.endpoint);
       case 'local.test': return test(args.endpoint);
       case 'local.pause': return await setPaused(args.endpoint, args.paused !== false, { unload: args.unload });
+      case 'local.restart':
+        if (!args.endpoint || !find(args.endpoint)) throw new Error(`No local endpoint "${args.endpoint}"`);
+        if (!restart) throw new Error('Local worker restart coordination is unavailable');
+        return await restart(args.endpoint);
       case 'local.set': return setJob(args.job, args.on !== false);
       case 'local.decisions': return decisions.summary(db, questions());
       case 'local.decisionOutcomes': return decisionOutcomes(new Date(now() - 86400e3).toISOString());

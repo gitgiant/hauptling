@@ -2,7 +2,7 @@
 // endpoint can take it, configured slots per endpoint, no paid slot or usage window, and escalation to a paid vendor.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
@@ -300,6 +300,22 @@ async function running(s) {
   return a.id;
 }
 const escalatedTo = (s, id) => JSON.parse(s.row(id).escalated || 'null')?.to;
+
+test('unstick restarts a local pi worker when its last turn ended on a model error', async () => {
+  const s = await setup();
+  const id = await running(s);
+  const sessionId = 'pi-session-dead-turn';
+  const dir = mkdtempSync(join(tmpdir(), 'hl-pi-dead-'));
+  mkdirSync(join(dir, 'pi', 'sessions'), { recursive: true });
+  writeFileSync(join(dir, 'pi', 'sessions', `2026-12-04_${sessionId}.jsonl`), `${JSON.stringify({ type: 'session', id: sessionId })}\n${JSON.stringify({ type: 'message', message: { role: 'assistant', stopReason: 'error', error: { message: 'Retry failed after 3 attempts: model is not loaded' }, content: [] } })}\n`);
+  s.host.transcriptSources = () => [{ dir }];
+  s.db.prepare('UPDATE agents SET session_id = ? WHERE id = ?').run(sessionId, id);
+  const r = await s.core.call('unstick', { agent: id });
+  assert.match(r.found.join(), /pi turn ended on a model error/);
+  assert.match(r.did.join(), /restarted with its session/);
+  assert.equal(s.row(id).session_id, sessionId, 'the pi session is preserved for restart');
+  assert.equal(s.row(id).state, 'working');
+});
 
 for (const capacity of [1, 2]) test(`queued rework reserves one of ${capacity} local slots ahead of another delegator`, async () => {
   const s = await setup({ parkDelayMs: 0 });
@@ -876,6 +892,25 @@ test('endpoint away: a running local worker waits, is parked past the proxy wait
   await settle();
   assert.match(JSON.parse(s.row(id).escalated).why, /desk down for 31 min/);
   assert.equal(s.row(id).state, 'handed-off');
+});
+
+test('local restart parks workers immediately and only unparks when the worker model is loaded', async () => {
+  const s = await setup();
+  const id = await running(s);
+  s.ep.models[0].loaded = false;
+  const r = await s.core.call('local.restart', { endpoint: 'desk' });
+  assert.equal(r.parked, 1);
+  assert.equal(A.held(s.row(id)), true);
+  assert.equal(s.local.paused('desk'), true);
+  s.local.setPaused('desk', false);
+  await s.local.refresh();
+  await s.core.localWatch(Date.now());
+  assert.equal(A.held(s.row(id)), true, 'unloaded model keeps worker parked');
+  s.ep.models[0].loaded = true;
+  await s.local.refresh();
+  await s.core.localWatch(Date.now());
+  await settle();
+  assert.equal(s.row(id).state, 'working');
 });
 
 test('a goal task with difficulty easy runs locally; escalated, it stays the goal\'s task and the planner isn\'t woken', async () => {

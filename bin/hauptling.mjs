@@ -82,7 +82,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   local rm NAME                            remove a local endpoint and its stored key
   local list | local test [ENDPOINT]       endpoints (up/down/paused), models with context and loaded state; a tiny call's latency
   local stats [--since D]                 per-task local worker metrics and medians before and after the pi harness
-  local pause|unpause [ENDPOINT] | local set JOB on|off   paused/off: jobs take their fallback (JOB: triage, summary, decide, decision, digest, worker)
+  local pause|unpause [ENDPOINT] | local restart ENDPOINT | local set JOB on|off   restart safely parks workers before stopping the endpoint
   local set triage on|off                  enable or disable local triage calls
   local decisions | local calibrate [--question Q] [--target 0.9]   decision questions: calls, labels, threshold or advisory; fit thresholds
   local label ID yes|no|OPTION|LEVEL       ground truth for a logged decision answer (its id from decide's output)
@@ -526,6 +526,11 @@ async function main() {
       }
       if (sub === 'list' || !sub) return out(L.listText(await call('local.list')));
       if (sub === 'test') return out(L.testText(await call('local.test', { endpoint: a })));
+      if (sub === 'restart') {
+        if (!a) throw new Error('local restart ENDPOINT');
+        const r = await call('local.restart', { endpoint: a });
+        return out(`Safe to restart ${a}; parked ${r.parked} local worker(s). It will resume them when the model is ready.`);
+      }
       if (sub === 'pause' || sub === 'unpause') {
         if (sub === 'unpause' && args.unload) throw new Error('local unpause does not accept --unload');
         const r = await call('local.pause', { endpoint: a, paused: sub === 'pause', unload: args.unload });
@@ -619,7 +624,7 @@ async function main() {
         const r = await call('local.label', { id: Number(a), truth: b });
         return out(`${r.question} v${r.version} #${r.id}: answered ${r.answer}, labelled ${r.truth}.`);
       }
-      throw new Error('local add NAME URL [--type T] [--workers N] [--key-stdin] | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key] | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list | local stats [--since D] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
+      throw new Error('local add NAME URL [--type T] [--workers N] [--key-stdin] | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key] | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list | local stats [--since D] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local restart ENDPOINT | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
     }
     case 'vendor': {
       if (args.help) return out('vendor enable|disable <claude|codex|agy|local>');
