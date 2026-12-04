@@ -276,6 +276,26 @@ test('dashboard preview fixture proposals begin with a baseline/edit/recheck bro
   assert.doesNotMatch(judge.improveBrief({ ...p, title: 'Unrelated parser improvement' }, []), /Capture the board once/);
 });
 
+test('decision-routing briefs require a partial report when recent failure evidence is unavailable', () => {
+  const { db } = store();
+  const p = { title: 'Decision routing fix proceeds without the required failure breakdown', target: judge.HAUPTLING_REPO };
+  const add = db.prepare('INSERT INTO local_calls (at, job, outcome) VALUES (?, ?, ?)');
+  add.run(T0, 'decision', 'busy');
+  add.run(later(25), 'worker', 'error');
+  add.run(later(25), 'decision', 'ok');
+  add.run(later(27), 'decision', 'timeout');
+  const routing = judge.decisionRoutingBrief(db, p, later(26));
+  assert.match(routing, /No decision failure breakdown is available/);
+  assert.match(routing, /leave routing untouched and use `hauptling report --status partial`/);
+
+  add.run(later(25), 'decision', 'busy');
+  assert.match(judge.decisionRoutingBrief(db, p, later(26)), /busy=1, ok=1\./);
+  assert.match(judge.decisionRoutingBrief(db, { ...p, target: 'gitgiant/demo' }, later(26)), /No decision failure breakdown is available/);
+  assert.equal(judge.decisionRoutingBrief(db, { ...p, title: 'Fix parser failures' }, later(26)), '');
+  db.close();
+  assert.match(judge.decisionRoutingBrief(db, p, later(26)), /hauptling report --status partial/);
+});
+
 test('the shipped rubrics: four, each with the labels and insufficient_evidence; the Score brief lists agents and proposals', () => {
   const r = judge.rubricFiles();
   assert.deepEqual(r.map(x => x.name), ['code.md', 'efficiency.md', 'procedure.md', 'tests.md']);

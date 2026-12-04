@@ -144,6 +144,24 @@ test('submit: refused with the problems listed, then stored; quiet proposal even
   assert.equal(db.prepare('SELECT pinned FROM transcripts WHERE agent = ?').get(ids[0]).pinned, 0);
 });
 
+test('approval attaches recent decision outcomes to the spawned improvement worker brief', async () => {
+  const { db, core, row } = await setup();
+  const at = new Date().toISOString();
+  db.prepare(`INSERT INTO proposals (id, title, rubric, failure_mode, cause, suggested, target, difficulty, state, count, created_at, updated_at)
+    VALUES ('ip_route', 'Decision routing fix proceeds without a breakdown', 'code', 'fallbacks changed without data', 'worker could not read decision_calls', 'attach the failure breakdown', ?, 'easy', 'open', 1, ?, ?)`)
+    .run(judge.HAUPTLING_REPO, at, at);
+  const add = db.prepare("INSERT INTO local_calls (at, job, outcome, error) VALUES (?, 'decision', ?, 'private endpoint error')");
+  for (const outcome of ['busy', 'busy', 'ok', 'timeout']) add.run(at, outcome);
+
+  const { worker } = await core.call('improve.approve', { proposal: 'ip_route' });
+  const { brief } = row(worker);
+  assert.match(brief, /Broker local_calls, decision job, .*busy=2, ok=1, timeout=1\./);
+  assert.match(brief, /identify the failure category before changing fallback routing/);
+  assert.doesNotMatch(brief, /private endpoint error/);
+  await core.call('kill', { agent: worker });
+  await settle();
+});
+
 test('a Score worker that ends without submitting hands its batch back', async () => {
   const { db, core, ended, scorers } = await setup();
   ended(judge.BATCH);

@@ -477,8 +477,29 @@ export function showProposal(db, id) {
   return { ...withCounts(db, p), evidence };
 }
 
+/** Check the host-side evidence before spawning a worker that would need it to change decision routing. */
+export function decisionRoutingBrief(db, p, at = new Date().toISOString()) {
+  const proposal = `${p.title} ${p.failure_mode} ${p.cause} ${p.suggested}`;
+  if (!/\b(?:decision_calls|local decision calls?|decision[- ]routing|systemone)\b/i.test(proposal)
+    || !/\b(?:fallbacks?|fail(?:s|ed|ures?)?|rout(?:e|es|ed|ing)|breakdown)\b/i.test(proposal)) return '';
+
+  const since = new Date(Date.parse(at) - 86400e3).toISOString();
+  let outcomes;
+  try {
+    if (p.target === settings(db).repo) {
+      outcomes = db.prepare(`SELECT outcome, COUNT(*) AS n FROM local_calls
+        WHERE job = 'decision' AND at >= ? AND at <= ?
+        GROUP BY outcome ORDER BY n DESC, outcome LIMIT 12`).all(since, at);
+    }
+  } catch { /* An unavailable log must still produce the partial-report instruction. */ }
+  const breakdown = outcomes?.some(r => r.outcome !== 'ok')
+    ? `Broker local_calls, decision job, ${since} through ${at} UTC (up to 12 outcomes): ${outcomes.map(r => `${r.outcome}=${r.n}`).join(', ')}.`
+    : `No decision failure breakdown is available for ${since} through ${at} UTC.`;
+  return `\n\n## Decision-routing evidence\n\n${breakdown}\nUse a breakdown for the task's relevant interval to identify the failure category before changing fallback routing. If the evidence is missing or does not identify the category, leave routing untouched and use \`hauptling report --status partial\` to name the breakdown you need.`;
+}
+
 /** The brief of the `Improve:` worker that carries a proposal out. `vendors`: distinct vendor names from evidence agents. */
-export function improveBrief(p, evidence, vendors) {
+export function improveBrief(p, evidence, vendors, routing = '') {
   const ev = evidence.slice(0, 8).map(e => `- ${e.agent}: ${e.excerpt}`).join('\n');
   const vendorLine = vendors?.length ? `- Affected vendors: ${vendors.join(', ')}. Verify and test against each vendor's hook payload and tool names.` : '';
   const previewSteps = /dashboard preview|preview fixture/i.test(`${p.title} ${p.failure_mode} ${p.cause} ${p.suggested}`)
@@ -495,7 +516,7 @@ ${vendorLine}
 Evidence:
 ${ev}
 
-Make the change in this repo (or a better one that removes the same cause): small and targeted, where the next agent will actually meet it (a rule, a prompt or brief line, a lint or check, an AGENTS.md line). Where it can be checked mechanically, add the check or a test. Record a design decision where this repo records them. Don't widen the scope beyond this failure.${previewSteps}`;
+Make the change in this repo (or a better one that removes the same cause): small and targeted, where the next agent will actually meet it (a rule, a prompt or brief line, a lint or check, an AGENTS.md line). Where it can be checked mechanically, add the check or a test. Record a design decision where this repo records them. Don't widen the scope beyond this failure.${previewSteps}${routing}`;
 }
 
 /** Approve: open or reopened → approved (the broker spawns the worker and calls `setWorker`). */

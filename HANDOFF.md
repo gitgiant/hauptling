@@ -9,7 +9,6 @@
 - Dashboard browser/layout, usage refresh, sign in/out, queue, host and local stats views: see PRD feature notes.
 - Real TUIs, Docker lifecycle, vendor autonomy, parking, starts, watchdog and test scaling: see PRD feature notes.
 - Several-host behavior, Claude CLI mod, CodeGraph and event quieting: see PRD feature notes.
-- Live rollout checks for recent worker and broker changes remain in their PRD "Unverified live" notes.
 
 ## Open
 - nullpunkt: unpushed `b9a0f6e8` in `.worktrees/claude_opus-5-5_d72c0`; discard main MCP edits, then sync.
