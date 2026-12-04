@@ -4,6 +4,9 @@
 /** The diff a brief carries in full up to this many characters; over it: a stat and the largest hunks. */
 export const DIFF_CAP = 60000;
 
+/** Accepted severity values for new review findings. */
+export const REVIEW_SEVERITIES = ['blocking', 'minor'];
+
 /** For reviewers and final reviewers: how to gather (one turn, parallel calls) and keep tool output small. */
 export const BATCH_RULES = `## How to work: few turns, small outputs
 - Everything above and below is already here: start from it, don't fetch it again.

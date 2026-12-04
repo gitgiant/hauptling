@@ -110,6 +110,7 @@ async function reviewed(hostOpts) {
 test('reviewer brief: the implementer\'s brief, the review facts (run before the CLI starts) and the full diff', async () => {
   const { brief, head } = await reviewed();
   const b = brief();
+  assert.match(b, /^- Each new finding requires severity blocking or minor\./m);
   assert.match(b, /## Task brief\n\n# Add thing\nDo the thing carefully\./);
   assert.match(b, new RegExp(`## Review facts\\n\\nFacts for \\S+ at ${head.slice(0, 8)}[\\s\\S]*## lint: passed\\nlint clean`));
   assert.match(b, /## Acceptance coverage[\s\S]*Map every explicit acceptance requirement to a behavior test[\s\S]*replay enabled stores input, opt-out stores no input, and overflow evicts records beyond the cap/);
@@ -148,6 +149,7 @@ test('round 2: the reviewer starts with no resume; its brief has the last sha, t
   assert.equal(row(rid).state, 'working');
   const b = brief();
   assert.match(b, /^# Review round 2/, 'no restart preamble');
+  assert.match(b, /^- Each new finding requires severity blocking or minor\./m);
   assert.ok(b.includes(`Review only \`git diff ${since}..HEAD\``));
   assert.match(b, /## Task brief\n\n# Add thing/);
   assert.match(b, /1\. \*\*blocking\*\* `src\/x\.mjs:1`: Off by one/);

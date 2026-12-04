@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS goal_points (
 );
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY, agent TEXT NOT NULL, reviewer TEXT NOT NULL, round INTEGER NOT NULL, sha TEXT NOT NULL,
-  verdict TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', findings TEXT NOT NULL DEFAULT '[]', at TEXT NOT NULL
+  verdict TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', findings TEXT NOT NULL DEFAULT '[]', at TEXT NOT NULL, submitted_findings TEXT
 );
 CREATE INDEX IF NOT EXISTS reviews_agent ON reviews (agent, id);
 -- Flaky tests (PRD "Software Factory" part 3): a gate test that failed, then passed when rerun. hits: JSON list of
@@ -336,6 +336,8 @@ const ADDED_COLUMNS = [
   // Paused host (PRD "Host stats and satellite roles" → "Paused host"): no new placements on a paused satellite.
   ['hosts', ['paused INTEGER NOT NULL DEFAULT 0', 'role_pin TEXT']],
   ['message_sizes', ['flags TEXT']],
+  // Original validated findings when decision matching changes what gets displayed.
+  ['reviews', ['submitted_findings TEXT']],
   // error: the failed call's error text (≤300 chars, src/local.mjs `record`); null for ok calls.
   ['local_calls', ['error TEXT']],
 ];

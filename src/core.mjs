@@ -43,7 +43,7 @@ import { brokerAsk, calibrate, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
 import { buildRebaseBrief, resolveConflictText } from './rebasebrief.mjs';
 import { trends } from './trends.mjs';
-import { BATCH_RULES, DIFF_CAP, diffBlock } from './reviewbrief.mjs';
+import { BATCH_RULES, DIFF_CAP, REVIEW_SEVERITIES, diffBlock } from './reviewbrief.mjs';
 import { staticSettings } from './settings.mjs';
 import { DECISIONS_NOTE, FIX_FRESH_PREAMBLE, chooseWakeMode, compactFocus, compactInTmux, fixBrief, normalizeDecisions, prBody, wakeData, wakeText } from './fixround.mjs';
 
@@ -149,12 +149,11 @@ export const REVIEW_ORDERS = ['after-gate', 'parallel', 'before-gate'];
 /** A worker's report status (PRD "Software Factory" part 3): done gates and merges; partial opens a PR only; question pushes nothing. */
 export const REPORT_STATUSES = ['done', 'partial', 'question'];
 const REPORT_LIST_MAX = 10;
-const SEVERITIES = ['blocking', 'minor'];
 /** Findings per verdict (PRD "Concise agent-to-agent text"): at most 8, each text ≤ 200 characters; a `still` entry's note ≤ 100. */
 const FINDINGS_MAX = 8;
 const FINDING_TEXT_MAX = 200;
 /** The findings limits as briefs state them (round 1 and later rounds): the validator's own numbers, so they cannot drift. */
-export const FINDINGS_LIMITS = `(severity ${SEVERITIES.join(' or ')}; at most ${FINDINGS_MAX}; text ≤${FINDING_TEXT_MAX} characters)`;
+export const FINDINGS_LIMITS = `Each new finding requires severity ${REVIEW_SEVERITIES.join(' or ')}. Submit at most ${FINDINGS_MAX} findings, each with text ≤${FINDING_TEXT_MAX} characters.`;
 const STILL_NOTE_MAX = 100;
 /** One finding as text: `**blocking** (still open from #2, matched by kev) file:line: text. Now: note`. */
 function findingLine(f) {
@@ -823,7 +822,8 @@ You are the adversarial reviewer of another worker's change: ${a.depends_on} on 
 - This brief carries what you need to start: the task brief, the review facts (what Hauptling already checked for this head: the repo's lint, typecheck and coverage commands when it has them, debug leftovers the diff adds, where changed files are used) and the diff. Don't repeat those checks; judge design and behaviour. \`hauptling review facts\` refreshes the facts.
 - The change: \`git diff ${range}\` and \`git log ${range.replace('...', '..')}\`${impl?.stack_base ? ' (it is stacked on other tasks of its plan, reviewed on their own: review only what it adds)' : ''}${ctx ? ', below' : ''}. Run its tests if that helps you judge it.
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
-- Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] ${FINDINGS_LIMITS}, then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
+- ${FINDINGS_LIMITS}
+- Not ready: write the findings to a JSON file outside the repo's tracked files, e.g. .hauptling/findings.json, as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}], then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
 - **Fix-up** (small mechanical findings only): if the problem is tiny (≤ 30 changed lines, ≤ 3 existing files, no new files), you may fix it yourself and approve: commit it in your clone (do not push), then \`hauptling review fixup --summary "<what you fixed, ≤300 chars>"\`. The gate runs on the new head; if it passes the PR merges. No design or API changes allowed in a fix-up.
 
 ${DIFF_RULES}
@@ -920,7 +920,8 @@ You are the adversarial reviewer of another worker's change: ${impl.id} on branc
 - ${handover ? `Verify that the earlier findings below were addressed, using the implementer's replies, then review the new head with \`git diff ${full}\`.` : `${since ? `Review only \`git diff ${last}..HEAD\` (the change since the last reviewed commit ${last})` : `The last reviewed commit ${last} is not behind this head (rebased, or nothing new): review \`git diff ${range}\``}, then confirm that each earlier finding below is fixed. Don't review the rest again (the whole change: \`git diff ${full}\`).`}
 - Judge design and behaviour against the task brief; the review facts below are already checked (\`hauptling review facts\` refreshes them).
 - Ready to merge: \`hauptling review approve --summary "<why, ≤300 chars>"\`.
-- Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}] ${FINDINGS_LIMITS}, then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. An earlier finding still unfixed: \`{"still": <its number in the last verdict above>, "text": "optional: what changed, ≤100 chars"}\`, never restated. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
+- ${FINDINGS_LIMITS}
+- Not ready: write the findings to .hauptling/findings.json as [{"file": "src/x.mjs", "line": 12, "severity": "blocking", "text": "what is wrong and why, ≤200 chars"}], then \`hauptling review changes --file .hauptling/findings.json --summary "<the gist, ≤300 chars>"\`. An earlier finding still unfixed: \`{"still": <its number in the last verdict above>, "text": "optional: what changed, ≤100 chars"}\`, never restated. Request changes only for blocking problems worth a fix round, not for taste; minor ones are notes.
 - **Fix-up** (small mechanical findings only): if the problem is tiny (≤ 30 changed lines, ≤ 3 existing files, no new files), you may fix it yourself and approve: commit it in your clone (do not push), then \`hauptling review fixup --summary "<what you fixed, ≤300 chars>"\`. The gate runs on the new head; if it passes the PR merges. No design or API changes allowed in a fix-up.
 ${REVIEW_ENDING}
 
@@ -6404,7 +6405,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (typeof f.text !== 'string' || !f.text.trim()) throw new Error(`${at} has no "text"`);
       if (f.text.length > FINDING_TEXT_MAX) throw new Error(`${at}: "text" is over ${FINDING_TEXT_MAX} characters`);
       const severity = String(f.severity || '').toLowerCase();
-      if (!SEVERITIES.includes(severity)) throw new Error(`${at}: severity must be blocking or minor`);
+      if (!REVIEW_SEVERITIES.includes(severity)) throw new Error(`${at}: severity must be ${REVIEW_SEVERITIES.join(' or ')}`);
       if (f.file != null && typeof f.file !== 'string') throw new Error(`${at}: "file" must be a path`);
       const line = f.line == null ? null : Number(f.line);
       if (line != null && !(Number.isInteger(line) && line > 0)) throw new Error(`${at}: "line" must be a positive whole number`);
@@ -6479,16 +6480,30 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const a = agentRow(r.depends_on);
     const prevVerdict = a ? db.prepare("SELECT round, findings FROM reviews WHERE agent = ? AND verdict = 'changes' AND round < ? ORDER BY round DESC, id DESC LIMIT 1").get(a.id, a.review_round || 1) : null;
     const prevList = JSON.parse(prevVerdict?.findings || '[]');
-    let list = checkFindings(findings, prevList);
-    if (verdict === 'changes' && !list.length) throw new Error('Requesting changes needs at least one finding (--file findings.json)');
+    const checked = checkFindings(findings, prevList);
+    if (verdict === 'changes' && !checked.length) throw new Error('Requesting changes needs at least one finding (--file findings.json)');
+    const submitted = JSON.stringify(checked);
+    const prior = a && db.prepare(`SELECT verdict, summary, COALESCE(submitted_findings, findings) AS findings FROM reviews
+      WHERE agent = ? AND reviewer = ? AND round = ? AND sha = ? ORDER BY id DESC LIMIT 1`).get(a.id, r.id, a.review_round, a.review_sha);
+    if (prior?.verdict === verdict && prior.summary === text && prior.findings === submitted) {
+      return { recorded: verdict, note: 'Already recorded for this review round and head. End your turn.' };
+    }
     if (!a || A.ended(a)) throw new Error(`${r.depends_on} has ended: there is nothing left to review. End your turn.`);
-    if (a.reviewer !== r.id || a.review_state !== 'reviewing') throw new Error(`No review of ${a.id} is waiting on you now (it is being fixed, or your verdict is in). End your turn; a new round comes as a message.`);
-    labelRepeats(a.id, prevVerdict, list);
-    if (verdict === 'changes') list = await matchRepeats(list, prevList, a.id, a.review_round);
+    const noReview = () => new Error(`No review of ${a.id} is waiting on you now (it is being fixed, or your verdict is in). End your turn; a new round comes as a message.`);
+    if (prior || a.reviewer !== r.id || a.review_state !== 'reviewing') throw noReview();
+    labelRepeats(a.id, prevVerdict, checked);
+    let list = checked;
+    if (verdict === 'changes') {
+      list = await matchRepeats(checked, prevList, a.id, a.review_round);
+      const current = agentRow(a.id);
+      if (!current || A.ended(current) || current.reviewer !== r.id || current.review_state !== 'reviewing'
+        || current.review_round !== a.review_round || current.review_sha !== a.review_sha) throw noReview();
+    }
     const rev = { agent: a.id, reviewer: r.id, round: a.review_round, sha: a.review_sha, verdict, summary: text };
-    db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(rev.agent, rev.reviewer, rev.round, rev.sha, verdict, text, JSON.stringify(list), now());
-    const sizeId = sized('review', JSON.stringify(list), r);
+    const stored = JSON.stringify(list);
+    db.prepare('INSERT INTO reviews (agent, reviewer, round, sha, verdict, summary, findings, at, submitted_findings) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(rev.agent, rev.reviewer, rev.round, rev.sha, verdict, text, stored, now(), stored === submitted ? null : submitted);
+    const sizeId = sized('review', stored, r);
     padCheck(r, 'review verdict', [text, ...list.map(f => `${f.file ? `${f.file}: ` : ''}${f.text}`)].join('\n'), sizeId);
     agents.report(r.id, { report: text || verdict, idle: 0, gate: 'none' });
     setStatus(r.id, `done: reviewed ${a.id} (${verdict === 'approve' ? 'approved' : 'changes requested'})`.slice(0, STATUS_MAX));
@@ -6539,7 +6554,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const me = agentRow(who.agent);
       id = me.role === 'review' ? me.depends_on : me.id;
     } else id = mustAgent(agent).id;
-    const rows = db.prepare('SELECT * FROM reviews WHERE agent = ? ORDER BY id DESC').all(id).map(x => ({ ...x, findings: JSON.parse(x.findings || '[]') }));
+    const rows = db.prepare('SELECT id, agent, reviewer, round, sha, verdict, summary, findings, at FROM reviews WHERE agent = ? ORDER BY id DESC')
+      .all(id).map(x => ({ ...x, findings: JSON.parse(x.findings || '[]') }));
     return { agent: id, reviews: rows, text: rows.map(x => reviewText(x, x.findings)).join('\n\n') || `No review of ${id} yet` };
   }
 
