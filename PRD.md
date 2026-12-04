@@ -1706,3 +1706,14 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 
 - **Decided while building:** When a script owns both an HTTP handler and process startup, worker guidance requires making its server importable and testing the real handler with HTTP requests instead of copying serving logic into a fixture.
 - **Check:** `test/core.test.mjs` asserts the shared implementation brief includes this rule with gate enabled and disabled.
+
+## Enforce in code, not prose (2026-12-04)
+
+Decision (user): rules that workers and the delegator are only told in prose become code. Six parts; details not asked were assumed while recording.
+
+- **1. Worker guardrails**: `hauptling hook` on PreToolUse (Claude) and a shell wrapper (Codex, agy) refuse, with a one-line reason: the repo's full test command without a filter (→ `hauptling test request`), `sleep` ≥ 20 s or a sleep loop, and re-reading the same background output file within 30 s. Every refusal is counted per agent (`guard:<rule>` in usage stats). Baked into the worker image.
+- **2. Report needs a test**: `hauptling report --status done` is refused when the branch changed code (not only docs: `*.md`, `docs/**`) and no test ran (own `test request`, or a recorded test command) since the last code commit. The refusal says what to run. Partial and question reports are exempt; a repo may opt out with `"reportNeedsTest": false`.
+- **3. Checks on single spawns**: `hauptling spawn --check '<argv json>'` (repeatable) gives one task the plan's `checks`: the gate runs them beside the suite; they must fail on the start point and pass on the head (`[checks-weak]` as in plans).
+- **4. Backlog**: `hauptling backlog add --delegator D --brief F [spawn options]` stores a task that the broker spawns by itself when `[use-it]` would fire for a vendor it may run on (or a local endpoint is free, for difficulty easy). `backlog list|rm`. A spawn from the backlog is a normal `[spawned]`-style quiet event; `[use-it]` wakes only when the backlog has nothing that fits.
+- **5. Brief fields**: a brief may start with front matter (`difficulty: easy|normal|hard`, `files:`, `checks:`); `spawn` reads it: difficulty picks the model by rule when `--model` is absent, checks as in 3, files become the task's plan-style `paths`. A brief without the `# title` heading is refused.
+- **6. Handoff limits**: `hauptling handoff` refuses a note over 30 lines or 2500 characters or with a line over 200 characters (today it only warns), saying which; `npm test` checks HANDOFF.md the same way.
