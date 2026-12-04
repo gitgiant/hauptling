@@ -24,7 +24,7 @@ function setup({ fallbackMs = 0 } = {}) {
   };
   let t = 1_000_000; let timers = [];
   const later = (fn, ms) => { const x = { fn, at: t + ms }; timers.push(x); return () => { timers = timers.filter(y => y !== x); }; };
-  const terms = createTerminals({ db, host, slotDir: () => '/x', now: () => t, later, spawn: f.spawn });
+  const terms = createTerminals({ db, host, slotDir: () => '/x', now: () => t, later, spawn: f.spawn, workerInputEnabled: () => true });
   async function pass(ms) {
     t += ms;
     for (const x of timers.filter(y => y.at <= t).sort((a, b) => a.at - b.at)) { timers = timers.filter(y => y !== x); await x.fn(); }
@@ -185,17 +185,23 @@ for (const sid of ['dlg-me-app', 'login-hl-w1-claude']) {
     const fake = async (args) => { old.push(args); return ''; };
     let t = 1_000_000; let timers = [];
     const later = (fn, ms) => { const x = { fn, at: t + ms }; timers.push(x); return () => { timers = timers.filter(y => y !== x); }; };
-    const terms = createTerminals({ db, host: {}, slotDir: () => '/x', now: () => t, later, spawn: f.spawn, hostTmux: fake, loginTmux: fake, hostControlArgv: (s) => ['tmux', '-L', 'hauptling', '-C', 'attach-session', '-t', s, '-f', 'ignore-size'] });
+    const terms = createTerminals({ db, host: {}, slotDir: () => '/x', now: () => t, later, spawn: f.spawn, hostTmux: fake, loginTmux: fake, workerInputEnabled: () => true, hostControlArgv: (s) => ['tmux', '-L', 'hauptling', '-C', 'attach-session', '-t', s, '-f', 'ignore-size'] });
     let calls = 0;
     terms.join(sid, 'v1', () => calls++);
     assert.equal((await terms.screen(sid)).text, 'prompt> \n');
     assert.deepEqual(f.state.spawns, [['tmux', '-L', 'hauptling', '-C', 'attach-session', '-t', sid, '-f', 'ignore-size']]);
-    terms.input(sid, true);
-    const before = f.state.writes.length;
-    await terms.keys(sid, [{ t: 'lit', v: 'go on' }, { t: 'key', v: 'Enter' }]);
-    assert.equal(f.state.writes.length, before + 1, 'one write for the batch');
-    assert.equal(f.state.spawns.length, 1, 'down the same channel');
-    assert.deepEqual(f.state.keys, [`send-keys -t ${sid}: -l -- "go on"`, `send-keys -t ${sid}: Enter`]);
+    if (sid.startsWith('dlg-')) {
+      assert.equal(terms.inputState(sid).inputAllowed, false);
+      assert.throws(() => terms.input(sid, true), /disabled/);
+      await assert.rejects(terms.keys(sid, [{ t: 'lit', v: 'go on' }]), /disabled/);
+    } else {
+      terms.input(sid, true);
+      const before = f.state.writes.length;
+      await terms.keys(sid, [{ t: 'lit', v: 'go on' }, { t: 'key', v: 'Enter' }]);
+      assert.equal(f.state.writes.length, before + 1, 'one write for the batch');
+      assert.equal(f.state.spawns.length, 1, 'down the same channel');
+      assert.deepEqual(f.state.keys, [`send-keys -t ${sid}: -l -- "go on"`, `send-keys -t ${sid}: Enter`]);
+    }
     f.output();
     await tick();
     for (const x of timers.splice(0)) await x.fn();
@@ -231,7 +237,7 @@ test('real tmux: keys arrive literally, the window keeps its size, the client co
     const row = { id: 'a1', slot: 'hl-w1', host: 'hub', state: 'working' };
     const db = { prepare: () => ({ get: (id) => (id === row.id ? row : undefined), all: () => [row] }) };
     const host = { tmuxControlArgv: () => ['tmux', '-L', sock, '-C', 'attach-session', '-t', 'main', '-f', 'ignore-size'] };
-    const terms = createTerminals({ db, host, slotDir: () => '/x' });
+    const terms = createTerminals({ db, host, slotDir: () => '/x', workerInputEnabled: () => true });
     let changes = 0;
     terms.join('a1', 'v1', () => changes++);
     terms.input('a1', true);
