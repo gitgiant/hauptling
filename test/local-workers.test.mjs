@@ -12,7 +12,7 @@ import { createLocal, listText } from '../src/local.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { localFits, loadModels, setVendorEnabled, shownEffort } from '../src/models.mjs';
 import { BRIEF_GUARD_MAX, guardContent, guardMaxFor, guardText } from '../src/pi/worker.mjs';
-import { git, settle, tempClones, waitFor } from './clone-fixture.mjs';
+import { agentWorking, git, settle, tempClones, waitFor } from './clone-fixture.mjs';
 import * as A from '../src/agents.mjs';
 
 
@@ -295,7 +295,7 @@ test('a plan task with difficulty easy runs locally; usage costs nothing and cha
 /** Starts an easy local worker and gives it a pushed report-free clone. */
 async function running(s) {
   const a = await s.easy();
-  await settle();
+  await agentWorking(s.db, a.id);
   assert.equal(s.row(a.id).state, 'working');
   return a.id;
 }
@@ -853,8 +853,9 @@ test('a failed respawn wakes the delegator and leaves the local worker as it is'
 test('endpoint away: a running local worker waits, is parked past the proxy wait, resumes when back, escalated after 30 min', async () => {
   const s = await setup();
   const id = await running(s);
+  const now = Date.parse('2026-12-04T12:00:00Z');
   s.local.setPaused('desk', true);
-  await s.core.localWatch(Date.now());
+  await s.core.localWatch(now);
   assert.equal(s.row(id).state, 'working', 'waits: its requests queue');
   const since = Date.parse(s.db.prepare("SELECT value FROM kv WHERE key = 'local:unavail:desk'").get().value);
   await s.core.localWatch(since + 11 * 60e3);
@@ -863,17 +864,17 @@ test('endpoint away: a running local worker waits, is parked past the proxy wait
   assert.match(s.events('parked').at(-1).text, /local endpoint desk paused; it resumes when the endpoint is back/);
   s.local.setPaused('desk', false);
   await s.core.localWatch(since + 12 * 60e3);
-  await settle();
+  await agentWorking(s.db, id);
   assert.equal(s.row(id).state, 'working', 'unparked once the endpoint is back');
   assert.equal(s.db.prepare("SELECT 1 FROM kv WHERE key = 'local:unavail:desk'").get(), undefined);
   // Down for 30 minutes: escalated (parked or not).
   s.ep.down = true;
   await s.local.refresh();
-  await s.core.localWatch(Date.now());
-  await s.core.localWatch(Date.now() + 11 * 60e3);
+  const downAt = since + 13 * 60e3;
+  await s.core.localWatch(downAt);
+  await s.core.localWatch(downAt + 11 * 60e3);
   assert.equal(A.shown(s.row(id)), 'paused');
-  await s.core.localWatch(Date.now() + 31 * 60e3);
-  await settle();
+  await s.core.localWatch(downAt + 31 * 60e3);
   assert.match(JSON.parse(s.row(id).escalated).why, /desk down for 31 min/);
   assert.equal(s.row(id).state, 'handed-off');
 });

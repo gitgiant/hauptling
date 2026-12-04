@@ -378,6 +378,8 @@ test('a worker started before the current key was set does not mark that key', a
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const a = await spawnOne(core);
   keyStore.setKey('claude', KEY);
+  const beforeKey = new Date(Date.parse(keyStore.keySetAt('claude')) - 1).toISOString();
+  db.prepare('UPDATE agents SET created_at = ? WHERE id = ?').run(beforeKey, a.id);
   host.tmuxCapture = async () => SCREEN;
   await core.watch();
   assert.equal(row(db, a.id).state, 'blocked');

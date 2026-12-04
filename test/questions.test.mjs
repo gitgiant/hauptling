@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { agentWorking, tempClones } from './clone-fixture.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 
@@ -31,7 +31,7 @@ async function setup() {
   const core = createCore({ db, host, clone: tempClones().clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => {}, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   await core.call('delegator.start', { repo: 'x/y' });
   const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
-  await settle();
+  await agentWorking(db, id);
   const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const who = core.authenticate(row().token, 'ADMIN');
   const events = (kind) => db.prepare('SELECT text, quiet FROM events WHERE agent = ? AND kind = ? ORDER BY id').all(id, kind);
@@ -66,7 +66,9 @@ test('ask: a long question keeps the reply line and page within the event', asyn
   assert.match(s.events('question')[0].text, /hauptling reply .* "<answer>"`, or on http\S+\/ask\/\d+\?k=\S+$/);
 });
 
-test('unanswered ask: one [stuck] after 20 min, once per question, none once answered', async () => {
+test('unanswered ask: one [stuck] after 20 min, once per question, none once answered', async (t) => {
+  const clock = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: clock });
   const s = await setup();
   await s.core.call('ask', { question: 'Which DB?', choices: ['a', 'b'] }, s.who);
   await s.after(19);
@@ -85,7 +87,8 @@ test('unanswered ask: one [stuck] after 20 min, once per question, none once ans
   await s.after(60);
   assert.equal(s.escalations().length, 1);
   assert.equal(s.row().stuck, null);
-  await settle();
+  await agentWorking(s.db, s.id);
+  t.mock.timers.setTime(clock + 1);
   await s.core.call('ask', { question: 'And now?', choices: [] }, s.who);
   await s.after(25);
   assert.equal(s.escalations().length, 2);

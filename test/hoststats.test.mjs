@@ -303,8 +303,8 @@ test('downsampling averages into 1m and 5m SQLite buckets (handling nulls) and p
   assert.equal(stats.history('desktop', '5m').length, 0);
 });
 
-test('satellite batches host stats to hub separately from heartbeat; broker op, dashboard route and hub chip work', async (t) => {
-  const now = Date.now();
+test('satellite batches host stats to hub separately from heartbeat; broker op, dashboard route and hub chip work', { timeout: 30_000 }, async (t) => {
+  const now = Date.parse('2026-12-04T12:00:00Z');
   const hubHome = mkdtempSync(join(tmpdir(), 'hl-stats-hub-'));
   const satHome = mkdtempSync(join(tmpdir(), 'hl-stats-sat-'));
   const hubDb = openDb(join(hubHome, 'hauptling.db'));
@@ -352,31 +352,33 @@ test('satellite batches host stats to hub separately from heartbeat; broker op, 
     if (prevHome === undefined) delete process.env.HAUPTLING_HOME; else process.env.HAUPTLING_HOME = prevHome;
   }
 
-  // Start satellite with long heartbeat (60 s) and fast stats batch (30 ms) to prove stats are separate from heartbeat
+  // Hold the initial heartbeat while the link-open stats flush runs on its own.
+  const heartbeat = Promise.withResolvers();
+  const statsPosted = Promise.withResolvers();
   const sat = createSatellite({
     db: satDb,
     config: satConfig,
-    heartbeatMs: 60e3,
-    statsBatchMs: 30,
-    minDelayMs: 10,
-    maxDelayMs: 40,
-    capabilities: async () => ({ vendors: {}, free: {}, gpu: true, maxWorkers: 4 }),
+    statsBatchMs: 24 * 60 * 60e3,
+    capabilities: () => heartbeat.promise,
+    fetchImpl: (url, options) => {
+      const response = fetch(url, options);
+      if (new URL(url).pathname === '/hub/stats') statsPosted.resolve(response);
+      if (new URL(url).pathname === '/hub/link') response.catch(statsPosted.reject);
+      return response;
+    },
   });
-  t.after(() => sat.stop());
+  t.after(() => {
+    heartbeat.resolve({ vendors: {}, free: {}, gpu: true, maxWorkers: 4 });
+    return sat.stop();
+  });
 
-  // Buffer 2 samples before connecting; they should flush on link open / stats timer
   sat.pushStats({ at: now - 10e3, cpu: 30, mem: 50, gpu: { name: 'RTX 4090', util: 85, vramPct: 70, tempC: 72 } });
   sat.pushStats({ at: now - 5e3, cpu: 35, mem: 52, gpu: { name: 'RTX 4090', util: 90, vramPct: 72, tempC: 74 } });
   sat.start();
 
-  // The hub stores the batch before the satellite receives the response and clears its buffer.
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    if (hubStats.history('desktop', '5s').length === 2 && sat.status().statsQueued === 0) break;
-    await new Promise(r => setTimeout(r, 15));
-  }
+  assert.equal((await statsPosted.promise).status, 200);
+  await sat.flushStats(); // serialized behind the link-open flush, including its acknowledgement
   assert.equal(hubStats.history('desktop', '5s').length, 2);
-  while (Date.now() < deadline && sat.status().statsQueued !== 0) await new Promise(r => setTimeout(r, 5));
   assert.equal(sat.status().statsQueued, 0);
 
   // Push one more sample while linked and flush

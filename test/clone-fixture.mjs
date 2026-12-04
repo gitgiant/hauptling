@@ -37,6 +37,29 @@ export async function waitFor(read, description) {
   } while (performance.now() < deadline);
   assert.fail(`Timed out waiting for ${description}`);
 }
+// SQLite calls this after the state write, even when the launch is detached from the public command.
+const stateListeners = new WeakMap();
+export function agentWorking(db, id) {
+  const row = db.prepare('SELECT state, report FROM agents WHERE id = ?').get(id);
+  assert.ok(row, `unknown agent ${id}`);
+  assert.notEqual(row.state, 'failed', row.report);
+  if (row.state === 'working') return Promise.resolve();
+  if (!stateListeners.has(db)) {
+    const listeners = new Map();
+    stateListeners.set(db, listeners);
+    db.function('test_agent_state', (id, state) => {
+      if (state === 'working') listeners.get(id)?.resolve();
+      else if (state === 'failed') listeners.get(id)?.reject(new Error(`${id} failed before reaching working`));
+      return null;
+    });
+    db.exec(`CREATE TEMP TRIGGER test_agent_state AFTER UPDATE OF state ON agents
+      WHEN NEW.state IN ('working', 'failed')
+      BEGIN SELECT test_agent_state(NEW.id, NEW.state); END`);
+  }
+  const listeners = stateListeners.get(db);
+  if (!listeners.has(id)) listeners.set(id, Promise.withResolvers());
+  return listeners.get(id).promise.finally(() => listeners.delete(id));
+}
 process.on('exit', () => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 
 /** Synchronous git in `cwd`; trimmed stdout. */

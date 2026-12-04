@@ -10,7 +10,7 @@ import { loadModels } from '../src/models.mjs';
 import * as A from '../src/agents.mjs';
 import * as improve from '../src/improve.mjs';
 import { DECISIONS_NOTE, chooseWakeMode, compactCommand, compactFocus, fixBrief, normalizeDecisions, prBody, wakeData, wakeText } from '../src/fixround.mjs';
-import { settle, tempClones } from './clone-fixture.mjs';
+import { agentWorking, settle, tempClones } from './clone-fixture.mjs';
 
 // Lean fix rounds (PRD "Lean fix rounds"): threshold choice, /compact flow, fresh fallback with handoff note, wake line and metrics.
 
@@ -80,7 +80,7 @@ function fakeGithub() {
   };
 }
 
-async function setup({ fixContextK = 100, slots = ['hl-w1'], compactTimeoutMs = 120, compactPollMs = 5 } = {}) {
+async function setup({ fixContextK = 100, slots = ['hl-w1'], compactTimeoutMs = 30_000, compactPollMs = 5 } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
@@ -107,7 +107,7 @@ async function setup({ fixContextK = 100, slots = ['hl-w1'], compactTimeoutMs = 
 
   async function spawnReported({ brief = 'implement widget', vendor = 'claude', ctxPct = null, decisions = null, park = true } = {}) {
     const { id } = await core.call('spawn', { brief, vendor, mode: 'cheapest' });
-    await settle();
+    await agentWorking(db, id);
     await core.call('hook', { vendor, event: 'SessionStart', sessionId: `sess-${id}` }, who(id));
     if (ctxPct != null) {
       await reportCtx(id, ctxPct, 200000, vendor);
@@ -125,7 +125,14 @@ async function setup({ fixContextK = 100, slots = ['hl-w1'], compactTimeoutMs = 
     return id;
   }
 
-  return { db, host, gh, clones, core, row, who, runner, claim, events, reportCtx, spawnReported, settings };
+  const nextWake = (id) => {
+    const wake = Promise.withResolvers();
+    core.emit.react('test wake', ev => {
+      if (ev.agent === id && ['woken', 'unparked'].includes(ev.kind)) wake.resolve(ev);
+    });
+    return wake.promise;
+  };
+  return { db, host, gh, clones, core, row, who, runner, claim, events, reportCtx, spawnReported, settings, nextWake };
 }
 
 test('pure helpers: normalizeDecisions caps at 15 lines and prBody adds Decisions and why section', () => {
@@ -224,12 +231,13 @@ test('over fixContextK: parked worker compacts via /compact <focus>, waits for c
       // Mail must still be unread while compaction runs.
       assert.equal(s.db.prepare('SELECT COUNT(*) n FROM mail WHERE recipient = ? AND seen_at IS NULL').get(agentId).n, 1);
       // Simulate CLI compaction dropping context from 186k (93%) to 32k (16%).
-      setTimeout(() => { s.reportCtx(agentId, 16, 200000, 'claude').catch(() => {}); }, 10);
+      await s.reportCtx(agentId, 16, 200000, 'claude');
     }
   };
+  const wake = s.nextWake(id);
   const job = await s.claim();
   await s.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 2, failed: 1, skipped: 0, failures: [{ test_id: 't1' }], duration_s: 1 } }, s.runner);
-  await settle(6);
+  await wake;
 
   assert.equal(sawCompact, true);
   assert.equal(s.row(id).state, 'working');
@@ -318,7 +326,7 @@ test('still-running reported implementer woken over fixContextK compacts in plac
   const id = await s.spawnReported({ brief: 'in-place fix', ctxPct: 60, decisions: '- Kept queue FIFO', park: false }); // 120k > 50k, idle=0 (turn finishing)
   s.host.state.onType = async (agentId, text) => {
     if (text.startsWith('/compact')) {
-      setTimeout(() => { s.reportCtx(agentId, 15, 200000, 'claude').catch(() => {}); }, 10); // drops to 30k
+      await s.reportCtx(agentId, 15, 200000, 'claude'); // drops to 30k
     }
   };
   // Gate fails while worker is still finishing its reporting turn (idle = 0).
@@ -326,9 +334,10 @@ test('still-running reported implementer woken over fixContextK compacts in plac
   await s.core.call('test.report', { id: job.id, report: { sha: job.sha, status: 'fail', passed: 0, failed: 1, skipped: 0, failures: [], duration_s: 1 } }, s.runner);
   await settle();
   // Stop hook arrives: instead of blocking with mail at 120k context, it defers to wake() which compacts first.
+  const wake = s.nextWake(id);
   const stopRes = await s.core.call('hook', { vendor: 'claude', event: 'Stop' }, s.who(id));
   assert.deepEqual(stopRes, {});
-  await settle(6);
+  await wake;
 
   assert.equal(s.host.typed.length, 2);
   assert.match(s.host.typed[0][1], /^\/compact .*gate failure/);
@@ -338,13 +347,19 @@ test('still-running reported implementer woken over fixContextK compacts in plac
   assert.deepEqual(ev.data, { mode: 'compacted', context_before: 120000, context_after: 30000 });
 });
 
-test('still-running reported implementer: compaction timeout falls back to fresh restart with handoff note', async () => {
-  const s = await setup({ fixContextK: 50 });
+test('still-running reported implementer: compaction timeout falls back to fresh restart with handoff note', async (t) => {
+  const s = await setup({ fixContextK: 50, compactTimeoutMs: 120 });
   const id = await s.spawnReported({ brief: 'timeout fallback task', ctxPct: 70, decisions: '- Preserved wire format', park: false }); // 140k
   s.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id);
   // No usage drop → compaction times out → fresh restart in place.
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  s.host.state.onType = async (_id, text) => {
+    if (text.startsWith('/compact')) at += 120;
+  };
+  const wake = s.nextWake(id);
   await s.core.call('reply', { agent: id, text: 'fix header alignment' });
-  await settle(8);
+  await wake;
 
   assert.equal(s.host.restarts.length, 1);
   assert.equal(s.host.restarts[0].resumeArgv, undefined);
@@ -374,10 +389,11 @@ test('codex over fixContextK: polls codexUsage for context_tokens drop during co
   assert.equal(A.shown(s.row(id)), 'parked');
 
   s.host.state.onType = async (_agentId, text) => {
-    if (text.startsWith('/compact')) setTimeout(() => { codexTokens = 28000; }, 10);
+    if (text.startsWith('/compact')) codexTokens = 28000;
   };
+  const wake = s.nextWake(id);
   await s.core.call('reply', { agent: id, text: 'also check null case' });
-  await settle(6);
+  await wake;
 
   assert.equal(s.host.typed.length, 2);
   assert.match(s.host.typed[0][1], /^\/compact /);
@@ -387,54 +403,41 @@ test('codex over fixContextK: polls codexUsage for context_tokens drop during co
   assert.deepEqual(ev.data, { mode: 'compacted', context_before: 160000, context_after: 28000 });
 });
 
-test('sendMail/reply returns before over-threshold compaction finishes (detached fix wake), and unpause does not block', async () => {
-  const s = await setup({ fixContextK: 50, compactTimeoutMs: 5000, compactPollMs: 10 });
-  const id = await s.spawnReported({ brief: 'async compact task', ctxPct: 75, decisions: '- Kept wake async', park: false }); // 150k > 50k
+test('reply and unpause return while compaction is still waiting for a context drop', { timeout: 30_000 }, async () => {
+  const s = await setup({ fixContextK: 50 });
+  const id = await s.spawnReported({ brief: 'async compact task', ctxPct: 75, park: false });
   s.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id);
 
-  let compactStarted = false;
-  let compactDelivered = false;
-  s.host.state.onType = async (_agentId, text) => {
-    if (text.startsWith('/compact')) compactStarted = true;
-    else if (text.includes('fix the race')) compactDelivered = true;
+  const compact = Promise.withResolvers();
+  s.host.state.onType = async (_id, text) => {
+    if (text.startsWith('/compact')) compact.resolve();
   };
-
-  const t0 = Date.now();
+  const wake = s.nextWake(id);
   await s.core.call('reply', { agent: id, text: 'fix the race' });
-  const elapsed = Date.now() - t0;
+  await compact.promise;
+  assert.equal(s.host.typed.length, 1, 'mail is held while the CLI still has the old context');
+  await s.reportCtx(id, 14, 200000, 'claude');
+  assert.match((await wake).text, /compacted from 150k → 28k/);
+  assert.match(s.host.typed[1][1], /fix the race/);
 
-  assert.ok(elapsed < 1000, `reply must return before compaction finishes (took ${elapsed} ms)`);
-  assert.equal(compactDelivered, false, 'mail not delivered yet while compaction is still running');
-
-  // Let detached compaction send /compact, then drop context so it finishes.
-  await settle(2);
-  assert.equal(compactStarted, true, 'detached wake sent /compact');
-  assert.equal(compactDelivered, false, 'still waiting for context drop');
-  await s.reportCtx(id, 14, 200000, 'claude'); // 28k
-  await settle(3);
-
-  assert.equal(compactDelivered, true, 'mail delivered once detached compaction finished');
-  const ev = s.events(id).filter(e => e.kind === 'woken').at(-1);
-  assert.match(ev.text, /compacted from 150k → 28k/);
-
-  // Frozen (paused running) reported implementer woken on unpause also runs compaction detached without blocking unpause.
-  const s2 = await setup({ fixContextK: 50, compactTimeoutMs: 5000, compactPollMs: 10 });
+  const s2 = await setup({ fixContextK: 50 });
   const id2 = await s2.spawnReported({ brief: 'paused fix task', ctxPct: 75, park: false });
   s2.db.prepare('UPDATE agents SET idle = 1 WHERE id = ?').run(id2);
   const job2 = await s2.claim();
   await s2.core.call('pause', { agent: id2 });
   await s2.core.call('test.report', { id: job2.id, report: { sha: job2.sha, status: 'fail', passed: 0, failed: 1, skipped: 0, failures: [], duration_s: 1 } }, s2.runner);
-  await settle();
 
-  const t1 = Date.now();
+  const compact2 = Promise.withResolvers();
+  s2.host.state.onType = async (_id, text) => {
+    if (text.startsWith('/compact')) compact2.resolve();
+  };
+  const wake2 = s2.nextWake(id2);
   await s2.core.call('unpause', { agent: id2 });
-  assert.ok(Date.now() - t1 < 1000, 'unpause returns before compaction finishes');
-  await settle(2);
+  await compact2.promise;
   assert.equal(s2.host.typed.length, 1);
   assert.match(s2.host.typed[0][1], /^\/compact .*gate failure/);
-  await s2.reportCtx(id2, 12, 200000, 'claude'); // 24k
-  await settle(3);
-  assert.equal(s2.host.typed.length, 2);
+  await s2.reportCtx(id2, 12, 200000, 'claude');
+  assert.match((await wake2).text, /compacted from 150k → 24k/);
   assert.match(s2.host.typed[1][1], /Gate test job .* fail/);
 });
 

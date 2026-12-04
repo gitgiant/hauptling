@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/db.mjs';
 import { createLocal } from '../src/local.mjs';
+import { brokerHandler } from '../src/server.mjs';
 import * as D from '../src/decisions.mjs';
 import { decide, systemOneQuestion } from '../src/decide.mjs';
 import { createDecide } from '../src/flow.mjs';
@@ -17,14 +18,11 @@ import { createDecide } from '../src/flow.mjs';
 const BIN = fileURLToPath(new URL('../bin/hauptling.mjs', import.meta.url));
 
 /** Router: kev-4b loaded, openjev unloaded (loads on request), qwen loaded (chat). Answers by question type. */
-async function fakeRouter({ status = 200 } = {}) {
+function fakeRouter({ status = 200 } = {}) {
   const seen = [];
   let jevLoaded = false;
-  const s = createServer(async (req, res) => {
-    let raw = '';
-    for await (const c of req) raw += c;
-    const url = new URL(req.url, 'http://x');
-    const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+  const route = (url, raw) => {
+    const json = (status, body) => Response.json(body, { status });
     const models = () => ({ data: [{ id: 'openjev', status: { value: jevLoaded ? 'loaded' : 'unloaded' } }, { id: 'kev-4b', status: { value: 'loaded' } }, { id: 'qwen', status: { value: 'loaded' } }] });
     if (url.pathname === '/v1/models' || url.pathname === '/models') return json(200, models());
     if (url.pathname === '/props') return json(200, {});
@@ -46,10 +44,9 @@ async function fakeRouter({ status = 200 } = {}) {
       }
       return json(200, { model: body.model, answers, usage: { prompt_tokens: 40 } });
     }
-    json(404, { error: 'nope' });
-  });
-  await new Promise(r => s.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${s.address().port}`, seen, close: () => { s.closeAllConnections(); s.close(); } };
+    return json(404, { error: 'nope' });
+  };
+  return { url: 'http://fixture', fetch: async (url, { body } = {}) => route(new URL(url), body), seen };
 }
 
 function setup(url, extra = {}, opts = {}) {
@@ -65,10 +62,9 @@ const Q = {
   sev: { type: 'score', instructions: 'How severe?', criteria: ['low', 'mid', 'high'] },
 };
 
-test('decision job: several questions of all three types in one /v1/systemone request to the router\'s decision model', async (t) => {
-  const f = await fakeRouter();
-  t.after(f.close);
-  const { db, local } = setup(f.url);
+test('decision job: several questions of all three types in one /v1/systemone request to the router\'s decision model', async () => {
+  const f = fakeRouter();
+  const { db, local } = setup(f.url, {}, { fetch: f.fetch });
   const r = await local.decide({ state: 'a bad thing', questions: Q, subject: 'agent-1', agent: 'w1' });
   assert.equal(f.seen.length, 1);
   const [body] = f.seen;
@@ -94,10 +90,9 @@ test('decision job: several questions of all three types in one /v1/systemone re
   assert.deepEqual([no.bad.answer, no.bad.p], [false, 0.8]);
 });
 
-test('decision job: hard questions go to the second model (loaded on request); chat jobs never pick a decision model', async (t) => {
-  const f = await fakeRouter();
-  t.after(f.close);
-  const { local } = setup(f.url);
+test('decision job: hard questions go to the second model (loaded on request); chat jobs never pick a decision model', async () => {
+  const f = fakeRouter();
+  const { local } = setup(f.url, {}, { fetch: f.fetch });
   const r = await local.decide({ state: 'bad', questions: { easy: Q.bad, tough: { ...Q.bad, hard: true } } });
   assert.deepEqual(f.seen.map(b => [b.model, Object.keys(b.questions)]), [['kev-4b', ['easy']], ['openjev', ['tough']]]);
   assert.deepEqual([r.easy.model, r.tough.model], ['kev-4b', 'openjev']);
@@ -113,10 +108,9 @@ test('decision job: hard questions go to the second model (loaded on request); c
   assert.ok(!listed.find(m => m.id === 'qwen').jobs.includes('decision'));
 });
 
-test('local decisions: the call outcomes of the last 24 h, failures by reason', async (t) => {
-  const g = await fakeRouter({ status: 501 });
-  t.after(g.close);
-  const { local } = setup(g.url);
+test('local decisions: the call outcomes of the last 24 h, failures by reason', async () => {
+  const g = fakeRouter({ status: 501 });
+  const { local } = setup(g.url, {}, { fetch: g.fetch });
   await local.decide({ state: 'x', questions: { q: Q.bad } });
   local.setPaused('desk', true);
   await local.decide({ state: 'x', questions: { q: Q.bad } });
@@ -127,10 +121,9 @@ test('local decisions: the call outcomes of the last 24 h, failures by reason', 
   assert.equal(D.outcomesText([{ outcome: 'ok', n: 3 }]), 'Decision calls in the last 24 h: 3 ok of 3 (0% failed).');
 });
 
-test('decision job: fallbacks per question (paused, off, error, bad answer, too long), never thrown', async (t) => {
-  const f = await fakeRouter();
-  t.after(f.close);
-  const { local } = setup(f.url);
+test('decision job: fallbacks per question (paused, off, error, bad answer, too long), never thrown', async () => {
+  const f = fakeRouter();
+  const { local } = setup(f.url, {}, { fetch: f.fetch });
   local.setPaused('desk', true);
   assert.deepEqual(await local.decide({ state: 'x', questions: Q }), { bad: { fallback: 'paused' }, kind: { fallback: 'paused' }, sev: { fallback: 'paused' } });
   local.setPaused('desk', false);
@@ -138,10 +131,9 @@ test('decision job: fallbacks per question (paused, off, error, bad answer, too 
   assert.deepEqual((await local.decide({ state: 'x', questions: { q: Q.bad } })).q, { fallback: 'off' });
   local.setJob('decision', true);
   assert.deepEqual((await local.decide({ state: 'x'.repeat(D.STATE_MAX + 1), questions: { q: Q.bad } })).q, { fallback: 'input too long' });
-  const g = await fakeRouter({ status: 501 });
-  t.after(g.close);
+  const g = fakeRouter({ status: 501 });
   const lines = [];
-  const failing = setup(g.url, {}, { log: (l) => lines.push(l) });
+  const failing = setup(g.url, {}, { fetch: g.fetch, log: (l) => lines.push(l) });
   assert.match((await failing.local.decide({ state: 'x', questions: { q: Q.bad } })).q.detail, /501: no scoring runner/);
   assert.match(lines.join('\n'), /desk decision call failed \(kev-4b\): HTTP 501: no scoring runner/);
   assert.equal(failing.db.prepare("SELECT outcome FROM local_calls WHERE job = 'decision'").get().outcome, 'error');
@@ -196,14 +188,13 @@ test('catalogue: validation and loading; the shipped questions are valid', () =>
   assert.deepEqual([a.name, a.q.version, b.q.id], ['report-unfinished', 1, D.adhoc(Q.bad).id]);
 });
 
-test('calibration: advisory until 30 labels, then a threshold fitted for the target precision per question × version × model', async (t) => {
+test('calibration: advisory until 30 labels, then a threshold fitted for the target precision per question × version × model', async () => {
   assert.deepEqual(D.fitThreshold([...Array(9)].map((_, i) => ({ p: 0.99 - i * 0.01, right: true })).concat([{ p: 0.5, right: false }, { p: 0.4, right: false }]), 0.95), { threshold: 0.91, precision: 1, support: 9 });
   assert.equal(D.fitThreshold([{ p: 0.9, right: false }, { p: 0.8, right: true }]).threshold, null);
-  const f = await fakeRouter();
-  t.after(f.close);
+  const f = fakeRouter();
   const dir = mkdtempSync(join(tmpdir(), 'decisions-'));
   writeFileSync(join(dir, 'is-bad.json'), JSON.stringify({ id: 'is-bad', ...Q.bad, version: 1 }));
-  const { db, local } = setup(f.url, {}, { catalogueDir: dir });
+  const { db, local } = setup(f.url, {}, { catalogueDir: dir, fetch: f.fetch });
   const ids = [];
   for (let i = 0; i < 30; i++) {
     const r = await local.decide({ state: i % 3 ? 'bad' : 'fine', questions: ['is-bad'] });
@@ -227,14 +218,13 @@ test('calibration: advisory until 30 labels, then a threshold fitted for the tar
   assert.equal(D.thresholdFor(db, 'is-bad', 2, 'kev-4b').advisory, true);
 });
 
-test('flows: decide.yesno/choice/score ask the decision model first, mapped to noul/choice/score', async (t) => {
+test('flows: decide.yesno/choice/score ask the decision model first, mapped to noul/choice/score', async () => {
   assert.deepEqual(systemOneQuestion({ kind: 'yesno', means: 'broken' }), { type: 'noul', instructions: 'Is this true of the input?', criteria: 'broken' });
   assert.deepEqual(Object.keys(systemOneQuestion({ kind: 'choice', options: [{ name: 'a', means: 'x' }, { name: 'b', means: '' }] }).criteria), ['a', 'b', 'none']);
   assert.deepEqual(systemOneQuestion({ kind: 'score', means: 'm', range: [1, 5] }).criteria, ['1', '2', '3', '4', '5']);
   assert.equal(systemOneQuestion({ kind: 'score', means: 'm', range: [0, 100] }), null);
-  const f = await fakeRouter();
-  t.after(f.close);
-  const { local } = setup(f.url);
+  const f = fakeRouter();
+  const { local } = setup(f.url, {}, { fetch: f.fetch });
   const d = createDecide({ ask: (q) => decide(local, q, { agent: 'w1' }) });
   assert.deepEqual(await d.yesno('very bad', { means: 'broken' }), { answer: true, p: 0.93, model: 'kev-4b' });
   assert.equal((await d.choice('x', { up: { means: 'rising' }, down: { means: 'falling' } })).answer, 'down');
@@ -268,13 +258,17 @@ test('CLI argument parsing: ordered question flags', () => {
 
 /** A fake broker answering `decision.ask` with a real createLocal (or none: a satellite). */
 async function fakeBroker(local) {
-  const s = createServer(async (req, res) => {
-    let raw = '';
-    for await (const c of req) raw += c;
-    const send = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-    if (req.url !== '/api/decision.ask' || req.headers.authorization !== 'Bearer tok') return send(403, { error: 'no' });
-    try { send(200, { ok: true, result: await D.brokerAsk(local, JSON.parse(raw), { agent: 'w1' }) }); } catch (e) { send(500, { error: e.message }); }
-  });
+  const s = createServer(brokerHandler({
+    core: {
+      authenticate: (token, adminToken) => token === adminToken ? { role: 'agent', agent: 'w1' } : null,
+      call: (op, args, who) => {
+        assert.equal(op, 'decision.ask');
+        return D.brokerAsk(local, args, who);
+      },
+    },
+    dash: { handle: async () => false },
+    adminToken: 'tok',
+  }));
   await new Promise(r => s.listen(0, '127.0.0.1', r));
   return { url: `http://127.0.0.1:${s.address().port}`, close: () => { s.closeAllConnections(); s.close(); } };
 }
@@ -288,9 +282,8 @@ const cli = (broker, args, input = '') => new Promise((resolve) => {
 });
 
 test('CLI: hauptling decide answers (exit 0), needs a look when unavailable (exit 3), --each over JSONL', async (t) => {
-  const f = await fakeRouter();
-  t.after(f.close);
-  const { local } = setup(f.url);
+  const f = fakeRouter();
+  const { local } = setup(f.url, {}, { fetch: f.fetch });
   const b = await fakeBroker(local);
   t.after(b.close);
   const ok = await cli(b.url, ['--noul', 'Is it bad?', '--criteria', 'broken', '--name', 'bad', 'a', 'bad', 'thing']);

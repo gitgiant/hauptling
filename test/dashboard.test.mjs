@@ -1,3 +1,4 @@
+import { agentWorking } from './clone-fixture.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -33,7 +34,7 @@ async function setup({ now, tailnet, modelLoader, workerInputEnabled = () => tru
   const dash = createDashboard({ db, dbPath, core, host, workerInputEnabled, ...(now ? { now } : {}), ...(tailnet ? { tailnet } : {}) });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task brief', vendor: 'claude', mode: 'cheapest' });
-  await new Promise(r => setTimeout(r, 20));
+  await agentWorking(db, id);
   const tok = dashToken(db);
   /** Fake request through the handler. */
   async function req(path, { method = 'GET', cookie = `hl_dash=${tok}`, headers = {}, body, addr = '127.0.0.1' } = {}) {

@@ -14,20 +14,16 @@ const { brokerAlive } = await import('../src/brokerfile.mjs');
 const { restartBroker } = await import('../src/broker-control.mjs');
 const { IMAGE_INPUTS, baseImageTag, baseImageTagAsync } = await import('../src/docker.mjs');
 
-/** A process that looks like a broker (`… broker run`): writes the broker file and can block its event loop. */
+// A real broker-shaped PID and HTTP process, ready after its IPC message.
 const FAKE = join(home, 'fake.mjs');
 writeFileSync(FAKE, `
 import { createServer } from 'node:http';
 import { writeFileSync } from 'node:fs';
-const block = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const [stallMs, mode] = [Number(process.argv[4]), process.argv[5]];
-let waits = 0, healths = 0;
+let dropped = false;
 const server = createServer((req, res) => {
-  if (req.url === '/api/wait' && mode === 'drop' && !waits++) { req.socket.destroy(); setImmediate(block, stallMs); return; }
-  if (req.url === '/health' && mode !== 'drop' && stallMs > 0 && !healths++) {
-    block(stallMs);
-    // Even if the client was descheduled long enough to miss its timeout, it has to retry.
-    res.writeHead(503).end();
+  if (req.url === '/api/wait' && process.argv[4] === 'drop' && !dropped) {
+    dropped = true;
+    req.socket.destroy();
     return;
   }
   res.end(JSON.stringify(req.url === '/health' ? { ok: true } : { ok: true, result: { events: [process.pid] } }));
@@ -38,22 +34,46 @@ server.listen(0, '127.0.0.1', () => {
 });
 `);
 
-async function fakeBroker(t, stallMs = 0, mode = 'stall') {
-  const child = spawn(process.execPath, [FAKE, 'broker', 'run', String(stallMs), mode], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+async function fakeBroker(t, mode = 'ready') {
+  const child = spawn(process.execPath, [FAKE, 'broker', 'run', mode], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
   t.after(() => child.kill('SIGKILL'));
   await once(child, 'message');
   return child;
 }
 const noSpawn = () => assert.fail('spawned a second broker');
 
-test('a live broker that answers /health only after 2.5 s (past the 1.5 s probe) is waited for, not replaced', async (t) => {
-  const child = await fakeBroker(t, 2500);
-  assert.equal((await ensureBroker({ graceMs: 60_000, spawn: noSpawn })).pid, child.pid);
+function brokerClock(t, readyAt = Infinity) {
+  const attempts = [];
+  let at = 0;
+  t.mock.method(Date, 'now', () => at);
+  // Backoff runs between probes. AbortSignal.timeout uses Node's internal timer,
+  // so the fake transport advances the clock for the duration of each probe.
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => queueMicrotask(() => { at += ms; fn(); }));
+  t.mock.method(AbortSignal, 'timeout', ms => ({ timeout: ms }));
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    const timeout = signal.timeout;
+    attempts.push({ url, timeout });
+    at = Math.min(at + timeout, Math.max(at, readyAt));
+    return { ok: at >= readyAt };
+  });
+  return attempts;
+}
+
+test('a live broker that misses its first health deadline is retried without starting another broker', async (t) => {
+  const child = await fakeBroker(t);
+  const attempts = brokerClock(t, 2500);
+  const info = await ensureBroker({ spawn: noSpawn });
+  assert.equal(info.pid, child.pid);
+  const probe = { url: `http://127.0.0.1:${info.port}/health`, timeout: 1500 };
+  assert.deepEqual(attempts, [probe, probe]);
+  assert.equal(Date.now(), 2500);
 });
 
-test('a live broker that stays unresponsive is reported with its pid and not replaced', async (t) => {
-  const child = await fakeBroker(t, 60e3);
+test('a live broker that stays unresponsive is reported with its pid without starting another broker', async (t) => {
+  const child = await fakeBroker(t);
+  const attempts = brokerClock(t);
   await assert.rejects(ensureBroker({ graceMs: 2000, spawn: noSpawn }), new RegExp(`pid ${child.pid}\\) is running but has not answered`));
+  assert.deepEqual(attempts.map(a => a.timeout), [1500, 1500, 100]);
 });
 
 test('a dead pid is replaced', async (t) => {
@@ -71,9 +91,9 @@ test('a live pid that is not a broker does not count', () => {
   assert.equal(brokerAlive(null), false);
 });
 
-test('wait survives a broker that drops the connection and stalls for a few seconds', async (t) => {
-  const child = await fakeBroker(t, 2500, 'drop');
-  assert.deepEqual(await call('wait', { timeout: 30 }, { retryMs: 100 }), { events: [child.pid] });
+test('wait survives a broker that drops the first connection', async (t) => {
+  const child = await fakeBroker(t, 'drop');
+  assert.deepEqual(await call('wait', { timeout: 30 }, { retryMs: 0 }), { events: [child.pid] });
 });
 
 test('restart stops a busy broker and waits for its process to exit', async () => {

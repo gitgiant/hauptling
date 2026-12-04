@@ -6,8 +6,8 @@ import { staticSettings } from '../src/settings.mjs';
 import { createTestQueue } from '../src/test-queue.mjs';
 import { GATE_FULL_ON } from '../src/affected.mjs';
 
-/** Lets the queue's async pumps run (no git, no Docker: a few timer turns). */
-const settle = async (n = 4) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 5)); };
+/** All runner, config and GitHub I/O is faked. Drain the pumps' microtasks before reading their state. */
+const settle = () => new Promise(setImmediate);
 const pass = (job, extra = {}) => ({ id: job.id, sha: job.sha, status: 'pass', passed: 1, failed: 0, skipped: 0, failures: [], duration_s: 1, ...extra });
 
 /**
@@ -419,7 +419,7 @@ test('a gate job whose image build throws is requeued, not reported as a gate fa
     return pass(job);
   };
   const id = s.own({ purpose: 'gate' });
-  await settle(8);
+  await settle();
   assert.equal(attempts, 2, 'requeued and retried after image build error');
   assert.equal(s.state(id).attempt, 2);
   assert.match(s.state(id).retry_note, /ENOTEMPTY/);

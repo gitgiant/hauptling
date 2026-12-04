@@ -11,7 +11,7 @@ import * as A from '../src/agents.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { createDashboard } from '../src/dashboard.mjs';
-import { tempClones, waitFor } from './clone-fixture.mjs';
+import { agentWorking, tempClones, waitFor } from './clone-fixture.mjs';
 import { QUIET_BUDGETS } from '../src/screens.mjs';
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/screens/${name}.txt`, import.meta.url), 'utf8');
@@ -74,7 +74,7 @@ async function setup({ slots = ['hl-w1'], rules = true, maxAgents = 1, vendor = 
   const spawnOne = async (brief, v = vendor) => {
     const r = await core.call('spawn', { brief, vendor: v, mode: 'cheapest', allowTier: true });
     // A working agent is started in the background: wait until its start is recorded before the test drives it.
-    if (r.state !== 'queued') await waitFor(() => host.starts.some(s => s.id === r.id), `${r.id} started`);
+    if (r.state !== 'queued') await agentWorking(db, r.id);
     return r;
   };
   return { db, host, clones, core, row, status, who, quiet, spawnOne };
@@ -213,6 +213,9 @@ test('permission and trust prompts park after rules check; reply unparks with se
 });
 
 test('quota block → parked, slot freed, reset → unparks; moves vendor only when clean', async (t) => {
+  // The quota fixture resets at 16:00 UTC. Keep both paths away from the reset boundary.
+  let at = Date.parse('2026-12-03T14:00:00Z');
+  t.mock.method(Date, 'now', () => at);
   // Clean tree, 0 commits ahead: moves to another vendor immediately.
   {
     const { db, host, core, clones, row, quiet, spawnOne } = await setup({ slots: ['hl-w1'], maxAgents: 2, vendor: 'claude', work: () => false });
@@ -220,22 +223,18 @@ test('quota block → parked, slot freed, reset → unparks; moves vendor only w
     const before = row(a);
     host.screens.set(a, fixture('claude-limit'));
     quiet(a, 3);
-    await waitFor(async () => {
-      await core.watch();
-      return db.prepare('SELECT new FROM aliases WHERE old = ?').get(a);
-    }, 'alias created');
+    await core.watch(at);
     const alias = db.prepare('SELECT new FROM aliases WHERE old = ?').get(a);
     assert.ok(alias, 'clean worker moved to another vendor');
     assert.notEqual(row(alias.new).vendor, before.vendor);
-    await waitFor(() => row(alias.new).state === 'working', 'moved worker started');
+    await agentWorking(db, alias.new);
     assert.equal(row(alias.new).dir, before.dir);
     assert.equal(clones.head(row(alias.new)), clones.head(before));
   }
 
   // Dirty tree or committed work: stays on its vendor until reset, then unparks with session.
   for (const commit of [false, true]) {
-    const at = Date.parse('2026-12-03T14:00:00Z');
-    t.mock.method(Date, 'now', () => at);
+    at = Date.parse('2026-12-03T14:00:00Z');
     const { db, host, core, clones, row, who, quiet, spawnOne } = await setup({ slots: ['hl-w1'], maxAgents: 2, vendor: 'claude', work: () => false });
     const { id: a } = await spawnOne('dirty task', 'claude');
     await core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'sess-quota' }, who(a));
@@ -246,18 +245,16 @@ test('quota block → parked, slot freed, reset → unparks; moves vendor only w
     host.screens.set(a, fixture('claude-limit'));
     quiet(a, 3, at);
     await core.watch(at);
-    await waitFor(() => row(a).state === 'queued', 'a re-queued');
-
     assert.equal(row(a).state, 'queued');
     assert.equal(row(a).vendor, 'claude');
     assert.equal(db.prepare('SELECT new FROM aliases WHERE old = ?').get(a), undefined);
     assert.ok(core.freeSlots('claude').includes('hl-w1'));
 
     // Reset arrives (claude-limit resets at 16:00 UTC): unparks with session.
-    t.mock.method(Date, 'now', () => Date.parse('2026-12-03T16:00:01Z'));
+    at = Date.parse('2026-12-03T16:00:01Z');
     host.screens.set(a, fixture('claude-working'));
     await core.startQueued(before.delegator);
-    await waitFor(() => row(a).state === 'working', 'a resumed at reset');
+    await agentWorking(db, a);
     assert.equal(row(a).state, 'working');
     assert.equal(row(a).vendor, 'claude');
     assert.ok(host.starts.at(-1).resumeArgv?.includes('sess-quota'));

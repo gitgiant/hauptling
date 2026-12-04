@@ -8,7 +8,7 @@ import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
-import { settle, tempClones, waitFor } from './clone-fixture.mjs';
+import { agentWorking, settle, tempClones } from './clone-fixture.mjs';
 import { readScreen, SCREENS, QUIET_BUDGETS } from '../src/screens.mjs';
 import { HOOK_EVENTS, canInject } from '../src/vendors.mjs';
 
@@ -52,7 +52,7 @@ async function setup({ vendor = 'claude', model, rules = false, onlyVendor = fal
   const core = makeCore();
   await core.call('delegator.start', { repo: 'x/y', rules });
   const { id } = await core.call('spawn', { brief: 'task', vendor, model, mode: 'cheapest', allowTier: true });
-  await settle();
+  await agentWorking(db, id);
   const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const who = core.authenticate(row().token, 'ADMIN');
   /** Last sign of life `m` minutes ago (hook heartbeat and identity). */
@@ -188,10 +188,10 @@ test('quota re-queues a clean pinned implementer on another vendor with its exis
   host.screen = fixture('claude-limit');
   quiet(3);
   await core.watch();
-  // Wait for the re-queue itself: a fixed settle is too short on a loaded host.
-  const alias = await waitFor(() => db.prepare('SELECT new FROM aliases WHERE old = ?').get(id), 'the re-queued alias');
+  const alias = db.prepare('SELECT new FROM aliases WHERE old = ?').get(id);
   assert.ok(alias);
-  const moved = await waitFor(() => db.prepare("SELECT * FROM agents WHERE id = ? AND state = 'working'").get(alias.new), 'the moved agent to start');
+  await agentWorking(db, alias.new);
+  const moved = db.prepare('SELECT * FROM agents WHERE id = ?').get(alias.new);
   assert.notEqual(moved.vendor, before.vendor);
   assert.equal(moved.state, 'working');
   assert.equal(moved.branch, before.branch);
