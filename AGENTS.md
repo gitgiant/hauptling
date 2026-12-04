@@ -20,7 +20,7 @@ Design and every decision: `PRD.md`. Current state and open items: `HANDOFF.md` 
 
 ## HANDOFF.md
 
-A snapshot of what the next session needs and can't find elsewhere: current state, unverified work, open items. At the end of a session, rewrite it rather than append to it:
+A snapshot of what the next session needs and can't find elsewhere: current state, unverified work, open items. Hauptling workers never edit it (they write `.hauptling/decisions.md` and their report); interactive sessions, at their end, rewrite it rather than append to it:
 
 - Dated at the top.
 - Hard limits: ≤ 30 lines, ≤ 2500 characters, one item per line, each ≤ 200 characters. Over a limit, prune; don't pack more into a line.
