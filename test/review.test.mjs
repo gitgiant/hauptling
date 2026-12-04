@@ -283,6 +283,31 @@ test('same vendor when no other is enabled: a different model at the same or a h
   assert.match(db.prepare("SELECT text FROM events WHERE kind = 'review-requested'").get().text, /same vendor: no other has headroom/);
 });
 
+test('review facts flag explicit per-path test requests when no test file changed', async (t) => {
+  const request = 'Add acceptance tests for both the fix-up and hand-off paths.';
+  for (const { name, instructions, testChanged, flagged } of [
+    { name: 'existing suite requested only', instructions: 'Run the existing tests for both paths.' },
+    { name: 'test file changed', instructions: request, testChanged: true },
+    { name: 'tests requested and absent', instructions: request, flagged: true },
+  ]) {
+    await t.test(name, async () => {
+      const { core, row, as, claim, pass, spawnImpl, clones } = await setup();
+      const id = await spawnImpl({ brief: `# Review handling\n${instructions}` });
+      clones.started(id);
+      const changes = { 'src/review.mjs': 'export const changed = true;\n' };
+      if (testChanged) changes['test/review.test.mjs'] = 'test("fix-up", () => {});\n';
+      clones.commit(id, changes);
+      await core.call('report', { text: 'done' }, as(id)); await settle();
+      await pass(await claim()); await settle();
+      const rid = row(id).reviewer;
+      const { text } = await core.call('review.facts', { timeout: 2 }, as(rid));
+      assert.match(text, /## Acceptance coverage/);
+      const warning = /The brief requests tests for each path\. No changed file matches/;
+      assert.equal(warning.test(text), Boolean(flagged), text);
+    });
+  }
+});
+
 test('review pre-pass: facts for the head (repo commands, debug leftovers, CodeGraph) are computed once, served to the reviewer and posted on the PR', async () => {
   const { host, clones, gh, core, row, as, claim, pass, spawnImpl } = await setup();
   host.state.config = { lint: ['npm', 'run', 'lint'], typecheck: ['tsc', '--noEmit'], codegraph: false };
