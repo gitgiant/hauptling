@@ -225,14 +225,19 @@ test('host status lines: installed idempotently; the previous command is chained
   const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
   process.env.HAUPTLING_HOME = join(h, '.hauptling');
   mkdirSync(join(h, '.claude'));
-  const echoStdin = 'IFS= read -r line; printf %s "$line"';
+  const echoStdin = 'user status-line command';
   writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: echoStdin } }));
   installStatusLines(h);
   installStatusLines(h);
   const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
   assert.equal(s.statusLine.command, 'hauptling usage claude --host');
   assert.equal(s.model, 'x');
-  assert.equal(chained('claude', 'hello'), 'hello', 'the user\'s own line still shows');
+  let invocation;
+  assert.equal(chained('claude', 'hello', (...args) => {
+    invocation = args;
+    return { status: 0, stdout: 'hello\n' };
+  }), 'hello', 'the user\'s own line still shows');
+  assert.deepEqual(invocation, ['sh', ['-c', echoStdin], { input: 'hello', encoding: 'utf8', timeout: 2000 }], 'the saved command receives the same stdin');
   assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
   process.env.HAUPTLING_HOME = HOME;
 });
