@@ -102,6 +102,21 @@ test('polling-loops flags repeated wait plus PR checks and Codex empty write_std
   assert.deepEqual(l.detect(transcript([1, 2, 3].map(() => call({ name: 'write_stdin', args: { chars: '' } })))), []);
 });
 
+test('post-report-work: flags Codex tool calls and sleeps after a successful report', async () => {
+  const l = (await import('../transcript-lints/post-report-work.mjs')).default;
+  const report = sh('hauptling report "done"');
+  const tests = sh('npm test');
+  const gh = call({ name: 'mcp__codex_apps__github_get_pr_info', kind: 'mcp', command: null });
+  const sleep = sh('sleep 55');
+  const hits = l.detect(transcript([report, tests, gh, sleep]));
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].at, tests.at);
+  assert.match(hits[0].note, /after hauptling report/);
+  assert.deepEqual(l.detect(transcript([report])), []);
+  assert.deepEqual(l.detect(transcript([sh('echo "hauptling report"'), tests])), []);
+});
+});
+
 test('role-scoped lints and a lint that throws', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lints-'));
   writeFileSync(join(dir, 'a-review.mjs'), "export default { id: 'review-only', role: 'review', description: 'x', detect: () => [{ at: null, note: 'hit' }] };\n");
