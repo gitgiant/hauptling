@@ -1211,7 +1211,7 @@ ${footer}`;
     if (a?.role === 'plan') {
       if ((A.failedOrExitedKind(kind) || kind === 'stuck') && a.id === g.planner) {
         const n = Number(kvGet(db, `goal-planner-lost:${g.id}`) || 0);
-        if (n >= 1 || kind === 'stuck') return goalBlock(g, 'planner', `the planner ${a.id} ${kind}: ${String(text).slice(0, 200)}. Look at it (\`hauptling attach ${a.id}\`), \`hauptling restart ${a.id}\`, adopt the goal, or kill it.`, a.id);
+        if (n >= 1 || kind === 'stuck') return goalBlock(g, 'planner', `the planner ${a.id} ${kind}: ${String(text).slice(0, 200)}. Look at it (\`hauptling attach ${a.id}\`), \`hauptling restart ${a.id}\` (AGENT is an agent id), adopt the goal, or kill it.`, a.id);
         kvSet(db, `goal-planner-lost:${g.id}`, String(n + 1));
         if (kind !== 'stuck' && g.state === 'planning' && !g.plan) { await cleanup(a, 'closed').catch(() => {}); return wakePlanner(goalRow(g.id), `The planner before you ${kind}: start over from the spec.`); }
       }
@@ -1256,7 +1256,7 @@ ${footer}`;
     const f = plans.followupOf(a.id);
     if (f) { // a leftovers follow-up: spawned again once (exited twice reaches here unruled), then the planner hears
       if (f.gen < 2 && rulesOn(g.id) && await plans.spawnFollowup(a, 'leftovers-lost').catch(() => null)) return;
-      return wakePlanner(g, `The follow-up for the leftovers of ${a.task} was lost twice (${a.id} ${kind}: ${String(text).slice(0, 100)}). \`hauptling goal retry ${a.task}\` spawns it again (maybe with --model or --brief), or amend.`);
+      return wakePlanner(g, `The follow-up for the leftovers of ${a.task} was lost twice (${a.id} ${kind}: ${String(text).slice(0, 100)}). \`hauptling goal retry ${a.task}\` spawns it again (maybe with --model or --brief FILE, a file path), or amend.`);
     }
     const retries = json(g.retries, {});
     const n = retries[a.task] || 0;
