@@ -10,6 +10,8 @@ export const BATCH_RULES = `## How to work: few turns, small outputs
 - The merge gate already runs the full test suite and reports its result in the review facts. Do not run \`npm test\`; run only a targeted single-file test if you need to verify a specific suspected bug.
 - Gather what you still need in one turn with parallel tool calls (several reads, greps, commands at once), not one per turn.
 - \`git diff --stat\` before a full diff, then only the hunks you need; grep (or CodeGraph) before reading a whole file; line ranges of large files.
+- Do not run the full test suite in a review; the merge gate runs it after you report. Run only tests for changed files when needed.
+- For a long-running command, arm one \`Monitor\` (or \`run_in_background\`) and end the turn; never poll PTY sessions with repeated \`write_stdin\` calls or \`tail\`/\`cat\` loops.
 - Claude: hand broad exploration to a subagent, whose reading stays out of your context.`;
 
 /** A diff split per file: its header lines and its hunks (each `@@` with the lines under it). */
