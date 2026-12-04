@@ -267,6 +267,15 @@ test('showProposal attaches vendor from agent_metrics; improveBrief includes ven
   assert.doesNotMatch(briefNoVendors, /Affected vendors/);
 });
 
+test('dashboard preview fixture proposals begin with a baseline/edit/recheck browser loop', () => {
+  const p = { title: 'Preview fixture investigation never reaches a browser check', count: 1, rubric: 'code', failure_mode: 'display gaps persist', cause: 'fixture repair stops at source discovery', suggested: 'put a baseline board shot and minimal fixture edit first' };
+  const brief = judge.improveBrief(p, []);
+  assert.match(brief, /Capture the board once with `node scripts\/dash-preview\.mjs --shots <dir> --only board-1366x768`/);
+  assert.match(brief, /one minimal fake-data fixture edit for a concrete field the renderer reads/);
+  assert.match(brief, /Rerun the exact same board shot and inspect it/);
+  assert.doesNotMatch(judge.improveBrief({ ...p, title: 'Unrelated parser improvement' }, []), /Capture the board once/);
+});
+
 test('the shipped rubrics: four, each with the labels and insufficient_evidence; the Score brief lists agents and proposals', () => {
   const r = judge.rubricFiles();
   assert.deepEqual(r.map(x => x.name), ['code.md', 'efficiency.md', 'procedure.md', 'tests.md']);
