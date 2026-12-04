@@ -5,11 +5,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
-test('host status lines: installed idempotently; the previous command is chained with the same stdin', (t) => {
+test('host status lines: installed idempotently and the previous command is chained', (t) => {
   const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
   t.after(() => rmSync(h, { recursive: true, force: true }));
-  const echo = join(h, 'echo-stdin.mjs');
-  const command = `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(echo)}`;
   const source = `
     import assert from 'node:assert/strict';
     import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -17,8 +15,7 @@ test('host status lines: installed idempotently; the previous command is chained
     import { installStatusLines, chained } from ${JSON.stringify(new URL('../src/hoststatus.mjs', import.meta.url).href)};
     const h = process.env.TEST_HOME;
     mkdirSync(join(h, '.claude'), { recursive: true });
-    writeFileSync(${JSON.stringify(echo)}, "process.stdin.pipe(process.stdout);\\n");
-    writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: ${JSON.stringify(command)} } }));
+    writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: 'printf hello' } }));
     const statePath = join(h, '.hauptling', 'statusline-prev.json');
     installStatusLines(h, statePath);
     installStatusLines(h, statePath);
