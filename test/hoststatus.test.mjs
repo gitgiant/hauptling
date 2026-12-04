@@ -9,7 +9,7 @@ test('host status lines: installed idempotently; the previous command is chained
   const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
   t.after(() => rmSync(h, { recursive: true, force: true }));
   const echo = join(h, 'echo-stdin.mjs');
-  const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(echo)}`;
+  const command = `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(echo)}`;
   const source = `
     import assert from 'node:assert/strict';
     import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
