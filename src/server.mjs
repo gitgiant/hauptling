@@ -159,7 +159,7 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
     process.env.HAUPTLING_MACHINE = machineName(join(home(), 'statusline'));
   }
   // Local model endpoints (hub only): checked every minute once recovery is done.
-  const local = joined ? null : createLocal({ db, log, config: loadModels });
+  const local = joined ? null : createLocal({ db, log, config: loadModels, restart: (endpoint) => core.call('local.restart', { endpoint }) });
   // Host stats (PRD "Host stats and satellite roles"): sampled every 5 s on hub and satellites alike.
   const localLlmEndpoint = () => {
     try {
