@@ -564,6 +564,15 @@ Decision (user): the dashboard gets the delegator's own CLI. Until now a delegat
 - **Safety**: anyone with the dashboard token can now start a host CLI as the user and type into it. Input stays behind the switch and the idle-off; the routes need the dashboard cookie and `X-Hauptling: 1` like every POST. Repo strings: `owner/name` must match `^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$` (no leading `-` or `.`, no `..`), a path must be absolute or `~/…` without control characters and resolve to a directory; everything runs as argv arrays (no shell), tmux targets are session names Hauptling made (`^dlg-[a-z0-9-]+$`), and the launch line passes through tmux as one shell-quoted string.
 - **Unverified live:** `delegator run --repo <owner/name>` with each CLI (first prompt runs the skill and pairs, env/PATH under a broker-started tmux server), detach/attach, `delegator end` closing the session, Restart/Close.
 
+## Dashboard terminal input off (2026-12-04)
+
+Decision (user): typing into a host CLI from the dashboard is the most direct path from a leaked dashboard token to code on the host; rules, `unstick` and the delegator now handle what input was used for.
+
+- **Delegator sessions** (`/dash/term/<session>`, host tmux): watch-only on the dashboard, always; no "Enable input" switch. Steer one with `hauptling delegator attach` (e.g. over SSH). "New delegator", Restart and Close stay.
+- **Workers**: input off by default; host config `"workerTerminalInput": true` (config.json) brings back today's switch and idle-off. Off: the switch is hidden and the broker refuses input frames/keys for worker terminals, not only the UI.
+- **Unchanged**: the vendor sign-in terminal (`/dash/term/login`) keeps input; watch-only views, scrollback and resize stay; `hauptling attach` on the host is unaffected.
+- **Accepted**: a delegator started from the dashboard can only be steered from a host terminal; a prompt only the user can answer needs `hauptling attach`.
+
 ## Flows: scripted bulk work in workers (2026-11-30)
 
 Decision (user): a worker does bulk work in the code-mode pattern. Its model writes a short script, a runner executes the many calls, and only a digest returns to the model's context. The agent stays open-ended and hands a bulk sub-job to a script. Aim: token cost, context overflow, latency and skipped items on long lists. v1 built (`src/flow.mjs`, `hauptling flow`).
