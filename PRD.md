@@ -233,6 +233,7 @@ Hauptling delegates coding tasks to Claude, Codex and agy (Antigravity CLI) agen
 - **Host-wide worker cap** `maxWorkers` (host `config.json`, default 6): live workers across every delegator, so CPU and RAM aren't overrun now that slots × vendors can exceed what the machine holds. Spawns past it queue; a delegator's own `max_agents` still applies on top.
 - **GitHub**: host `gh` login does pushes, PRs and merges; workers hold no GitHub credentials. Main protected.
 - **Broker**: containers reach it only through the egress proxy's relay, with per-agent tokens that cannot call kill, merge or spawn.
+  - Decided (2026-12-04): the broker also binds the docker0 address when docker0 appears after the broker started (Docker or WSL restarted under it): it re-checks every 10 s while unbound and logs when it binds. Today a broker started before docker0 exists listens only on 127.0.0.1, and every worker loses the broker (seen 2026-12-04 22:30, ~35 min outage).
 - No credentials in mail or on the dashboard.
 
 ## agy (Antigravity CLI) specifics
@@ -1392,7 +1393,7 @@ Decided by the user, 2026-12-03, from today's eight local workers (items numbere
 
 - **Decided while building, (2):** pi and the CLI share the report and ask handlers, the broker client, and the result text. The broker validates report fields and text limits. Pi accepts `questions` for a question report and reads `.hauptling/decisions.md` from the worker checkout like the CLI.
 - **Unverified live, (2):** after rebuilding the worker image, check that a local pi session exposes `report` and `ask` and receives an answer after asking.
-  - Decided while building: one row per local agent, including its resumed sessions, with paid handoffs marked escalated. Report events end work rounds. Gate rounds count distinct commits with a non-cancelled gate job. Wall time runs from creation to settlement or now. `--since` and the #127 cutoff use creation time. Cohort medians skip missing measurements, and wall-time medians and merge rates use settled tasks. Store round turns and longest serial-read streak with ended-agent metrics so they survive transcript pruning. Fetch only the selected local agent's line in the dashboard.
+  - Decided while building: one row per local agent, including its resumed sessions, with paid handoffs marked escalated. Report events end work rounds. Gate rounds count distinct commits with a non-cancelled gate job. Wall time runs from creation to settlement or now. `--since` and the #127 cutoff use creation time. Decided (2026-12-04): every `--since D` (local stats, improve candidates/stats) also takes a relative span: `90m`, `6h`, `2d`, `1w` back from now, besides dates. Cohort medians skip missing measurements, and wall-time medians and merge rates use settled tasks. Store round turns and longest serial-read streak with ended-agent metrics so they survive transcript pruning. Fetch only the selected local agent's line in the dashboard.
   - **Unverified live:** After `hauptling image` and `hauptling broker restart`, compare `hauptling local stats` with a real pi worker's Board and History detail.
 ## Shared registry formatting (2026-12-03)
 
