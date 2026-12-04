@@ -1758,6 +1758,7 @@ Decision (user): rules that workers and the delegator are only told in prose bec
 - **Built:** `hauptling spawn --check '<argv json>'` accepts repeatable JSON argv arrays, stores them on the agent row, and passes them through the existing gate checks runner with the task's start point. CLI help and the delegator skill document the flag.
 - **Decided while building:** standalone checks use a nullable JSON `agents.checks` field; plan tasks continue reading checks from their plan specs. This keeps check data durable across gate recovery without overloading path or plan fields.
 - **Verified:** focused CLI parser/help tests and the single-spawn gate request test pass. The full `npm test` suite remains for the merge gate.
+- **Unverified live (part 2, #297):** a Codex, a Claude and a pi worker each run a focused test, then `report --status done` is accepted without a `test request`.
 
 ## Local endpoint restarts keep workers (2026-12-04)
 
@@ -1792,6 +1793,7 @@ On 2026-12-04 a timing-dependent test (status-line chaining, 2 s subprocess time
 - **Counting finicky tests (delegator, 2026-12-04):** a test counts once per PR, not per gate run; a run where more than 5 tests fail and then pass on rerun is one suite-level event (logged, `[flaky]` names the PR), not a flake for each test, so it never raises `[test-broken]` alone. Seen: one PR's change failed the same 20 tests twice and flagged all 20.
 - **Decided while building:** keep the latest timestamp per PR number (agent ID when there is no PR) in the existing hit history. Legacy timestamp-only hits retain their counts and age out of the 14-day window as before. Classify suite-level flakes by the reported failure total, which includes failures omitted from the details.
 - **Flaky sweep (one-off):** tests that failed gates since 2026-12-02 and touch real timers, subprocesses, ports or wall-clock waits are made deterministic (injected clock/runner, no sleeps), or deleted when they test nothing of ours.
+- **Unverified live (#298, #299):** a real gate failure in app code reruns only its test file; the status-line chaining test passes in gate containers after the guard-shell fix.
 
 ## Built for any repo (user, 2026-12-04)
 
@@ -1804,3 +1806,4 @@ Hauptling is a factory for other repos, but every task so far ran on Hauptling i
 - **Decided while building:** pi and the CLI hook share the matcher and use the tool's working directory. The matcher recognizes simple shell commands, configured argv, auto-detected runners without gate reporting flags, and common runner aliases. Additional positional arguments and runner filter flags scope a run.
 - **Unverified live:** rebuild the worker image and restart the broker after merge, then try full and focused pytest commands in a non-Node worker checkout.
 - **First real run elsewhere:** after both, one small task on a non-Node repo to prove the path.
+- **Unverified live:** a worker on a non-Node repo: the guard refuses its full `pytest` (or similar) run and allows a focused one; a repo without `gateSelect` gates on the full suite.
