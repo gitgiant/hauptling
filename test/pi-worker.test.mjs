@@ -7,10 +7,11 @@ import { tmpdir } from 'node:os';
 import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, piMcpConfig, prepare } from '../src/vendors.mjs';
 import {
   BRIEF_GUARD_MAX, EARLY_TEST_EDIT_LIMIT, GUARD_MAX, HOOK_EVENT, PI_LAUNCH, PI_PROVIDER, PI_SESSIONS, READ_MANY_MAX, READ_MANY_SCHEMA,
-  SERIAL_READ_NUDGE, createReadTracker, createSerialReadTracker, createTurnBudgetTracker, createTurnCheckpoint, formatReadMany, guardContent, guardMaxFor, guardText,
-  hookRaw, isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap, createEarlyTestTracker,
+  SERIAL_READ_NUDGE, conflictEditMismatchNudge, createReadTracker, createSerialReadTracker, createTurnBudgetTracker, createTurnCheckpoint,
+  formatReadMany, guardContent, guardMaxFor, guardText, hasConflictMarkerText, hasConflictMarkersInEdit, hookRaw, isEditTextMismatch,
+  isTruncatedRead, normalizePath, parseHookOutput, usagePayload, wrap, createEarlyTestTracker,
 } from '../src/pi/worker.mjs';
-import { detectCodegraph, hauptlingExtension, readFileRange } from '../src/pi/hauptling.mjs';
+import { detectCodegraph, fileHasConflictMarkers, hauptlingExtension, readFileRange } from '../src/pi/hauptling.mjs';
 import contextGuard from '../src/pi/context-guard.mjs';
 import {
   BRIEF_CONTEXT_MAX_CHARS, BRIEF_CONTEXT_MAX_LINES, RELEVANT_HEADING, boundLines, extractBriefTerms, isExploreMiss,
@@ -918,4 +919,120 @@ test('relevantCharBudget: budgets snippets against assembled brief length and om
   const skipped = await localRelevantContext('Edit src/pi/worker.mjs', async () => { called += 1; return 'hit'; }, { baseBrief: almostFull });
   assert.equal(skipped, '');
   assert.equal(called, 0, 'skips codegraph when assembled brief has no room for snippets');
+});
+
+test('conflictEditMismatchNudge: matches pi edit exact-text failures on conflict hunks and ignores unrelated edits', () => {
+  const singleErr = [{ type: 'text', text: 'Could not find the exact text in src/core.mjs. The old text must match exactly including all whitespace and newlines.' }];
+  const multiErr = [{ type: 'text', text: 'Could not find edits[1] in src/core.mjs. The oldText must match exactly including all whitespace and newlines.' }];
+  const dupErr = [{ type: 'text', text: 'Found 2 occurrences of the text in src/core.mjs. The text must be unique.' }];
+
+  assert.equal(hasConflictMarkerText('<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work'), true);
+  assert.equal(hasConflictMarkerText('||||||| base\norig'), true);
+  assert.equal(hasConflictMarkerText('Heading\n=======\nbody'), false, 'Markdown Setext underline alone is not a conflict marker');
+  assert.equal(isEditTextMismatch(singleErr), true);
+  assert.equal(isEditTextMismatch(multiErr), true);
+  assert.equal(isEditTextMismatch(dupErr), false);
+
+  assert.equal(hasConflictMarkersInEdit({ path: 'src/core.mjs', oldText: '<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b' }), true);
+  assert.equal(hasConflictMarkersInEdit({ path: 'src/core.mjs', edits: [{ oldText: 'ok' }, { oldText: '>>>>>>> work' }] }), true);
+  assert.equal(hasConflictMarkersInEdit({ path: 'src/core.mjs', edits: [{ oldText: 'const x = 1;' }] }), false);
+
+  // Single-edit pi mismatch with conflict markers in oldText.
+  const nudge1 = conflictEditMismatchNudge({
+    toolName: 'edit',
+    isError: true,
+    input: { path: 'src/core.mjs', oldText: '<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work', newText: 'ab' },
+    content: singleErr,
+  });
+  assert.match(nudge1, /Exact-text `edit` failed on conflicted file `src\/core\.mjs`/);
+  assert.match(nudge1, /`xxd` is not installed/);
+  assert.match(nudge1, /actual conflict marker line numbers/);
+  assert.match(nudge1, /line-range patch anchored to those marker lines/);
+  assert.match(nudge1, /remaining conflict markers before continuing/);
+
+  // Multi-edit pi mismatch where markers are on disk (omitted from oldText).
+  const nudge2 = conflictEditMismatchNudge({
+    toolName: 'edit',
+    isError: true,
+    input: { path: 'src/core.mjs', edits: [{ oldText: 'a', newText: 'b' }, { oldText: 'c', newText: 'd' }] },
+    content: multiErr,
+    fileHasMarkers: true,
+  });
+  assert.match(nudge2, /Exact-text `edit` failed on conflicted file `src\/core\.mjs`/);
+
+  // Negative cases: non-error, other tools, non-mismatch errors, and non-conflicted files.
+  assert.equal(conflictEditMismatchNudge({ toolName: 'edit', isError: false, input: { path: 'src/core.mjs', oldText: '<<<<<<< HEAD' }, content: singleErr }), null);
+  assert.equal(conflictEditMismatchNudge({ toolName: 'bash', isError: true, input: { command: 'edit' }, content: singleErr, fileHasMarkers: true }), null);
+  assert.equal(conflictEditMismatchNudge({ toolName: 'edit', isError: true, input: { path: 'src/core.mjs', oldText: '<<<<<<< HEAD' }, content: dupErr }), null);
+  assert.equal(conflictEditMismatchNudge({ toolName: 'edit', isError: true, input: { path: 'src/core.mjs', oldText: 'const x = 1;' }, content: singleErr, fileHasMarkers: false }), null);
+});
+
+test('pi extension appends conflict-edit recovery nudge on first exact-text mismatch (payload or on-disk markers)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-pi-conflict-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const conflicted = join(dir, 'conflicted.mjs');
+  const clean = join(dir, 'clean.mjs');
+  const markdown = join(dir, 'README.md');
+  const boundary = join(dir, 'boundary.mjs');
+  const subDir = join(dir, 'subdir');
+  const fifoPath = join(dir, 'pipe.fifo');
+  mkdirSync(subDir);
+  execFileSync('mkfifo', [fifoPath]);
+  writeFileSync(conflicted, 'const a = 1;\n<<<<<<< HEAD\nconst b = 2;\n=======\nconst b = 3;\n>>>>>>> work\n');
+  writeFileSync(clean, 'const a = 1;\nconst b = 2;\n');
+  writeFileSync(markdown, 'Title\n=======\nNormal markdown.\n');
+  writeFileSync(boundary, `${'x'.repeat(28)}\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work\n`);
+
+  // fileHasConflictMarkers handles chunk boundaries, clean/markdown files, missing files, and non-regular files.
+  assert.equal(await fileHasConflictMarkers(conflicted), true);
+  assert.equal(await fileHasConflictMarkers(boundary, { chunkBytes: 32 }), true);
+  assert.equal(await fileHasConflictMarkers(clean), false);
+  assert.equal(await fileHasConflictMarkers(markdown), false);
+  assert.equal(await fileHasConflictMarkers(join(dir, 'missing.mjs')), false);
+  assert.equal(await fileHasConflictMarkers(subDir), false);
+  assert.equal(await fileHasConflictMarkers(fifoPath), false);
+
+  let mail = null;
+  const { pi, ctx, fire } = fakePi();
+  ctx.cwd = dir;
+  hauptlingExtension(pi, {
+    run: async (args) => (args[2] === 'PostToolUse' && mail ? JSON.stringify({ context: mail }) : ''),
+  });
+
+  // 1. On-disk conflict markers trigger the recovery nudge even when edits[].oldText omits the markers, alongside hook mail.
+  mail = 'Mail: check tests';
+  const diskHit = await fire('tool_result', {
+    toolName: 'edit',
+    isError: true,
+    input: { path: 'conflicted.mjs', edits: [{ oldText: 'const b = 2;', newText: 'const b = 4;' }] },
+    content: [{ type: 'text', text: 'Could not find edits[0] in conflicted.mjs. The oldText must match exactly including all whitespace and newlines.' }],
+  });
+  assert.match(diskHit.content.at(-1).text, /<hauptling>[\s\S]*Mail: check tests[\s\S]*Exact-text `edit` failed on conflicted file `conflicted\.mjs`[\s\S]*<\/hauptling>/);
+  mail = null;
+
+  // 2. Clean file exact-text mismatch produces no conflict nudge.
+  const cleanMiss = await fire('tool_result', {
+    toolName: 'edit',
+    isError: true,
+    input: { path: 'clean.mjs', oldText: 'const z = 9;', newText: 'const z = 10;' },
+    content: [{ type: 'text', text: 'Could not find the exact text in clean.mjs. The old text must match exactly including all whitespace and newlines.' }],
+  });
+  assert.equal(cleanMiss, undefined);
+
+  // 3. Conflict markers inside oldText trigger immediately without scanning disk.
+  let scanned = 0;
+  const { pi: pi2, ctx: ctx2, fire: fire2 } = fakePi();
+  ctx2.cwd = dir;
+  hauptlingExtension(pi2, {
+    run: async () => '',
+    hasConflictMarkers: async () => { scanned += 1; return false; },
+  });
+  const payloadHit = await fire2('tool_result', {
+    toolName: 'edit',
+    isError: true,
+    input: { path: 'clean.mjs', oldText: '<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work', newText: 'ab' },
+    content: [{ type: 'text', text: 'Could not find the exact text in clean.mjs. The old text must match exactly including all whitespace and newlines.' }],
+  });
+  assert.equal(scanned, 0, 'skips disk scan when edit payload already contains conflict markers');
+  assert.match(payloadHit.content.at(-1).text, /<hauptling>[\s\S]*Exact-text `edit` failed on conflicted file `clean\.mjs`[\s\S]*<\/hauptling>/);
 });

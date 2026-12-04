@@ -130,3 +130,14 @@ test('extractConflictHunks and buildRebaseBrief include hunks, both PR descripti
   assert.match(brief, /### `src\/app\.mjs`/);
   assert.match(brief, /container tests 1 failed/);
 });
+
+test('buildRebaseBrief directs rebasers to inspect marker ranges and use a range patch after exact-text mismatch', () => {
+  const brief = buildRebaseBrief({
+    impl: { id: 'local_qwen_abc12', title: 'Fix widget', branch: 'hl/local_qwen_abc12', base: 'main' },
+    conflicts: [{ file: 'src/app.mjs', hunks: '@@ lines 1-5 @@\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work' }],
+  });
+  assert.match(brief, /After the first exact-text edit mismatch on a conflict hunk, stop retrying whitespace-sensitive replacements/);
+  assert.match(brief, /inspect the actual conflict marker line numbers/);
+  assert.match(brief, /apply a line-range patch anchored to those marker lines/);
+  assert.match(brief, /check the resolved hunk and any remaining markers before continuing/);
+});

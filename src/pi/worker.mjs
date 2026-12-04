@@ -63,6 +63,41 @@ export function createEarlyTestTracker(limit = EARLY_TEST_EDIT_LIMIT) {
   };
 }
 
+const CONFLICT_MARKER_RE = /^(?:<{7}|>{7}|\|{7})/m;
+const EDIT_MISMATCH_RE = /\bCould not find (?:the exact text|edits\[\d+\]) in /;
+
+/** True when `text` contains a Git conflict marker line (`<<<<<<<`, `|||||||`, or `>>>>>>>`). */
+export function hasConflictMarkerText(text) {
+  return CONFLICT_MARKER_RE.test(String(text ?? ''));
+}
+
+/** True when a pi `edit` tool input targets text containing Git conflict marker lines. */
+export function hasConflictMarkersInEdit(input) {
+  if (!input || typeof input !== 'object') return false;
+  if (hasConflictMarkerText(input.oldText)) return true;
+  if (Array.isArray(input.edits)) return input.edits.some(e => hasConflictMarkerText(e?.oldText));
+  return false;
+}
+
+/** True when a pi `edit` tool result reports an exact-text match failure. */
+export function isEditTextMismatch(content) {
+  if (typeof content === 'string') return EDIT_MISMATCH_RE.test(content);
+  if (!Array.isArray(content)) return false;
+  return content.some(c => c?.type === 'text' && EDIT_MISMATCH_RE.test(String(c.text ?? '')));
+}
+
+/**
+ * Recovery reminder for a local pi worker whose `edit` call missed exact text on a conflicted file.
+ * Fires on the first exact-text mismatch so the agent switches to a marker-anchored range patch instead
+ * of repeating whitespace-sensitive edits or looking for `xxd`.
+ */
+export function conflictEditMismatchNudge({ toolName, input, isError = false, content, fileHasMarkers = false } = {}) {
+  if (!isError || toolName !== 'edit' || !isEditTextMismatch(content)) return null;
+  if (!fileHasMarkers && !hasConflictMarkersInEdit(input)) return null;
+  const target = input?.path ? ` \`${String(input.path).trim()}\`` : '';
+  return `Exact-text \`edit\` failed on conflicted file${target}. Stop retrying whitespace-sensitive \`edit\` calls (\`xxd\` is not installed): inspect the actual conflict marker line numbers (\`grep -n '^<<<<<<<\\|^=======\\|^>>>>>>>'\` and \`sed -n 'A,Bp'\`), apply a line-range patch anchored to those marker lines, and check the resolved hunk and any remaining conflict markers before continuing.`;
+}
+
 /** One-shot reminder before a local worker reaches its per-round turn cap. */
 export function createTurnCheckpoint(limit) {
   const budget = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 120;
