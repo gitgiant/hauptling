@@ -5,6 +5,11 @@
 - **Decided while building:** rebase and rebase-failure follow-up briefs require affected tests after conflict resolution, on the resulting HEAD, and require the tested HEAD SHA in the report. Tests from before resolution do not verify the final tree.
 - **Built:** `buildRebaseBrief` states this sequence; its focused brief test guards both requirements.
 
+## Report verification language (2026-12-04)
+
+- **Decided while building:** worker rules include a concise ≤300-character report example that distinguishes an HTTP/served-page assertion from visual screenshot inspection. Workers claim visual inspection only after opening the image; when no browser run is available, they say so and leave the visual check open with `--open`.
+- **Check:** generated worker-brief test asserts the distinction and example are present.
+
 ## Local pi early-test nudge (2026-12-04)
 
 - **Decided while building:** after three distinct successful edits to source files without a recognized test command, pi appends a one-shot reminder to run a targeted test file before further edits. A test command resets the count for later work in the session. The tracker is process-local and receives tool results directly.
