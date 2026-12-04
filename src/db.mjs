@@ -290,7 +290,7 @@ const ADDED_COLUMNS = [
   // Software Factory part 2, plans and stacking: plan = its plans.id, task = its task name there. stack = JSON
   // {task: sha}, the dependency heads it started from (still unmerged then); stack_base = the commit its own work starts
   // on (that head, or the broker's merge of several), null once restacked onto base.
-  ['agents', ['plan TEXT', 'task TEXT', 'stack TEXT', 'stack_base TEXT']],
+  ['agents', ['plan TEXT', 'task TEXT', 'stack TEXT', 'stack_base TEXT', 'checks TEXT']],
   // Software Factory part 3, deterministic core: events.data = the event's typed fields (JSON) beside its prose, read by
   // the rules engine (src/rules.mjs); outbox.data carries them from a satellite; delegators.rules = the rules engine
   // acts on its routine events (on by default).

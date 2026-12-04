@@ -267,6 +267,22 @@ test('spawn → hooks → mail wake → report → PR without required checks �
   assert.ok(d);
 });
 
+test('single-spawn checks are persisted and included in the merge gate request', async () => {
+  const { db, core, clones } = setup();
+  await core.call('delegator.start', { repo: 'gitgiant/demo', cli: 'claude' });
+  const checks = [['node', '--test', 'test/feature.test.mjs'], ['npm', 'run', 'test:feature']];
+  const spawned = await core.call('spawn', { brief: '# Add feature\nImplement it.', vendor: 'claude', model: 'haiku-5-5', checks });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(spawned.id);
+  assert.deepEqual(JSON.parse(agent.checks), checks);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  await core.call('report', { text: 'Added feature' }, who);
+  await settle();
+  const queued = await core.call('test.claim', { wait: 0 }, core.authenticate('RUN', 'ADMIN'));
+  assert.deepEqual(queued.job.checks, checks);
+  assert.equal(queued.job.checkFrom, clones.tip());
+});
+
 test('a newer report supersedes the agent\'s older gate jobs; only the newest sha merges', async () => {
   const { db, core, host, clones, gh } = setup();
   await core.call('delegator.start', { repo: 'gitgiant/demo' });

@@ -37,11 +37,12 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   delegator list                           all delegators
   resume [--repo R | --delegator ID] [--cli C]  state + handoff for a new CLI (--repo: only that repo's delegator)
   handoff <text|--file F>                  store a handoff note
-  spawn --brief FILE [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard] [--force-vendor]
+  spawn --brief FILE [--check '<argv json>' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard] [--force-vendor]
                                            --brief: file path; --difficulty: easy, normal or hard
         [--repo R] [--base B] [--title T] [--allow-tier] [--effort low|medium|high|…] [--test-writer [--test-writer-vendor V] [--test-writer-model M]]
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
         --force-vendor: keep a pinned vendor even in its reserve; --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
+                                           --check: repeat a JSON argv array; the gate runs each beside the suite, failing on start point and passing on head
   review show AGENT                        a task's review verdicts and findings
   plan submit PLAN.json [--delegator ID]   a task graph: {"title", "tasks": [{"name", "brief" | "briefFile", "dependsOn": [..],
                                            "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
@@ -345,19 +346,25 @@ async function main() {
       return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
-      if (args.help) return out('spawn --brief FILE [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier N] [--effort N] [--gpu] [--test-writer [VENDOR]] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
+      if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier N] [--effort N] [--gpu] [--test-writer [VENDOR]] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
       if (!args.brief) throw new Error('--brief FILE is required');
       const briefText = readFileSync(args.brief, 'utf8');
       const briefNote = briefWarning(briefText);
       /** `--difficulty 1|2|3` → easy|normal|hard. */
       const difficulty = args.difficulty == null ? null : { 1: 'easy', 2: 'normal', 3: 'hard' }[String(args.difficulty)] ?? args.difficulty;
+      const checks = (args.check || []).map((raw) => {
+        let argv;
+        try { argv = JSON.parse(raw); } catch (e) { throw new Error(`--check must be a JSON argv array: ${e.message}`); }
+        if (!Array.isArray(argv) || !argv.length || argv.some(x => typeof x !== 'string' || !x)) throw new Error('--check must be a non-empty JSON argv array of non-empty strings');
+        return argv;
+      });
       const r = await call('spawn', {
         delegator: args.delegator, vendor: args.vendor, model: args.model, mode: args.mode, difficulty,
         repo: args.repo && normalizeRepo(args.repo), base: args.base, title: args.title, allowTier: args.allowTier, effort: args.effort,
         forceVendor: Boolean(args.forceVendor),
         testWriter: args.testWriter || args.testWriterModel ? { vendor: args.testWriterVendor, model: args.testWriterModel } : false,
         brief: briefText, host: args.host, gpu: Boolean(args.gpu),
-        review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel,
+        review: Boolean(args.review), reviewVendor: args.reviewVendor, reviewModel: args.reviewModel, checks,
       });
       out(`${r.id} (${r.vendor} ${r.model}${r.effort ? `, effort ${r.effort}` : ''}${bill(r)}) ${r.state}${r.host && r.host !== 'hub' ? ` on ${r.host}` : ''}${r.scores ? ` [${r.scores}]` : ''}${r.difficultyBy ? ` — difficulty ${r.difficulty} (decision model)` : ''}`);
       if (r.testWriter) out(`${r.testWriter.id} (${r.testWriter.vendor} ${r.testWriter.model}${bill(r.testWriter)}) ${r.testWriter.state}${r.testWriter.scores ? ` [${r.testWriter.scores}]` : ''} — writes spec tests first`);

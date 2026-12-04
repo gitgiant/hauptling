@@ -1002,7 +1002,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * first and starts the queue after. `plan`/`task`: a plan task (PRD "Software Factory" part 2); `hold`: it waits for
    * its dependencies (`waiting`; with a test writer, the test writer waits and the implementer waits for it).
    */
-  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, paths = null, hold = false, forceVendor = false }, { localHandoff = null } = {}) {
+  function spawnRows({ delegator, vendor, model, mode = 'suggest', difficulty = 'normal', repo, base, brief, title, testWriter = false, allowTier = false, effort, host: pin, gpu = false, review = false, reviewVendor = null, reviewModel = null, plan = null, task = null, paths = null, checks = [], hold = false, forceVendor = false }, { localHandoff = null } = {}) {
     const d = delegatorId(delegator);
     const drow = db.prepare('SELECT * FROM delegators WHERE id = ?').get(d);
     repo ||= drow.repo;
@@ -1109,6 +1109,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const made = agents.create({
         ...row, delegator: d, repo, base: base || '', branch: `hl/${id}`, brief, test_writer: Boolean(testWriter), want_host: wantHost,
         priority: nextPriority(d), plan, task, difficulty: row.role === 'impl' ? difficulty : null,
+        checks: !plan && row.role === 'impl' && checks.length ? JSON.stringify(checks) : null,
       }, { waiting });
       sized('brief', brief, { id, vendor, model: entry.id });
       return made;
@@ -5106,7 +5107,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   /** A plan task's `checks` ([argv]); [] for anything else. */
   function taskChecks(a) {
-    if (!a?.plan || !a.task || a.role !== 'impl') return [];
+    if (!a || a.role !== 'impl') return [];
+    if (!a.plan) {
+      try { const checks = JSON.parse(a.checks || '[]'); return Array.isArray(checks) ? checks : []; } catch { return []; }
+    }
+    if (!a.task) return [];
     const p = planRow(a.plan);
     const c = taskSpecOf(p, a.task)?.checks;
     return Array.isArray(c) ? c : [];
