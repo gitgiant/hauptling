@@ -1764,3 +1764,10 @@ From one day's events: 24 refused merges (most were conflicts in `PRD.md` and `s
 - **Workers don't edit `PRD.md`:** a worker records "decided while building" notes and "Unverified live" steps in `.hauptling/decisions.md` (or its report), never in `PRD.md`; the delegator folds them into the PRD. If a worker's branch changes `PRD.md`, the report says so. When a rebase does hit a `PRD.md` conflict where both sides only added text, the broker keeps both sides itself (as for `decisions.md`).
 - **Markdown runs no tests:** in the gate's test selection a changed `*.md` file selects only the tests that read that file (by name); with no such test it selects none, rather than forcing the full suite. A diff of only docs with no reading tests passes the gate without a test run.
 - **Outages are not stalls:** when the broker starts, a worker that should be working but whose container is gone or stopped is restarted at once (resuming its session), not left for the watchdog. Stuck timers (working, gate wait, merge pending) leave out time the broker was not running.
+
+## Lean delegator skill (user, 2026-12-04)
+
+`/delegator` loaded the whole 20 KB `skills/delegator/SKILL.md` (~5k tokens) every launch, most of it for features a session rarely uses.
+
+- **Core plus references:** SKILL.md keeps what every session uses (start, split and spawn basics, the loop's common events, rules), at most 8 KB. Plans and map tasks, goals, review, local workers, the less common events, and the GPU/host-test notes move to reference files in `skills/delegator/` (e.g. `plans.md`, `events.md`). SKILL.md names each one and when to read it. Nothing is dropped; setup already copies the whole directory.
+- **Check:** a test keeps SKILL.md under 8 KB and checks that every reference file it names exists.
