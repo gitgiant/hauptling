@@ -1,12 +1,12 @@
 # Handoff — 2026-12-04
 
 ## State
-- Last recorded image `4b3f7ba13da5` (4.19 GB, chromium + rg/fd) and broker restart at `9e5610d` (2026-12-03). Satellites did not restart.
+- Image `9b69573fe2c0` and broker restart at #227 (decisions.md out of git), 2026-12-04. Satellites did not restart: `old` runs older code.
 - Skill changes wait for `setup --no-host --no-login`. Never run live: Flows v1, test loop 1, Leaner sessions A, C, Factory 1–4.
 - Pending: plain `setup` (host status lines), `host-tests allow gitgiant/hauptling`; egress restarts stay 0.
 
 ## Unverified (see "Unverified live:" in `PRD.md`)
-- Browser, layout: Dashboard layout, Host info (+ debug), Start progress, favicon.
+- Browser, layout: Dashboard layout, phone UI (#223–#225, only headless shots), Host info (+ debug), Start progress, favicon.
 - Browser, controls: Queue priority, dashboard update, Unstick, gate/automerge, host gate chip, Usage refresh (timer, pre-wait, account match), Sign in/out, vendor disable.
 - Browser, other: Several hosts part 3, Delegators on the dashboard, Typing feels instant, Web terminal size, Scrollback, Parking screen, Local worker stats.
 - Real TUIs/Docker: Parking, Paused workers give way, Starts never stay stuck, Standing checks, No stuck agents, lifecycle controls.
@@ -20,6 +20,8 @@
 - Unknown: can Codex/agy drop a repo's MCP servers; agy's bare config, `context_pct`, API key vs OAuth.
 
 - Rebaser start can fail: `could not lock config file …/work/<id>/.git/config: No such file`; implementer then idles in gate:tests until mailed.
+
+- `old` keeps a misparsed codex quota row (reset 2026-12-04 13:22 UTC); its queued codex task waits till then. Hub has a manual 0% codex `quota` row in slot_usage (harmless).
 
 ## This machine
 - Only `hl-w1` holds sign-ins (Claude: 3; `signins claude 1` shares it). Console key spend includes another key's.
