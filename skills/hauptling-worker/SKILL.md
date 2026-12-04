@@ -29,6 +29,8 @@ Then stop. The answer arrives as your next message.
 
 ## Tests on a clean checkout
 
+Use the repo's test command with a file or selector for a focused run. The merge gate runs the repo's full test suite.
+
     hauptling test request --selector "<tests>"
 
 It returns at once; the result arrives later as a message. Keep working or stop; don't wait or poll.
@@ -41,12 +43,12 @@ Use the task's base commit SHA. If the task gives only a branch, resolve its com
 base_sha=$(git merge-base HEAD origin/main) # Use the task's base branch or the known base SHA.
 baseline_dir=$(mktemp -d)
 git worktree add --detach "$baseline_dir" "$base_sha" && (
-  cd "$baseline_dir" && git rev-parse HEAD && node --test test/improve-lints.test.mjs
+  cd "$baseline_dir" && git rev-parse HEAD && <failing-focused-test-command>
 )
 git worktree remove "$baseline_dir"
 ```
 
-Replace the example test with the same focused command that failed on your branch. Call the failure pre-existing only if the same failure reproduces at the base SHA. If you cannot verify the base, say that the baseline is unverified.
+Replace `<failing-focused-test-command>` with the same focused command that failed on your branch. Call the failure pre-existing only if the same failure reproduces at the base SHA. If you cannot verify the base, say that the baseline is unverified.
 
 ## Start with one representative case
 

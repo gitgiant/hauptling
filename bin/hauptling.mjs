@@ -1233,10 +1233,11 @@ export async function runHook(vendor, event, raw, call, { env = process.env, cwd
   const { guardCommand } = await import('../src/guard.mjs');
   const ev = event || raw?.hook_event_name;
   const input = hookInput(vendor, raw || {});
-  const commandGuard = (vendor === 'guard' || (vendor === 'claude' && ev === 'PreToolUse')) ? guardCommand(input.command) : null;
+  const commandGuard = (vendor === 'guard' || (vendor === 'claude' && ev === 'PreToolUse')) ? guardCommand(input.command, { cwd: input.cwd || cwd }) : null;
+  const commandBlock = vendor === 'claude' ? commandGuard?.reason : commandGuard;
   const guard = pathGuard(vendor, ev, raw, { cwd });
   if (input.subagent) {
-    return (commandGuard || guard) ? hookOutput(vendor, ev, { block: commandGuard || guard }) : null;
+    return (commandBlock || guard) ? hookOutput(vendor, ev, { block: commandBlock || guard }) : null;
   }
   // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
   const r = await call('hook', { vendor, event: ev, ...input, ...(commandGuard ? { guardRule: commandGuard.rule, guardReason: commandGuard.reason } : {}), ...(env.HAUPTLING_DELEGATOR_SESSION ? { tmux: env.HAUPTLING_DELEGATOR_SESSION } : {}) }).catch((e) => {
@@ -1244,7 +1245,7 @@ export async function runHook(vendor, event, raw, call, { env = process.env, cwd
     onError(`hauptling hook: ${e.message}`);
     return {};
   });
-  if (commandGuard) return hookOutput(vendor, ev, { ...r, block: commandGuard });
+  if (commandBlock) return hookOutput(vendor, ev, { ...r, block: commandBlock });
   if (guard) return hookOutput(vendor, ev, { ...r, block: guard });
   // A big tool result is hinted beside any mail (the broker answers with mail or nothing).
   const hint = sizeHint(vendor, ev, raw);

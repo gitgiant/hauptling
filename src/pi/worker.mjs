@@ -56,7 +56,7 @@ export function createEarlyTestTracker(limit = EARLY_TEST_EDIT_LIMIT) {
       }
       if (!nudged && files.size >= limit) {
         nudged = true;
-        return 'You have edited at least 3 source files without running a test command. Run a targeted test file now before making more edits.';
+        return "You have edited at least 3 source files without running a test command. Run a focused test with the repo's test command before making more edits.";
       }
       return null;
     },

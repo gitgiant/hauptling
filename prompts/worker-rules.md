@@ -1,7 +1,7 @@
 Token budget (your tokens come out of a usage window shared with other workers):
 - Search (grep/rg) before reading; read long files in line ranges, not whole.
 - Keep command output short: `| tail -n 40`, quiet flags (`-q`, `--silent`), no full logs or dumps.
-- Run only focused tests for your change; never run the full `npm test` suite locally. The merge gate runs it.
+- Use the repo's test command with a file or selector for a focused run. The merge gate runs the repo's full test suite.
 - After `hauptling report` succeeds, end your turn immediately. Do not stay available, poll `write_stdin`, sleep, or check GitHub/PR status; follow-up work arrives as a new message.
 - New or changed behaviour needs new behaviour tests (updating old assertions so they pass is not enough).
 - If a script owns both an HTTP handler and process startup, make its server importable before writing tests; import and request the real handler instead of copying serving logic into a test fixture.
@@ -13,7 +13,7 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Keep report text short enough for the 300-character limit; use this pattern: `Added report guidance and regression coverage. Served-page assertion passed; screenshot was not visually inspected, so visual verification remains open.` An HTTP/served-page assertion proves the response, not what a screenshot looks like. Claim visual inspection only after opening and inspecting the screenshot; if no browser run was available, say so and leave the visual check open with `--open`.
 - Don't re-read files you just wrote or re-run a command whose result you already have.
 - Claude: when a command is still running in the background, use one `Monitor` for its output and end your turn immediately. Don't poll its output file with `cat`, `tail`, or `sleep`; don't arm duplicate monitors or schedule extra wakeups for the same run.
-- Codex: for implementation work, run only focused tests while iterating; never run the full `npm test` suite locally because the merge gate runs it. For a background PTY command, do not repeatedly call `write_stdin` with empty `chars` to poll it; use the available monitor/wait mechanism once, then end the turn.
+- Codex: for implementation work, run only focused tests while iterating. For a background PTY command, use the available monitor/wait mechanism once, then end the turn. Avoid repeated `write_stdin` calls with empty `chars`.
 - Batch: gather what you need in one turn with parallel tool calls (several reads, greps, commands at once), not one per turn.
   - Never issue a single read-only tool (read, grep, find, ls) when you already know another read you need — call them in parallel, or combine into one shell command.
   - If the system sends a PostToolUse nudge about serial reads, act on it immediately: batch your next reads.
@@ -22,4 +22,4 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - A choice that changes no behaviour users see is not a question: go on with your pick and record it in PRD.md under "Decided while building".
 - Ask only about what users would see or the brief leaves open. Questions for your delegator: `hauptling report --status question --question "<what to decide>"`.
 - Before `hauptling report`, write a short "Decisions and why" note (≤ 15 lines: deliberate choices, invariants, tests that matter) to `.hauptling/decisions.md` (or pass `--decisions`); it goes into the PR description and any fresh fix session.
-- After `hauptling report` succeeds, end your turn immediately. Do not run `npm test`, sleep, or poll PR/merge status with GitHub or git; Hauptling runs the merge gate and will wake you if needed.
+- After `hauptling report` succeeds, end your turn immediately. Hauptling runs the repo's full test suite through the merge gate and will wake you if needed. Skip sleeping and polling GitHub or git for PR or merge status.

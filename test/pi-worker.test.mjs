@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { HOOK_EVENTS, canInject, hookInput, hookOutput, piFiles, piMcpConfig, prepare } from '../src/vendors.mjs';
@@ -208,11 +208,11 @@ test('local early-test tracker nudges after three distinct source edits and rese
   assert.equal(EARLY_TEST_EDIT_LIMIT, 3);
   assert.equal(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/a.mjs' } }), null);
   assert.equal(tracker.onToolResult({ toolName: 'write', input: { path: 'src/b.js' } }), null);
-  assert.match(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/c.ts' } }), /targeted test file now/);
+  assert.match(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/c.ts' } }), /focused test with the repo's test command/);
   assert.equal(tracker.onToolCall({ toolName: 'bash', input: { command: 'node --test test/a.test.mjs' } }), null);
   assert.equal(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/d.mjs' } }), null);
   assert.equal(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/e.mjs' } }), null);
-  assert.match(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/f.mjs' } }), /targeted test file now/);
+  assert.match(tracker.onToolResult({ toolName: 'edit', input: { path: 'src/f.mjs' } }), /focused test with the repo's test command/);
 });
 
 test('pi extension appends an early-test reminder after the third source file edit', async () => {
@@ -220,7 +220,7 @@ test('pi extension appends an early-test reminder after the third source file ed
   hauptlingExtension(pi, { run: async () => '' });
   for (const path of ['src/a.mjs', 'src/b.mjs']) assert.equal(await fire('tool_result', { toolName: 'edit', input: { path }, content: [{ type: 'text', text: 'ok' }] }), undefined);
   const result = await fire('tool_result', { toolName: 'write', input: { path: 'src/c.mjs' }, content: [{ type: 'text', text: 'ok' }] });
-  assert.match(result.content.at(-1).text, /3 source files.*targeted test file now/);
+  assert.match(result.content.at(-1).text, /3 source files.*focused test with the repo's test command/);
 });
 
 test('the extension never breaks pi when the CLI fails', async () => {
@@ -248,12 +248,33 @@ test('pi bash guard blocks pushes and unscoped full-suite tests, while allowing 
   for (const command of ['npm test', 'npm test 2>&1 | tail -10', 'node --test', 'node --test 2>&1 | grep foo']) {
     const blocked = await invoke(command);
     assert.equal(blocked.block, true, command);
-    assert.match(blocked.reason, /touched test file/);
+    assert.match(blocked.reason, /Add a file or selector for a focused run/);
   }
   assert.equal(await invoke('npm test -- test/pi-worker.test.mjs'), undefined);
   assert.equal(await invoke('node --test test/pi-worker.test.mjs'), undefined);
   assert.equal(await invoke("echo 'git push'"), undefined);
   assert.equal(calls.length, 3, 'only allowed commands reach the hook');
+});
+
+test('pi bash guard reads the test argv from the worker checkout and allows pytest selectors', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'hl-pi-pytest-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, 'hauptling.json'), JSON.stringify({ test: ['pytest', '-q', '{selector}'] }));
+  const { pi, fire, ctx } = fakePi();
+  ctx.cwd = cwd;
+  const calls = [];
+  hauptlingExtension(pi, { run: async (args) => { calls.push(args); return '{}'; } });
+  const invoke = (command) => fire('tool_call', { toolName: 'bash', input: { command } });
+
+  for (const command of ['pytest -q', 'CI=1 pytest -q 2>&1 | tail -10', 'echo ready && pytest -q >run.log']) {
+    const blocked = await invoke(command);
+    assert.equal(blocked?.block, true, command);
+    assert.match(blocked.reason, /pytest -q/);
+  }
+  for (const command of ["pytest -q -k 'api or routes'", 'pytest -q tests/test_api.py::test_get', "echo 'ready; pytest -q'"]) {
+    assert.equal(await invoke(command), undefined, command);
+  }
+  assert.equal(calls.length, 3);
 });
 
 test('usage: a pi worker\'s payload normalises to tokens and context, costs nothing, has no windows', () => {
