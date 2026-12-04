@@ -564,6 +564,10 @@ Decision (user): the dashboard gets the delegator's own CLI. Until now a delegat
 - **Safety**: anyone with the dashboard token can now start a host CLI as the user and type into it. Input stays behind the switch and the idle-off; the routes need the dashboard cookie and `X-Hauptling: 1` like every POST. Repo strings: `owner/name` must match `^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$` (no leading `-` or `.`, no `..`), a path must be absolute or `~/…` without control characters and resolve to a directory; everything runs as argv arrays (no shell), tmux targets are session names Hauptling made (`^dlg-[a-z0-9-]+$`), and the launch line passes through tmux as one shell-quoted string.
 - **Unverified live:** `delegator run --repo <owner/name>` with each CLI (first prompt runs the skill and pairs, env/PATH under a broker-started tmux server), detach/attach, `delegator end` closing the session, Restart/Close.
 
+## H link over SSH (2026-12-04)
+
+Decision (user): over SSH, Claude Code's own browser launch fails on the host. When `SSH_CONNECTION`/`SSH_TTY` is set, the band's H copies the dashboard URL (no token) to the client clipboard via OSC 52 (tmux-wrapped under `TMUX`) and says so; locally it stays a Link.
+
 ## Dashboard terminal input off (2026-12-04)
 
 Decision (user): typing into a host CLI from the dashboard is the most direct path from a leaked dashboard token to code on the host; rules, `unstick` and the delegator now handle what input was used for.
