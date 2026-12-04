@@ -1,9 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildBaseImage, ensureBaseImage, imageFor, pruneWorkerImages, withBuildLock } from '../src/docker.mjs';
+import { BUILD_CONTEXT_INPUTS, IMAGE_INPUTS, buildBaseImage, ensureBaseImage, imageFor, pruneWorkerImages, withBuildLock } from '../src/docker.mjs';
+
+test('worker Dockerfile COPY sources are included in the staged and hashed image inputs', () => {
+  const dockerfile = readFileSync(new URL('../docker/worker.Dockerfile', import.meta.url), 'utf8');
+  const copySources = [...dockerfile.matchAll(/^COPY\b.*?\s+(?:--\S+\s+)*hauptling\/([^/\s]+)/gm)].map(m => m[1]);
+  assert.ok(copySources.length > 0, 'expected at least one COPY source under hauptling/');
+  for (const path of copySources) {
+    assert.ok(BUILD_CONTEXT_INPUTS.includes(path), `${path} is not staged into the worker build context`);
+    assert.ok(IMAGE_INPUTS.includes(path), `${path} is not included in the worker image hash`);
+    assert.ok(existsSync(new URL(`../${path}`, import.meta.url)), `${path} does not exist in the checkout`);
+  }
+});
 
 const checkout = () => {
   const dir = mkdtempSync(join(tmpdir(), 'hl-img-'));
