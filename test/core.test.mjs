@@ -785,8 +785,8 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.match(host.state.input, /When a shell command runs in the background, start one `Monitor` \(or use `run_in_background`\) and end your turn/);
   assert.match(host.state.input, /Never poll its output with `cat` or `sleep`/);
   assert.match(host.state.input, /don't start duplicate watchers for the same job/);
-  assert.match(host.state.input, /make the existing server importable before creating a test fixture/);
-  assert.match(host.state.input, /import and test that implementation instead of copying its handler/);
+  assert.match(host.state.input, /guard startup so tests can import the real handler/);
+  assert.match(host.state.input, /never copy handler logic into a test fixture/);
   assert.match(host.state.input, /Use `--open` only for follow-ups outside this task or live checks of code you built/);
   assert.match(host.state.input, /An HTTP\/served-page assertion proves the response, not what a screenshot looks like/);
   assert.match(host.state.input, /Claim visual inspection only after opening and inspecting the screenshot/);
@@ -802,7 +802,7 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.match(off.host.state.input, /Run them with your usual commands\./);
   assert.doesNotMatch(off.host.state.input, /whole suite/);
   assert.match(off.host.state.input, /When a shell command runs in the background/);
-  assert.match(off.host.state.input, /make the existing server importable before creating a test fixture/);
+  assert.match(off.host.state.input, /guard startup so tests can import the real handler/);
   assert.match(off.host.state.input, /If any in-scope brief deliverable is omitted, report `--status partial`/);
   assert.match(off.host.state.input, /If a script owns both an HTTP handler and process startup, make its server importable before writing tests; import and request the real handler instead of copying serving logic into a test fixture/);
 });
@@ -1212,7 +1212,7 @@ test('spawn --vendor local starts a pi worker on the local endpoint\'s model; re
   // A lean brief: the task and the rules it can't do without (the rest is its skill and appended prompt).
   assert.match(host.state.input, /^# Fix the parser/);
   assert.match(host.state.input, /hauptling report/);
-  assert.match(host.state.input, /make the existing server importable before creating a test fixture/);
+  assert.match(host.state.input, /guard startup so tests can import the real handler/);
   assert.doesNotMatch(host.state.input, /Token budget|subagent/);
   const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(r.id);
   const who = core.authenticate(agent.token, 'ADMIN');

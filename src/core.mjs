@@ -968,7 +968,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Put decisions and "Unverified live" steps in \`.hauptling/decisions.md\` or your report. Leave \`PRD.md\` to the delegator.
 - Add and run a new acceptance test as each changed behaviour path lands. Assertion edits alone do not count. \${delegatorRow(a.delegator)?.gate ? 'Run focused tests; reporting runs the gate.' : ''}
 - When adding a parallel helper or branch, compare it with sibling functions in this file for auth, cleanup/finally, error handling, and recording.
-- When a script owns both a server/handler and process startup, make the existing server importable before creating a test fixture; import and test that implementation instead of copying its handler. Guard startup with a \`pathToFileURL(process.argv[1])\` check when appropriate.
+- For server scripts, guard startup so tests can import the real handler; never copy handler logic into a test fixture.
 - When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.${a.codegraph ? `
 - This clone has a CodeGraph index: use \`mcp__codegraph__codegraph_explore\` for definitions, callers, and blast radius before grepping or reading whole files.` : ''}
 - Messages from Hauptling (mail, test results, review notes) arrive later as new prompts: act on them.`;
