@@ -18,6 +18,12 @@ test('openDb adds missing columns to an old store, backfills priority, and opens
     state TEXT NOT NULL, idle INTEGER NOT NULL DEFAULT 0, token TEXT NOT NULL UNIQUE,
     session_id TEXT, report TEXT, sha TEXT, pr_url TEXT, pr_number INTEGER, gate TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ci_note TEXT)`);
+  // Existing decision calls predate the state column added to the current schema.
+  old.exec(`CREATE TABLE decision_calls (
+    id INTEGER PRIMARY KEY, at TEXT NOT NULL, question TEXT NOT NULL, version INTEGER NOT NULL,
+    type TEXT NOT NULL, model TEXT, p REAL NOT NULL, answer TEXT NOT NULL, subject TEXT, agent TEXT,
+    truth TEXT, labelled_at TEXT
+  )`);
   const ins = old.prepare("INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, token, created_at, updated_at) VALUES (?, 'd', 'claude', 'm', 'r', 'main', 'b', 'x', 't', 'queued', ?, ?, ?)");
   ins.run('a1', 'k1', '2026-01-01', '2026-01-01');
   ins.run('a2', 'k2', '2026-01-02', '2026-01-02');
@@ -26,6 +32,12 @@ test('openDb adds missing columns to an old store, backfills priority, and opens
   let db = openDb(path);
   const cols = new Set(db.prepare('PRAGMA table_info(agents)').all().map(c => c.name));
   for (const c of ['role', 'stuck', 'host', 'priority', 'gpu', 'flow']) assert.ok(cols.has(c), c);
+  const decisionColumns = new Set(db.prepare('PRAGMA table_info(decision_calls)').all().map(c => c.name));
+  assert.ok(decisionColumns.has('state'));
+  db.prepare(`INSERT INTO decision_calls
+    (at, question, version, type, p, answer, state) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run('2026-12-04', 'q', 1, 'noul', 0.9, 'yes', '{"prompt":"kept"}');
+  assert.equal(db.prepare('SELECT state FROM decision_calls WHERE question = ?').get('q').state, '{"prompt":"kept"}');
   assert.deepEqual(db.prepare('SELECT id, priority FROM agents ORDER BY id').all().map(r => [r.id, r.priority]), [['a1', 1], ['a2', 2]]);
   db.close();
   db = openDb(path); // every column there: nothing to add, no error

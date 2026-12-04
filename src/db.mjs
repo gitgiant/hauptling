@@ -251,6 +251,8 @@ const ADDED_COLUMNS = [
   // Standing checks (PRD "Starts never stay stuck" → "Standing checks"): the agent's open [stuck] causes, JSON [{cause, text, since}].
   ['agents', ['stuck TEXT']],
   ['asks', ['nonce TEXT']],
+  // Decision calls: state stores the retained prompt/answer context for later labels and calibration.
+  ['decision_calls', ['state TEXT']],
   // reason_only: a chat verdict asked only for the reason of a rubric the decision model flagged (not measured).
   ['triage', ['reason_only INTEGER NOT NULL DEFAULT 0']],
   // Test watchdog: attempt counts reruns after a lost runner; retry_note says why ("retrying (2/3): …").

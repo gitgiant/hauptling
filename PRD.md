@@ -1,5 +1,10 @@
 # PRD: Hauptling agent delegator
 
+## decision_calls.state migration (2026-12-04)
+
+- **Decided while building:** migrate pre-existing `decision_calls` tables by adding nullable `state TEXT`, matching the current schema; preserve existing rows unchanged.
+- **Built:** `ADDED_COLUMNS` now adds the column, and the old-store regression test inserts and reads `state` after `openDb`.
+
 ## Decided while building (2026-12-04)
 
 - Shared worker briefs define `--open` for out-of-scope follow-ups or live checks of built code; omission of an in-scope deliverable requires `report --status partial`.
