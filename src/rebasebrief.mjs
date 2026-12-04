@@ -215,6 +215,7 @@ export function buildRebaseBrief({ impl, conflicts = [], ownPr = null, basePrs =
       '## What to do',
       `- Your clone is checked out on \`${impl.branch}\`. Run \`git fetch origin ${impl.base} && git rebase origin/${impl.base}\` (unless the branch is already rebased onto \`origin/${impl.base}\` and you are fixing a gate failure).`,
       '- Resolve every conflict preserving both sides\' intent and any "Decisions and why" notes below. Do not rewrite unrelated code.',
+      '- If `.hauptling/decisions.md` conflicts, merge the independent notes from both sides into the resolved file. Do not choose one whole side or discard either side\'s intent; reconcile duplicates, and ask for help if notes contradict.',
       '- Finish the rebase (`git add … && git rebase --continue`), run the tests for the touched files, and report: `hauptling report "<what you resolved, ≤300 chars>"`.',
       '- If you cannot resolve the conflict safely (contradictory requirements, unclear intent, or you are unsure), abort any rebase (`git rebase --abort`) and run `hauptling report --status partial "<why you cannot resolve, ≤300 chars>"`. The original implementer will be woken.',
     ].join('\n'),
