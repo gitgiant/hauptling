@@ -182,6 +182,7 @@ const QUIET_KINDS = new Set([
   'host-paused',
   'host-resumed',
   'host-role',
+  'backlog-spawn',
   'killed',
   'map-leftovers',
   'map-started',
@@ -2020,8 +2021,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return raw.filter(u => !usedPools.has(`${u.vendor}\0${u.pool || ''}`));
   }
   /** Emits waking `[use-it]` at most once per window when unused headroom will expire within ~60 min. */
-  function checkUnusedHeadroom(nowMs = Date.now()) {
+  async function checkUnusedHeadroom(nowMs = Date.now()) {
     if (satellite) return;
+    const localRoomNow = localCandidate({ difficulty: 'easy', allowTier: true, queued: false });
+    if (localRoomNow) {
+      for (const row of db.prepare('SELECT b.* FROM backlog b JOIN delegators d ON d.id = b.delegator WHERE d.active = 1 ORDER BY b.created_at, b.id').all()) {
+        const options = json(row.options, {});
+        if ((options.difficulty || 'normal') !== 'easy' || (options.vendor && options.vendor !== 'local')) continue;
+        try {
+          const spawned = await spawn({ ...options, delegator: row.delegator, brief: row.brief, vendor: 'local', mode: options.mode || 'rule',
+            difficulty: 'easy', allowTier: true, forceVendor: true, host: 'hub' });
+          db.prepare('DELETE FROM backlog WHERE id = ?').run(row.id);
+          emit(row.delegator, null, 'backlog-spawn', `Backlog task ${row.id} spawned as ${spawned.id} on a free local endpoint`, now(), { backlog: row.id, spawned: spawned.id, vendor: 'local' });
+          break;
+        } catch (e) { log(`backlog ${row.id}: ${e.message}`); }
+      }
+    }
     const items = unusedHeadroomList(nowMs);
     if (!items.length) return;
     const active = db.prepare('SELECT id FROM delegators WHERE active = 1').all().map(r => r.id);
@@ -2029,6 +2044,21 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const u of items) {
       const key = `use-it:${u.vendor}:${u.window}:${u.resets_at}`;
       if (kvGet(db, key)) continue;
+      const queued = db.prepare('SELECT b.* FROM backlog b JOIN delegators d ON d.id = b.delegator WHERE d.active = 1 ORDER BY b.created_at, b.id').all();
+      let consumed = false;
+      for (const row of queued) {
+        const options = json(row.options, {});
+        if (options.vendor && options.vendor !== u.vendor) continue;
+        try {
+          const spawned = await spawn({ ...options, delegator: row.delegator, brief: row.brief, vendor: u.vendor,
+            mode: options.mode || 'rule', difficulty: options.difficulty || 'normal', allowTier: true, forceVendor: true });
+          db.prepare('DELETE FROM backlog WHERE id = ?').run(row.id);
+          emit(row.delegator, null, 'backlog-spawn', `Backlog task ${row.id} spawned as ${spawned.id} for ${u.vendor}`, now(), { backlog: row.id, spawned: spawned.id, vendor: u.vendor });
+          consumed = true;
+          break;
+        } catch (e) { log(`backlog ${row.id}: ${e.message}`); }
+      }
+      if (consumed) { kvSet(db, key, now()); continue; }
       kvSet(db, key, now());
       const text = formatUseIt(u, nowMs);
       for (const d of active) emit(d, null, 'use-it', text, now(), { vendor: u.vendor, pool: u.pool, window: u.window, pts: u.pts, resets_at: u.resets_at });
@@ -2599,7 +2629,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     clearQuotaNotices(vendor, limits);
     if (limits.length) {
       armUsageReset();
-      checkUnusedHeadroom();
+      later('unused headroom', () => checkUnusedHeadroom());
     }
   }
 
@@ -7889,7 +7919,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     await refreshUsage({ force: true }).catch(e => log(`usage: ${e.message}`));
     // A usage window may have reset: queued spawns that were waiting for it can start.
     endHeadroomStretch();
-    checkUnusedHeadroom();
+    await checkUnusedHeadroom();
     // A rotation pending across a broker restart: its watcher starts again.
     if (db.prepare("SELECT 1 FROM kv WHERE key LIKE 'rotate:%'").get()) rotateSoon();
     for (const { key } of db.prepare("SELECT key FROM kv WHERE key LIKE 'rotate-worker:%'").all()) await rotateWorker(key.slice('rotate-worker:'.length)).catch(e => log(`context rotation: ${e.message}`));
@@ -8226,6 +8256,18 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     report: (a, who) => report(who, a),
     ask: (a, who) => ask(who, a),
     answer, reply, spawn, wait, agents: agentList, poll,
+    'backlog.add': ({ delegator, brief, options = {} }) => {
+      if (!delegator || !db.prepare('SELECT 1 FROM delegators WHERE id = ?').get(delegator)) throw new Error('--delegator must name an existing delegator');
+      if (!brief?.trim()) throw new Error('--brief FILE must not be empty');
+      const r = db.prepare('INSERT INTO backlog (delegator, brief, options, created_at) VALUES (?, ?, ?, ?)').run(delegator, brief, JSON.stringify(options), now());
+      return { id: Number(r.lastInsertRowid) };
+    },
+    'backlog.list': () => db.prepare('SELECT id, delegator, brief, options, created_at FROM backlog ORDER BY created_at, id').all().map(r => ({ ...r, options: json(r.options, {}) })),
+    'backlog.rm': ({ id }) => {
+      const r = db.prepare('DELETE FROM backlog WHERE id = ?').run(Number(id));
+      if (!r.changes) throw new Error(`No backlog item ${id}`);
+      return { id: Number(id) };
+    },
     pause: onItsHost('pause', pause), unpause: onItsHost('unpause', unpause), restart: onItsHost('restart', restart), unstick: onItsHost('unstick', unstick), 'stuck.list': () => stuckList(), kill: onItsHost('kill', kill), merge: onItsHost('merge', merge),
     'queue.list': queueList, 'queue.move': queueMove,
     'start.now': startNow, 'wait.reset': waitReset,

@@ -1723,6 +1723,10 @@ Readings went stale between Refresh clicks (only running workers report), and a 
 
 ## Enforce in code, not prose (2026-12-04)
 
+- **Decided while building, part 4:** Backlog entries live in the broker host database in FIFO order. A compatible entry is consumed only after spawn succeeds; failures leave it queued. Headroom-triggered starts pin to the vendor with unused points, while local starts require easy difficulty and a free local worker endpoint. Backlog spawn events are quiet.
+- **Built:** `hauptling backlog add|list|rm`; broker-side consumption in the existing unused-headroom poll, plus the local free-worker check.
+- **Check:** focused backlog tests cover persistence, FIFO spawn on headroom, incompatible entries, empty-backlog `[use-it]`, and CLI exposure.
+
 Decision (user): rules that workers and the delegator are only told in prose become code. Six parts; details not asked were assumed while recording.
 
 - **1. Worker guardrails**: `hauptling hook` on PreToolUse (Claude) and a shell wrapper (Codex, agy) refuse, with a one-line reason: the repo's full test command without a filter (→ `hauptling test request`), `sleep` ≥ 20 s or a sleep loop, and re-reading the same background output file within 30 s. Every refusal is counted per agent (`guard:<rule>` in usage stats). Baked into the worker image.
