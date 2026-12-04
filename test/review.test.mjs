@@ -2,9 +2,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { brokerHandler } from '../src/server.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import * as D from '../src/decisions.mjs';
@@ -75,6 +81,56 @@ async function setup(review = { review: true }, overrides = null, mkLocal = null
 }
 
 const findings = [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }];
+
+test('a Claude Bash review changes retry is acknowledged once per round and head', async (t) => {
+  const s = await setup();
+  const id = await s.spawnImpl({ reviewVendor: 'claude' });
+  await s.core.call('report', { text: 'done' }, s.as(id)); await settle();
+  await s.pass(await s.claim()); await settle();
+  const reviewer = s.row(s.row(id).reviewer);
+  assert.equal(reviewer.vendor, 'claude');
+  const verdict = { verdict: 'changes', summary: 'Loop bound', findings };
+
+  const server = createServer(brokerHandler({ core: s.core, dash: { handle: async () => false }, adminToken: 'ADMIN' }));
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const cwd = mkdtempSync(join(tmpdir(), 'hl-claude-review-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../bin/hauptling.mjs', import.meta.url));
+  const env = { ...process.env, HAUPTLING_AGENT: reviewer.id, HAUPTLING_TOKEN: reviewer.token, HAUPTLING_BROKER: `http://127.0.0.1:${server.address().port}` };
+  const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args], { cwd, env });
+  const changes = () => run('review', 'changes', '--file', 'findings.json', '--summary', verdict.summary);
+  const postToolUse = async (stdout) => {
+    const hook = run('hook', 'claude', 'PostToolUse');
+    hook.child.stdin.end(JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 'claude-review', cwd, tool_name: 'Bash',
+      tool_input: { command: 'hauptling review changes --file findings.json --summary "Loop bound"' }, tool_response: { stdout, stderr: '', interrupted: false } }));
+    assert.doesNotMatch((await hook).stderr, /hauptling hook:/);
+    assert.equal(s.row(reviewer.id).session_id, 'claude-review');
+  };
+
+  writeFileSync(join(cwd, 'findings.json'), JSON.stringify([{ ...findings[0], severity: 'medium' }]));
+  await assert.rejects(changes(), /severity must be blocking or minor/);
+  writeFileSync(join(cwd, 'findings.json'), JSON.stringify(findings));
+  const first = await changes();
+  assert.match(first.stdout, /^Recorded/);
+  await postToolUse(first.stdout);
+  const retry = await changes();
+  assert.match(retry.stdout, /Already recorded.*End your turn/);
+  await postToolUse(retry.stdout);
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM reviews').get().n, 1);
+  assert.equal(s.row(id).review_fixes, 1);
+  assert.equal(s.kinds().filter(k => k === 'review-changes').length, 1);
+  assert.equal(s.gh.log.filter(([kind]) => kind === 'comment').length, 1);
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM mail WHERE recipient = ? AND text LIKE 'Review round % requested changes:%'").get(id).n, 1);
+  await assert.rejects(s.core.call('review.submit', { ...verdict, summary: 'Different verdict' }, s.as(reviewer.id)), /No review of .* is waiting/);
+
+  await nextRound(s, id, 'fixed');
+  assert.match((await changes()).stdout, /^Recorded/);
+  const rounds = s.db.prepare('SELECT round, sha FROM reviews ORDER BY id').all();
+  assert.deepEqual(rounds.map(r => r.round), [1, 2]);
+  assert.notEqual(rounds[0].sha, rounds[1].sha);
+});
 
 test('review after the gate: a codex reviewer is spawned once the gate passes; its approval merges and is posted on the PR', async () => {
   const { db, host, gh, core, row, as, claim, pass, kinds, spawnImpl } = await setup();
@@ -442,10 +498,14 @@ test('repeated findings, calibrated: a sure match is recorded as still (matched 
   const rid = s.row(id).reviewer;
   await s.core.call('review.submit', { verdict: 'changes', findings: [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }] }, s.as(rid)); await settle();
   await nextRound(s, id, 'fixed the bound');
-  await s.core.call('review.submit', { verdict: 'changes', findings: [
+  const changes = { verdict: 'changes', findings: [
     { file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'The loop bound is still off' },
     { file: 'b.mjs', severity: 'minor', text: 'Rename the helper' },
-  ] }, s.as(rid)); await settle();
+  ] };
+  await s.core.call('review.submit', changes, s.as(rid)); await settle();
+  const retry = await s.core.call('review.submit', changes, s.as(rid));
+  assert.match(retry.note, /^Already recorded/);
+  assert.equal(s.local.asked.length, 2, 'the retry does not ask the matcher again');
   const stored = JSON.parse(s.db.prepare('SELECT findings FROM reviews WHERE agent = ? AND round = 2').get(id).findings);
   assert.deepEqual(stored[0], { file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound', still: 1, matchedBy: 'decision' });
   assert.equal(stored[1].still, undefined, 'a "new" answer records the finding as it is');

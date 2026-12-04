@@ -14,3 +14,9 @@ test('the CLI loads and `local --help` / `satellite --help` print that command u
 test('`start-now --help` prints its usage without calling the broker', () => {
   assert.match(run(['start-now', '--help']), /^start-now AGENT/m);
 });
+
+test('review help names the required severities for new findings', () => {
+  for (const args of [['--help'], ['review', '--help'], ['review', 'changes', '--help']]) {
+    assert.match(run(args), /Each new finding requires severity blocking or minor\./);
+  }
+});

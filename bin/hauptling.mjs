@@ -10,9 +10,12 @@ import { trendsText } from '../src/trends.mjs';
 import { qualityText } from '../src/triage.mjs';
 import { candidatesText } from '../src/candidates.mjs';
 import { toolSummary } from '../src/improve.mjs';
+import { REVIEW_SEVERITIES } from '../src/reviewbrief.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
+
+const REVIEW_FINDINGS_HELP = `Each new finding requires severity ${REVIEW_SEVERITIES.join(' or ')}.`;
 
 const USAGE = `hauptling — delegate coding tasks to Claude, Codex and agy workers
 
@@ -126,6 +129,7 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
   decide --noul|--choice|--score "Q" … [TEXT | --file F | --each F.jsonl]   a local decision model's answer (decide --help); exit 3: needs a look
   review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review fixup --summary S | review show   (reviewers;
                                            facts: what Hauptling checked for this head before you, no model)
+                                           ${REVIEW_FINDINGS_HELP}
   goal submit PLAN.json | goal status | goal mail TASK <text> | goal retry TASK [--model M] [--brief F]
                                            retry only a killed or failed task; --brief: file path
         goal detach TASK | goal cancel-task TASK | goal map-script TASK FILE   (a goal's planner)
@@ -745,7 +749,7 @@ async function main() {
     }
     case 'review': {
       const [sub, agent] = args._;
-      if (args.help) return out('review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review fixup [--summary S] | review show [AGENT] | review facts');
+      if (args.help) return out(`review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review fixup [--summary S] | review show [AGENT] | review facts\n${REVIEW_FINDINGS_HELP}`);
       if (sub === 'show') return out((await call('review.show', { agent: agent && await target(agent) })).text);
       if (sub === 'facts') return out((await call('review.facts', {})).text);
       if (sub === 'approve') return out((await call('review.submit', { verdict: 'approve', summary: args.summary || '' })).note);
