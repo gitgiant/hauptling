@@ -225,7 +225,8 @@ test('host status lines: installed idempotently; the previous command is chained
   const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
   process.env.HAUPTLING_HOME = join(h, '.hauptling');
   mkdirSync(join(h, '.claude'));
-  writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: 'cat' } }));
+  const echoStdin = `${process.execPath} -e 'process.stdin.pipe(process.stdout)'`;
+  writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: echoStdin } }));
   installStatusLines(h);
   installStatusLines(h);
   const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
