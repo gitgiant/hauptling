@@ -1,5 +1,9 @@
 # PRD: Hauptling agent delegator
 
+## Worker image context matches Dockerfile sources (2026-12-04)
+
+- **Decided while building:** export the staged worker build-context paths and use that list in the copy loop. A regression test parses Dockerfile `COPY hauptling/<path>` sources and requires each top-level path in both the context list and `IMAGE_INPUTS`, and present in the checkout.
+
 ## Rebase workers test the resolved head (2026-12-04)
 
 - **Decided while building:** rebase and rebase-failure follow-up briefs require affected tests after conflict resolution, on the resulting HEAD, and require the tested HEAD SHA in the report. Tests from before resolution do not verify the final tree.

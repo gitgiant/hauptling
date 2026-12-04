@@ -223,23 +223,28 @@ test('host status lines: installed idempotently; the previous command is chained
   const { installStatusLines, chained } = await import('../src/hoststatus.mjs');
   const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
   const h = mkdtempSync(join(tmpdir(), 'hl-home-'));
-  process.env.HAUPTLING_HOME = join(h, '.hauptling');
-  mkdirSync(join(h, '.claude'));
-  const echoStdin = 'user status-line command';
-  writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: echoStdin } }));
-  installStatusLines(h);
-  installStatusLines(h);
-  const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
-  assert.equal(s.statusLine.command, 'hauptling usage claude --host');
-  assert.equal(s.model, 'x');
-  let invocation;
-  assert.equal(chained('claude', 'hello', (...args) => {
-    invocation = args;
-    return { status: 0, stdout: 'hello\n' };
-  }), 'hello', 'the user\'s own line still shows');
-  assert.deepEqual(invocation, ['sh', ['-c', echoStdin], { input: 'hello', encoding: 'utf8', timeout: 2000 }], 'the saved command receives the same stdin');
-  assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
-  process.env.HAUPTLING_HOME = HOME;
+  const previousHome = process.env.HAUPTLING_HOME;
+  try {
+    process.env.HAUPTLING_HOME = join(h, '.hauptling');
+    mkdirSync(join(h, '.claude'));
+    const echoStdin = 'user status-line command';
+    writeFileSync(join(h, '.claude', 'settings.json'), JSON.stringify({ model: 'x', statusLine: { type: 'command', command: echoStdin } }));
+    installStatusLines(h);
+    installStatusLines(h);
+    const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
+    assert.equal(s.statusLine.command, 'hauptling usage claude --host');
+    assert.equal(s.model, 'x');
+    let invocation;
+    assert.equal(chained('claude', 'hello', (...args) => {
+      invocation = args;
+      return { status: 0, stdout: 'hello\n' };
+    }), 'hello', 'the user\'s own line still shows');
+    assert.deepEqual(invocation, ['sh', ['-c', echoStdin], { input: 'hello', encoding: 'utf8', timeout: 2000 }], 'the saved command receives the same stdin');
+    assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
+  } finally {
+    if (previousHome === undefined) delete process.env.HAUPTLING_HOME;
+    else process.env.HAUPTLING_HOME = previousHome;
+  }
 });
 
 const row = (db, id) => ({ ...db.prepare('SELECT * FROM agents WHERE id = ?').get(id) });

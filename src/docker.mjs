@@ -316,7 +316,10 @@ async function agyBinaryAsync() {
 }
 
 /** The checkout's paths the golden image is built from (`hauptling update` rebuilds it when one changed). */
-export const IMAGE_INPUTS = ['bin', 'src', 'skills', 'docker', 'models.json', 'package.json'];
+export const IMAGE_INPUTS = ['bin', 'src', 'skills', 'scripts', 'docker', 'models.json', 'package.json'];
+
+/** Checkout paths copied into the worker build context under `hauptling/`. */
+export const BUILD_CONTEXT_INPUTS = ['bin', 'src', 'skills', 'scripts', 'models.json', 'package.json'];
 
 /** root → { sig, tag }: the last tag, reused while no input's mtime or size changed. */
 const tags = new Map();
@@ -431,7 +434,7 @@ export async function buildBaseImage(tag, { log = () => {}, stdio, dk, agyBinary
   try {
     // All async: the agy binary alone is hundreds of MB (seconds of blocked event loop if copied synchronously).
     await mkdir(join(ctx, 'hauptling'), { recursive: true });
-    for (const p of ['bin', 'src', 'skills', 'models.json', 'package.json']) await cp(join(ROOT, p), join(ctx, 'hauptling', p), { recursive: true });
+    for (const p of BUILD_CONTEXT_INPUTS) await cp(join(ROOT, p), join(ctx, 'hauptling', p), { recursive: true });
     const agy = await agyBinary();
     if (agy) await cp(agy, join(ctx, 'agy'));
     else await writeFile(join(ctx, 'agy'), '#!/bin/sh\necho "agy is not installed in this image (install the Antigravity CLI on the host and rerun setup)" >&2\nexit 127\n');
