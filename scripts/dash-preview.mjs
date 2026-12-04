@@ -43,8 +43,8 @@ const places = {};
 for (const a of agents.filter(a => a.state === 'queued')) a.queue = places[a.delegator] = (places[a.delegator] || 0) + 1;
 const wave = (n, f) => Array.from({ length: n }, (_, i) => Math.round(f(i)));
 const delegators = [
-  { id: agents[0].delegator, repo: agents[0].repo, cli: 'claude', created_at: ago(90), handoff_waiting: false },
-  { id: agents[5].delegator, repo: agents[5].repo, cli: 'codex', created_at: ago(150), handoff_waiting: false },
+  { id: agents[0].delegator, repo: agents[0].repo, cli: 'claude', created_at: ago(90), handoff_waiting: false, auto_max_agents: false, max_agents: 6, effective_max_agents: 6 },
+  { id: agents[5].delegator, repo: agents[5].repo, created_at: ago(150), handoff_waiting: false, auto_max_agents: false, max_agents: 6, effective_max_agents: 6 },
   { id: 'd_f1c20a', repo: 'example/docs', cli: 'codex', created_at: ago(120), handoff_waiting: true },
 ];
 // A goal (PRD "Software Factory" part 4): a running one with its task agents, and one that ended.
@@ -81,6 +81,8 @@ const planReviewers = [
   { id: 'agy_gemini-3.8-flash_r4g5h', vendor: 'agy', model: 'gemini-3.8-flash', role: 'review', state: 'parked', ended: false, depends_on: agents[1].id, title: 'Review: worker', headline: 'Changes requested (round 1)' },
 ].map((r, i) => ({ ...agent(20 + i, agents[0].delegator, agents[0].repo), ...r, shown: r.state, is: { ended: r.ended, live: !r.ended } }));
 agents.push(...planReviewers);
+// Terminal cards have no broker session; label their visible state for the empty-session message.
+for (const a of agents) a.shown ??= a.state;
 const plansData = [{
   plan: 'p_preview1', title: 'Task graph activity & review states', state: 'active', delegator: agents[0].delegator, merged: 2, ended_at: null,
   tasks: [
@@ -253,7 +255,7 @@ server.listen(port, '127.0.0.1', async () => {
   mkdirSync(shots, { recursive: true });
   const sizes = [[360, 780], [390, 844], [768, 1024], [1366, 768], [1920, 1080]];
   const themes = ['dark', 'light'];
-  const views = { board: `#agent=${agents[1].id}`, history: '#history', db: '#db', plans: '#board', goals: '#board', usage: '#usage' };
+  const views = { board: '', history: '#history', db: '#db', plans: '#board', goals: '#board', usage: '#usage' };
   const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
   for (const [w, h] of sizes) {
     for (const [name, hash] of Object.entries(views)) {
