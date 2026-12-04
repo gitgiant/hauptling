@@ -755,6 +755,10 @@ test('brief: with the gate on, workers run targeted tests and leave the full sui
   assert.match(host.state.input, /Never poll its output with `cat` or `sleep`/);
   assert.match(host.state.input, /don't start duplicate watchers for the same job/);
   assert.match(host.state.input, /Use `--open` only for follow-ups outside this task or live checks of code you built/);
+  assert.match(host.state.input, /An HTTP\/served-page assertion proves the response, not what a screenshot looks like/);
+  assert.match(host.state.input, /Claim visual inspection only after opening and inspecting the screenshot/);
+  assert.match(host.state.input, /if no browser run was available, say so and leave the visual check open with `--open`/);
+  assert.match(host.state.input, /Served-page assertion passed; screenshot was not visually inspected/);
   assert.match(host.state.input, /If any in-scope brief deliverable is omitted, report `--status partial`/);
   assert.match(host.state.input, /If a script owns both an HTTP handler and process startup, make its server importable before writing tests; import and request the real handler instead of copying serving logic into a test fixture/);
   assert.match(host.state.input, /do not report complete with `--open`/);
