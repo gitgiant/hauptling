@@ -1502,6 +1502,7 @@ User: "9, 3 per host". A delegator's default `max_agents` is 3 × hosts online a
   - **Unverified live:** a worker's over-long report shows the warning; a push-failed followup at the reported sha disappears.
 - **Usage drift check:** a test parses `bin/hauptling.mjs`'s USAGE text. Each command the dispatcher handles has a usage line. Each flag a usage line names is one the command parses, and the reverse: every flag a command parses appears in its usage line. A mismatch fails with the command and flag named.
 - **Event and hint wording:** every `hauptling …` command that an event, error, hint or note text tells you to run names a real command and flags that exist. Commands such as `restart AGENT` and `plan retry` say what they take: for example, `spawn --brief` takes a file path, and `--difficulty` takes easy|normal|hard. A test collects those strings from `src/` and `bin/` and checks them against USAGE.
+  - **Decided while building:** compare command paths and long flags with the usage synopsis; validate options in command snippets rather than interpreting positional placeholders. Argument hints name the accepted type or values.
 
 ## Evening fixes, 2026-12-03 (user: queue on local)
 

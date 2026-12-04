@@ -3090,7 +3090,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       }
     }
     emit(a.delegator, a.id, 'plan-step-failed',
-      `${a.id} (plan ${a.plan}, task ${a.task}): ${shortError(error)}. Retry with \`hauptling plan retry ${a.plan} ${a.task}\`.`,
+      `${a.id} (plan ${a.plan}, task ${a.task}): ${shortError(error)}. Retry the failed task with \`hauptling plan retry ${a.plan} ${a.task}\`.`,
       now(), { plan: a.plan, task: a.task, error: String(error).slice(0, 400) });
   }
   /** A start that ran on after its agent was failed (watchdog) or killed: the container it made goes, and a killed one's clone. */

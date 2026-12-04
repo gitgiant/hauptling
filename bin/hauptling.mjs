@@ -35,6 +35,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   resume [--repo R | --delegator ID] [--cli C]  state + handoff for a new CLI (--repo: only that repo's delegator)
   handoff <text|--file F>                  store a handoff note
   spawn --brief FILE [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard] [--force-vendor]
+                                           --brief: file path; --difficulty: easy, normal or hard
         [--repo R] [--base B] [--title T] [--allow-tier] [--effort low|medium|high|…] [--test-writer [--test-writer-vendor V] [--test-writer-model M]]
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
         --force-vendor: keep a pinned vendor even in its reserve; --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
@@ -43,6 +44,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            "paths": ["src/x/**"], spawn options (vendor, model, testWriter, review, …)}]};
                                            dependents start from their dependencies' heads once those pass gate and review
   plan show [PLAN] | plan retry PLAN TASK [--model M] [--brief F] | plan map-script PLAN TASK FILE | plan detach PLAN TASK | plan cancel PLAN [--all]
+                                           retry only a killed or failed task; --brief: file path; --model: model id
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
 Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
@@ -75,10 +77,11 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   local list | local test [ENDPOINT]       endpoints (up/down/paused), models with context and loaded state; a tiny call's latency
   local stats [--since D]                 per-task local worker metrics and medians before and after the pi harness
   local pause|unpause [ENDPOINT] | local set JOB on|off   paused/off: jobs take their fallback (JOB: triage, summary, decide, decision, digest, worker)
+  local set triage on|off                  enable or disable local triage calls
   local decisions | local calibrate [--question Q] [--target 0.9]   decision questions: calls, labels, threshold or advisory; fit thresholds
   local label ID yes|no|OPTION|LEVEL       ground truth for a logged decision answer (its id from decide's output)
   vendor disable VENDOR | vendor enable VENDOR   no new workers on that vendor (running and explicitly queued ones keep going)
-  pause AGENT | unpause AGENT | restart AGENT   (a queued agent too: it is skipped until unpaused)
+  pause AGENT | unpause AGENT | restart AGENT   (AGENT is an agent id; a queued agent too: it is skipped until unpaused)
   start-now AGENT | wait-reset AGENT       start a waiting task on the best vendor with headroom (never spends a reserve), or hold a queued task for its vendor's next reset
   queue [--delegator ID]                   queued agents in the order they start
   queue move AGENT --before OTHER | --after OTHER | --top | --bottom
@@ -119,13 +122,16 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
                                            and each followup and question: at most 300 characters, longer is refused
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
   test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
-  flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow help   many calls from a script; only a digest comes back
+  flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow exec ID SCRIPT [--sample N] [--items FILE] | flow help   many calls from a script; only a digest comes back
   decide --noul|--choice|--score "Q" … [TEXT | --file F | --each F.jsonl]   a local decision model's answer (decide --help); exit 3: needs a look
-  review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review show   (reviewers;
+  review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review fixup --summary S | review show   (reviewers;
                                            facts: what Hauptling checked for this head before you, no model)
   goal submit PLAN.json | goal status | goal mail TASK <text> | goal retry TASK [--model M] [--brief F]
+                                           retry only a killed or failed task; --brief: file path
         goal detach TASK | goal cancel-task TASK | goal map-script TASK FILE   (a goal's planner)
   goal verdict --file VERDICT.json         (a goal's final reviewer: [{"id": "R1", "met": true|false, "severity": "blocking"|"minor", "reason": "…"}])
+  goal submit PLAN.json                    a goal planner's task plan
+  improve submit FILE                      a Score worker's scores
 Mailbox (any session):
   mail send <you> <to|family> <text> | mail check <you> | mail status <you> <text>
   mail peers [--all] | mail need <you> <to> <path> [why] | mail give <you> <to> <path> | mail prune [hours] [--force]
