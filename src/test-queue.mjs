@@ -15,11 +15,6 @@ export const ELIGIBLE = `NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = q.agent
 /** The columns a satellite mirrors to the hub for its agents' jobs. */
 export const FIELDS = ['id', 'agent', 'requester', 'repo', 'sha', 'branch', 'selector', 'gpu', 'artifacts', 'timeout_s', 'round', 'purpose', 'state', 'report', 'created_at', 'claimed_at', 'done_at', 'attempt', 'retry_note', 'gate_job'];
 
-export function baseFailureNote(round) {
-  const ids = [...new Set(round.flatMap(job => job.report?.base_failures || []))];
-  return ids.length ? `; fails on base too: ${ids.join('; ')}` : '';
-}
-
 const json = (s, d) => { try { return s == null ? d : JSON.parse(s); } catch { return d; } };
 const median = (xs) => { const s = xs.filter(n => n != null && Number.isFinite(n)).sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null; };
 export const errorReport = (job, notes) => ({ id: job.id, sha: job.sha, status: 'error', passed: 0, failed: 0, skipped: 0, failures: [], duration_s: 0, notes: String(notes).slice(0, 300) });
@@ -784,9 +779,11 @@ export function createTestQueue(ctx) {
   }
   /** A worker's own test rounds so far. */
   const rounds = (agent) => db.prepare("SELECT COUNT(*) n FROM tests WHERE agent = ? AND purpose = 'agent'").get(agent).n;
-  /** The delegator's reported agents on the hub whose gate job for their head is still queued or running. */
-  const gating = (delegator) => db.prepare(`SELECT a.id FROM agents a WHERE a.delegator = ? AND a.host = 'hub' AND ${A.sql.reported('a')}`).all(delegator)
-    .filter(a => gatePending(a.id, agentRow(a.id).sha)).map(r => r.id);
+  /** The delegator's reported agents on the hub with queued or running gate work for their head. */
+  const gating = (delegator) => db.prepare(`SELECT DISTINCT a.id FROM agents a JOIN tests q ON q.agent = a.id
+    LEFT JOIN tests g ON g.id = q.gate_job WHERE a.delegator = ? AND a.host = 'hub' AND ${A.sql.reported('a')}
+    AND q.purpose IN ('gate', 'rerun', 'base-check') AND q.state IN ('queued', 'running')
+    AND COALESCE(g.sha, q.sha) = a.sha`).all(delegator).map(r => r.id);
   /** A finished job's report replaced (a passing rerun turns its original into a pass). */
   function amend(id, report) {
     db.prepare('UPDATE tests SET report = ? WHERE id = ?').run(JSON.stringify(report), id);

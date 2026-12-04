@@ -30,23 +30,29 @@ async function setup() {
   const db = openDb(':memory:');
   const clones = tempClones();
   const merged = [];
+  let nextPr = 5;
   const gh = {
     gitAuthEnv: async () => ({}), prFind: async () => null,
-    prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }),
+    prCreate: async (slug) => {
+      const number = nextPr++;
+      return { url: `https://github.com/${slug}/pull/${number}`, number };
+    },
     requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async (s, n) => merged.push(n),
-    prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }),
+    prView: async (_slug, number) => ({ state: merged.includes(number) ? 'MERGED' : 'OPEN', statusCheckRollup: [] }),
   };
   const core = createCore({ db, host: fakeHost(), github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
-  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
-  await settle();
-  const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
-  const who = core.authenticate(row().token, 'ADMIN');
-  await core.call('report', { text: 'done' }, who);
-  await settle();
+  async function start() {
+    const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+    await settle();
+    const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+    await core.call('report', { text: 'done' }, core.authenticate(row().token, 'ADMIN'));
+    await settle();
+    return { id, row };
+  }
   const events = () => db.prepare('SELECT kind, text, data FROM events ORDER BY id').all();
   const fail = { status: 'fail', passed: 9, failed: 1, failures: [{ test_id: 'net › retries', loc: 'test/net.test.mjs:40', message: 'timeout' }] };
-  return { db, core, clones, id, row, merged, events, fail };
+  return { db, core, clones, ...await start(), start, merged, events, fail };
 }
 
 test('a failed gate job reruns its failing test files once; a pass there passes the gate and records the test as flaky', async () => {
@@ -126,6 +132,68 @@ test('a test that passes on base fails the gate as before', async () => {
   assert.ok(s.events().some(e => e.kind === 'gate-failed'));
   assert.equal((await s.core.call('test.claim', { wait: 0 })).job, null, 'no further rerun');
   assert.equal((await s.core.call('flaky.list', {})).length, 0);
+});
+
+test('a mixed base result waives only the reproduced failure', async () => {
+  const s = await setup();
+  const regression = { test_id: 'net › opens', loc: 'test/net.test.mjs:50', message: 'refused' };
+  const mixed = { ...s.fail, failed: 2, failures: [...s.fail.failures, regression] };
+  async function report(result) {
+    const { job } = await s.core.call('test.claim', { wait: 0 });
+    await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...result } });
+  }
+  await report(mixed);
+  await report(mixed);
+  await report(s.fail);
+  const failure = s.events().find(e => e.kind === 'gate-failed');
+  assert.match(failure.text, /1 failed.*fails on base too: net › retries/);
+  assert.deepEqual(JSON.parse(failure.data).tests, ['net › opens']);
+  assert.deepEqual(s.merged, []);
+});
+
+test('two distinct PRs with the same base failure wake the delegator once per recurrence', async () => {
+  const s = await setup();
+  const alerts = () => s.events().filter(event => event.kind === 'test-broken');
+  async function reproduce() {
+    for (let i = 0; i < 3; i++) {
+      const { job } = await s.core.call('test.claim', { wait: 0 });
+      await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...s.fail } });
+    }
+  }
+
+  await reproduce();
+  assert.equal(alerts().length, 0);
+  await s.start();
+  await reproduce();
+  assert.deepEqual(alerts().map(event => event.text), ['net › retries: failed on base for 2 PRs in 14 d; one fix task, not every implementer']);
+  await s.start();
+  await reproduce();
+  assert.equal(alerts().length, 1);
+  assert.equal((await s.core.call('flaky.list', {}))[0].base_recent, 3);
+
+  const old = new Date(Date.now() - 15 * 864e5).toISOString();
+  s.db.prepare("UPDATE flaky SET last_at = ?, base_hits = (SELECT json_group_array(json_set(value, '$.at', ?)) FROM json_each(flaky.base_hits))").run(old, old);
+  await s.start();
+  await reproduce();
+  assert.equal(alerts().length, 1);
+  await s.start();
+  await reproduce();
+  assert.equal(alerts().length, 2);
+  assert.equal((await s.core.call('flaky.list', {}))[0].base_recent, 2);
+});
+
+test('the second flaky hit wakes the delegator while the known-flaky label still requires three', async () => {
+  const s = await setup();
+  const now = new Date().toISOString();
+  s.db.prepare('INSERT INTO flaky (repo, test_id, hits, last_at) VALUES (?, ?, ?, ?)').run('gitgiant/demo', 'net › retries', JSON.stringify([now]), now);
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...s.fail } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, status: 'pass', passed: 10, failed: 0 } });
+  assert.match(s.events().find(e => e.kind === 'test-broken').text, /flaky 2 times in 14 d/);
+  const [row] = await s.core.call('flaky.list', {});
+  assert.equal(row.known, false);
+  assert.equal(row.base_hits, 0);
 });
 
 test('reconcile waits for a queued or running whole-suite gate rerun', async () => {

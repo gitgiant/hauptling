@@ -8,7 +8,10 @@
  * Follows the reconcile.mjs ctx pattern: core injects what Landing needs; Landing never reaches into core.
  */
 
-import { baseFailureNote } from './test-queue.mjs';
+export function baseFailureNote(round) {
+  const ids = [...new Set(round.flatMap(job => job.report?.base_failures || []))];
+  return ids.length ? `; fails on base too: ${ids.join('; ')}` : '';
+}
 
 /** Landing row columns and the kv key family each was migrated from (`<family>:<agent id>`). */
 export const KV_FAMILIES = {

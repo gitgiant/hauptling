@@ -6,8 +6,8 @@ import * as A from './agents.mjs';
 import { createRoleTracker, endpointLoadOn, ROLE_PINS } from './host-roles.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
 import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
-import { createLanding, mergeTargets } from './landing.mjs';
-import { baseFailureNote, createTestQueue } from './test-queue.mjs';
+import { baseFailureNote, createLanding, mergeTargets } from './landing.mjs';
+import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
@@ -6847,8 +6847,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (failed && flakyRerun(a, failed, { infra })) return;
     if (failed && await checkGateBase(a, failed)) return;
     if (failed) {
-      const pending = round.filter(x => !x.report);
-      if (pending.length) tests.cancel(pending, `the ${gateKind(failed)} job ${failed.id} failed`);
+      tests.cancelFor(a.id, `the ${gateKind(failed)} job ${failed.id} failed`, { purposes: ['gate', 'rerun', 'base-check'] });
       const kind = gateKind(failed), summary = gateSummary(failed.report) + baseFailureNote(round);
       // Cheap rebases: a gate failure after broker union resolution goes to a fresh rebaser;
       // after a rebaser's resolution, a first failure gets another fresh rebaser and a second wakes the implementer.
