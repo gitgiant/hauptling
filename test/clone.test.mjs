@@ -49,6 +49,20 @@ test('commitAll, ahead, push: a dirty clone is committed and its branch lands on
   assert.equal(await c.clone.remoteHead(a, 'nope'), null);
 });
 
+test('commitAll leaves the decisions handoff note in the checkout but out of the commit', async () => {
+  const c = tempClones({ work: () => false });
+  const a = agent('decisions');
+  await started(c, a);
+  const note = join(c.path(a), '.hauptling', 'decisions.md');
+  mkdirSync(join(c.path(a), '.hauptling'), { recursive: true });
+  writeFileSync(note, '## Decisions and why\n- Keep the note for the PR body\n');
+  c.dirty(a, 'src/kept.mjs', 'export const kept = true;\n');
+
+  assert.equal(await c.clone.commitAll(a, 'report leftovers'), true);
+  assert.equal(readFileSync(note, 'utf8'), '## Decisions and why\n- Keep the note for the PR body\n');
+  assert.deepEqual(await c.clone.files(a), ['src/kept.mjs']);
+});
+
 test('the fixture: a new impl branch carries one commit of work; checkout of the agent\'s own branch adds none', async () => {
   const c = tempClones();
   const a = agent('w1');
