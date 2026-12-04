@@ -1751,3 +1751,11 @@ Decision (user): restarting the desktop's llama.cpp (here: `--parallel 2` → 3)
 - **Planned restart**: `hauptling local restart ENDPOINT` parks the endpoint's working local workers now (not after 10 min), pauses it and says when it is safe to stop the server; when the endpoint is up again with its worker model loaded, it unpauses and unparks them (front of the queue, session resumed). `local pause` alone keeps today's parking timing.
 - **Dead turn detection**: a local worker whose pi turn ended on a model error (pi's "Retry failed" / provider error, no tool call running) is stuck, not working: the watchdog restarts it with its session once the endpoint answers (rules, once per cause), and `unstick` does the same instead of "nothing wrong".
 - **Unverified live:** with a local worker mid-turn, `hauptling local restart desktop`, kill and restart llama.cpp: the worker parks, unparks after the model loads and goes on in the same session; a worker whose turn died on a 400 is restarted by the watchdog.
+
+## Failures of 2026-12-04 (user, 2026-12-04)
+
+From one day's events: 24 refused merges (most were conflicts in `PRD.md` and `src/core.mjs`), gates failing repeatedly on one timing-dependent test, and a host outage of about 2h20m that the watchdog reported as 140-minute stalls.
+
+- **Workers don't edit `PRD.md`:** a worker records "decided while building" notes and "Unverified live" steps in `.hauptling/decisions.md` (or its report), never in `PRD.md`; the delegator folds them into the PRD. If a worker's branch changes `PRD.md`, the report says so. When a rebase does hit a `PRD.md` conflict where both sides only added text, the broker keeps both sides itself (as for `decisions.md`).
+- **Markdown runs no tests:** in the gate's test selection a changed `*.md` file selects only the tests that read that file (by name); with no such test it selects none, rather than forcing the full suite. A diff of only docs with no reading tests passes the gate without a test run.
+- **Outages are not stalls:** when the broker starts, a worker that should be working but whose container is gone or stopped is restarted at once (resuming its session), not left for the watchdog. Stuck timers (working, gate wait, merge pending) leave out time the broker was not running.
