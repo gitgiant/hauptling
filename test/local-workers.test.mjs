@@ -1189,3 +1189,35 @@ test('local implementer handed off after localFixRounds (2) whatever the delegat
   assert.equal(row(impl).state, 'handed-off');
   assert.equal(events('review-stuck').length, 1);
 });
+
+test('a repeated blocking finding hands off a local implementer on the second changes verdict', async () => {
+  const s = await setup();
+  const { core, d, row, events, clones } = s;
+  await core.call('delegator.set', { delegator: d, fixRounds: 5 });
+  const impl = await running(s);
+  const reviewer = () => waitFor(() => {
+    const r = row(row(impl).reviewer);
+    return r?.state === 'working' && r;
+  }, 'reviewer to start');
+  const changes = async findings => core.call('review.submit', { verdict: 'changes', findings }, core.authenticate((await reviewer()).token, 'ADMIN'));
+  await reportAndGate(s, impl);
+  await changes([{ file: 'src/core.mjs', severity: 'blocking', text: 'Apply the tier cap on every fallback' }]);
+  await waitFor(() => row(impl).state === 'working', 'implementer to fix the first finding');
+  assert.equal(events('review-stuck').length, 0);
+
+  clones.commit(impl, { 'reply.txt': 'cap the main path' });
+  await reportAndGate(s, impl, 'Applied the cap');
+  await waitFor(() => row(impl).review_round === 2, 'second review round');
+  await changes([{ still: 1, text: 'The last-resort fallback still leaks' }]);
+
+  assert.match(events('review-stuck')[0]?.text ?? '', /blocking finding remains open/);
+  const handoff = await waitFor(() => events('review-handoff')[0], 'paid hand-off');
+  assert.equal(row(impl).state, 'handed-off');
+  assert.equal(events('review-changes').length, 1, 'the local implementer only gets one fix request');
+  const next = row(JSON.parse(handoff.data).newAgent);
+  assert.notEqual(next.vendor, 'local');
+  assert.equal(next.start_from, row(impl).branch);
+  assert.match(next.brief, /Apply the tier cap on every fallback/);
+  assert.match(next.brief, /The last-resort fallback still leaks/);
+  await settle();
+});
