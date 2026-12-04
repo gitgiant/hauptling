@@ -85,6 +85,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
   models prefer [cheap|balanced|best|local]   show or set the highest tier workers may use (spawn --allow-tier overrides)
+  models prefer [cheap|balanced|best] --vendor V   show or set one vendor's cap (--clear inherits the global preference)
   local add NAME URL [--type T] [--workers N] [--key-stdin]   add a local endpoint (type: llama.cpp|ollama|lmstudio|openai; key read from stdin)
   local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]   edit an endpoint or its key (stored in ~/.hauptling/secrets.json)
   local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N]   configure a model on an endpoint
@@ -480,7 +481,11 @@ async function main() {
       return out(board(agents, { hosts: satellites.length > 0 }));
     }
     case 'models': {
-      if (args._[0] === 'prefer') return out(`prefer: ${await call('models.prefer', { value: args._[1] })}`);
+      if (args._[0] === 'prefer') {
+        const vendor = args.vendor;
+        const value = await call('models.prefer', { value: args._[1], vendor, clear: args.clear });
+        return out(vendor ? `${vendor} prefer: ${value ?? 'global'}` : `prefer: ${value}`);
+      }
       const { loadModels, table } = await import('../src/models.mjs');
       const cfg = loadModels();
       out(table(cfg));

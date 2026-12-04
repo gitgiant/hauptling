@@ -110,8 +110,20 @@ export function ceilingTier(cfg, vendor, value) {
 
 /** Cheaper-model preference → highest tier spawn may use without --allow-tier. `local` routes tier ≤ 1 to local (queue when busy); tier 2+ go paid capped at 1. */
 export const PREFER = { cheap: 1, balanced: 2, best: 3, local: 1 };
-export const preferOf = (cfg) => (cfg.prefer in PREFER ? cfg.prefer : 'best');
-export const maxTier = (cfg) => PREFER[preferOf(cfg)];
+export const VENDOR_PREFER = ['cheap', 'balanced', 'best'];
+export const vendorPreferOf = (cfg, vendor) => {
+  const value = cfg.vendorPrefer?.[vendor];
+  return vendor !== 'local' && VENDOR_PREFER.includes(value) ? value : null;
+};
+export const preferOf = (cfg, vendor) => vendorPreferOf(cfg, vendor) ?? (Object.hasOwn(PREFER, cfg.prefer) ? cfg.prefer : 'best');
+export const maxTier = (cfg, vendor) => PREFER[preferOf(cfg, vendor)];
+export const hasVendorPrefer = (cfg) => Object.keys(cfg.vendors).some(v => vendorPreferOf(cfg, v));
+
+/** A paid task keeps its requested tier whenever an enabled vendor's cap permits it. */
+export function clampVendorTier(cfg, tier) {
+  const caps = enabledVendors(cfg).filter(v => v !== 'local' && Object.hasOwn(cfg.vendors, v)).map(v => maxTier(cfg, v));
+  return caps.length ? Math.min(tier, Math.max(...caps)) : tier;
+}
 
 /** Whether `prefer` is `local` — tier ≤ 1 goes local-first-and-queue; tier 2+ goes paid capped at 1. */
 export const isLocalPrefer = (cfg) => preferOf(cfg) === 'local';
@@ -126,8 +138,24 @@ function editOverride(override, change) {
 
 /** Writes `prefer` into the override file. */
 export function setPrefer(value, override = join(home(), 'models.json')) {
-  if (!(value in PREFER)) throw new Error(`prefer must be ${Object.keys(PREFER).join(', ')}; got "${value}"`);
+  if (!Object.hasOwn(PREFER, value)) throw new Error(`prefer must be ${Object.keys(PREFER).join(', ')}; got "${value}"`);
   editOverride(override, cur => { cur.prefer = value; });
+  return value;
+}
+
+/** Sets a paid vendor's preference, or clears it so the vendor inherits the global preference. */
+export function setVendorPrefer(vendor, value, override = join(home(), 'models.json')) {
+  const cfg = loadModels(override);
+  if (vendor === 'local' || !Object.hasOwn(cfg.vendors, vendor)) throw new Error(`Unknown paid vendor "${vendor}"`);
+  if (value !== null && !VENDOR_PREFER.includes(value)) throw new Error(`Vendor prefer must be ${VENDOR_PREFER.join(', ')}; got "${value}"`);
+  editOverride(override, cur => {
+    if (value !== null) {
+      (cur.vendorPrefer ||= {})[vendor] = value;
+    } else if (cur.vendorPrefer) {
+      delete cur.vendorPrefer[vendor];
+      if (!Object.keys(cur.vendorPrefer).length) delete cur.vendorPrefer;
+    }
+  });
   return value;
 }
 
@@ -229,38 +257,44 @@ export const disabledMessage = (vendor) => `${vendor} is disabled; enable it wit
 
 /** Throws when a model is above the preference cap and the spawn didn't pass --allow-tier. */
 export function checkTier(cfg, vendor, entry, allowTier = false) {
-  if (allowTier || entry.tier <= maxTier(cfg)) return entry;
-  throw new Error(`prefer=${preferOf(cfg)} caps workers at tier ${maxTier(cfg)}; ${vendor} ${entry.id} is tier ${entry.tier}. Pick a cheaper model or pass --allow-tier.`);
+  const cap = maxTier(cfg, vendor);
+  if (allowTier || entry.tier <= cap) return entry;
+  const setting = vendorPreferOf(cfg, vendor) ? `vendorPrefer.${vendor}` : 'prefer';
+  throw new Error(`${setting}=${preferOf(cfg, vendor)} caps workers at tier ${cap}; ${vendor} ${entry.id} is tier ${entry.tier}. Pick a cheaper model or pass --allow-tier.`);
 }
 
 /**
  * Picks a model for a vendor. cheapest: lowest tier. rule: tier from rules[difficulty].
  * suggest: no pick; the delegator reasons over `hauptling models` and passes --model.
  */
-export function pick(cfg, vendor, mode = 'suggest', difficulty = 'normal') {
+export function pick(cfg, vendor, mode = 'suggest', difficulty = 'normal', allowTier = false) {
   const models = cfg.vendors[vendor]?.models || [];
   if (!models.length) throw new Error(`No models for ${vendor}`);
   if (mode === 'cheapest') return [...models].sort((a, b) => a.tier - b.tier)[0];
   if (mode === 'rule') {
     const ruled = cfg.rules?.[difficulty];
     if (!ruled) throw new Error(`No rule for difficulty "${difficulty}" (have: ${Object.keys(cfg.rules || {}).join(', ')})`);
-    const tier = Math.min(ruled, maxTier(cfg)); // the preference caps rule mode
-    return models.find(m => m.tier === tier) || [...models].sort((a, b) => Math.abs(a.tier - tier) - Math.abs(b.tier - tier))[0];
+    const cap = allowTier && hasVendorPrefer(cfg) && vendor !== 'local' ? Infinity : maxTier(cfg, vendor);
+    const tier = Math.min(ruled, cap);
+    const candidates = hasVendorPrefer(cfg) && vendor !== 'local' ? models.filter(m => m.tier <= cap) : models;
+    if (!candidates.length) throw new Error(`No ${vendor} models at or under tier ${cap}; pass --allow-tier.`);
+    return candidates.find(m => m.tier === tier) || [...candidates].sort((a, b) => Math.abs(a.tier - tier) - Math.abs(b.tier - tier))[0];
   }
   throw new Error('Suggest mode: choose a model from `hauptling models` and pass --model (or use --mode cheapest|rule)');
 }
 
 /** The enabled vendors in rotation order, starting after `last` (which may be disabled, or `last` itself at the end). */
-export function vendorsAfter(cfg, last) {
+export function vendorsAfter(cfg, last, { tier = null, allowTier = false } = {}) {
   const all = cfg.order || Object.keys(cfg.vendors);
   const at = all.indexOf(last) + 1;
   const on = new Set(enabledVendors(cfg));
-  return [...all.slice(at), ...all.slice(0, at)].filter(v => on.has(v));
+  const capTier = tier != null && !allowTier && hasVendorPrefer(cfg) ? clampVendorTier(cfg, tier) : null;
+  return [...all.slice(at), ...all.slice(0, at)].filter(v => on.has(v) && (capTier == null || maxTier(cfg, v) >= capTier));
 }
 
 /** Round robin over enabled vendors: claude, codex, agy, claude… State lives in the store. */
-export function nextVendor(db, cfg) {
-  const next = vendorsAfter(cfg, kvGet(db, 'rr_vendor'))[0];
+export function nextVendor(db, cfg, opts) {
+  const next = vendorsAfter(cfg, kvGet(db, 'rr_vendor'), opts)[0];
   if (!next) throw new Error('No vendor enabled in models.json');
   kvSet(db, 'rr_vendor', next);
   return next;
@@ -311,12 +345,19 @@ export function table(cfg) {
   const cap = maxTier(cfg);
   const hint = pref === 'local' ? 'tier ≤ 1 → local (queues when busy); tier 2+ → paid capped at 1' : `workers up to tier ${cap}; above it only with --allow-tier`;
   const lines = [`prefer: ${pref} (${hint}). Change: hauptling models prefer cheap|balanced|best|local`];
+  if (hasVendorPrefer(cfg)) {
+    const caps = (cfg.order || Object.keys(cfg.vendors)).filter(v => v !== 'local').map(v => {
+      const inherited = vendorPreferOf(cfg, v) ? '' : ', global';
+      return `${v}: ${preferOf(cfg, v)} (tier ${maxTier(cfg, v)}${inherited})`;
+    });
+    lines.push(`vendor caps: ${caps.join('; ')}`);
+  }
   for (const v of cfg.order || Object.keys(cfg.vendors)) {
     const name = isDisabled(cfg, v) ? `${v} (disabled)` : v;
     for (const m of cfg.vendors[v]?.models || []) {
       const price = m.usd_in == null ? 'price ?' : `$${m.usd_in}/$${m.usd_out} per Mtok`;
       const eff = effortFor(cfg, v, m);
-      lines.push(`${name.padEnd(7)} ${m.id.padEnd(26)} tier ${m.tier}  ${eff ? `effort ${eff}  ` : ''}${price}${m.notes ? `  ${m.notes}` : ''}${m.tier > maxTier(cfg) ? '  (above prefer)' : ''}`);
+      lines.push(`${name.padEnd(7)} ${m.id.padEnd(26)} tier ${m.tier}  ${eff ? `effort ${eff}  ` : ''}${price}${m.notes ? `  ${m.notes}` : ''}${m.tier > maxTier(cfg, v) ? '  (above prefer)' : ''}`);
     }
   }
   return lines.join('\n');
