@@ -798,6 +798,8 @@ Decision (user, design interview 2026-12-01): add adversarial review, unattended
 
 ## Self-improvement loop (2026-12-02)
 
+- **Claude background output polling (2026-12-04; ip_27093d):** Worker rules say that after starting a background command, Claude workers should arm one `Monitor` and end the turn; do not poll output files or duplicate monitors/wakeups. `transcript-lints/background-output-polling.mjs` flags repeated reads of one output file and duplicate Claude monitor/wakeup calls. The lint is Claude-only because the tool names and workflow are Claude-specific.
+
 Agents' work is scored, failures become fix proposals, approved fixes run as workers, and the loop checks that a merged fix held. Decided by the user (design interview, 2026-12-02); modelled on Warp's skill-doctor (LLM judge, rubric labels 0.2/0.4/0.8/1 with a reason naming the cause, "failed" = any score < 0.5).
 
 - **Scope:** every Hauptling agent: implementers, test writers, reviewers, delegators, goal planners, `Score:`/`Improve:` workers too. agy agents are scored once their transcript location is known (none today: `SESSION_ROOTS.agy` is empty).
