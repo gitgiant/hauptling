@@ -579,6 +579,8 @@ Decision (user): the dashboard gets the delegator's own CLI. Until now a delegat
 
 Decision (user): over SSH, Claude Code's own browser launch fails on the host. When `SSH_CONNECTION`/`SSH_TTY` is set, the band's H copies the dashboard URL (no token) to the client clipboard via OSC 52 (tmux-wrapped under `TMUX`) and says so; locally it stays a Link.
 
+Implementation: the band invokes `hauptling clip <url>` through the existing process API. The CLI writes the OSC 52 sequence directly to stdout (the attached SSH tty), wrapping for tmux when `TMUX` is set. Keep the URL token-free by passing `m.href`, already reduced to its origin.
+
 ## Dashboard terminal input off (2026-12-04)
 
 Decision (user): typing into a host CLI from the dashboard is the most direct path from a leaked dashboard token to code on the host; rules, `unstick` and the delegator now handle what input was used for.

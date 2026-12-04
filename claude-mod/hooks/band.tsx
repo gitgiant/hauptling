@@ -7,7 +7,7 @@
 import { atom, read, update } from 'claude-code'
 import type { On } from 'claude-code'
 
-import { BRAND_TEXT, COUNT_KEY, DASHBOARD_LABEL, bandModel, countText, tabText } from './board'
+import { BRAND_TEXT, COUNT_KEY, DASHBOARD_LABEL, bandModel, countText, isSshSession, tabText } from './board'
 import type { BandModel } from './board'
 import { brokerOrigin } from './client'
 import { openAgent, openCompleted } from './pane'
@@ -37,12 +37,16 @@ export function registerBand(on: On): void {
     // Only a band with a blinking circle subscribes to the blink phase.
     const isLit = m.cells.some(c => c.circle.blink) ? await read($, blinkState) : true
     const { Box, Button, Link, Text } = $.ui.resolve(e)
+    const ssh = isSshSession(process.env)
 
     const row = (
       <Box flexDirection="row" columnGap={2}>
-        <Link href={m.href} label={DASHBOARD_LABEL}>
-          <Text bold>{BRAND_TEXT}</Text>
-        </Link>
+        {ssh
+          ? <Button label={DASHBOARD_LABEL} plain onPress={async () => {
+              const r = await $.process.run(['hauptling', 'clip', m.href], { timeoutMs: 5e3 })
+              await $.ui.toast({ text: r.exitCode === 0 ? 'Dashboard URL copied' : 'Could not copy dashboard URL' })
+            }}><Text bold>{BRAND_TEXT}</Text></Button>
+          : <Link href={m.href} label={DASHBOARD_LABEL}><Text bold>{BRAND_TEXT}</Text></Link>}
         {m.tabs.map(t => (
           <Button key={`${TAB}${t.id}`} label={t.label} plain onPress={() => update($, tabState, () => t.id)}>
             <Text bold={t.id === m.tab} dimColor={t.id !== m.tab}>{tabText(t, t.id === m.tab)}</Text>
