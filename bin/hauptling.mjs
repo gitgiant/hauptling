@@ -54,7 +54,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
   improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json]
-        | improve approve|reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill
+        | improve approve PROPOSAL [--vendor V] [--model M] [--effort E] | improve reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill
         | improve candidates [--since D] [--question Q]   quality improvement system: measure agent performance, review proposals, submit scores
   local stats | local add NAME URL [--type llama.cpp|ollama] [--workers N] [--key-stdin] [--no-key] [--json]
         | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]
@@ -116,7 +116,8 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
                                            --since: also look through agents ended since D not looked through yet
   improve list [--state S|all]             fix proposals from judged transcripts, most seen first (default: not closed)
   improve show PROPOSAL                    a proposal: failure, cause, suggested change, evidence, its fixing worker
-  improve approve PROPOSAL | reject PROPOSAL   approve: one \`Improve:\` worker on its target repo; reject: closed
+  improve approve PROPOSAL [--vendor V] [--model M] [--effort E]   approve: one \`Improve:\` worker on its target repo
+  improve reject PROPOSAL                     close a proposal
   improve set [--sample N] [--cap Npt] [--repo R]   judge N% of unflagged agents (20), ≤ N points per judge vendor a
                                            day (10pt), Score workers' repo (gitgiant/hauptling); no options: show them
   improve submit FILE                      (Score workers) the scores and proposals for your batch
@@ -197,11 +198,11 @@ const splitCount = (p) => (p.merged_at && p.before_fix != null && p.since_fix !=
 /** `improve list` as text. */
 export function improveListText(list) {
   if (!list.length) return 'No proposals.';
-  return list.map(p => `${p.id}  ${p.state.padEnd(9)} ${splitCount(p) || `${String(p.count).padStart(3)}×`}  ${p.rubric.padEnd(10)} ${p.difficulty.padEnd(6)} → ${p.target}${p.worker ? ` (${p.worker})` : ''}  ${p.title}`).join('\n');
+  return list.map(p => `${p.id}  ${p.state.padEnd(9)} ${splitCount(p) || `${String(p.count).padStart(3)}×`}  ${p.rubric.padEnd(10)} ${p.difficulty.padEnd(6)} → ${p.target}${p.worker ? ` (${p.worker})` : p.state === 'approved' ? ' (worker lost)' : ''}  ${p.title}`).join('\n');
 }
 /** `improve show PROPOSAL` as text. */
 export function proposalText(p) {
-  return [`${p.id}: ${p.title}  [${p.state}, ${splitCount(p) || `seen ${p.count}×`}]`, `  rubric ${p.rubric}, ${p.role || '?'} on ${p.repo || '?'}; fix → ${p.target} (${p.difficulty})${p.worker ? `, worker ${p.worker}` : ''}${p.merged_at ? `, merged ${p.merged_at}` : ''}`,
+  return [`${p.id}: ${p.title}  [${p.state}, ${splitCount(p) || `seen ${p.count}×`}]`, `  rubric ${p.rubric}, ${p.role || '?'} on ${p.repo || '?'}; fix → ${p.target} (${p.difficulty})${p.worker ? `, worker ${p.worker}` : p.state === 'approved' ? ', worker lost' : ''}${p.merged_at ? `, merged ${p.merged_at}` : ''}`,
     `  failure: ${p.failure_mode}`, `  cause: ${p.cause}`, `  suggested: ${p.suggested}`, 'Evidence:', ...p.evidence.map(e => `  ${e.agent}: ${e.excerpt}`)].join('\n');
 }
 /** `improve show` as text. */
@@ -423,7 +424,7 @@ async function main() {
       return out(`${r.allowed}: allowed at ${String(r.sha).slice(0, 8)}; its merge goes on.`);
     }
     case 'improve': {
-      if (args.help) return out('improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json] | improve approve|reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill | improve candidates [--since D] [--question Q]');
+      if (args.help) return out('improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json] | improve approve PROPOSAL [--vendor V] [--model M] [--effort E] | improve reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill | improve candidates [--since D] [--question Q]');
       const sub = args._[0] || 'stats';
       if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured, turn measures filled for ${r.filled}.`); }
       if (sub === 'show') {
@@ -440,7 +441,7 @@ async function main() {
       if (sub === 'list') { const r = await call('improve.list', { state: args.state }); return out(args.json ? r : improveListText(r)); }
       if (sub === 'approve') {
         if (!args._[1]) throw new Error('improve approve PROPOSAL');
-        const r = await call('improve.approve', { proposal: args._[1] });
+        const r = await call('improve.approve', { proposal: args._[1], vendor: args.vendor, model: args.model, effort: args.effort });
         return out(`${r.proposal} approved: ${r.worker} (${r.vendor} ${r.model}) ${r.state}.`);
       }
       if (sub === 'reject') {

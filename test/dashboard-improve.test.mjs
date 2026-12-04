@@ -118,6 +118,26 @@ test('inbox sorted by evidence count; the loop\'s workers, those needing someone
   assert.equal(find(proposalDetail(h, { ...base, state: 'watching', merged_at: day(5), before_fix: 2, since_fix: 0 }, { act: () => {}, open: () => {} }), 'h4').attrs.text, 'Evidence (2: 2 before fix · 0 since fix)');
 });
 
+test('the Approve picker defaults to auto and forwards the chosen vendor/model for a replacement', () => {
+  const h = (tag, attrs = {}, ...kids) => ({ tag, attrs, kids: kids.flat().filter(Boolean) });
+  const find = (node, match) => match(node) ? node : (node?.kids || []).map(k => find(k, match)).find(Boolean);
+  const calls = [];
+  const p = { id: 'ip_lost', state: 'approved', worker: null, evidence: [], worker_models: [{ vendor: 'local', models: ['qwen'] }] };
+  const detail = proposalDetail(h, p, { act: (...args) => calls.push(args) });
+  assert.ok(find(detail, node => node?.attrs?.text === 'worker lost'));
+  const select = find(detail, node => node?.tag === 'select');
+  assert.deepEqual(select.kids[0].attrs, { value: '', selected: true, text: 'auto' });
+  const approve = find(detail, node => node?.tag === 'button' && node.kids[0] === 'Approve');
+  approve.attrs.onclick();
+  const qwen = find(select, node => node?.attrs?.text === 'qwen');
+  select.attrs.onchange({ target: { value: qwen.attrs.value } });
+  approve.attrs.onclick();
+  assert.deepEqual(calls, [
+    ['improve.approve', { proposal: p.id }, `${p.id} approved`],
+    ['improve.approve', { proposal: p.id, vendor: 'local', model: 'qwen' }, `${p.id} approved`],
+  ]);
+});
+
 test('dashboard routes: proposals, detail, trends, approve/reject actions; prompts are packaged', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hl-imp-'));
   const s = store(openDb(join(dir, 'h.db')));
@@ -128,7 +148,8 @@ test('dashboard routes: proposals, detail, trends, approve/reject actions; promp
   s.db.prepare("INSERT INTO proposal_evidence (proposal, agent, rubric, excerpt, at) VALUES ('ip_merged', 'b_before', 'efficiency', 'before', ?), ('ip_merged', 'b_after', 'efficiency', 'again', ?)").run(day(2), day(6));
   s.db.prepare("INSERT INTO events (delegator, agent, kind, text, at) VALUES ('improve', 'w', 'failed', 'w failed to start', ?)").run(day(2));
   const calls = [];
-  const core = { call: async (n, b) => { calls.push([n, b]); return {}; } };
+  const models = [{ vendor: 'claude', models: ['sonnet-5-5'] }];
+  const core = { call: async (n, b) => { calls.push([n, b]); return n === 'improve.models' ? models : {}; } };
   const dash = createDashboard({ db: s.db, dbPath: join(dir, 'h.db'), core, host: {} });
   const tok = dashToken(s.db);
   const req = async (path, method = 'GET', body) => {
@@ -146,13 +167,15 @@ test('dashboard routes: proposals, detail, trends, approve/reject actions; promp
   assert.equal(panel.events[0].kind, 'failed');
   const d = (await req('/dash/improve/proposal/ip_aaaaaa')).json;
   assert.equal(d.evidence[0].known, false);
+  assert.deepEqual(d.worker_models, models);
   assert.deepEqual([d.before_fix, d.since_fix], [null, null]);
   const dm = (await req('/dash/improve/proposal/ip_merged')).json;
   assert.deepEqual([dm.before_fix, dm.since_fix], [2, 1]);
   assert.equal((await req('/dash/improve/proposal/ip_nope')).code, 400);
   assert.equal((await req('/dash/improve/trends?role=impl')).json.agents, 0);
-  assert.equal((await req('/dash/do/improve.approve', 'POST', { proposal: 'ip_aaaaaa' })).code, 200);
-  assert.deepEqual(calls.find(([n]) => n === 'improve.approve')?.[1], { proposal: 'ip_aaaaaa' });
+  const approval = { proposal: 'ip_aaaaaa', vendor: 'claude', model: 'sonnet-5-5' };
+  assert.equal((await req('/dash/do/improve.approve', 'POST', approval)).code, 200);
+  assert.deepEqual(calls.find(([n]) => n === 'improve.approve')?.[1], approval);
   s.db.close(); rmSync(dir, { recursive: true, force: true });
   assert.ok(JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).files.includes('prompts'));
 });

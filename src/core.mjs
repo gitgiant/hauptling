@@ -2399,7 +2399,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const branch = !a.unpark && a.branch === `hl/${old}` ? `hl/${id}` : a.branch;
     db.prepare('UPDATE agents SET id = ?, branch = ?, updated_at = ? WHERE id = ?').run(id, branch, now(), old);
     db.prepare('UPDATE identities SET identity = ?, family = ?, model = ? WHERE identity = ?').run(id, a.vendor, sanitizeModel(a.model), old);
-    for (const [table, column] of [['agents', 'depends_on'], ['agents', 'reviewer'], ['reviews', 'agent'], ['reviews', 'reviewer'], ['status', 'identity'], ['mail', 'recipient'], ['mail', 'sender'], ['events', 'agent'], ['asks', 'agent'], ['tests', 'agent'], ['tests', 'requester'], ['aliases', 'new']]) {
+    for (const [table, column] of [['agents', 'depends_on'], ['agents', 'reviewer'], ['reviews', 'agent'], ['reviews', 'reviewer'], ['status', 'identity'], ['mail', 'recipient'], ['mail', 'sender'], ['events', 'agent'], ['asks', 'agent'], ['tests', 'agent'], ['tests', 'requester'], ['aliases', 'new'], ['proposals', 'worker']]) {
       db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`).run(id, old);
     }
     // start_from names a branch.
@@ -7188,6 +7188,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return judge.DELEGATOR;
   }
   const improveEvent = (text, data = null) => { improveDelegator(); emit(judge.DELEGATOR, null, 'proposal', text, now(), data); };
+  /** Worker models the dashboard can offer within each enabled vendor's tier cap. */
+  function improveModels() {
+    const cfg = models();
+    return [...new Set([...enabledVendors(cfg), 'local'])].filter(v => !isDisabled(cfg, v))
+      .map(vendor => ({ vendor, models: [...new Set(cfg.vendors[vendor].models.filter(m => m.tier <= maxTier(cfg, vendor)).map(m => m.id))] }))
+      .filter(v => v.models.length);
+  }
   /**
    * A measured agent: drawn for judging (flagged, or the random share), then a batch may be due. Then the local
    * triage (`screen`: not for a backfill's old agents), which may queue it too.
@@ -7304,7 +7311,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       return;
     }
     const p = judge.workerEnded(db, id, state);
-    if (p) improveEvent(p.state === 'watching' ? `proposal ${p.id} watching: its fix ${id} merged; ${judge.VERIFY_AFTER} judged agents without a recurrence verify it` : `proposal ${p.id} open again: its fix ${id} ended ${state} without merging`, { proposal: p.id, state: p.state, worker: id });
+    if (!p) return;
+    const message = {
+      watching: `its fix ${id} merged; ${judge.VERIFY_AFTER} judged agents without a recurrence verify it`,
+      approved: `worker lost: ${id} killed before reporting`,
+      open: `its fix ${id} ended ${state} without merging`,
+    };
+    improveEvent(`proposal ${p.id} ${p.state === 'open' ? 'open again' : p.state}: ${message[p.state]}`, { proposal: p.id, state: p.state, worker: id });
   }
   /** `hauptling improve submit FILE` from a Score worker: checked against its batch, stored, the worker closed. */
   async function improveSubmit(who, { scores: sub }) {
@@ -7334,23 +7347,27 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     setTimeout(() => later(`close ${a.id}`, async () => { const cur = agentRow(a.id); if (cur && !A.settled(cur)) await cleanup(cur, 'closed'); }), scoreCloseMs).unref?.();
     return { recorded: r.scores, proposals: r.events, note: 'Accepted. End your turn: you are done.' };
   }
-  /** `hauptling improve approve <p>`: one worker on the proposal's target repo, model by rule from its difficulty. */
-  async function improveApprove({ proposal }) {
-    const before = judge.proposalRow(db, String(proposal))?.state;
-    const p = judge.approve(db, String(proposal));
-    let r;
-    try {
-      const { evidence } = judge.showProposal(db, p.id);
-      const vendors = [...new Set(evidence.map(e => e.vendor)).values()].filter(Boolean);
-      const routing = judge.decisionRoutingBrief(db, p);
-      r = await spawn({ delegator: improveDelegator(), repo: p.target, brief: judge.improveBrief(p, evidence, vendors, routing), title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', allowTier: true });
-    } catch (e) {
-      db.prepare("UPDATE proposals SET state = ?, updated_at = ? WHERE id = ? AND state = 'approved'").run(before, now(), p.id);
-      throw e;
-    }
-    judge.setWorker(db, p.id, r.id);
-    improveEvent(`proposal ${p.id} approved: ${r.id} (${r.vendor} ${r.model}) works on ${p.target}`, { proposal: p.id, state: 'approved', worker: r.id });
-    return { proposal: p.id, worker: r.id, vendor: r.vendor, model: r.model, state: A.shown(r) };
+  /** `hauptling improve approve <p>`: one worker on the target repo, with rule defaults and optional spawn overrides. */
+  async function improveApprove({ proposal, vendor, model, effort }) {
+    const p = judge.showProposal(db, String(proposal));
+    const vendors = [...new Set(p.evidence.map(e => e.vendor))].filter(Boolean);
+    const routing = judge.decisionRoutingBrief(db, p);
+    const opts = await withDifficulty({
+      repo: p.target, brief: judge.improveBrief(p, p.evidence, vendors, routing),
+      title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', vendor, model, effort,
+    });
+    await readPlanSlots();
+    const { d, id } = tx(db, () => {
+      judge.approve(db, p.id);
+      const spawned = spawnRows({ ...opts, delegator: improveDelegator() });
+      judge.setWorker(db, p.id, spawned.id);
+      return spawned;
+    });
+    const started = await startQueued(d);
+    const r = agentRow(mail.resolve(db, id));
+    improveEvent(`proposal ${p.id} approved: ${r.id} (${r.vendor} ${r.model}) works on ${p.target}`,
+      { proposal: p.id, state: 'approved', worker: r.id, vendor: r.vendor, model: r.model });
+    return { proposal: p.id, worker: r.id, vendor: r.vendor, model: r.model, state: A.shown(r, { started: started.includes(r.id) }) };
   }
   function improveReject({ proposal }) {
     const p = judge.reject(db, String(proposal));
@@ -8628,7 +8645,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // Part B: proposals, the judge's settings and its submissions.
     'improve.list': (a) => judge.listProposals(db, { state: a.state }),
     'improve.proposal': ({ proposal }) => judge.showProposal(db, String(proposal)),
-    'improve.approve': (a) => improveApprove(a),
+    'improve.approve': improveApprove,
+    'improve.models': improveModels,
     'improve.reject': (a) => improveReject(a),
     'improve.set': (a) => { const r = judge.setSettings(db, a); later('score batches', scoreKick); return r; },
     'improve.settings': () => judge.settings(db),
