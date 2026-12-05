@@ -70,6 +70,8 @@ test('piFiles: the broker proxy as the only provider, real context, early compac
   const workerSkill = readFileSync(join(s.skills[0], 'SKILL.md'), 'utf8');
   assert.match(workerSkill, /one representative case with a shared fixture or smallest input/i);
   assert.match(workerSkill, /If the same probe fails repeatedly, isolate its smallest input and inspect the exact error/i);
+  assert.match(f['APPEND_SYSTEM.md'], /one representative fixture case passing/);
+  assert.match(f['APPEND_SYSTEM.md'], /isolate its smallest input and read the exact error/);
   assert.match(f['APPEND_SYSTEM.md'], /read_many/);
   assert.ok(f['APPEND_SYSTEM.md'].length < 1500, 'lean: a small model reads it on every request');
 });
