@@ -54,15 +54,21 @@ test('codex-impl-full-suite flags a Codex implementer running npm test without a
   assert.equal(l.detect({ ...transcript([sh('npm test')]), vendor: 'claude' }).length, 0);
 });
 
-test('review-full-suite flags npm test for reviewers across normalized vendor command names only', async () => {
+test('review-full-suite flags full-suite runs for reviewers, across vendors and command shapes', async () => {
   const { 'review-full-suite': l } = await byId();
+  const commands = [
+    'npm test', // bare npm test
+    'npm test -- --test-concurrency=8', // flags only, no selector
+    'npm test &', // backgrounded (codex PTY evidence)
+    'npm run test',
+    'node --test',
+    'node --test test/', // suite-wide broad path
+    'make test',
+  ];
+  const focused = ['npm test -- test/review.test.mjs', 'node --test test/review-briefs.test.mjs', 'git status'];
   for (const vendor of ['claude', 'codex']) {
-    const hits = l.detect({ ...transcript([
-      sh('npm test'),
-      sh('npm test -- --test-concurrency=8'),
-      sh('npm test -- test/review.test.mjs'),
-    ]), vendor });
-    assert.equal(hits.length, 2, vendor);
+    const hits = l.detect({ ...transcript([...commands, ...focused].map(sh)), vendor });
+    assert.equal(hits.length, commands.length, vendor);
   }
   assert.deepEqual(runLints([l], transcript([sh('npm test')]), 'impl'), [], 'implementers are outside this lint');
 });
