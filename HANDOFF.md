@@ -1,8 +1,8 @@
-# Handoff — 2026-12-05 (12:45 UTC)
+# Handoff — 2026-12-05 (23:00 UTC)
 
 ## State
-- Image, egress proxy and broker current through #332 (repo egress hosts); `setup --no-host --no-login` ran, all checks green.
-- Delegator d_5b39bc: no agents. Language repos + egress goals built; live gaps in PRD "Unverified live:" notes.
+- Image, egress proxy and broker current through #332; #334 (Improve inbox: open first, approved green) merged after.
+- Delegator d_5b39bc: no agents, idle. User moved focus to gitgiant/nullpunkt (own delegator, host tmux `dlg-gitgiant-nullpunkt-8f7a`).
 - Pending: plain `setup` (host status lines); `host-tests allow gitgiant/hauptling`.
 
 ## Unverified
@@ -12,10 +12,11 @@
 - Dashboard views, real TUIs, Docker lifecycle, parking, watchdog, several hosts, Claude CLI mod: PRD "Unverified live:" notes.
 
 ## Open
-- Bug: a worker killed while spawning on `old` came back as a new agent (ff17e → e7d19), duplicating a task. `old` never starts spawns; use `--host hub`.
+- Bug: a worker killed while spawning on `old` came back as a new agent (ff17e → e7d19), duplicating a task. `old` started 0ba46 fine since.
 - Auto mode blocks `hauptling merge` past a review and `repo check` on third-party repos; user runs them (`!`) or adds allow rules.
 - Every vendor's first report bounces for no recorded test (Qwen4, Codex, agy alike); stress `test request` before report in worker rules.
 - ip_1fb4fd (local full-suite tests, git push) now watching after #328 + fix: 0 hits since; reopen only if it recurs. ip_69dfd5 recurs.
+- Dashboard "New delegator": CLI prompts (folder trust, "teach auto mode") needed a host terminal; dashboard keys may not reach them.
 - User asked: no new local implementation tasks; move improve approvals that land on local to paid (`improve approve P --vendor codex`).
 - Local endpoints flap down/up (`[local-down]` twice in 30 min); restarting desktop llama.cpp strands pi workers: check screens, `restart`.
 - agy Claude/GPT quota spent until 2026-12-11; agy Gemini week 89%.
