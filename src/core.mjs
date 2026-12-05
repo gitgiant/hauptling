@@ -7372,7 +7372,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const left = until - Date.now();
       const r = await judge.condenseSummarized(t, meta, { local: left > 1000 ? summarizer : null, timeoutMs: Math.min(judge.SUMMARY_TIMEOUT_MS, left) });
       if (r.fallback && !['empty', 'error'].includes(r.fallback)) summarizer = null;
-      await put(`${improve.safeName(q.agent)}.md`, r.text);
+      const file = `${improve.safeName(q.agent)}.md`;
+      await put(file, r.text);
+      await put(`${file}.index`, r.index);
     }
   }
   /** An agent ended: a Score worker's unscored batch goes back to the queue; an Improve worker moves its proposal on. */
