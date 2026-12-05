@@ -26,7 +26,7 @@ import { isTest, mainRedNote, mainRunOutcome } from './affected.mjs';
 import { SESSION_RE } from './delegators.mjs';
 import { WORKER_MIN_CTX, withLocalVendor, workerLocalEnv } from './local.mjs';
 import { localRelevantContext } from './pi/brief-context.mjs';
-import { MAIL_MAX, STATUS_MAX, bounded, boundedTrim, githubSlug, hex, isFamily, isWorkerVendor, now, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
+import { MAIL_MAX, STATUS_MAX, bounded, boundedTrim, githubSlug, hex, isFamily, isWorkerVendor, now, parseSince, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
 import { DONE_WORDS, classifyFailure, ruleFor } from './rules.mjs';
@@ -7058,8 +7058,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   const loadKept = (id, vendor) => { const root = transcriptsRoot(); return root && improve.transcriptRow(db, id) ? improve.loadTranscript(join(root, improve.safeName(id)), vendor) : null; };
   function localStats({ agent, since } = {}) {
-    const from = since == null ? null : new Date(since);
-    if (from && !Number.isFinite(from.getTime())) throw new Error(`--since: not a date: ${since}`);
+    const from = since == null ? null : parseSince(since);
     const rows = agent == null
       ? db.prepare("SELECT * FROM agents WHERE vendor = 'local' AND created_at >= ? ORDER BY created_at, id").all(from?.toISOString() ?? '')
       : db.prepare("SELECT * FROM agents WHERE vendor = 'local' AND id = ?").all(agent);
@@ -7176,7 +7175,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (t && !candidates.scanned(db, id, endedAt)) await candidates.scan(db, local, t, { agent: id, endedAt, at: now(), log });
     }).catch(e => log(`lint candidates ${id}: ${e.message}`));
   }
-  /** `improve candidates [--since D]`: with a date, agents ended since then and not looked through are queued. */
+  /** `improve candidates [--since D|span]`: with a date or span, agents ended since then and not looked through are queued. */
   function improveCandidates({ since = null, question = null } = {}) {
     const queued = since && local ? candidates.unscanned(db, since) : [];
     for (const id of queued) candidatesLater(id);

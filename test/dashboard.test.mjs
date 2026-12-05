@@ -134,6 +134,10 @@ test('dashboard shows the selected local task’s live statistics and the broker
   assert.deepEqual((await s.core.call('local.stats', { since: '2026-12-02' })).tasks.map(task => task.id), [s.id]);
   assert.deepEqual((await s.core.call('local.stats', { since: '2026-12-03' })).tasks, []);
   await assert.rejects(s.core.call('local.stats', { since: 'tomorrow' }), /--since: not a date/);
+  // `--since` also takes a relative span, back from now.
+  s.db.prepare('UPDATE agents SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 3600e3).toISOString(), s.id);
+  assert.deepEqual((await s.core.call('local.stats', { since: '30m' })).tasks, []);
+  assert.deepEqual((await s.core.call('local.stats', { since: '6h' })).tasks.map(task => task.id), [s.id]);
 });
 
 test('dashboard lifecycle actions require POST and show the paused headline', async () => {
