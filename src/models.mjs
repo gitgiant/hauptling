@@ -137,10 +137,11 @@ export const localUsable = (cfg, { workerOn = true, workerModels = true } = {}) 
 /** The `models`/`local list` note for `prefer local` with nowhere to run: tier ≤ 1 tasks go paid at once, as under `cheap`. */
 export function localPreferNote(cfg, opts = {}) {
   if (!isLocalPrefer(cfg) || localUsable(cfg, opts)) return null;
-  if (opts.workerOn === false) return 'prefer local: local worker job is off, using paid';
+  // Fixed order, so `models` and `local list` agree: disabled, then no endpoint, then the worker job, then worker models.
   if (isDisabled(cfg, 'local')) return 'prefer local: local is disabled, using paid';
-  if (opts.workerModels === false) return 'prefer local: no endpoint takes worker models, using paid';
-  return 'prefer local: no endpoint, using paid';
+  if (!cfg.local?.endpoints?.some(e => e?.name && e?.url)) return 'prefer local: no endpoint, using paid';
+  if (opts.workerOn === false) return 'prefer local: local worker job is off, using paid';
+  return 'prefer local: no endpoint takes worker models, using paid';
 }
 
 /** Changes the user's override file, keeping everything else in it. */

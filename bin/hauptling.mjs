@@ -493,7 +493,8 @@ async function main() {
       // Local models (PRD "Local models"): what the broker discovered; without a running broker, the configured endpoints.
       // `prefer local` with no usable endpoint says so: tier ≤ 1 tasks go paid at once (PRD 2026-12-04).
       const { localConfig, listText } = await import('../src/local.mjs');
-      const r = localConfig(cfg).endpoints.length ? await call('local.list', {}, { autoStart: false }).catch(() => null) : null;
+      // Asked even with no endpoint, so a switched-off worker job is reported the same as by `local list`.
+      const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
       const note = localPreferNote(cfg, { workerOn: !r?.off?.includes('worker'), workerModels: r?.worker_usable !== false });
       if (!localConfig(cfg).endpoints.length) { if (note) out(note); return; }
       const body = r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n');
