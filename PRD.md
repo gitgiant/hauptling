@@ -25,6 +25,11 @@
 - **Built:** `src/pi/worker.mjs` tracker and `src/pi/hauptling.mjs` tool-result wiring; focused tracker and extension tests in `test/pi-worker.test.mjs`.
 - **Unverified live:** requires `hauptling image` and `hauptling broker restart`; confirm local pi receives the nudge after three source file edits and that a test command resets it.
 
+## Importable server test guidance (2026-12-04)
+
+- **Decided while building:** shared worker rules and local worker briefs tell agents to guard server startup and import the real handler in tests instead of copying it into fixtures.
+- Generated-brief assertions guard that the guidance reaches Claude and local workers.
+
 ## Old worker images pruned (2026-12-04)
 
 - `hauptling image` removes worker hash tags beyond the newest three by Docker creation time.

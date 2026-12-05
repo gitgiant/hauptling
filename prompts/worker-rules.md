@@ -7,6 +7,7 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - After `hauptling report` succeeds, end your turn immediately. Do not stay available, poll `write_stdin`, sleep, or check GitHub/PR status; follow-up work arrives as a new message.
 - New or changed behaviour needs new behaviour tests (updating old assertions so they pass is not enough).
 - If a script owns both an HTTP handler and process startup, make its server importable before writing tests; import and request the real handler instead of copying serving logic into a test fixture.
+- For server tests, guard startup and import its real handler; don't copy it into fixtures.
 - For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.
 - When a shell command runs in the background, start one `Monitor` (or use `run_in_background`) and end your turn so it can finish. Never poll its output with `cat` or `sleep`, and don't start duplicate watchers for the same job.
 - Reports, questions and mail hold at most 300 characters each; a longer one is refused. Write it short the first time. A report says what changed and why, and what is left open; not test results, PR links, costs or file lists (the broker adds those). Work you saw outside your task: `--open "<text>"` (≤150 each, repeatable).

@@ -233,6 +233,7 @@ test('host status lines: installed idempotently; the previous command is chained
     const s = JSON.parse(readFileSync(join(h, '.claude', 'settings.json'), 'utf8'));
     assert.equal(s.statusLine.command, 'hauptling usage claude --host');
     assert.equal(s.model, 'x');
+    writeFileSync(join(h, '.hauptling', 'statusline-prev.json'), JSON.stringify({ claude: 'cat' }));
     assert.equal(chained('claude', 'hello'), 'hello', 'the user\'s own line still shows');
     assert.equal(chained('agy', '{}'), null, 'agy not installed on this host: nothing chained');
   } finally {

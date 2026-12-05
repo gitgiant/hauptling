@@ -222,9 +222,8 @@ function probe() {
 addEventListener('DOMContentLoaded', probe); addEventListener('load', probe); addEventListener('resize', probe);
 </script>`;
 
-/** Create the actual preview HTTP handler so tests can exercise the same route used by the CLI. */
-export function createPreviewServer() {
-  return createServer((req, res) => {
+/** Request handler: serves dashboard static files with the FAKE data stub. Exported for test fixtures. */
+export function handler(req, res) {
   const p = new URL(req.url, 'http://x').pathname;
   if (p === '/' || p.startsWith('/web/')) {
     const f = normalize(join(WEB, p === '/' ? 'index.html' : p.slice(5)));
@@ -233,7 +232,11 @@ export function createPreviewServer() {
     return res.end(p === '/' ? readFileSync(f, 'utf8').replace('<head>', `<head>\n${STUB}`) : readFileSync(f));
   }
   res.writeHead(404); res.end();
-  });
+}
+
+/** Create the actual preview HTTP server so tests can exercise the same route used by the CLI. */
+export function createPreviewServer() {
+  return createServer(handler);
 }
 
 // A bare command name must be on PATH (execFile does the same lookup); anything with a slash is a path.
