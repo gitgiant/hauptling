@@ -1142,11 +1142,13 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       return collect(job, Date.now(), async () => {
         await dockerCmd(['rm', '-f', testContainer(job.id)]).catch(() => {});
         // Detached and without --rm, so the container and its result outlive a broker restart.
-        const { stdout } = await dockerCmd(['run', '-d', '--init', '--name', testContainer(job.id), '--user', uid(), '--network', NET, ...limits,
+        await dockerCmd(['create', '--init', '--name', testContainer(job.id), '--user', uid(), '--network', NET, ...limits,
           '--label', `hauptling.test=${job.id}`, '-v', `${dir}:/work`, '-v', `${art}:/artifacts`, ...proxyEnv(), ...extra.docker,
           image, 'hauptling', 'test-exec', ...(job.gpu ? ['--gpu'] : []), '--selector', job.selector || '', '--timeout', String(job.timeout_s || 1800), '--artifacts', JSON.stringify(job.artifacts || []), ...extra.exec],
         { timeout: hardCapMs(job) });
+        // Registered while created, before `start`: the first install requests already carry the job's id and repo rules.
         await registerSource(dockerCmd, testContainer(job.id), { id: job.id, repo: job.repo || '', hosts: egress });
+        const { stdout } = await dockerCmd(['start', testContainer(job.id)], { timeout: hardCapMs(job) });
         return stdout.trim();
       });
     },
