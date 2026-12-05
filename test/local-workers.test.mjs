@@ -127,6 +127,17 @@ test('the local implementation brief asks for acceptance tests as each changed p
   assert.match(brief, /Add and run a new acceptance test as each changed behaviour path lands/);
 });
 
+test('the Codex implementation brief asks for a new test as each path lands', async () => {
+  const { core, d, host, row } = await setup();
+  const brief = '# Review handling\nUpdate the fix-up and hand-off paths.';
+  const a = await core.call('spawn', { delegator: d, vendor: 'codex', mode: 'cheapest', brief });
+  assert.equal(a.vendor, 'codex');
+  const rendered = await waitFor(() => host.briefs.get(`${row(a.id).dir}/.hauptling/brief.md`), 'Codex implementation brief');
+  assert.ok(rendered.includes(brief));
+  assert.match(rendered, /Add and run a new acceptance test as each changed behaviour path lands/);
+  assert.match(rendered, /Assertion edits alone do not count/);
+});
+
 test('one local worker per endpoint: a second easy task goes to the paid rotation; an explicit one queues', async () => {
   const { core, d, row, easy, db } = await setup();
   const a = await easy();
