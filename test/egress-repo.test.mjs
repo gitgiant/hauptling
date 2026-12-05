@@ -118,6 +118,6 @@ test('proxy: a source\'s extra hosts are allowed for it only; the map reloads; B
 });
 
 test('validateEgress refuses public-suffix wildcards outside the short list (*.ak.us, *.k12.ak.us), keeps registrable ones', () => {
-  const r = validateEgress(['*.k12.ak.us', '*.ak.us', '*.pvt.k12.ma.us', '*.example.us', '*.example.de', '*.example.co.uk']);
-  assert.deepEqual(r.hosts, ['*.example.us', '*.example.de', '*.example.co.uk']);
+  const r = validateEgress(['*.k12.ak.us', '*.ak.us', '*.pvt.k12.ma.us', '*.example.us', '*.internal.example.us', '*.example.ak.us', '*.example.de', '*.example.co.uk']);
+  assert.deepEqual(r.hosts, ['*.example.us', '*.internal.example.us', '*.example.ak.us', '*.example.de', '*.example.co.uk']);
 });
