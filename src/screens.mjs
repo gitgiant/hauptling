@@ -62,7 +62,7 @@ export function bottom(screen, n = BOTTOM_LINES) {
 }
 
 /**
- * What the bottom of a screen shows: `{ prompt: kind|null, what: name|null, apiError: bool, background: bool, resetsAt: ISO|null }`.
+ * What the bottom of a screen shows, including whether Codex is waiting at its empty input box.
  * Kinds are checked in PROMPT_NAMES order; the generic permission words count only when no vendor pattern or API error matched.
  */
 export function readScreen(vendor, screen, at = Date.now()) {
@@ -72,7 +72,9 @@ export function readScreen(vendor, screen, at = Date.now()) {
   const apiError = !prompt && (table.apiError || []).some(re => re.test(tail));
   if (!prompt && !apiError && GENERIC_PERMISSION.test(tail)) prompt = 'permission';
   const background = (table.background || []).some(re => re.test(tail));
-  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, apiError, background, resetsAt: prompt === 'limit' ? quotaReset(vendor, tail, at) : null };
+  const idle = vendor === 'codex' && !prompt && /^\s*› Ask Codex to do anything\s*$/m.test(bottom(screen, 3))
+    && !/esc to interrupt/i.test(bottom(screen, 6));
+  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, apiError, background, idle, resetsAt: prompt === 'limit' ? quotaReset(vendor, tail, at) : null };
 }
 
 /** The reset shown in a quota notice. Worker containers use UTC when the notice gives only a clock time. */

@@ -290,6 +290,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const compacting = new Map();
   /** Workers with a detached over-threshold fix wake in flight (compacting or restarting fresh). */
   const fixWaking = new Set();
+  const mailTyping = new Set();
   /** Validated config.json values (src/settings.mjs): read as they are, never checked here. */
   const cfg = () => settings.get();
   /** Starts (launch, unpark, recovery) running in this broker process: the watchdog and `restart` tell them from stale rows. */
@@ -3615,7 +3616,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return normalizeDecisions(raw);
   }
   const prBodyFor = (a, { partial = false } = {}) => prBody(a, { stackedNote: stackedNote(a), decisions: kvGet(db, `decisions:${a.id}`) || '', partial });
-  const unreadMail = (id) => db.prepare('SELECT id, sender, text FROM mail WHERE recipient = ? AND seen_at IS NULL ORDER BY id').all(id);
+  const unreadMail = (id, limit = -1) => db.prepare('SELECT id, sender, text, at FROM mail WHERE recipient = ? AND seen_at IS NULL ORDER BY id LIMIT ?').all(id, limit);
   const formatPeek = (rows) => rows.map(m => `[${m.sender}] ${m.text}`);
   const peekMail = (id) => formatPeek(unreadMail(id));
   function markMailSeen(rows) {
@@ -3888,11 +3889,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   // ---------- mail wake ----------
   /** Idle worker with unread mail: type the mail into its TUI (compacting or starting fresh detached for over-threshold fix rounds). */
-  async function wake(id) {
+  async function wake(id, { screenIdle = false } = {}) {
     const a = agentRow(id);
     if (A.parked(a) && mail.unread(db, id)) { unpark(a, 'mail arrived'); return false; }
-    if (!a || !a.idle || !A.atWork(a) || !mail.unread(db, id) || compacting.has(id) || fixWaking.has(id)) return false;
+    if (!a?.slot || (!a.idle && !screenIdle) || !A.atWork(a) || !mail.unread(db, id)
+      || compacting.has(id) || fixWaking.has(id) || mailTyping.has(id)) return false;
     const rawFix = a.role === 'impl' ? kvGet(db, `fix-wake:${id}`) : null;
+    let resumed;
     if (rawFix) {
       kvDel(db, `fix-wake:${id}`);
       let why = 'mail arrived';
@@ -3945,17 +3948,42 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
             if (retryWake) later(`fix-wake ${id}`, () => wake(id));
           }
         });
+        log(`wake ${id}: queued ${decision.mode} for pending mail`);
         return true;
       }
-      const lines = mail.take(db, id);
-      update(id, { idle: 0 });
-      await host.tmuxType(a.slot, a.id, `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}`);
-      emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'resumed', before, after: before, why }), now(), wakeData({ mode: 'resumed', before, after: before }));
-      return true;
+      resumed = { before, why };
     }
-    const lines = mail.take(db, id);
+    const rows = unreadMail(id, 5);
+    const claimed = markMailSeen(rows);
+    const lines = rows.map(mail.formatMail);
+    mailTyping.add(id);
     update(id, { idle: 0 });
-    await host.tmuxType(a.slot, a.id, `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}`);
+    try {
+      await host.tmuxType(a.slot, a.id, `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}`);
+    } catch (e) {
+      markMailUnread(claimed);
+      const current = agentRow(id);
+      if (A.atWork(current) && !current.idle && current.last_activity_at === a.last_activity_at) update(id, { idle: a.idle });
+      if (rawFix && !kvGet(db, `fix-wake:${id}`)) kvSet(db, `fix-wake:${id}`, rawFix);
+      throw e;
+    } finally {
+      mailTyping.delete(id);
+    }
+    log(`wake ${id}: typed ${lines.length} pending mail message(s)`);
+    if (resumed) {
+      const { before, why } = resumed;
+      emit(a.delegator, id, 'woken', wakeText({ id, unpark: false, mode: 'resumed', before, after: before, why }), now(), wakeData({ mode: 'resumed', before, after: before }));
+    }
+    return true;
+  }
+
+  /** Use a captured input prompt when the CLI's Stop hook did not record idle. */
+  async function wakeFromScreen(a, view) {
+    if (view.prompt || view.apiError || changing.has(a.id) || !await wake(a.id, { screenIdle: view.idle })) return false;
+    kvDel(db, `stall:${a.id}`);
+    kvDel(db, `watch:${a.id}`);
+    const current = agentRow(a.id);
+    if (A.blockedRunning(current) && !asking(a.id) && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) refreshAgent(current, 'work');
     return true;
   }
 
@@ -7828,7 +7856,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       else did.push(`relaunched: start continued on ${a.slot} (CLI ${r.cli})`);
       return result();
     }
-    if (!A.midTask(a) || !a.slot) {
+    if ((!A.midTask(a) && !(A.reportedRunning(a) && mail.unread(db, a.id))) || !a.slot) {
       found.push(`${A.shown(a)}: no running worker to check`);
       return result();
     }
@@ -7846,6 +7874,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       did.push(`relaunched on its clone and branch: now ${agentRow(a.id).state}`);
       return result();
     }
+    const beforeCapture = agentRow(a.id);
     const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
     if (a.vendor === 'local' && a.session_id && host.transcriptSources) {
       const file = localTranscript(a);
@@ -7893,6 +7922,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (view.prompt) {
       found.push(`${view.what} on screen`);
       did.push(`still blocked on ${view.what}: \`hauptling attach ${a.id}\` to answer it`);
+      return result();
+    }
+    if (beforeCapture && agentRow(a.id)?.updated_at === beforeCapture.updated_at && await wakeFromScreen(beforeCapture, view)) {
+      did.push('woke the worker with pending mail');
       return result();
     }
     if (view.background) found.push('background work running');
@@ -8080,8 +8113,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function watch(at = Date.now()) {
     await watchStarts(at).catch(e => log(`start watchdog: ${e.message}`));
     // Reported workers whose TUI has been quiet for `parkMinutes` give up their container (PRD "Parking").
-    for (const a of db.prepare(`SELECT a.id, i.seen_at FROM agents a JOIN identities i ON i.identity = a.id WHERE ${A.sql.reportedRunning('a')} AND a.slot IS NOT NULL AND a.host = 'hub'`).all()) {
-      if (at - Date.parse(a.seen_at) >= parkMinutes * 60e3) await park(a.id).catch(e => log(`park ${a.id}: ${e.message}`));
+    for (const a of db.prepare(`SELECT a.*, i.seen_at FROM agents a JOIN identities i ON i.identity = a.id WHERE ${A.sql.reportedRunning('a')} AND a.slot IS NOT NULL AND a.host = 'hub'`).all()) {
+      try {
+        if (mail.unread(db, a.id) && await host.tmuxAlive(a.slot, a.id)) {
+          const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
+          const current = agentRow(a.id);
+          if (A.reportedRunning(current) && current.updated_at === a.updated_at && await wakeFromScreen(a, readScreen(a.vendor, screen, at))) continue;
+        }
+        if (at - Date.parse(a.seen_at) >= parkMinutes * 60e3) await park(a.id);
+      } catch (e) { log(`watch reported ${a.id}: ${e.message}`); }
     }
     // Blocked-and-parked workers waiting for a sign-in: unpark once the credential file changes (PRD "Blocked workers give up their place").
     if (host.signinStamp) {
@@ -8102,7 +8142,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const unchanged = () => {
         const current = agentRow(a.id);
         const seen = db.prepare('SELECT seen_at FROM identities WHERE identity = ?').get(a.id)?.seen_at;
-        return !launching.has(a.id) && !changing.has(a.id) && !fixWaking.has(a.id) && current.state === a.state && current.updated_at === a.updated_at && seen === a.seen_at;
+        return !launching.has(a.id) && !changing.has(a.id) && !fixWaking.has(a.id) && !mailTyping.has(a.id) && current.state === a.state && current.updated_at === a.updated_at && seen === a.seen_at;
       };
       try {
         if (!unchanged() || mapRunning(a)) continue; // a script map's container has no CLI to watch
@@ -8147,6 +8187,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           if (signedOut(a.vendor, screen)) { await signinLost(a); continue; }
         }
         const view = readScreen(a.vendor, screen, at);
+        if (await wakeFromScreen(a, view) || !unchanged()) continue;
         const quiet = at - lastActive(a);
         if (a.vendor === 'local' && a.session_id && host.transcriptSources) {
           const file = localTranscript(a);
@@ -8339,6 +8380,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     }
   }
   async function poll() {
+    await watch();
     await refreshUsage({ force: true }).catch(e => log(`usage: ${e.message}`));
     // A usage window may have reset: queued spawns that were waiting for it can start.
     endHeadroomStretch();
@@ -8348,7 +8390,6 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     for (const { key } of db.prepare("SELECT key FROM kv WHERE key LIKE 'rotate-worker:%'").all()) await rotateWorker(key.slice('rotate-worker:'.length)).catch(e => log(`context rotation: ${e.message}`));
     for (const { key } of db.prepare("SELECT key FROM kv WHERE key LIKE 'review-fresh:%'").all()) await startFreshRound(key.slice('review-fresh:'.length)).catch(e => log(`review round: ${e.message}`));
     // The reconciler also starts every queue (PRD "Standing checks").
-    await watch();
     await reconcile().catch(e => log(`reconcile: ${e.message}`));
     try { reportMergeLabels(); } catch (e) { log(`report check labels: ${e.message}`); }
     try { calibrateNightly(); } catch (e) { log(`decision calibration: ${e.message}`); }

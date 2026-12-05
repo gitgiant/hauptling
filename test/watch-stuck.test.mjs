@@ -42,13 +42,14 @@ async function setup({ vendor = 'claude', model, rules = false, onlyVendor = fal
   const db = openDb(':memory:');
   const host = fakeHost();
   const toasts = [];
+  const logs = [];
   const clones = tempClones({ work });
   const models = loadModels(join(tmpdir(), 'none.json'));
   if (onlyVendor) {
     for (const [name, spec] of Object.entries(models.vendors)) if (name !== vendor) spec.enabled = false;
     if (model) models.vendors[vendor].models = models.vendors[vendor].models.filter(m => m.id === model);
   }
-  const makeCore = () => createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => models, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const makeCore = () => createCore({ db, host, clone: clones.clone, github: { gitAuthEnv: async () => ({}) }, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), log: line => logs.push(line), models: () => models, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const core = makeCore();
   await core.call('delegator.start', { repo: 'x/y', rules });
   const { id } = await core.call('spawn', { brief: 'task', vendor, model, mode: 'cheapest', allowTier: true });
@@ -63,7 +64,7 @@ async function setup({ vendor = 'claude', model, rules = false, onlyVendor = fal
   /** The reconciler's pass after the watcher's: it reports the watcher's verdicts as [stuck]. */
   const events = async () => { await core.reconcile(); return (await core.call('wait', { timeout: 0 })).events; };
   const stuck = async () => { await core.reconcile(); return JSON.parse(row().stuck || '[]').map(x => x.cause); };
-  return { db, host, clones, core, makeCore, toasts, id, row, who, quiet, events, stuck };
+  return { db, host, clones, core, makeCore, toasts, logs, id, row, who, quiet, events, stuck };
 }
 
 // ---------- screen table ----------
@@ -300,6 +301,91 @@ test('broker startup gives a surviving worker a fresh no-activity budget', async
   assert.equal(row().state, 'blocked');
   await restarted.reconcile(at + 10 * 60e3);
   assert.match(JSON.parse(row().stuck)[0].text, /no activity, screen unchanged for 10 min/);
+});
+
+test('watch wakes idle Codex with a limit warning before declaring it stalled', async () => {
+  const { core, host, id, row, quiet, logs } = await setup({ vendor: 'codex' });
+  host.screen = fixture('codex-idle-warning');
+  quiet(11);
+  const at = Date.now();
+  await core.watch(at - 11 * 60e3);
+  await core.call('mail.send', { from: 'hauptling', to: id, text: 'Your test passed' });
+  assert.equal(row().idle, 0, 'the Stop hook did not mark this worker idle');
+  await core.watch(at);
+
+  assert.equal(row().state, 'working');
+  assert.equal(host.typed.length, 1);
+  assert.match(host.typed[0][1], /Your test passed/);
+  assert.ok(logs.some(line => line.includes(id) && /wake/i.test(line)));
+});
+
+test('the first watchdog pass after a broker restart wakes Codex for previously queued mail', async () => {
+  const { core, makeCore, host, id, db } = await setup({ vendor: 'codex' });
+  await core.call('mail.send', { from: 'hauptling', to: id, text: 'Your test passed' });
+  await core.call('mail.send', { from: 'user', to: id, text: 'Please carry on' });
+  const mail = () => db.prepare('SELECT seen_at FROM mail WHERE recipient = ? ORDER BY id').all(id);
+  assert.deepEqual(mail().map(m => m.seen_at), [null, null]);
+
+  host.screen = fixture('codex-idle-warning');
+  const restarted = makeCore();
+  const at = Date.now();
+  await restarted.recover(at);
+  await restarted.watch(at + 60e3);
+  await restarted.watch(at + 120e3);
+
+  assert.equal(host.typed.length, 1);
+  assert.match(host.typed[0][1], /Your test passed.*Please carry on/);
+  assert.ok(mail().every(m => m.seen_at));
+});
+
+test('unstick wakes blocked Codex with pending mail', async () => {
+  const { core, host, db, id } = await setup({ vendor: 'codex' });
+  await core.call('mail.send', { from: 'user', to: id, text: 'Please carry on' });
+  db.prepare("UPDATE agents SET state = 'blocked' WHERE id = ?").run(id);
+  host.screen = fixture('codex-idle-warning');
+
+  const result = await core.call('unstick', { agent: id });
+  assert.equal(result.state, 'working');
+  assert.deepEqual(result.did, ['woke the worker with pending mail']);
+  assert.equal(host.typed.length, 1);
+  assert.match(host.typed[0][1], /Please carry on/);
+});
+
+test('watch leaves mail queued during a Codex turn and retries a failed tmux wake', async () => {
+  const { core, host, db, id } = await setup({ vendor: 'codex' });
+  await core.call('mail.send', { from: 'hauptling', to: id, text: 'Your test passed' });
+  host.screen = '• Working (esc to interrupt)\n' + fixture('codex-idle-warning');
+  const type = host.tmuxType;
+  let attempts = 0;
+  host.tmuxType = async (...args) => {
+    if (++attempts === 1) throw new Error('tmux unavailable');
+    await type(...args);
+  };
+  const seen = () => db.prepare('SELECT seen_at FROM mail WHERE recipient = ?').get(id).seen_at;
+  await core.watch();
+  assert.equal(attempts, 0);
+  assert.equal(seen(), null);
+
+  host.screen = fixture('codex-idle-warning');
+  await core.watch();
+  assert.equal(attempts, 1);
+  assert.equal(seen(), null);
+  await core.watch();
+  assert.equal(attempts, 2);
+  assert.equal(host.typed.length, 1);
+  assert.ok(seen());
+});
+
+test('watch wakes reported Codex with pending mail before it can park', async () => {
+  const { core, host, db, id, quiet } = await setup({ vendor: 'codex' });
+  db.prepare("UPDATE agents SET state = 'done' WHERE id = ?").run(id);
+  await core.call('mail.send', { from: 'hauptling', to: id, text: 'Please make a follow-up change' });
+  host.screen = fixture('codex-idle-warning');
+  quiet(3);
+  await core.watch();
+  assert.equal(host.typed.length, 1);
+  assert.match(host.typed[0][1], /Please make a follow-up change/);
+  assert.ok(!host.calls.includes(`stop ${id}`));
 });
 
 test('no activity: unchanged screen past the stall budget → blocked + [stuck]; a changing screen waits for the busy budget', async () => {
