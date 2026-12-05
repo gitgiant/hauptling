@@ -37,6 +37,20 @@ test('manifests, key and trees', () => {
   assert.deepEqual(fill(['rel', '{files}', 's={index}/{total}'], { files: ['a', 'b'], index: 2, total: 3 }), ['rel', 'a', 'b', 's=2/3']);
 });
 
+test('cargo fetch uses the per-repo download mount without saving an installed tree', async () => {
+  const root = tmp('hl-dc-root-');
+  const dir = tmp('hl-dc-cargo-');
+  put(dir, { 'Cargo.toml': '', 'hauptling.json': { install: ['cargo', 'fetch'] } });
+  const cfg = detect(dir);
+  assert.deepEqual(cfg.test, ['cargo', 'test', '{selector}']);
+  const { cache, docker, exec, save } = await prepare({ root, repo: 'gitgiant/demo', dir, cfg });
+  assert.equal(cache, 'dl');
+  assert.deepEqual(docker.slice(0, 2), ['-v', `${join(root, 'gitgiant_demo', 'dl')}:/deps`]);
+  assert.ok(docker.includes('CARGO_HOME=/deps/cargo'));
+  assert.deepEqual(exec, []);
+  assert.equal(save, null);
+});
+
 test('miss → the runner saves the tree before tests → promoted; the next job copies it and skips the install', async () => {
   const root = tmp('hl-dc-root-');
   const repo = tmp('hl-dc-repo-');
@@ -46,6 +60,7 @@ test('miss → the runner saves the tree before tests → promoted; the next job
   const d1 = await prepare({ root, repo: 'gitgiant/demo', jobId: 't1', dir: repo, image: 'img', cfg, copy });
   assert.equal(d1.cache, 'miss');
   assert.ok(d1.docker.includes('npm_config_cache=/deps/npm'));
+  assert.ok(d1.docker.includes('UV_CACHE_DIR=/deps/uv'));
   const out = tmp('hl-dc-art-');
   const r1 = await execTests(repo, { treeOut: d1.save.staging }, out);
   assert.equal(r1.status, 'pass');
