@@ -1151,7 +1151,7 @@ function renderDetailHead(a, el) {
   const dg = state.board?.delegators.find(x => x.id === a.delegator);
   const passed = a.test?.purpose === 'gate' && a.test?.status === 'pass';
   // Local repos always merge by hand; GitHub PRs only when the delegator turned auto-merge off.
-  const canMerge = a.is.reported && (isLocal(a) || (dg && !dg.automerge)) && (passed || a.gate === 'ci' || (dg && !dg.gate));
+  const canMerge = a.is.reported && !a.rebaser && (isLocal(a) || (dg && !dg.automerge)) && (passed || a.gate === 'ci' || (dg && !dg.gate));
   const me = modelEffort(a), br = branchLabel(a), bill = billingLabel(a), cost = costLine(a);
   const wh = waitHeading(a.reset_wait);
   put(head,

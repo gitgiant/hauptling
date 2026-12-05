@@ -7869,7 +7869,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const a = mustAgent(agent);
     const r = await landing.advance(a.id, auto ? 'rule' : 'merge');
     if (r.step === 'held') return { held: a.id };
-    if (r.failed) throw new Error(`Merge of ${a.id} failed: ${r.failed}`);
+    if (r.failed) {
+      const error = new Error(`Merge of ${a.id} failed: ${r.failed}`);
+      if (r.prConflict) error.prConflict = { agent: a.id, base: a.base, pr: a.pr_number };
+      throw error;
+    }
     return { merged: a.id };
   }
 

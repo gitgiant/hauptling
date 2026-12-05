@@ -23,14 +23,14 @@ function fakeHost() {
     attachArgv: () => [], async hostGit() { return 'main'; },
   };
 }
-const gh = { gitAuthEnv: async () => ({}), prFind: async () => null, prCreate: async () => ({ url: 'u', number: 1 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }) };
+const gh = { gitAuthEnv: async () => ({}), fileAt: async () => '{}', prFind: async () => null, prCreate: async () => ({ url: 'u', number: 1 }), requiredChecks: async () => [], prAutoMerge: async () => {}, prMerge: async () => {}, prView: async () => ({ state: 'OPEN', statusCheckRollup: [] }) };
 
-async function setup({ now, tailnet, modelLoader, workerInputEnabled = () => true } = {}) {
+async function setup({ now, tailnet, modelLoader, github = gh, workerInputEnabled = () => true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hl-dash-'));
   const dbPath = join(dir, 'hauptling.db');
   const db = openDb(dbPath);
   const host = fakeHost();
-  const core = createCore({ db, host, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: modelLoader || (() => loadModels(join(tmpdir(), 'none.json'))), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
+  const core = createCore({ db, host, github, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: modelLoader || (() => loadModels(join(tmpdir(), 'none.json'))), workerUrl: 'http://w', publicUrl: 'http://127.0.0.1:47800', runnerToken: 'RUN' });
   const dash = createDashboard({ db, dbPath, core, host, workerInputEnabled, ...(now ? { now } : {}), ...(tailnet ? { tailnet } : {}) });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
   const { id } = await core.call('spawn', { brief: 'task brief', vendor: 'claude', mode: 'cheapest' });
@@ -396,6 +396,7 @@ test('headline: one sentence per situation, for the human watching', () => {
     [{ state: 'working', test: { purpose: 'agent', gpu: true, state: 'running', retry: 'retrying (3/3)' } }, 'Running GPU tests, retrying (3/3)'],
     [{ state: 'working', test: { purpose: 'agent', gpu: true, state: 'queued', position: 1 } }, 'GPU tests queued, 1st in line'],
     [{ state: 'done', gate: 'tests', test: gateTest() }, 'Ready to merge into main'],
+    [{ state: 'done', gate: 'tests', test: gateTest(), pr_number: 7, rebaser: 'rebaser' }, 'Conflict with main: rebasing (rebaser)'],
     [{ state: 'done', gate: 'tests', test: gateTest({ status: 'fail', passed: 8, failed: 1 }) }, 'Merge gate fail (8/9); the delegator decides'],
     [{ state: 'done', gate: 'none' }, 'Done: report sent to the delegator'],
     [{ state: 'done', container: 'none', gate: 'ci', pr_number: 7 }, 'PR #7 open, waiting for CI to merge (parked)'],
@@ -407,6 +408,75 @@ test('headline: one sentence per situation, for the human watching', () => {
     [{ state: 'failed', report: 'spawn failed: no slot' }, 'Failed: spawn failed: no slot'],
   ];
   for (const [a, want] of cases) assert.equal(headline({ ...base, ...a }), want);
+});
+
+test('dashboard shows when a report has no commits over base', async (t) => {
+  const s = await setup();
+  t.after(s.done);
+  const run = s.host.run.bind(s.host);
+  s.host.run = async (slot, argv) => {
+    if (argv.includes('rev-list') && argv.includes('--count')) return { stdout: '0\n' };
+    if (argv.includes('rev-parse') && argv.at(-1) === 'HEAD') return { stdout: 'base-sha\n' };
+    return run(slot, argv);
+  };
+  const { token } = s.db.prepare('SELECT token FROM agents WHERE id = ?').get(s.id);
+  const result = await s.core.call('report', { text: 'Already fixed upstream' }, s.core.authenticate(token, 'ADMIN'));
+  assert.equal(result.pushed, false);
+  const { agents } = (await s.req('/dash/board')).json;
+  assert.equal(agents.find(a => a.id === s.id).headline, 'Done: no changes needed; the delegator closes it');
+});
+
+test('dashboard labels a parked reviewer with its latest verdict', async (t) => {
+  const s = await setup();
+  t.after(s.done);
+  s.db.prepare(`UPDATE agents SET role = 'review', depends_on = 'implementer',
+    state = 'done', container = 'none', gate = 'none' WHERE id = ?`).run(s.id);
+  const verdict = s.db.prepare(`INSERT INTO reviews (agent, reviewer, round, sha, verdict, at)
+    VALUES ('implementer', ?, ?, 'head-sha', ?, datetime('now'))`);
+  const label = async () => (await s.req('/dash/board')).json.agents.find(a => a.id === s.id).headline;
+  verdict.run(s.id, 1, 'changes');
+  assert.equal(await label(), 'Review done: changes requested for implementer (parked)');
+  verdict.run(s.id, 2, 'approve');
+  assert.equal(await label(), 'Review done: approved for implementer (parked)');
+});
+
+test('dashboard shows the working rebaser and shortens manual merge conflict errors', async (t) => {
+  let mergeable = 'CONFLICTING';
+  let mergeError = 'gh pr merge: Pull request #7 is not mergeable: the merge commit cannot be cleanly created.';
+  const s = await setup({ github: {
+    ...gh,
+    prAutoMerge: async () => { throw new Error(mergeError); },
+    prView: async () => ({ state: 'OPEN', mergeable }),
+  } });
+  t.after(s.done);
+  const report = () => s.db.prepare("UPDATE agents SET state = 'done', base = 'main', gate = 'ci', sha = 'reported', pr_number = 7 WHERE id = ?").run(s.id);
+  report();
+  s.db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title,
+    state, token, created_at, updated_at, role, depends_on)
+    SELECT 'rebaser', delegator, vendor, model, repo, base, branch, brief, title,
+    'queued', 'rebase-token', created_at, updated_at, 'rebaser', id FROM agents WHERE id = ?`).run(s.id);
+  const rebaserState = s.db.prepare("UPDATE agents SET state = ? WHERE id = 'rebaser'");
+  const agent = async () => (await s.req('/dash/board')).json.agents.find(a => a.id === s.id);
+  const merge = () => s.req('/dash/do/merge', { method: 'POST', headers: { 'x-hauptling': '1' }, body: { agent: s.id } });
+
+  assert.equal((await agent()).rebaser, null);
+  rebaserState.run('working');
+  const rebasing = await agent();
+  assert.equal(rebasing.rebaser, 'rebaser');
+  assert.equal(rebasing.headline, 'Conflict with main: rebasing (rebaser)');
+  const running = await merge();
+  assert.equal(running.code, 400);
+  assert.equal(running.json.error, 'PR #7 conflicts with main; a rebase is running');
+
+  rebaserState.run('handed-off');
+  assert.equal((await agent()).rebaser, null);
+  assert.equal((await agent()).headline, 'PR #7 open, waiting for CI to merge');
+  assert.equal((await merge()).json.error, 'PR #7 conflicts with main; rebase requested');
+
+  report();
+  mergeable = 'MERGEABLE';
+  mergeError = 'GitHub authentication failed';
+  assert.match((await merge()).json.error, /GitHub authentication failed/);
 });
 
 test('dashboard: CPU test queue in the header, queue position in the headline, Run now', async () => {

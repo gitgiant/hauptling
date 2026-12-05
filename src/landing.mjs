@@ -324,14 +324,14 @@ export function createLanding(ctx) {
         return { step: 'announce' };
       case 'merge': {
         if (s.auto && await ctx.reportHeld(a)) return { step: 'held' }; // a report check holds it (it said so)
-        const failed = await merge(a);
+        const { failed = null, prConflict } = await merge(a) ?? {};
         const manual = f.trigger === 'merge' || f.trigger === 'rule';
         if (!failed && f.github) {
           // Hauptling's own gate passed on a PR: say so; poll then ends the agent (a manual merge always polls).
           if (!manual && a.gate === 'tests' && f.round === 'passed') emit(a.delegator, a.id, 'gate-passed', `${a.id} gate tests passed${f.baseNote}; PR ${a.pr_url} merged`, now(), { sha: a.sha, pr: a.pr_number, merged: true });
           if (manual || (a.gate !== 'ci' && a.gate !== 'push')) await ctx.poll();
         }
-        return { step: 'merge', failed: failed || null };
+        return { step: 'merge', failed, ...(prConflict ? { prConflict } : {}) };
       }
       default: throw new Error(`landing: unknown step ${s.step}`);
     }
@@ -375,7 +375,7 @@ export function createLanding(ctx) {
 
   /**
    * Merges a reported agent's work, pinned to the reported commit, at its merge target. Emits `merged` (PRs: poll
-   * does). Returns null, or why it didn't merge (the delegator is told).
+   * does). Returns null, or the failure details (the delegator is told).
    */
   async function merge(a) {
     a = agentRow(a.id) || a;
@@ -386,15 +386,19 @@ export function createLanding(ctx) {
   }
 
   async function mergeAt(a) {
-    const r = await ctx.targets[targetOf(a, Boolean(ctx.slug(a)))].merge(a);
-    if (r.moved) return ctx.headMoved(a, r.moved);
+    const target = targetOf(a, Boolean(ctx.slug(a)));
+    const r = await ctx.targets[target].merge(a);
+    if (r.moved) return { failed: await ctx.headMoved(a, r.moved) };
     if (r.push) {
       ctx.reworkAgent(a.id, 'push to base failed');
       emit(a.delegator, a.id, 'gate-failed', `${a.id} tests passed but pushing to ${a.base} failed: ${r.error.slice(0, 200)}`);
       await ctx.sendMail('hauptling', a.id, `Tests passed, but your branch no longer applies on ${a.base}. Rebase onto origin/${a.base}, fix conflicts, commit, report again.`);
-      return r.failed;
+      return { failed: r.failed };
     }
-    if (r.failed) return failed(a, r.failed, r);
+    if (r.failed) {
+      await failed(a, r.failed, r);
+      return { failed: r.failed, prConflict: target === 'github' && r.conflict };
+    }
     if (r.merged) {
       const note = ctx.unreadNote(a);
       const resolvedBy = ctx.conflictResolvedBy?.(a.id) || null;
@@ -411,14 +415,13 @@ export function createLanding(ctx) {
   /** A refused merge: the delegator is told, and with `rework` the worker gets it back to rebase and report again. */
   async function failed(a, message, { rework = true, conflict = false } = {}) {
     emit(a.delegator, a.id, 'merge-failed', `${a.id} merging into ${a.base} failed: ${message.slice(0, 400)}`, now(), { sha: a.sha, error: message.slice(0, 400) });
-    if (rework && conflict && await ctx.rebaseReported(agentRow(a.id)).catch(e => { log(`rebase ${a.id}: ${e.message}`); return null; })) return message;
+    if (rework && conflict && await ctx.rebaseReported(agentRow(a.id)).catch(e => { log(`rebase ${a.id}: ${e.message}`); return null; })) return;
     const current = agentRow(a.id);
     if (rework && !A.ended(current)) {
       if (conflict) ctx.conflictBy?.(a.id, 'implementer');
       ctx.reworkAgent(a.id, 'merge failed');
       await ctx.sendMail('hauptling', a.id, `Merge failed: ${message.slice(0, 120)}. Rebase onto origin/${a.base}, resolve conflicts, test, then report again.`.slice(0, ctx.mailMax));
     }
-    return message;
   }
 
   return { advance, resume, store, merging: store.merging, held: (id) => store.get(id).held, cleared: (id) => store.get(id).cleared };
