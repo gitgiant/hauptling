@@ -27,7 +27,7 @@ import { extractConflictHunks } from './rebasebrief.mjs';
  */
 
 /** The range of an agent's own change: from its stacked start point, else from where it left base. */
-export const changeRange = (a) => (a.stack_base ? `${a.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`);
+export const changeRange = (a, head = 'HEAD') => (a.stack_base ? `${a.stack_base.slice(0, 12)}..${head}` : `origin/${a.base}...${head}`);
 
 const lines = (s) => s.split('\n').filter(Boolean);
 const paths = (s) => s.split('\0').filter(Boolean);

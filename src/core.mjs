@@ -6977,6 +6977,38 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const gateKind = (t) => (t.on_host ? 'host gate' : t.gpu ? 'GPU gate' : 'gate');
   const gateSummary = (r) => `${r.status}: ${r.passed} passed, ${r.failed} failed${r.failures?.length ? ` — ${r.failures.slice(0, 2).map(f => f.test_id).join('; ')}` : ''}${r.selected ? ` (${r.selected})` : ''}`;
 
+  /** Evidence to gather before changing a test outside this report's diff. */
+  async function gateFailureMessages(a, failed, kind, summary) {
+    const lead = `${kind[0].toUpperCase()}${kind.slice(1)} test job ${failed.id} on ${a.sha.slice(0, 8)}`;
+    const details = `\`hauptling test get ${failed.id}\``;
+    const usual = [gateFailureMail({ kind, job: failed.id, sha: a.sha, summary })];
+    if (a.vendor !== 'codex' || failed.report.status !== 'fail') return usual;
+
+    const files = [...new Set((failed.report.failures || []).map(f => failureFile(f).replace(/^\.\//, '')).filter(isRepoRelPath))];
+    if (!files.length) return usual;
+    const changes = (worker, range, paths) => clone.files(worker, range, paths.map(p => `:(top,literal)${p}`)).catch(e => {
+      log(`gate ${a.id}: cannot check test paths in ${worker.branch}: ${e.message}`);
+      return null;
+    });
+    const changed = await changes(a, changeRange(a, a.sha), files);
+    if (!changed) return usual;
+    const outside = files.filter(file => !changed.includes(file));
+    if (!outside.length) return usual;
+
+    const peers = db.prepare(`SELECT * FROM agents WHERE repo = ? AND host = ? AND branch != ? AND dir IS NOT NULL
+      AND ${A.sql.live()} ORDER BY branch`).all(a.repo, a.host, a.branch);
+    const overlaps = await Promise.all(peers.map(async peer => (await changes(peer, changeRange(peer), outside))?.length ? peer.branch : null));
+    const base = tests.baseCheck(failed.id);
+    const baseNote = base?.state === 'done' ? ` Base check job ${base.id}.` : '';
+    const messages = [`${lead} failed. ${details}. Before editing a failing test outside your diff, reproduce it with the gate command or check it on base.${baseNote} Then fix and report again.`];
+    for (const branch of new Set(overlaps.filter(Boolean))) {
+      const hint = ` ${branch} also changes a failing test outside your diff.`;
+      if (messages.at(-1).length + hint.length <= MAIL_MAX) messages[messages.length - 1] += hint;
+      else messages.push(boundedTrim(hint, MAIL_MAX).text);
+    }
+    return messages;
+  }
+
   /**
    * A gate job finished. Order-independent over the report's gate jobs (container, GPU when `gateGpu`, host): the
    * first failure fails the gate (the others are cancelled); a passing container job queues the GPU gate; it
@@ -7022,10 +7054,18 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         }
         setRebaseState(a.id, { ...rs, by: 'implementer', gateFails: fails });
       }
+      const messages = await gateFailureMessages(a, failed, kind, summary);
+      const current = agentRow(a.id);
+      if (current?.sha !== t.sha || A.ended(current) || heldMerge(a.id)) return;
+      if (A.pausedOrRestarting(current)) {
+        landing.store.set(a.id, { held_gate: t.id });
+        return;
+      }
+      if (!reportStands(current)) return;
       reworkAgent(a.id, 'gate failed');
       digestFailure({ key: a.id, job: failed.id, delegator: a.delegator, agent: a.id, what: `${a.id} ${kind} test job ${failed.id}`, command: `hauptling test get ${failed.id}`, output: () => failureText(failed.report) });
       emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`, now(), { sha: t.sha, job: failed.id, kind, status: failed.report.status, passed: failed.report.passed, failed: failed.report.failed, tests: (failed.report.failures || []).slice(0, 10).map(f => f.test_id) });
-      await sendMail('hauptling', a.id, gateFailureMail({ kind, job: failed.id, sha: t.sha, summary }));
+      for (const message of messages) await sendMail('hauptling', a.id, message);
       return;
     }
     const cpu = round.find(x => !x.gpu && !x.on_host);
@@ -7374,13 +7414,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    */
   /** Check if a file path is a valid repo-relative path (not node:, not absolute outside /work, not empty). */
   const isRepoRelPath = (p) => p && !p.startsWith('node:') && !p.startsWith('/') && !p.includes('\\');
+  const failureFile = (f) => String(f.loc || '').replace(/:\d+(:\d+)?$/, '');
   function flakyRerun(a, failed, { infra = false } = {}) {
     if (failed.gpu || failed.on_host || (failed.report.status !== 'fail' && !infra) || failed.report.flaky) return false;
     if (!cfg().flakyRerun) return false; // config.json "flakyRerun": false turns reruns off
     const prior = kvGet(db, `rerun-of:${failed.id}`);
     if (prior) return ['queued', 'running'].includes(tests.row(prior)?.state);
     const fails = failed.report.failures || [];
-    const files = fails.map(f => String(f.loc || '').replace(/:\d+(:\d+)?$/, '')).filter(Boolean);
+    const files = fails.map(failureFile).filter(Boolean);
     // Stored reports cap the failure list, so some failing files may be missing even when every listed file is valid.
     const allLocated = fails.length > 0 && files.length === fails.length && files.every(isRepoRelPath);
     const selector = allLocated && fails.length >= failed.report.failed ? [...new Set(files)].join(' ') : '';

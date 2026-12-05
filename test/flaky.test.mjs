@@ -26,7 +26,7 @@ function fakeHost() {
   };
 }
 
-async function setup({ beforeMerge = () => {}, log } = {}) {
+async function setup({ beforeMerge = () => {}, log, worker } = {}) {
   const db = openDb(':memory:');
   const clones = tempClones();
   const merged = [];
@@ -43,20 +43,21 @@ async function setup({ beforeMerge = () => {}, log } = {}) {
   };
   const core = createCore({ db, host: fakeHost(), github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN', clone: clones.clone, log });
   await core.call('delegator.start', { repo: 'gitgiant/demo' });
-  async function start() {
-    const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  async function start({ vendor = 'claude', files, report = true } = {}) {
+    const { id } = await core.call('spawn', { brief: 'task', vendor, mode: 'cheapest' });
     await settle();
+    if (files) clones.commit(id, files);
     const row = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
     const reportWork = async () => {
       await core.call('report', { text: 'done' }, core.authenticate(row().token, 'ADMIN'));
       await settle();
     };
-    await reportWork();
+    if (report) await reportWork();
     return { id, row, reportWork };
   }
   const events = () => db.prepare('SELECT kind, text, data FROM events ORDER BY id').all();
   const fail = { status: 'fail', passed: 9, failed: 1, failures: [{ test_id: 'net › retries', loc: 'test/net.test.mjs:40', message: 'timeout' }] };
-  return { db, core, clones, ...await start(), start, merged, events, fail };
+  return { db, core, clones, ...await start(worker), start, merged, events, fail };
 }
 
 async function passRerun(s, failure = s.fail) {
@@ -197,17 +198,44 @@ test('a rerun that fails too checks the same selector at the PR start point and 
 
 test('a test that passes on base fails the gate as before', async () => {
   const s = await setup();
-  const { job } = await s.core.call('test.claim', { wait: 0 });
-  await s.core.call('test.report', { id: job.id, report: { sha: job.sha, ...s.fail } });
-  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
-  await s.core.call('test.report', { id: rerun.id, report: { sha: rerun.sha, ...s.fail } });
-  const { job: base } = await s.core.call('test.claim', { wait: 0 });
-  await s.core.call('test.report', { id: base.id, report: { sha: base.sha, status: 'pass', passed: 10, failed: 0 } });
-  await settle();
+  const { mail } = await failGateWithPassingBase(s);
   assert.equal(s.row().state, 'working', 'back to work');
   assert.ok(s.events().some(e => e.kind === 'gate-failed'));
   assert.equal((await s.core.call('test.claim', { wait: 0 })).job, null, 'no further rerun');
   assert.equal((await s.core.call('flaky.list', {})).length, 0);
+  assert.match(mail.join(' '), /Fix, commit, then report again/);
+});
+
+async function failGateWithPassingBase(s, failure = s.fail) {
+  const { job } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: job.id, report: { ...failure, sha: job.sha } });
+  const { job: rerun } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: rerun.id, report: { ...failure, sha: rerun.sha } });
+  const { job: base } = await s.core.call('test.claim', { wait: 0 });
+  await s.core.call('test.report', { id: base.id, report: { sha: base.sha, status: 'pass', passed: 10, failed: 0 } });
+  const mail = s.db.prepare('SELECT text FROM mail WHERE recipient = ? ORDER BY id').all(s.id).map(m => m.text);
+  return { job, base, mail };
+}
+
+test('Codex gate mail about an unchanged failing test requires evidence and names overlapping work', async () => {
+  const s = await setup({ worker: { vendor: 'codex' } });
+  const peer = await s.start({ files: { 'test/net.test.mjs': 'peer test' }, report: false });
+  const unrelated = await s.start({ files: { 'test/other.test.mjs': 'unrelated test' }, report: false });
+  const failure = { ...s.fail, failures: [{ ...s.fail.failures[0], test_id: 'long test name '.repeat(50) }] };
+  const { job, base, mail } = await failGateWithPassingBase(s, failure);
+  const text = mail.join(' ');
+  assert.ok(mail.every(line => line.length <= 300));
+  assert.ok(text.includes(`hauptling test get ${job.id}`));
+  assert.match(text, /Before editing a failing test outside your diff, reproduce it with the gate command or check it on base/);
+  assert.ok(text.includes(`Base check job ${base.id}.`));
+  assert.ok(text.includes(`${peer.row().branch} also changes a failing test outside your diff`));
+  assert.ok(!text.includes(unrelated.row().branch));
+});
+
+test('Codex gate mail for a failing test inside the reported diff keeps the usual fix instruction', async () => {
+  const s = await setup({ worker: { vendor: 'codex', files: { 'test/net.test.mjs': 'changed test' } } });
+  const { mail } = await failGateWithPassingBase(s);
+  assert.match(mail.join(' '), /Fix, commit, then report again/);
 });
 
 test('a mixed base result waives only the reproduced failure', async () => {
