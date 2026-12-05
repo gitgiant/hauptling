@@ -1839,3 +1839,13 @@ Merges past a stuck review land on the user: the delegator's `hauptling merge` i
 - **Partial with only minor gaps:** a `--status partial` report whose last review verdict has 0 blocking findings and whose gate passes is treated as done. Otherwise partial still waits for a reply.
 - Setting `reviewStuck`: `merge-if-no-blocking` (default) | `ask` (today's behaviour).
 - **Unverified live:** needs `hauptling broker restart`; next stuck review with 0 blocking should merge without a delegator action.
+
+## Rust, Python and C repos (user, 2026-12-05)
+
+The next repos use Rust, Python and C. Today the image has Node, Python 3 and build-essential; `detect` knows npm/pnpm/yarn, pytest, cargo and go; a repo may add `hauptling.Dockerfile` (`FROM ${BASE}`) for its own toolchain.
+
+- **Toolchains: both** (user): the base image gains the common tools: cmake, ninja-build, clang, pkg-config, uv. Rust stays per repo: a documented `hauptling.Dockerfile` template installs rustup (stable, minimal profile, clippy, rustfmt) with `RUSTUP_HOME`/`CARGO_HOME` outside `/work`, so the cargo registry and git caches can join the per-repo download cache (the stage-2 note "Not cargo" is lifted once the toolchain is no longer in `CARGO_HOME`).
+- **Detect:** C: `CMakeLists.txt` → install configures and builds (`cmake -B build -G Ninja && cmake --build build`), test is `ctest --test-dir build --output-junit {junit} {selector}` (selector as `-R`); a `Makefile` with a `test` or `check` target → `make test`/`make check`. Python with `uv.lock` → `uv sync --frozen`, test `uv run pytest --junitxml={junit} {selector}`, cached like pip trees. Rust keeps `cargo test {selector}`.
+- **First-failure hints per runner:** worker rules name the focused run and first-failure read for the repo's runner (pytest `-x -q`, `cargo test <name>`, `ctest -R … --output-on-failure`), not only node:test.
+- **`hauptling repo check R`:** clones R into a scratch container with the image `imageFor` picks, prints what `detect` found, runs install and one focused test (or the suite with a timeout), reports blocked egress hosts from that run, and prints a suggested `hauptling.json` and, if the toolchain is missing, the Rust/C `hauptling.Dockerfile` template. Writes nothing to the repo.
+- **Unverified live:** `hauptling image`, then `repo check` on one Rust, one Python (uv) and one C repo; a small task in each gates green.
