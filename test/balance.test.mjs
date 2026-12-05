@@ -926,7 +926,7 @@ test('core: unused headroom emits waking [use-it] once per window and shows on u
 // ---------- `local` model preference (PRD "Local endpoints and local-priority mode") ----------
 
 test('prefer local: tier <= 1 waits for local when every worker is busy, instead of going paid', () => {
-  const lcfg = { ...cfg, prefer: 'local' };
+  const lcfg = { ...cfg, prefer: 'local', local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
   const readings = [{ vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) }];
   const busy = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'easy', local: { free: false, reason: 'desk runs a1' } });
   assert.equal(busy.chosen.vendor, 'local');
@@ -937,7 +937,7 @@ test('prefer local: tier <= 1 waits for local when every worker is busy, instead
 });
 
 test('prefer local: tier 2+ (--allow-tier) goes paid, uncapped only by --allow-tier', () => {
-  const lcfg = { ...cfg, prefer: 'local' };
+  const lcfg = { ...cfg, prefer: 'local', local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
   const readings = [
     { vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) },
     { vendor: 'codex', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) },
@@ -954,7 +954,7 @@ test('prefer local: tier 2+ (--allow-tier) goes paid, uncapped only by --allow-t
 });
 
 test('prefer local: with every worker endpoint down for 15 min, queued small tasks overflow to paid as cheap', () => {
-  const lcfg = { ...cfg, prefer: 'local' };
+  const lcfg = { ...cfg, prefer: 'local', local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
   const readings = [{ vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) }];
   const down = rankVendors({ cfg: lcfg, readings, now: NOW, difficulty: 'easy', local: { free: false, reason: 'desk is down' } });
   assert.equal(down.chosen.queued, true);
@@ -962,6 +962,27 @@ test('prefer local: with every worker endpoint down for 15 min, queued small tas
   assert.notEqual(overflow.chosen.vendor, 'local');
   assert.equal(overflow.chosen.vendor, 'claude');
   assert.equal(overflow.chosen.model, 'haiku-5-5', 'cheap-capped paid pick');
+});
+
+test('prefer local: with no endpoint configured, or the local vendor disabled, tier <= 1 goes paid at once instead of queueing (PRD 2026-12-04)', () => {
+  const readings = [{ vendor: 'claude', window: '5h', used_pct: 0, resets_at: isoAfter(1 * H) }];
+  // No endpoint configured at all: local is not a candidate; the pick is the cheapest paid one, as under `cheap`.
+  const none = { ...cfg, prefer: 'local' };
+  const noEp = rankVendors({ cfg: none, readings, now: NOW, difficulty: 'easy', local: null });
+  assert.notEqual(noEp.chosen.vendor, 'local');
+  assert.ok(!noEp.chosen.queued, 'no endpoint: paid pick at once, never queued');
+  assert.equal(noEp.chosen.vendor, 'claude');
+  assert.equal(noEp.chosen.model, 'haiku-5-5', 'cheap-capped paid pick');
+  // Every endpoint disabled (`hauptling vendor disable local`): same as no endpoint.
+  const off = { ...none, local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] }, vendors: { ...none.vendors, local: { enabled: false } } };
+  const dis = rankVendors({ cfg: off, readings, now: NOW, difficulty: 'normal', local: null });
+  assert.notEqual(dis.chosen.vendor, 'local');
+  assert.ok(!dis.chosen.queued, 'local disabled: paid pick at once, never queued');
+  // Endpoint present and enabled: unchanged — busy still queues for local.
+  const on = { ...none, local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  const busy = rankVendors({ cfg: on, readings, now: NOW, difficulty: 'easy', local: { free: false, reason: 'desk runs a1' } });
+  assert.equal(busy.chosen.vendor, 'local');
+  assert.equal(busy.chosen.queued, true, 'endpoint present: still queues for local when busy');
 });
 
 test('prefer local: a free endpoint still runs tier <= 1 work locally, and a reviewer off-local never queues for local', () => {

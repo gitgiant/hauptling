@@ -487,12 +487,15 @@ async function main() {
         const value = await call('models.prefer', { value: args._[1], vendor, clear: args.clear });
         return out(vendor ? `${vendor} prefer: ${value ?? 'global'}` : `prefer: ${value}`);
       }
-      const { loadModels, table } = await import('../src/models.mjs');
+      const { loadModels, table, localPreferNote } = await import('../src/models.mjs');
       const cfg = loadModels();
       out(table(cfg));
       // Local models (PRD "Local models"): what the broker discovered; without a running broker, the configured endpoints.
+      // `prefer local` with no usable endpoint says so: tier ≤ 1 tasks go paid at once (PRD 2026-12-04).
+      const note = localPreferNote(cfg);
       const { localConfig, listText } = await import('../src/local.mjs');
-      if (!localConfig(cfg).endpoints.length) return;
+      if (!localConfig(cfg).endpoints.length) { if (note) out(note); return; }
+      if (note) out(note);
       const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
       return out(`local (pi workers: Qwen tier 1, others tier 0, $0, no usage windows; tier ≤ 1 tasks go here first while an endpoint has free worker slots):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
     }
@@ -539,7 +542,13 @@ async function main() {
         await call('local.refresh', {}, { autoStart: false }).catch(() => null);
         return out(`Removed ${a}${hadKey ? ' (and its key)' : ''}.`);
       }
-      if (sub === 'list' || !sub) return out(L.listText(await call('local.list')));
+      if (sub === 'list' || !sub) {
+        // `prefer local` with no usable endpoint says so: tier ≤ 1 tasks go paid at once (PRD 2026-12-04).
+        const { loadModels, localPreferNote } = await import('../src/models.mjs');
+        const note = localPreferNote(loadModels());
+        const text = L.listText(await call('local.list'));
+        return out(note ? `${note}\n${text}` : text);
+      }
       if (sub === 'test') return out(L.testText(await call('local.test', { endpoint: a })));
       if (sub === 'restart') {
         if (!a) throw new Error('local restart ENDPOINT');

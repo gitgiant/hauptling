@@ -234,6 +234,25 @@ test('prefer local: tier ≤ 1 routes to local, tier 2+ capped at 1, table menti
   assert.throws(() => setPrefer('free', file), /prefer must be/);
 });
 
+test('prefer local with no usable endpoint: local is not a candidate and models/local list say "using paid" (PRD 2026-12-04)', async () => {
+  const { localUsable, localPreferNote } = await import('../src/models.mjs');
+  const base = { ...loadModels(join(tmpdir(), 'none.json')), prefer: 'local' };
+  // No endpoint configured → not usable, and the note names the paid fallback.
+  assert.equal(localUsable(base), false);
+  assert.equal(localPreferNote(base), 'prefer local: no endpoint, using paid');
+  // Endpoint configured and local enabled → usable, no note.
+  const on = { ...base, local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
+  assert.equal(localUsable(on), true);
+  assert.equal(localPreferNote(on), null);
+  // Endpoint configured but local disabled (`vendor disable local`) → not usable, same note.
+  const off = { ...on, vendors: { ...on.vendors, local: { enabled: false } } };
+  assert.equal(localUsable(off), false);
+  assert.equal(localPreferNote(off), 'prefer local: no endpoint, using paid');
+  // Another prefer, or no endpoints and not local-prefer → no note.
+  assert.equal(localPreferNote({ ...base, prefer: 'cheap' }), null);
+  assert.equal(localPreferNote(loadModels(join(tmpdir(), 'none.json'))), null);
+});
+
 test('spend line: a window that reset mid-task or had no reading at launch shows no delta', () => {
   const line = spendLine({
     usage: { tokens_in: 1.5e6, tokens_out: 4e4, cost_usd: 1.2, cost_estimated: true },
