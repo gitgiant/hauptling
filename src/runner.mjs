@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildGraph, gateSelectionConfig, listCode, selectTests } from './affected.mjs';
 import { detect, fill } from './detect.mjs';
-import { markComplete, pythonEnv, treeDirs } from './depcache.mjs';
+import { markComplete, treeDirs } from './depcache.mjs';
 import { parseJunit } from './junit.mjs';
 import { repoCheckFailure, repoCheckPreflight } from './repo-check.mjs';
 
@@ -58,14 +58,14 @@ const running = new Set();
 /** Kills every command `execTests` is running in this process, process groups included. */
 export function killRunning() { for (const kill of running) kill(); }
 
-function run(argv, { cwd, timeout, log, onData = () => {}, env: extra = {} }) {
+function run(argv, { cwd, timeout, log, onData = () => {} }) {
   return new Promise((resolve) => {
     const started = Date.now();
     // Windows (host runner): npm & co. are .cmd shims, so go through the shell; no process groups there.
     const win = process.platform === 'win32';
     const child = win
-      ? spawn(argv.map(a => (/[\s"&|<>^]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a)).join(' '), [], { cwd, env: { ...process.env, CI: '1', ...extra }, stdio: ['ignore', 'pipe', 'pipe'], shell: true, windowsHide: true })
-      : spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, CI: '1', ...extra }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      ? spawn(argv.map(a => (/[\s"&|<>^]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a)).join(' '), [], { cwd, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], shell: true, windowsHide: true })
+      : spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     const kill = () => { try { if (win) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); else process.kill(-child.pid, 'SIGKILL'); } catch {} };
     running.add(kill);
     let out = '', stdout = '';
@@ -263,9 +263,7 @@ async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], 
     if (cfg.error) return { ...base, status: 'error', duration_s: 0, notes: cfg.error };
     selector = preflight.selector;
   }
-  // Python installs into a user base in the checkout (cacheable; Ubuntu's pip refuses system installs). Containers only.
-  const env = cfg.deps === 'python' && !host ? pythonEnv(dir) : {};
-  const step = async (argv, timeout) => run(argv, { cwd: dir, timeout, log, env, onData: progress.take });
+  const step = async (argv, timeout) => run(argv, { cwd: dir, timeout, log, onData: progress.take });
   const finish = (report) => ({ ...report, artifacts: artifacts.length ? collectArtifacts(dir, artifacts, out) : [] });
   const testArgv = host ? cfg.host : gpu ? cfg.gpu : cfg.test;
   let r, install_s = 0;

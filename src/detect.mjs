@@ -16,6 +16,7 @@ import { join } from 'node:path';
  * custom "install" for the dependency cache; "depCache": false turns that cache off (stage 2).
  * "unionGlobs" lists append-only files (globs) whose add-only rebase conflict hunks are resolved by keeping both sides' lines.
  * Placeholders in argv: {selector} (dropped when empty), {junit} (absolute report path), {index}, {total}, {files}.
+ * In a ctest command, -R {selector} passes one regex, or drops both arguments for the full suite.
  * Without junit the result comes from the exit code alone.
  */
 
@@ -44,19 +45,44 @@ function auto(dir) {
     if (deps.jest) return { deps: 'node', install, test: [...exec, 'jest', '--ci', '{selector}'] };
     return { deps: 'node', install, test: [pm, 'test'] };
   }
-  if (has('pyproject.toml') || has('pytest.ini') || has('setup.py') || has('requirements.txt')) {
-    const install = has('requirements.txt') ? ['python3', '-m', 'pip', 'install', '-r', 'requirements.txt'] : has('pyproject.toml') ? ['python3', '-m', 'pip', 'install', '-e', '.'] : null;
-    return { deps: 'python', install, test: ['python3', '-m', 'pytest', '--junitxml={junit}', '{selector}'], junit: '{junit}' };
+  const pytest = (install, command) => ({
+    deps: 'python', install, test: [...command, 'pytest', '--junitxml={junit}', '{selector}'], junit: '{junit}',
+  });
+  if (has('uv.lock')) return pytest(['uv', 'sync', '--frozen'], ['uv', 'run']);
+  if (has('poetry.lock')) {
+    const poetry = ['env', 'POETRY_VIRTUALENVS_IN_PROJECT=true', 'POETRY_VIRTUALENVS_CREATE=true', 'poetry'];
+    return pytest([...poetry, 'install', '--no-interaction'], [...poetry, 'run']);
+  }
+  if (has('requirements.txt') || has('pyproject.toml') || has('setup.py') || has('pytest.ini')) {
+    const packages = has('requirements.txt') ? '-r requirements.txt' : has('pyproject.toml') || has('setup.py') ? '-e .' : 'pytest';
+    return pytest(['sh', '-c', `uv venv && uv pip install --python .venv/bin/python ${packages}`], ['.venv/bin/python', '-m']);
   }
   if (has('Cargo.toml')) return { install: null, test: ['cargo', 'test', '{selector}'] };
   if (has('go.mod')) return { install: null, test: ['go', 'test', '{selector}'], defaultSelector: './...' };
+  if (has('CMakeLists.txt')) return {
+    install: ['sh', '-c', 'cmake -B build -G Ninja && cmake --build build'],
+    test: ['ctest', '--test-dir', 'build', '--output-junit', '{junit}', '-R', '{selector}'],
+    junit: '{junit}',
+  };
+  if (has('Makefile')) {
+    const makefile = readFileSync(join(dir, 'Makefile'), 'utf8');
+    const rules = makefile.matchAll(/^[ ]*([^#\s:=]+(?:[ \t]+[^#\s:=]+)*)[ \t]*:(?!:?=)/gm);
+    const targets = new Set([...rules].flatMap(([, names]) => names.split(/[ \t]+/)));
+    const target = ['test', 'check'].find(name => targets.has(name));
+    if (target) return { install: null, test: ['make', target] };
+  }
   return { install: null, test: null };
 }
 
 /** Fills placeholders; an empty selector removes its argument. Selector may hold several space-separated items. */
 export function fill(argv, { selector = '', junit = '', index = '', total = '', files = [] }) {
   if (!argv) return null;
-  const sel = String(selector || '').trim().split(/\s+/).filter(Boolean);
-  return argv.flatMap(a => a === '{selector}' ? sel : a === '{files}' ? files
-    : [a.replaceAll('{junit}', junit).replaceAll('{selector}', sel.join(' ')).replaceAll('{index}', String(index)).replaceAll('{total}', String(total)).replaceAll('{files}', files.join(' '))]);
+  const selection = String(selector || '').trim();
+  const sel = selection.split(/\s+/).filter(Boolean);
+  return argv.flatMap((a, i) => {
+    if (argv[0] === 'ctest' && a === '-R' && argv[i + 1] === '{selector}') return [];
+    if (a === '{selector}') return argv[0] === 'ctest' && argv[i - 1] === '-R' ? (selection ? ['-R', selection] : []) : sel;
+    if (a === '{files}') return files;
+    return [a.replaceAll('{junit}', junit).replaceAll('{selector}', sel.join(' ')).replaceAll('{index}', String(index)).replaceAll('{total}', String(total)).replaceAll('{files}', files.join(' '))];
+  });
 }

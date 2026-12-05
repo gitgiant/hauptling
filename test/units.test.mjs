@@ -146,7 +146,7 @@ test('worker guard uses detected Python and Node commands and allows focused run
   for (const command of ['pytest --maxfail 1', 'python3 -m pytest --junitxml=results.xml']) {
     const blocked = guard(command, python);
     assert.equal(blocked?.rule, 'full-test', command);
-    assert.match(blocked.reason, /python3 -m pytest/);
+    assert.match(blocked.reason, /\.venv\/bin\/python -m pytest/);
   }
   assert.equal(guard('pytest tests/test_api.py', python), null);
   assert.equal(guard('pytest -k api', python), null);

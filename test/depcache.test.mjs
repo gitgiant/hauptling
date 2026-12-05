@@ -51,6 +51,18 @@ test('cargo fetch uses the per-repo download mount without saving an installed t
   assert.equal(save, null);
 });
 
+test('Python caches the project venv and invalidates it when its lockfile changes', () => {
+  const dir = tmp('hl-dc-python-');
+  put(dir, { 'uv.lock': 'lock', '.venv/lib/pyproject.toml': 'ignored', '.hauptling-py/pyproject.toml': 'ignored' });
+  const cfg = detect(dir);
+  assert.equal(cacheMode(cfg), 'tree');
+  assert.deepEqual(treeDirs(dir, cfg), ['.venv']);
+  assert.deepEqual(manifestFiles(dir), ['uv.lock']);
+  const key = depKey(dir, { image: 'img', cfg });
+  writeFileSync(join(dir, 'uv.lock'), 'updated lock');
+  assert.notEqual(depKey(dir, { image: 'img', cfg }), key);
+});
+
 test('miss → the runner saves the tree before tests → promoted; the next job copies it and skips the install', async () => {
   const root = tmp('hl-dc-root-');
   const repo = tmp('hl-dc-repo-');

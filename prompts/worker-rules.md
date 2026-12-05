@@ -5,6 +5,7 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Name the file you changed: a glob or a directory argument (`test/*.test.mjs`, `test/`) is still the repo's full test suite. Never `git push`: only `hauptling report` can push.
 - When changing a default or shared behaviour, search `test/` for callers of the changed symbol or event kind and run every matching test file before reporting.
 - When a focused test fails, surface the first failing test with its assertion message instead of piping the log to `tail` or rerunning to see metadata (node:test: `node --test <file> 2>&1 | grep -m1 -A 15 '^not ok'`; with the spec reporter, read the first ✖ block).
+- For other runners, read the first failure and its assertion. Use the repo's pytest command with `-x -q <selector>`, `cargo test <name>`, or `ctest -R <name> --output-on-failure` with the repo's build directory.
 - Before rewording generated text (prompts, rules, docs) to satisfy a failing assertion, read the failing assertion and its neighbouring assertions in the test: change only the wording the assertion actually requires.
 - After `hauptling report` succeeds, end your turn immediately. Do not stay available, poll `write_stdin`, sleep, or check GitHub/PR status; follow-up work arrives as a new message.
 - New or changed behaviour needs new behaviour tests (updating old assertions so they pass is not enough).

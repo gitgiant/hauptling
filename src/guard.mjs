@@ -4,9 +4,14 @@ import { join } from 'node:path';
 import { detect, fill } from './detect.mjs';
 
 const TEST_FALLBACKS = [['npm', 'test'], ['npm', 't'], ['npm', 'run', 'test'], ['node', '--test'], ['hauptling', 'test', 'run']];
+const STANDALONE_RUNNERS = [
+  ['ctest'], ['make', 'test'], ['make', 'check'], ['uv', 'run', 'pytest'], ['poetry', 'run', 'pytest'],
+];
 const SELECTOR = /^(?:-k|-m|-t|--test-name-pattern|--test-skip-pattern|--testNamePattern|--testPathPattern|--testPathPatterns|--runTestsByPath|--selector|-run|-bench|--filter)(?:=|$)/;
-const OUTPUT_OPTION = /^(?:--junitxml|--outputFile|--reporter|--test-reporter|--test-reporter-destination)(?:=|$)/;
+const OUTPUT_OPTION = /^(?:--junitxml|--output-junit|--outputFile|--reporter|--test-reporter|--test-reporter-destination)(?:=|$)/;
 const VALUE_OPTION = /^(?:-c|-n|-o|-p|--maxfail|--tb|--color|--rootdir|--test-concurrency|--test-timeout)$/;
+const CTEST_FILTER = /^(?:-R|-E|-L|-LE|-I|--tests-regex|--exclude-regex|--label-regex|--label-exclude|--tests-information|--tests-from-file|--exclude-from-file)$/;
+const CTEST_NO_RUN = /^(?:-N|--show-only|--help|--version)(?:=|$)/;
 
 /** Extract argv for simple commands, skipping leading assignments and trailing redirections. */
 function* shellCommands(command) {
@@ -55,16 +60,35 @@ function isBroadPath(arg) {
   return /[*?\[\]]/.test(arg) || arg.endsWith('/') || /\/\.\.\.?$/.test(arg);
 }
 
+function hasCTestSelector(args) {
+  return args.some((arg, i) => {
+    if (arg === '--rerun-failed') return true;
+    const [option, ...value] = arg.split('=');
+    return CTEST_FILTER.test(option) && (value.length ? Boolean(value.join('=').trim()) : Boolean(args[i + 1]?.trim() && !args[i + 1].startsWith('-')));
+  });
+}
+
+function withoutEnv(argv) {
+  if (argv[0] !== 'env') return argv;
+  let i = 1;
+  while (/^\w+=/.test(argv[i] ?? '')) i++;
+  return argv.slice(i);
+}
+
 function* testCommands(command, cwd, firstOnly = false) {
   let config;
   try { config = detect(cwd); } catch {}
   const test = config?.test;
-  const primary = Array.isArray(test) && test.every(arg => typeof arg === 'string') ? withoutOutputOptions(fill(test, {})) : [];
-  const candidates = [...TEST_FALLBACKS];
+  const primary = Array.isArray(test) && test.every(arg => typeof arg === 'string') ? withoutOutputOptions(withoutEnv(fill(test, {}))) : [];
+  const candidates = [...STANDALONE_RUNNERS, ...TEST_FALLBACKS];
   if (primary.length) {
     candidates.unshift(primary);
-    if (primary[0]?.match(/^python3?$/) && primary[1] === '-m' && primary[2] === 'pytest') {
+    if (/^(?:\.venv\/bin\/)?python3?$/.test(primary[0]) && primary[1] === '-m' && primary[2] === 'pytest') {
       candidates.unshift(primary.slice(2));
+      if (primary[0] === '.venv/bin/python') candidates.unshift(['.venv/bin/pytest'], ['python3', '-m', 'pytest'], ['python', '-m', 'pytest']);
+    }
+    if (/^(uv|poetry)$/.test(primary[0]) && primary[1] === 'run' && primary[2] === 'pytest') {
+      candidates.unshift(['pytest'], ['.venv/bin/pytest'], ['.venv/bin/python', '-m', 'pytest']);
     }
     if (typeof config.defaultSelector === 'string' && config.defaultSelector.trim()) {
       candidates.unshift([...primary, ...config.defaultSelector.trim().split(/\s+/)]);
@@ -72,11 +96,15 @@ function* testCommands(command, cwd, firstOnly = false) {
   }
 
   for (const words of shellCommands(String(command ?? ''))) {
-    const argv = withoutOutputOptions(words);
+    const argv = withoutOutputOptions(withoutEnv(words));
     for (const candidate of candidates) {
       if (!candidate.every((arg, i) => argv[i] === arg)) continue;
       const args = argv.slice(candidate.length);
-      yield { focused: hasSelector(args) && !args.some(isBroadPath), label: (primary.length ? primary : candidate).join(' ') };
+      if (argv[0] === 'ctest' && argv.slice(1).some(arg => CTEST_NO_RUN.test(arg))) break;
+      const makeSuite = argv[0] === 'make' && /^(test|check)$/.test(argv[1]) && !(primary[0] === 'make' && test.some(arg => arg.includes('{selector}')));
+      const focused = argv[0] === 'ctest' ? hasCTestSelector(argv.slice(1)) : !makeSuite && hasSelector(args) && !args.some(isBroadPath);
+      const ownRunner = STANDALONE_RUNNERS.includes(candidate) && candidate[0] !== primary[0];
+      yield { focused, label: (primary.length && !ownRunner ? primary : candidate).join(' ') };
       break;
     }
     if (firstOnly) return;

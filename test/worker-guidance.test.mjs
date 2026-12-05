@@ -35,3 +35,9 @@ test('worker guidance requires dependent tests for default and shared behaviour 
 test('worker guidance names the touched file and forbids pushing from a worker', () => {
   for (const path of guidance) assertRule(path, scopeRule);
 });
+
+test('worker rules give first-failure commands beyond node:test', () => {
+  for (const hint of ['`-x -q <selector>`', '`cargo test <name>`', '`ctest -R <name> --output-on-failure`']) {
+    assertRule('../prompts/worker-rules.md', hint);
+  }
+});
