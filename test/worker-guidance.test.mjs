@@ -7,10 +7,21 @@ const guidance = [
   '../prompts/worker-rules.md',
 ];
 const rule = 'For new behavior or a tricky parser/fixture, prove one representative case with a shared fixture or smallest input before expanding the test suite. If the same probe fails repeatedly, isolate its smallest input and inspect the exact error before rewriting.';
+const failureRule = 'When a focused test fails, surface the first failing test with its assertion message instead of piping the log to `tail` or rerunning to see metadata (node:test: `node --test <file> 2>&1 | grep -m1 -A 15 \'^not ok\'`; with the spec reporter, read the first ✖ block).';
+const wordingRule = 'Before rewording generated text (prompts, rules, docs) to satisfy a failing assertion, read the failing assertion and its neighbouring assertions in the test: change only the wording the assertion actually requires.';
+
+function assertRule(path, rule) {
+  const content = readFileSync(new URL(path, import.meta.url), 'utf8');
+  assert.equal(content.split(rule).length - 1, 1, `${path} should contain the rule exactly once`);
+}
 
 test('worker guidance gives the representative-case rule once in each source', () => {
+  for (const path of guidance) assertRule(path, rule);
+});
+
+test('worker guidance gives the test-failure and generated-text rules once in each source', () => {
   for (const path of guidance) {
-    const content = readFileSync(new URL(path, import.meta.url), 'utf8');
-    assert.equal(content.split(rule).length - 1, 1, `${path} should contain the rule exactly once`);
+    assertRule(path, failureRule);
+    assertRule(path, wordingRule);
   }
 });

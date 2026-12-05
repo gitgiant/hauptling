@@ -36,6 +36,11 @@ Use the repo's test command with a file or selector for a focused run. The merge
 
 It returns at once; the result arrives later as a message. Keep working or stop; don't wait or poll.
 
+## Reading a test failure
+
+- When a focused test fails, surface the first failing test with its assertion message instead of piping the log to `tail` or rerunning to see metadata (node:test: `node --test <file> 2>&1 | grep -m1 -A 15 '^not ok'`; with the spec reporter, read the first ✖ block).
+- Before rewording generated text (prompts, rules, docs) to satisfy a failing assertion, read the failing assertion and its neighbouring assertions in the test: change only the wording the assertion actually requires.
+
 ## Compare a test failure with the base revision
 
 Use the task's base commit SHA. If the task gives only a branch, resolve its common ancestor with your worker branch (for example, `git merge-base HEAD origin/main` for a task based on `main`). A stash only moves uncommitted changes, so an empty stash after a commit leaves your changes in the test run.
