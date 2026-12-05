@@ -496,7 +496,8 @@ async function main() {
       // Asked even with no endpoint, so a switched-off worker job is reported the same as by `local list`.
       const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
       const note = localPreferNote(cfg, { workerOn: !r?.off?.includes('worker'), workerModels: r?.worker_usable !== false });
-      if (!localConfig(cfg).endpoints.length) { if (note) out(note); return; }
+      // Same output as `local list` when there are no endpoints: the note, then the broker's list.
+      if (!localConfig(cfg).endpoints.length) { if (note) out(r ? `${note}\n${listText(r)}` : note); return; }
       const body = r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n');
       // With no usable local, the routing sentence would be wrong: the note says tier ≤ 1 tasks go paid instead.
       if (note) return out(`${note}\nlocal endpoints:\n${body}`);

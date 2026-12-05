@@ -247,7 +247,7 @@ test('prefer local with no usable endpoint: local is not a candidate and models/
   // Endpoint configured but local disabled (`vendor disable local`) → not usable, its own note.
   const off = { ...on, vendors: { ...on.vendors, local: { enabled: false } } };
   assert.equal(localUsable(off), false);
-  assert.equal(localPreferNote(off), 'prefer local: local is disabled, using paid');
+  assert.equal(localPreferNote(off), 'prefer local: no endpoint, using paid');
   // Endpoint configured but the worker job is off (`local set worker off`) → not usable.
   assert.equal(localUsable(on, { workerOn: false }), false);
   assert.equal(localPreferNote(on, { workerOn: false }), 'prefer local: local worker job is off, using paid');
@@ -257,7 +257,7 @@ test('prefer local with no usable endpoint: local is not a candidate and models/
   // Another prefer, or no endpoints and not local-prefer → no note.
   // Fixed order (review round 3): zero endpoints and worker off say "no endpoint"; disabled wins over worker off.
   assert.equal(localPreferNote(base, { workerOn: false, workerModels: false }), 'prefer local: no endpoint, using paid');
-  assert.equal(localPreferNote(off, { workerOn: false }), 'prefer local: local is disabled, using paid');
+  assert.equal(localPreferNote(off, { workerOn: false }), 'prefer local: no endpoint, using paid');
   assert.equal(localPreferNote({ ...base, prefer: 'cheap' }), null);
   assert.equal(localPreferNote(loadModels(join(tmpdir(), 'none.json'))), null);
 });
@@ -275,11 +275,11 @@ test('models and local list print the paid note through the CLI (no broker neede
   assert.match(a.stdout, /prefer: local/);
   assert.ok(a.stdout.includes(note), a.stdout + a.stderr);
   assert.ok(!a.stdout.includes('go here first'));
-  // An endpoint with local disabled: the note names the disabled state; no "go here first" routing sentence.
+  // An endpoint with local disabled: the same no-endpoint note (PRD 2026-12-04); no "go here first" routing sentence.
   const off = mkdtempSync(join(tmpdir(), 'hl-note-'));
   writeFileSync(join(off, 'models.json'), JSON.stringify({ prefer: 'local', local: { endpoints: [{ name: 'desk', url: 'http://127.0.0.1:9' }] }, vendors: { local: { enabled: false } } }));
   const b = run(off, ['models']);
-  assert.ok(b.stdout.includes('prefer local: local is disabled, using paid'), b.stdout + b.stderr);
+  assert.ok(b.stdout.includes('prefer local: no endpoint, using paid'), b.stdout + b.stderr);
   assert.ok(!b.stdout.includes('go here first'));
   // An endpoint present and local enabled: no note.
   const on = mkdtempSync(join(tmpdir(), 'hl-note-'));
