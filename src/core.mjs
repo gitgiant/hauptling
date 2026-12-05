@@ -8,6 +8,7 @@ import { deriveTaskActivity } from './task-activity.mjs';
 import { changeRange, createClone, hostAdapter, isReportCode, repoAdapter } from './clone.mjs';
 import { baseFailureNote, createLanding, mergeTargets } from './landing.mjs';
 import { createTestQueue } from './test-queue.mjs';
+import { REPO_CHECK, repoCheckTimeout } from './repo-check.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
@@ -15,7 +16,7 @@ import { checkTier, clampVendorTier, disabledMessage, effortFor, effortRank, ena
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, reportSpendLine, spendMark, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
 import { detectAgyPlan, difficultyTier, findUnusedHeadroom, formatCountdown, formatResetWait, formatScores, formatUseIt, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, resetClock as clock, scorePool } from './balance.mjs';
@@ -8778,6 +8779,18 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'mail.status': ({ identity, text }, who) => setStatus(who.role === 'agent' ? who.agent : identity, text),
     'mail.peers': ({ all }) => mail.peers(db, all),
     'mail.prune': ({ hours = 12, force = false }) => mail.prune(db, Number(hours), Date.now(), force),
+    'repo.check': ({ repo, base, timeout }) => {
+      if (!host.testRepoCheck) throw new Error('repo check needs the broker’s container runner');
+      if (typeof repo !== 'string' || (!githubSlug(repo) && !isAbsolute(repo))) throw new Error('repo check needs a GitHub owner/name or an absolute local path');
+      if (base != null && (typeof base !== 'string' || !base)) throw new Error('repo check --base needs a branch or tag');
+      return tests.request({ requester: 'user', purpose: REPO_CHECK, repo, branch: base, sha: 'HEAD', timeout_s: repoCheckTimeout(timeout) });
+    },
+    'repo.check.status': ({ id, proceed }) => {
+      const job = tests.get({ id });
+      if (job.purpose !== REPO_CHECK) throw new Error(`Test ${id} is not a repo check`);
+      const preflight = job.state !== 'queued' ? host.testRepoCheck?.(job, Boolean(proceed && job.state === 'running')) : null;
+      return { preflight, report: job.report };
+    },
     'test.request': async (a, who) => {
       if (who.role === 'agent') return agentTestRequest(who, a);
       if (a.host) throw new Error('--host is for workers (the merge gate runs host tests itself)');

@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import * as A from '../src/agents.mjs';
 import { git, settle, tempClones } from './clone-fixture.mjs';
 import { runHook } from '../bin/hauptling.mjs';
+import { repoCheck } from '../src/repo-check.mjs';
 
 /** Fake worker host: records commands; git in the workers' clones is real (test/clone-fixture.mjs). */
 function fakeHost() {
@@ -82,6 +83,33 @@ function setup(ghOrOpts = fakeGithub(), opts) {
   const core = createCore({ db, host, settings, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: t => toasts.push(t), models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   return { db, host, clones, core, gh, toasts, settings };
 }
+
+test('repo check queues an admin container job and exposes its preflight before proceeding', async () => {
+  const { core, host } = setup();
+  const lines = [];
+  let finish, running;
+  const preflight = { source: 'auto', config: { test: ['cargo', 'test'] }, tools: { cargo: { state: 'available', version: 'cargo 1.2.3' } }, required: [], selector: '' };
+  host.runTestJob = job => {
+    running = job;
+    return new Promise(resolve => { finish = resolve; });
+  };
+  host.testRepoCheck = (job, proceed) => {
+    if (!running) return null;
+    assert.equal(job.id, running.id);
+    if (proceed) {
+      assert.ok(lines.includes('  cargo: cargo 1.2.3'));
+      finish({ sha: running.sha, status: 'pass', blockedHosts: [] });
+    }
+    return preflight;
+  };
+  assert.equal(await repoCheck({ repo: 'gitgiant/demo', base: 'stable', timeout: 25 }, {
+    call: core.call, out: line => lines.push(line), pause: settle,
+  }), 0);
+  assert.equal(running.url, 'https://github.com/gitgiant/demo.git');
+  assert.equal(running.base, 'stable');
+  assert.equal(running.timeout_s, 25);
+  assert.ok(lines.includes('PASS'));
+});
 
 test('pause holds its slot, hooks, mail, and CPU and GPU jobs until unpause restores the state', async () => {
   const { core, db, host } = setup();
