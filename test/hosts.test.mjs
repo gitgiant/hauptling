@@ -5,7 +5,7 @@ import { mkdtempSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import { createHub, JOIN_TTL_MS, LOST_AFTER_MS, OFFLINE_AFTER_MS } from '../src/hub.mjs';
 import { checkHubUrl, createSatellite, joinHub, readSatellite, satelliteFile } from '../src/satellite.mjs';

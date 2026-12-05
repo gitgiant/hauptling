@@ -199,3 +199,55 @@ test('hookInput, hookOutput, and runHook handle subagents and broker failures sa
   assert.equal(brokerDown?.hookSpecificOutput?.permissionDecision, 'deny');
   assert.match(errs[0], /broker offline/);
 });
+
+test('guard-shell bypasses hook checks outside worker containers and guards commands inside them', async (t) => {
+  const { chmodSync, copyFileSync, existsSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const dir = mkdtempSync(join(tmpdir(), 'hl-guardshell-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const guardShell = fileURLToPath(new URL('../scripts/guard-shell', import.meta.url));
+  const shLink = join(dir, 'sh');
+  copyFileSync(guardShell, shLink);
+  chmodSync(shLink, 0o755);
+
+  const marker = join(dir, 'called');
+  const fakeBin = join(dir, 'bin');
+  mkdirSync(fakeBin);
+  const fakeHauptling = join(fakeBin, 'hauptling');
+  writeFileSync(fakeHauptling, `#!/bin/sh\necho "$*" > "${marker}"\nprintf '%s' "$FAKE_GUARD_REPLY"\n`);
+  chmodSync(fakeHauptling, 0o755);
+
+  const baseEnv = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` };
+  delete baseEnv.HAUPTLING_AGENT;
+  delete baseEnv.HAUPTLING_TOKEN;
+  delete baseEnv.HAUPTLING_BROKER;
+
+  // Outside a worker (e.g. gate test container): execs /bin/sh directly without calling hauptling, preserving stdin.
+  const outside = spawnSync(shLink, ['-c', 'cat'], { input: 'hello', encoding: 'utf8', env: baseEnv, timeout: 2000 });
+  assert.equal(outside.status, 0);
+  assert.equal(outside.stdout, 'hello');
+  assert.equal(existsSync(marker), false, 'guard-shell does not invoke hauptling outside worker containers');
+
+  // Inside a worker container: invokes hauptling hook guard GuardCommand and blocks or allows accordingly.
+  const workerEnv = { ...baseEnv, HAUPTLING_AGENT: 'codex_test_12345', HAUPTLING_TOKEN: 'tok', HAUPTLING_BROKER: 'http://127.0.0.1:1' };
+  const blocked = spawnSync(shLink, ['-c', 'cat'], {
+    input: 'hello',
+    encoding: 'utf8',
+    env: { ...workerEnv, FAKE_GUARD_REPLY: '{"block":"refused by test"}' },
+    timeout: 2000,
+  });
+  assert.equal(blocked.status, 2);
+  assert.match(blocked.stderr, /refused by test/);
+  assert.equal(existsSync(marker), true, 'guard-shell invokes hauptling inside worker containers');
+
+  const allowed = spawnSync(shLink, ['-c', 'cat'], {
+    input: 'hello',
+    encoding: 'utf8',
+    env: { ...workerEnv, FAKE_GUARD_REPLY: '{}' },
+    timeout: 2000,
+  });
+  assert.equal(allowed.status, 0);
+  assert.equal(allowed.stdout, 'hello');
+});

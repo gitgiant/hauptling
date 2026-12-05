@@ -9,7 +9,7 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { openDb } from '../src/db.mjs';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { brokerHandler } from '../src/server.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
@@ -372,6 +372,11 @@ test('cheap prefer: a tier-2 implementer gets a tier-1 reviewer', async () => {
 
 test('balanced prefer: a tier-2 implementer gets a tier-2 reviewer', async () => {
   assert.deepEqual(await reviewerFor({ model: 'sonnet-5-5' }, { prefer: 'balanced' }), ['codex', 'gpt-6.2-sol'], 'tier 2 implementer → tier 2 when prefer=balanced');
+});
+
+test('reviewer selection skips lower vendor caps and clamps when every cap is lower', async () => {
+  const caps = { claude: 'cheap', codex: 'cheap', agy: 'balanced' };
+  assert.deepEqual(await reviewerFor({ model: 'opus-5-5' }, { vendorPrefer: caps }), ['agy', 'claude-sonnet-5-5-medium']);
 });
 
 test('prefer cap: no reviewer exceeds the prefer tier', async () => {

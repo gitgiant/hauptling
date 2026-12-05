@@ -11,6 +11,7 @@ import { mkdtempSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import * as A from '../src/agents.mjs';
 import { git, settle, tempClones } from './clone-fixture.mjs';
+import { runHook } from '../bin/hauptling.mjs';
 
 /** Fake worker host: records commands; git in the workers' clones is real (test/clone-fixture.mjs). */
 function fakeHost() {
@@ -36,7 +37,10 @@ function fakeHost() {
     attachArgv: (u, s) => ['wsl.exe', '-u', u, 'tmux', 'attach', '-t', s],
     // The local repo: its branches are where the workers pushed them (`tip`: the clones' origin), `main` is checked out.
     tip: () => null,
-    async hostGit(repo, args) { return args?.[1]?.startsWith('refs/heads/') ? this.tip(args[1].slice('refs/heads/'.length)) : 'main'; },
+    async hostGit(repo, args) {
+      if (args[0] === 'show' && args[1]?.endsWith(':hauptling.json')) return JSON.stringify({ reportNeedsTest: false });
+      return args[1]?.startsWith('refs/heads/') ? this.tip(args[1].slice('refs/heads/'.length)) : 'main';
+    },
   };
 }
 
@@ -949,7 +953,8 @@ test('delegator merge settings: default gated; gate off merges at once; toggling
 
   // Local repo, gate off: merges like `hauptling merge`.
   ctx = setup();
-  ctx.host.hostGit = async (repo, args) => (args[0] === 'status' ? '' : args[1]?.startsWith('refs/heads/') ? ctx.clones.tip(args[1].slice('refs/heads/'.length)) : 'main');
+  const localGit = ctx.host.hostGit.bind(ctx.host);
+  ctx.host.hostGit = async (repo, args) => args[0] === 'status' ? '' : localGit(repo, args);
   const { id: d3 } = await ctx.core.call('delegator.start', { repo: '/tmp/demo', gate: false });
   const a3 = await spawnReport(ctx, d3);
   assert.equal(state(ctx.db, a3), 'merged');
@@ -1318,6 +1323,61 @@ test('report --status done allows when a test ran at the current head', async ()
   // Now report should succeed
   const result = await core.call('report', { text: 'done' }, who);
   assert.ok(result.sha);
+});
+
+test('report counts a completed focused shell run at its starting commit', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ test: ['node', '--test', '{selector}', '--test-reporter-destination={junit}'] });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'codex', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  const call = (name, args) => core.call(name, args, who);
+  const shell = (event, command, toolUseId = '41') => runHook('guard', event,
+    { command, tool_use_id: toolUseId }, call, { cwd: agent.dir });
+  const report = () => call('report', { text: 'done' });
+
+  const first = clones.commit(agent, { 'src/util.mjs': 'first version\n' });
+  const refusal = /Run a focused test of the changed code, or use `hauptling test request --selector <test files>`/;
+  await assert.rejects(report(), refusal);
+  db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, timeout_s, round, purpose, state, created_at)
+    VALUES ('gate-only', ?, 'hauptling', 'gitgiant/demo', ?, 600, 1, 'gate', 'done', datetime('now'))`).run(id, first);
+  await assert.rejects(report(), refusal);
+  assert.match((await shell('GuardCommand', 'node --test')).block, /full test suite/);
+  await shell('GuardResult');
+  await assert.rejects(report(), refusal);
+  assert.deepEqual(await shell('GuardCommand', 'node --test test/util.test.mjs'), { trackTest: true });
+  await assert.rejects(report(), refusal);
+  const second = clones.commit(agent, { 'src/util.mjs': 'second version\n' });
+  await shell('GuardResult');
+  assert.deepEqual(db.prepare('SELECT sha FROM focused_test_runs WHERE agent = ?').all(id).map(r => r.sha), [first]);
+  await assert.rejects(report(), refusal);
+  assert.deepEqual(await shell('GuardCommand', 'node --test test/util.test.mjs | tail -n 8', '42'), { trackTest: true });
+  await shell('GuardResult', undefined, '42');
+  clones.commit(agent, { 'test/util.test.mjs': 'test changes\n' });
+  assert.equal(await clones.clone.lastCodeCommit(agent), second);
+  assert.ok((await report()).sha);
+});
+
+test('report counts a Claude Bash test only after the matching post-use hook', async () => {
+  const { core, db, clones } = setup({ work: () => false });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const sha = clones.commit(agent, { 'src/util.mjs': 'code\n' });
+  const who = core.authenticate(agent.token, 'ADMIN');
+  const bash = (event, id) => runHook('claude', event, {
+    hook_event_name: event, session_id: 'session', tool_use_id: id, tool_name: 'Bash',
+    tool_input: { command: 'node --test test/util.test.mjs' }, cwd: agent.dir,
+  }, (name, args) => core.call(name, args, who));
+  const runs = () => db.prepare('SELECT sha FROM focused_test_runs WHERE agent = ?').all(id).map(r => r.sha);
+  await bash('PreToolUse', 'test-call');
+  await bash('PostToolUse', 'different-call');
+  assert.deepEqual(runs(), []);
+  await bash('PostToolUseFailure', 'test-call');
+  assert.deepEqual(runs(), [sha]);
 });
 
 test('report --status done allows a test at the last code commit after a docs-only commit', async () => {

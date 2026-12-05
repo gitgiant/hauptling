@@ -9,6 +9,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, rmSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isTest } from './affected.mjs';
 import { extractConflictHunks } from './rebasebrief.mjs';
 
 /**
@@ -29,6 +30,8 @@ import { extractConflictHunks } from './rebasebrief.mjs';
 export const changeRange = (a) => (a.stack_base ? `${a.stack_base.slice(0, 12)}..HEAD` : `origin/${a.base}...HEAD`);
 
 const lines = (s) => s.split('\n').filter(Boolean);
+const paths = (s) => s.split('\0').filter(Boolean);
+export const isReportCode = (f) => !/\.md$/i.test(f) && !/^docs\//i.test(f) && !/^(?:tests?|__tests__)\//.test(f) && !isTest(f);
 const IDENTITY = ['-c', 'user.name=hauptling', '-c', 'user.email=hauptling@localhost'];
 
 /** @param {CloneAdapter} io */
@@ -210,12 +213,16 @@ export function createClone(io) {
     async files(a, range = changeRange(a), paths = []) {
       return lines(await git(a, ['diff', '--name-only', range, '--', ...paths]));
     },
-    /** The newest commit in `range` that changed code (anything but Markdown or docs/). */
+    /** Code paths changed in the report, including the source of any rename. */
+    async reportCodeFiles(a, range = changeRange(a)) {
+      return paths(await git(a, ['diff', '--name-only', '--no-renames', '-z', range], { raw: true })).filter(isReportCode);
+    },
+    /** The newest commit in `range` that changed a report code path. */
     async lastCodeCommit(a, range = changeRange(a)) {
       const commits = lines(await git(a, ['rev-list', range.replace('...', '..')]));
       for (const sha of commits) {
-        const files = lines(await git(a, ['diff-tree', '--no-commit-id', '--name-only', '-r', sha]));
-        if (files.some((f) => !/\.md$/i.test(f) && !/^docs\//i.test(f))) return sha;
+        const files = paths(await git(a, ['diff-tree', '--root', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z', sha], { raw: true }));
+        if (files.some(isReportCode)) return sha;
       }
       return null;
     },
@@ -272,8 +279,14 @@ export function createClone(io) {
     },
     /** Files that are dirty in the worktree: tracked (modified/staged) and untracked. */
     async dirtyFiles(a) {
-      const lines = (await git(a, ['status', '--porcelain', '--untracked-files=normal'])).split('\n').filter(Boolean);
-      return lines.map(l => l.slice(3));
+      const records = paths(await git(a, ['status', '--porcelain', '-z', '--untracked-files=all'], { raw: true }));
+      const files = [];
+      for (let i = 0; i < records.length; i++) {
+        const entry = records[i];
+        files.push(entry.slice(3));
+        if (/[RC]/.test(entry.slice(0, 2))) files.push(records[++i]);
+      }
+      return files;
     },
     /** Commit `sha` merged into the checked-out branch with a merge commit; a merge that fails is aborted. */
     async mergeCommit(a, sha, message) {

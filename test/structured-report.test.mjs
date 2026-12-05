@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
 import { hauptlingExtension } from '../src/pi/hauptling.mjs';

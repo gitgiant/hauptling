@@ -1,8 +1,8 @@
 /**
  * Gate test selection (PRD "Test audit and a leaner gate", picked 3): a PR's gate runs the test files reachable from
  * its changed files through the static import graph of the repo. The full suite runs instead when the change is
- * listed in the repo's `gateSelect.fullOn` or outside the paths covered by the graph. Markdown-only changes
- * run the tests that mention those files.
+ * listed in the repo's `gateSelect.fullOn` or outside the paths covered by the graph. A changed Markdown file adds
+ * the tests that mention it, whether or not code changed too.
  * Pure over file contents, so the runner (inside the container) and the tests share it.
  */
 import { readdirSync } from 'node:fs';
@@ -102,49 +102,33 @@ export function selectTests({ changed, graph, fullOn = [], read }) {
   for (const f of changed) {
     const broad = fullOn.some(g => (g.endsWith('/') ? f.startsWith(g) : f === g));
     if (broad) return full(`${f} is broad`);
-    if (f.endsWith('.md')) continue; // skip markdown for now
+    if (f.endsWith('.md')) continue; // markdown is not in the graph
     if (!known.has(f)) return full(`${f} is not code the import graph covers`);
     if (!isTest(f) && !graph.importers.get(f)?.size) return full(`${f} is imported by nothing`);
   }
+  // Each changed file adds its own tests: code through the import graph, markdown through the tests that mention it.
+  const tests = new Set();
   const codeFiles = changed.filter(f => !f.endsWith('.md'));
-  if (codeFiles.length) {
-    // Code present: do normal graph traversal; markdown is ignored.
-    const tests = new Set();
-    for (const f of codeFiles) {
-      if (isTest(f)) { tests.add(f); continue; }
-      const seen = new Set([f]), queue = [f];
-      while (queue.length) {
-        for (const i of graph.importers.get(queue.shift()) || []) {
-          if (seen.has(i)) continue;
-          seen.add(i); queue.push(i);
-          if (isTest(i)) tests.add(i);
-        }
+  for (const f of codeFiles) {
+    if (isTest(f)) { tests.add(f); continue; }
+    const seen = new Set([f]), queue = [f];
+    while (queue.length) {
+      for (const i of graph.importers.get(queue.shift()) || []) {
+        if (seen.has(i)) continue;
+        seen.add(i); queue.push(i);
+        if (isTest(i)) tests.add(i);
       }
     }
-    if (tests.size) {
-      const all = graph.files.filter(isTest).length;
-      return { full: false, tests: [...tests].sort(), selected: `gate: ${tests.size} of ${all} files` };
-    }
-    return full('no test imports the change');
   }
-  // Only markdown changed: grep test files for references to this markdown file.
-  const matching = [];
+  // Checked before markdown adds any: a test that reads a document does not cover the code.
+  if (codeFiles.length && !tests.size) return full('no test imports the change');
   for (const f of changed) {
-    if (!f.endsWith('.md')) continue;
-    const base = f.split('/').pop();
-    for (const t of testFiles) {
-      try {
-        const txt = read ? read(t) : '';
-        if (txt.includes(f) || txt.includes(base)) matching.push(t);
-      } catch { /* unreadable */ }
-    }
+    if (!f.endsWith('.md') || !read) continue;
+    for (const t of testFiles) if (testsMention(f, [t], read)) tests.add(t);
   }
-  if (matching.length) {
-    return { full: false, tests: [...new Set(matching)].sort(), selected: `gate: ${matching.length} of ${testFiles.length} files` };
-  }
-  // No test mentions any markdown file — empty selection, gate passes without running.
-  const all = graph.files.filter(isTest).length;
-  return { full: false, tests: [], selected: `gate: 0 of ${all} files — no test mentions the markdown file` };
+  // Empty only for markdown no test mentions: the gate passes without running.
+  const why = tests.size ? '' : ' — no test mentions the markdown file';
+  return { full: false, tests: [...tests].sort(), selected: `gate: ${tests.size} of ${testFiles.length} files${why}` };
 }
 
 /**

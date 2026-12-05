@@ -1536,10 +1536,16 @@ async function loadUsage() {
     put($('#vendors'), h('label', { class: 'prefer', title: 'Highest model tier new workers may use; the delegator can still pass --allow-tier' }, 'Model preference ', prefer), h('div', { class: 'vendors' }, u.vendors.map(v => {
       const signed = v.slots.filter(s => s.signed_in).length;
       const on = v.enabled !== false, last = on && u.vendors.filter(x => x.enabled !== false).length === 1;
+      const cap = h('select', { 'aria-label': `${v.vendor} model tier cap`, onchange: (e) => {
+        const value = e.target.value;
+        return act('models.prefer', { vendor: v.vendor, ...(value ? { value } : { clear: true }) }, `${v.vendor} cap: ${value || 'global preference'}`);
+      } }, [['', 'Global preference'], ['cheap', 'Cheap (tier 1)'], ['balanced', 'Balanced (tier 2)'], ['best', 'Best (tier 3)']]
+        .map(([value, text]) => h('option', { value, selected: value === (v.vendorPrefer ?? ''), text })));
       return h('section', { class: 'vendor' },
         h('h3', { text: v.vendor }),
         h('div', { class: 'vstate' },
           on ? null : h('span', { class: 'no', text: `Disabled: new workers skip ${v.vendor}` }),
+          h('label', {}, 'Tier cap ', cap),
           h('button', { 'aria-label': `${on ? 'Disable' : 'Enable'} ${v.vendor}`, disabled: last,
             title: last ? 'The last enabled vendor stays on.' : on ? `No new ${v.vendor} workers; running ones and those queued for it by name keep going.` : `New workers may use ${v.vendor} again.`,
             onclick: () => setVendor(v.vendor, !on) }, on ? 'Disable' : 'Enable')),
@@ -1851,7 +1857,9 @@ function renderProposals() {
     const shown = inbox(list, imp.filter);
     put($('#imp-proposals'), shown.length ? shown.map(p => h('li', { class: 'imp-proposal' },
       h('button', { type: 'button', class: 'imp-row', 'aria-expanded': String(imp.open === p.id), onclick: () => { imp.open = imp.open === p.id ? null : p.id; imp.detail = null; renderProposals(); loadImprove(); } },
-        h('b', { title: 'Times seen', text: countLabel(p) }), h('span', { class: `chip imp-state s-${p.state}`, text: p.state }), h('span', { class: 'imp-title', text: p.title })),
+        h('b', { title: 'Times seen', text: countLabel(p) }),
+        h('span', { class: `chip imp-state s-${p.state}`, text: p.state === 'approved' && !p.worker ? 'approved · worker lost' : p.state }),
+        h('span', { class: 'imp-title', text: p.title })),
       imp.open === p.id && imp.detail?.id === p.id ? proposalDetail(h, imp.detail, { act: async (...x) => { await act(...x); loadImprove(); }, open: openAgent }) : null))
       : h('li', { class: 'empty', text: list.length ? 'No proposals in this state.' : 'No proposals yet: they come from judged transcripts.' }));
   });

@@ -120,6 +120,7 @@ test('extractConflictHunks and buildRebaseBrief include hunks, both PR descripti
   });
   assert.match(brief, /# Rebase: Add foo/);
   assert.match(brief, /If `\.hauptling\/decisions\.md` conflicts, merge the independent notes from both sides/);
+  assert.match(brief, /Do not run `git checkout --ours` or `--theirs` on it/);
   assert.match(brief, /Do not choose one whole side or discard either side's intent/);
   assert.match(brief, /Used Map for O\(1\) lookup/);
   assert.match(brief, /PR #41: Refactor app/);
@@ -129,4 +130,27 @@ test('extractConflictHunks and buildRebaseBrief include hunks, both PR descripti
   assert.match(brief, /Include the tested HEAD SHA in your report/);
   assert.match(brief, /### `src\/app\.mjs`/);
   assert.match(brief, /container tests 1 failed/);
+});
+
+test('buildRebaseBrief directs rebasers to inspect marker ranges and use a range patch after exact-text mismatch', () => {
+  const brief = buildRebaseBrief({
+    impl: { id: 'local_qwen_abc12', title: 'Fix widget', branch: 'hl/local_qwen_abc12', base: 'main' },
+    conflicts: [{ file: 'src/app.mjs', hunks: '@@ lines 1-5 @@\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work' }],
+  });
+  assert.match(brief, /After the first exact-text edit mismatch on a conflict hunk, stop retrying whitespace-sensitive replacements/);
+  assert.match(brief, /inspect the actual conflict marker line numbers/);
+  assert.match(brief, /apply a line-range patch anchored to those marker lines/);
+  assert.match(brief, /check the resolved hunk and any remaining markers before continuing/);
+});
+
+test('buildRebaseBrief makes rebasers pick test suites from the final base-to-HEAD changed paths, including changed test files', () => {
+  const brief = buildRebaseBrief({
+    impl: { id: 'local_qwen_abc12', title: 'Fix widget', branch: 'hl/local_qwen_abc12', base: 'main' },
+    conflicts: [{ file: 'src/app.mjs', hunks: '@@ lines 1-5 @@\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work' }],
+  });
+  assert.match(brief, /git diff --name-only origin\/main\.\.\.HEAD/);
+  assert.match(brief, /not just the files that conflicted or the tests you saw first/);
+  assert.match(brief, /Before choosing tests, list every path the branch changes/);
+  assert.match(brief, /include every changed test file in the run/);
+  assert.match(brief, /`report` pushes the branch, so do not push separately/);
 });

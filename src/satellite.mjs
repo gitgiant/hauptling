@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { kvDel, kvGet, kvSet } from './db.mjs';
+import { safeJsonStringify } from './event-data.mjs';
 import { home, now } from './util.mjs';
 
 /*
@@ -128,7 +129,7 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
   /** Queues an event for the hub; sent at once when linked, else on reconnect. */
   function queue(agent, kind, text, at = now(), data = null) {
     // data: the event's typed fields (PRD "Software Factory" part 3), JSON, for the hub's rules engine.
-    const { lastInsertRowid } = db.prepare('INSERT INTO outbox (agent, kind, text, at, data) VALUES (?, ?, ?, ?, ?)').run(agent ?? null, kind, String(text).slice(0, MIRROR_KINDS.has(kind) ? MIRROR_MAX : 600), at, data == null ? null : JSON.stringify(data).slice(0, 4000));
+    const { lastInsertRowid } = db.prepare('INSERT INTO outbox (agent, kind, text, at, data) VALUES (?, ?, ?, ?, ?)').run(agent ?? null, kind, String(text).slice(0, MIRROR_KINDS.has(kind) ? MIRROR_MAX : 600), at, safeJsonStringify(data));
     if (connected) flush().catch(e => log(`satellite: sending events failed: ${e.message}`));
     return Number(lastInsertRowid);
   }

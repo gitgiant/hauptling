@@ -1,10 +1,36 @@
 {
-  "install": ["npm", "ci", "--no-audit", "--no-fund"],
-  "test": ["node", "--test", "--test-concurrency=8", "--test-reporter=junit", "--test-reporter-destination={junit}", "--test-reporter=spec", "--test-reporter-destination=stdout", "{selector}"],
+  "install": [
+    "npm",
+    "ci",
+    "--no-audit",
+    "--no-fund"
+  ],
+  "test": [
+    "node",
+    "--test",
+    "--test-concurrency=8",
+    "--test-reporter=junit",
+    "--test-reporter-destination={junit}",
+    "--test-reporter=spec",
+    "--test-reporter-destination=stdout",
+    "{selector}"
+  ],
   "junit": "{junit}",
-  "host": ["npm", "run", "test:mod", "--", "--strict"],
+  "host": [
+    "npm",
+    "run",
+    "test:mod",
+    "--",
+    "--strict"
+  ],
   "gateSelect": {
-    "roots": ["src", "bin", "web", "scripts", "test"],
+    "roots": [
+      "src",
+      "bin",
+      "web",
+      "scripts",
+      "test"
+    ],
     "fullOn": [
       "src/core.mjs",
       "src/db.mjs",

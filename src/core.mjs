@@ -5,17 +5,17 @@ import { recordMessageSize, messageSizeStats, setMessageFlags } from './message-
 import * as A from './agents.mjs';
 import { createRoleTracker, endpointLoadOn, ROLE_PINS } from './host-roles.mjs';
 import { deriveTaskActivity } from './task-activity.mjs';
-import { changeRange, createClone, hostAdapter, repoAdapter } from './clone.mjs';
+import { changeRange, createClone, hostAdapter, isReportCode, repoAdapter } from './clone.mjs';
 import { baseFailureNote, createLanding, mergeTargets } from './landing.mjs';
 import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
-import { checkTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, isDisabled, launchArgv, loadModels, localFits, maxTier, pick, preferOf, setPrefer, setVendorEnabled, shortModel, shownEffort, tierName, vendorsAfter } from './models.mjs';
+import { checkTier, clampVendorTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, hasVendorPrefer, isDisabled, launchArgv, loadModels, localFits, maxTier, pick, preferOf, setPrefer, setVendorEnabled, setVendorPrefer, shortModel, shownEffort, tierName, vendorPreferOf, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DIGEST_MAX, parseLedger } from './flow.mjs';
 import { normalizeUsage, scrub, spendLine, reportSpendLine, spendMark, statusText, windowSnapshot, accumulate, outOfCredit, signedOut, reportedCost, poolOf, windowPool, windowLabel, poolLabel, THIRD_PARTY } from './usage.mjs';
 import { detectAgyPlan, difficultyTier, findUnusedHeadroom, formatCountdown, formatResetWait, formatScores, formatUseIt, hardListOf, modelForVendor, neededTier, rankVendors, reserveFor, resetClock as clock, scorePool } from './balance.mjs';
@@ -41,6 +41,7 @@ import * as candidates from './candidates.mjs';
 import { decide } from './decide.mjs';
 import { brokerAsk, calibrate, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
+import { safeJsonStringify } from './event-data.mjs';
 import { buildRebaseBrief, resolveConflictText } from './rebasebrief.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, REVIEW_SEVERITIES, diffBlock } from './reviewbrief.mjs';
@@ -220,43 +221,6 @@ export const isQuietEvent = (kind, text) => (QUIET_KINDS.has(kind) && !(kind ===
 /** Quiet events are delivered after this long at the latest. */
 export const QUIET_HOLD_MS = 30 * 60e3;
 const HANDOFF_PCT = 85;
-const EVENT_DATA_MAX = 4000;
-/** Safely serialize event data to ≤ `limit` bytes, always producing valid JSON.
- * Shortens long strings (truncating and appending `…[cut N chars]`) and arrays (keeping first N items, appending `[+M more]`).
- * Falls back to `{ truncated: true }` if the structure itself exceeds the limit. */
-function safeJsonStringify(obj, limit = EVENT_DATA_MAX) {
-  if (obj == null) return null;
-  const raw = JSON.stringify(obj);
-  if (raw.length <= limit) return raw;
-  /** Recursively truncate values into a structure that JSON.stringify can handle. */
-  function truncate(val) {
-    if (typeof val === 'string') return val.length > 100 ? val.slice(0, 90) + `…[cut ${val.length - 90} chars]` : val;
-    if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return val;
-    if (typeof val === 'symbol' || typeof val === 'function') return undefined;
-    if (val instanceof Date) return val.toISOString();
-    if (val === null) return null;
-    if (Array.isArray(val)) {
-      if (val.length <= 10) return val.map(truncate);
-      const head = val.slice(0, 10).map(truncate);
-      return { items: head, more: val.length - 10 };
-    }
-    if (typeof val === 'object') {
-      const result = {};
-      let dropped = 0;
-      for (const k of Object.keys(val)) {
-        const v = truncate(val[k]);
-        if (v === undefined) dropped++;
-        else result[k] = v;
-      }
-      if (dropped > 0) result._dropped = dropped;
-      return result;
-    }
-    return undefined;
-  }
-  const truncated = truncate(obj);
-  const result = JSON.stringify(truncated);
-  return result.length > limit ? JSON.stringify({ truncated: true }) : result;
-}
 /** A local (pi) worker is escalated past `localTurns` (settings) turns in a round, or after its gate failed this many rounds (distinct heads), or it was lost (`[exited]`) this often. */
 const LOCAL_GATE_ROUNDS = 3;
 const LOCAL_LOST = 2;
@@ -302,7 +266,7 @@ export function createEmitter() {
   return run;
 }
 
-export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, hostStats = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random }) {
+export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendorPreference = setVendorPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, hostStats = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random }) {
   const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
   const later = (what, fn) => Promise.resolve().then(fn).catch(e => log(`${what}: ${e.message}`));
   const changing = new Set();
@@ -477,7 +441,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   eventPipe.react('insert', (ev) => {
     if (ev.delegator === judge.DELEGATOR) ev.quiet = true; // the self-improvement loop's workers: for the dashboard, no CLI to wake
     const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(ev.delegator, ev.agent, ev.kind, ev.line.slice(0, ev.kind === 'failure-digest' ? 1200 : 600), ev.at, ev.quiet ? 1 : 0, ev.data == null ? null : safeJsonStringify(ev.data));
+      .run(ev.delegator, ev.agent, ev.kind, ev.line.slice(0, ev.kind === 'failure-digest' ? 1200 : 600), ev.at, ev.quiet ? 1 : 0, safeJsonStringify(ev.data));
     ev.id = Number(ins.lastInsertRowid);
   });
   eventPipe.react('wake-log', (ev) => {
@@ -1051,6 +1015,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const wantHost = checkHost(pin, repo);
     checkHost(wantHost ?? drow.host, repo);
     const cfg = models();
+    const vendorCaps = hasVendorPrefer(cfg);
+    const explicitPair = Boolean(vendor && model);
     if (vendor && !isWorkerVendor(vendor)) throw new Error(`Vendor must be claude, codex, agy or local, got "${vendor}"`);
     refuseDisabled(cfg, vendor, model);
     if (testWriter) refuseDisabled(cfg, testWriter.vendor, testWriter.model);
@@ -1059,9 +1025,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       refuseDisabled(cfg, reviewVendor, reviewModel);
       const rv = reviewVendor || impliedVendor(cfg, reviewModel);
       if (!rv) throw new Error(`No vendor has model ${reviewModel}`);
-      if (reviewModel) findModel(cfg, rv, reviewModel);
+      if (reviewModel) {
+        const entry = findModel(cfg, rv, reviewModel);
+        if (vendorCaps) checkTier(cfg, rv, entry, allowTier);
+      }
     }
-    const reviewWith = reviewVendor || reviewModel ? JSON.stringify({ vendor: reviewVendor || null, model: reviewModel || null }) : null;
+    const reviewWith = reviewVendor || reviewModel ? JSON.stringify({ vendor: reviewVendor || null, model: reviewModel || null, ...(allowTier ? { allowTier } : {}) }) : null;
     const explicitVendor = Boolean(vendor || model);
     vendor ||= model && impliedVendor(cfg, model);
     const where = wantHost ?? drow.host;
@@ -1072,6 +1041,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const fitOff = fits ? {} : { localFit: false };
     const localOpt = (taskDifficulty = difficulty, uncapped = allowTier) => allowLocal && fits
       ? localCandidate({ queued: true, difficulty: taskDifficulty, maxTier: uncapped ? Infinity : maxTier(cfg) }) : null;
+    const placePick = (picked, taskDifficulty = difficulty, uncapped = allowTier) => {
+      const queued = picked.queued ? localQueueModel(taskDifficulty, uncapped) : null;
+      return placementModel(cfg, picked.vendor, queued?.model ?? picked.model, queued?.endpoint ?? picked.endpoint);
+    };
     let entry, eff, auto, scores = null, moved = null;
     if (explicitVendor) {
       let endpoint = localHandoff;
@@ -1080,15 +1053,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         endpoint = r.endpoint;
         model = r.model;
       }
-      const pinEntry = checkTier(cfg, vendor, model ? placementModel(cfg, vendor, model, endpoint) : pick(cfg, vendor, mode, difficulty), allowTier);
+      const pinEntry = model ? placementModel(cfg, vendor, model, endpoint) : pick(cfg, vendor, mode, difficulty, allowTier);
+      const rerankModel = vendorCaps && !allowTier && !explicitPair && vendor !== 'local' && model && pinEntry.tier > maxTier(cfg, vendor);
+      if (!rerankModel) checkTier(cfg, vendor, pinEntry, allowTier);
       // Validate requested effort against the pinned vendor before balancing (e.g. --effort on agy).
-      const pinEff = effortFor(cfg, vendor, pinEntry, effort);
-      // A move picks the model for the difficulty's tier, not the pin's: a tier-3 pin moved to agy for normal work is neon-medium.
-      const moveTier = difficultyTier(cfg, { difficulty, allowTier: Boolean(allowTier) }) ?? pinEntry.tier;
+      const pinEff = rerankModel ? null : effortFor(cfg, vendor, pinEntry, effort);
+      // With vendor caps, an explicit model supplies the task tier. Other moves use the difficulty rule.
+      const moveTier = (vendorCaps && model ? pinEntry.tier : difficultyTier(cfg, { difficulty, allowTier: Boolean(allowTier) })) ?? pinEntry.tier;
       const res = rankVendors(balanceOpts({
         cfg,
         resetSoonMin,
-        pin: { vendor, model: pinEntry.id, tier: pinEntry.tier },
+        pin: rerankModel ? null : { vendor, model: pinEntry.id, tier: pinEntry.tier },
         forceVendor: Boolean(forceVendor),
         tier: moveTier,
         hard: difficulty === 'hard' || moveTier >= 3,
@@ -1099,13 +1074,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         local: localOpt(),
       }));
       scores = res.scoresText || null;
-      if (res.moved) {
-        vendor = res.chosen.vendor;
-        entry = placementModel(cfg, vendor, res.chosen.model, res.chosen.endpoint);
+      if (res.moved || rerankModel) {
+        const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
+        if (!picked) throw new Error('No enabled vendor has a matching model');
+        vendor = picked.vendor;
+        entry = placePick(picked);
         eff = effortForMoved(cfg, vendor, entry, effort);
-        moved = res.moved.reason;
+        moved = res.moved?.reason ?? null;
         if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
-        auto = JSON.stringify({ ...fitOff, mode, difficulty, tier: moveTier, allowTier: Boolean(allowTier), effort: effort ?? null, pinned: true, pinVendor: res.moved.from.vendor, pinModel: res.moved.from.model });
+        auto = JSON.stringify({ ...fitOff, mode, difficulty, tier: moveTier, allowTier: Boolean(allowTier), effort: effort ?? null, ...(res.moved ? { pinned: true, pinVendor: res.moved.from.vendor, pinModel: res.moved.from.model } : {}) });
       } else {
         entry = pinEntry;
         eff = pinEff;
@@ -1130,9 +1107,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
       if (!picked) throw new Error('No enabled vendor has a matching model');
       // `local` preference, every local worker busy: the task queues for the local model it will start on.
-      const queuedModel = picked.queued ? localQueueModel(difficulty, allowTier) : null;
       vendor = picked.vendor;
-      entry = checkTier(cfg, vendor, queuedModel ? placementModel(cfg, 'local', queuedModel.model, queuedModel.endpoint) : placementModel(cfg, vendor, picked.model, picked.endpoint), allowTier);
+      entry = checkTier(cfg, vendor, placePick(picked), allowTier);
       eff = effortForMoved(cfg, vendor, entry, effort);
       if (vendor !== 'local') kvSet(db, 'rr_vendor', vendor);
       auto = JSON.stringify({ ...fitOff, mode, difficulty, tier: wantTier, allowTier: Boolean(allowTier), effort: effort ?? null });
@@ -1162,40 +1138,45 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const twExplicit = Boolean(testWriter.vendor || testWriter.model);
       let twVendor = testWriter.vendor || (testWriter.model && impliedVendor(cfg, testWriter.model));
       let twEntry, twAuto, twScores = null, twMoved = null;
+      const twAllowTier = !vendorCaps || allowTier;
       if (twExplicit) {
         const chosen = twVendor === 'local' && local ? pinnedLocal(testWriter.model, 'easy', true, cfg) : null;
         const model = chosen?.model || testWriter.model;
         const pinTw = model ? placementModel(cfg, twVendor, model, chosen?.endpoint) : pick(cfg, twVendor, 'cheapest');
+        const rerankTw = !twAllowTier && twVendor !== 'local' && pinTw.tier > maxTier(cfg, twVendor);
         const twRes = rankVendors(balanceOpts({
           cfg,
           resetSoonMin,
-          pin: { vendor: twVendor, model: pinTw.id, tier: pinTw.tier },
+          pin: rerankTw ? null : { vendor: twVendor, model: pinTw.id, tier: pinTw.tier },
           forceVendor: Boolean(forceVendor),
           tier: pinTw.tier,
           hard: pinTw.tier >= 3,
           mode: 'cheapest',
-          allowTier: true,
+          allowTier: twAllowTier,
           local: localOpt('easy', true),
         }));
         twScores = twRes.scoresText || null;
-        if (twRes.moved) {
-          twVendor = twRes.chosen.vendor;
-          twEntry = placementModel(cfg, twVendor, twRes.chosen.model, twRes.chosen.endpoint);
-          twMoved = twRes.moved.reason;
+        if (twRes.moved || rerankTw) {
+          const picked = twRes.chosen || twRes.ranked.find(c => !c.refused) || twRes.ranked[0];
+          if (!picked) throw new Error('No enabled vendor has a matching test-writer model');
+          twVendor = picked.vendor;
+          twEntry = placePick(picked, 'easy', true);
+          twMoved = twRes.moved?.reason ?? null;
           if (twVendor !== 'local') kvSet(db, 'rr_vendor', twVendor);
-          twAuto = JSON.stringify({ ...fitOff, mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twRes.moved.from.vendor, pinModel: twRes.moved.from.model });
+          twAuto = JSON.stringify({ ...fitOff, mode: 'cheapest', tier: pinTw.tier, allowTier: twAllowTier, ...(twRes.moved ? { pinned: true, pinVendor: twRes.moved.from.vendor, pinModel: twRes.moved.from.model } : {}) });
         } else {
           twEntry = pinTw;
-          twAuto = forceVendor || twVendor === 'local' ? null : JSON.stringify({ ...fitOff, mode: 'cheapest', tier: pinTw.tier, allowTier: true, pinned: true, pinVendor: twVendor, pinModel: pinTw.id });
+          twAuto = forceVendor || twVendor === 'local' ? null : JSON.stringify({ ...fitOff, mode: 'cheapest', tier: pinTw.tier, allowTier: twAllowTier, pinned: true, pinVendor: twVendor, pinModel: pinTw.id });
         }
       } else {
-        const twRes = rankVendors(balanceOpts({ cfg, resetSoonMin, tier: 1, hard: false, mode: 'cheapest', allowTier: true, local: localOpt('easy', true) }));
+        const twRes = rankVendors(balanceOpts({ cfg, resetSoonMin, tier: 1, hard: false, mode: 'cheapest', allowTier: twAllowTier, local: localOpt('easy', true) }));
         twScores = twRes.scoresText || null;
         const twPicked = twRes.chosen || twRes.ranked.find(c => !c.refused) || twRes.ranked[0];
+        if (!twPicked) throw new Error('No enabled vendor has a matching test-writer model');
         twVendor = twPicked.vendor;
         twEntry = placementModel(cfg, twVendor, twPicked.model, twPicked.endpoint);
         if (twVendor !== 'local') kvSet(db, 'rr_vendor', twVendor);
-        twAuto = JSON.stringify({ ...fitOff, mode: 'cheapest', tier: 1, allowTier: true });
+        twAuto = JSON.stringify({ ...fitOff, mode: 'cheapest', tier: 1, allowTier: twAllowTier });
       }
       twEndpoint = twEntry.endpoint;
       checkCredit(twVendor, twEntry.id);
@@ -1380,7 +1361,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         }
         await readPlanSlots();
         const difficulty = a.difficulty || 'normal';
-        const paid = JSON.stringify({ paidOnly: true, mode: 'cheapest', tier: 1, difficulty, allowTier: true });
+        const paid = JSON.stringify({ paidOnly: true, mode: 'cheapest', tier: 1, difficulty, allowTier: !hasVendorPrefer(models()) });
         const { chosen } = rankForAgent({ ...a, auto: paid });
         const ready = chosen?.available && !chosen.resetWait;
         vendor = ready ? chosen.vendor : 'local';
@@ -2127,8 +2108,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const o = autoOpts(a);
     if (!o) return null;
     const m = models();
-    const tier = o.tier ?? neededTier(m, { mode: o.mode, difficulty: o.difficulty, allowTier: Boolean(o.allowTier) });
-    const hard = o.difficulty === 'hard' || (tier != null && tier >= 3);
+    const wantedTier = o.tier ?? neededTier(m, { mode: o.mode, difficulty: o.difficulty, allowTier: Boolean(o.allowTier) });
+    const tier = wantedTier != null && !o.allowTier && hasVendorPrefer(m) ? clampVendorTier(m, wantedTier) : wantedTier;
+    const hard = o.difficulty === 'hard' || (wantedTier != null && wantedTier >= 3);
     return modelForVendor(m, vendor, { tier, hard, hardList: hardListOf(cfg()), mode: o.mode, allowTier: Boolean(o.allowTier) })?.id ?? null;
   };
   /** No allowed vendor (that can start at all) has headroom, for `a`'s options if given. */
@@ -2381,7 +2363,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const branch = !a.unpark && a.branch === `hl/${old}` ? `hl/${id}` : a.branch;
     db.prepare('UPDATE agents SET id = ?, branch = ?, updated_at = ? WHERE id = ?').run(id, branch, now(), old);
     db.prepare('UPDATE identities SET identity = ?, family = ?, model = ? WHERE identity = ?').run(id, a.vendor, sanitizeModel(a.model), old);
-    for (const [table, column] of [['agents', 'depends_on'], ['agents', 'reviewer'], ['reviews', 'agent'], ['reviews', 'reviewer'], ['status', 'identity'], ['mail', 'recipient'], ['mail', 'sender'], ['events', 'agent'], ['asks', 'agent'], ['tests', 'agent'], ['tests', 'requester'], ['aliases', 'new']]) {
+    for (const [table, column] of [['agents', 'depends_on'], ['agents', 'reviewer'], ['reviews', 'agent'], ['reviews', 'reviewer'], ['status', 'identity'], ['mail', 'recipient'], ['mail', 'sender'], ['events', 'agent'], ['asks', 'agent'], ['tests', 'agent'], ['tests', 'requester'], ['aliases', 'new'], ['proposals', 'worker']]) {
       db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`).run(id, old);
     }
     // start_from names a branch.
@@ -2964,6 +2946,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         return {
           vendor,
           enabled,
+          vendorPrefer: vendorPreferOf(m, vendor),
           plan,
           billing,
           reserve,
@@ -4012,7 +3995,26 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   // ---------- worker calls ----------
-  async function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool, guardRule, guardReason }) {
+  const pendingFocusedTests = new Map();
+  async function trackFocusedTest(a, { vendor, event, sessionId, toolUseId, testStart, cwd }) {
+    if (a.role !== 'impl' || !a.dir || typeof toolUseId !== 'string' || !toolUseId) return false;
+    const key = JSON.stringify([a.id, vendor, sessionId, toolUseId]);
+    const sha = pendingFocusedTests.get(key);
+    pendingFocusedTests.delete(key);
+    if (['GuardResult', 'PostToolUse', 'PostToolUseFailure'].includes(event) && sha) {
+      db.prepare('INSERT OR IGNORE INTO focused_test_runs (agent, sha) VALUES (?, ?)').run(a.id, sha);
+    }
+    if (!testStart || !['GuardCommand', 'PreToolUse'].includes(event) || typeof cwd !== 'string') return false;
+    const from = resolve(cwd);
+    if (![a.dir, '/work'].some(root => from === root || from.startsWith(`${root}/`))) return false;
+    const head = await clone.head(a).catch(() => null);
+    if (!head) return false;
+    if (pendingFocusedTests.size >= 1024) pendingFocusedTests.delete(pendingFocusedTests.keys().next().value);
+    pendingFocusedTests.set(key, head);
+    return true;
+  }
+
+  async function hook(who, { vendor, event, sessionId, model, cwd, tmux, tool, guardRule, guardReason, toolUseId, testStart }) {
     let identity;
     if (who.agent) {
       identity = who.agent;
@@ -4025,7 +4027,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         update(identity, { usage: JSON.stringify(usage) });
         return { block: guardReason || `Refused by ${guardRule} guard.` };
       }
-      if (vendor === 'guard') return {};
+      const trackTest = toolUseId && await trackFocusedTest(a, { vendor, event, sessionId, toolUseId, testStart, cwd });
+      if (vendor === 'guard' || event === 'PostToolUseFailure') return trackTest ? { trackTest } : {};
       if (A.paused(a)) return {};
       const comp = compacting.get(identity);
       if (comp && event === 'SessionStart') comp.sessionStartedAt = Date.now();
@@ -4173,19 +4176,19 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (a.role === 'impl' && fields.status === 'done') {
       const optOut = await baseConfig(a.repo, a.base).then(c => c?.reportNeedsTest === false);
       if (!optOut) {
-        const changed = await clone.files(a).catch(() => []);
+        const changed = await clone.reportCodeFiles(a).catch(() => []);
         // Also check uncommitted (dirty) worktree files — clone.files is committed-only.
         const dirty = await clone.dirtyFiles(a).catch(() => []);
-        const allFiles = [...new Set([...changed, ...dirty])];
-        const codeFiles = allFiles.filter(f => !/\.md$/.test(f) && !/^docs\//i.test(f));
+        const dirtyCode = dirty.filter(isReportCode);
+        const codeFiles = [...new Set([...changed, ...dirtyCode])];
         if (codeFiles.length) {
           const [head, lastCodeCommit] = await Promise.all([
             clone.head(a).catch(() => null),
             clone.lastCodeCommit(a).catch(() => null),
           ]);
-          const hasDirtyCode = dirty.some((f) => !/\.md$/i.test(f) && !/^docs\//i.test(f));
-          const candidates = head && lastCodeCommit && !hasDirtyCode
-            ? db.prepare(`SELECT sha FROM tests WHERE agent = ? AND state = 'done'`).all(a.id)
+          const candidates = head && lastCodeCommit && !dirtyCode.length
+            ? db.prepare(`SELECT sha FROM focused_test_runs WHERE agent = ?
+                UNION SELECT sha FROM tests WHERE agent = ? AND requester = agent AND purpose = 'agent' AND state = 'done'`).all(a.id, a.id)
             : [];
           let testRow = false;
           for (const { sha } of candidates) {
@@ -4195,8 +4198,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
             }
           }
           if (!testRow) {
-            const cmd = await repoConfig(a).then(c => Array.isArray(c?.test) ? c.test.join(' ') : 'npm test');
-            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. Run \`${cmd}\` (or equivalent) and report again.`);
+            const focused = dirtyCode.length ? 'Commit the code changes, then run a focused test of the changed code' : 'Run a focused test of the changed code';
+            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. ${focused}, or use \`hauptling test request --selector <test files>\`. Report again after the test runs.`);
           }
         }
       }
@@ -5368,7 +5371,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   async function spawnRebaser(a, { conflicts = [], gateFailure = null } = {}) {
     const cfg = models();
     const localOpt = localCandidate({ queued: true, difficulty: 'easy' });
-    const res = rankVendors(balanceOpts({ cfg, resetSoonMin: resetSoonMinutes(), tier: 1, hard: false, mode: 'cheapest', allowTier: true, local: localOpt }));
+    const res = rankVendors(balanceOpts({ cfg, resetSoonMin: resetSoonMinutes(), tier: 1, hard: false, mode: 'cheapest', allowTier: !hasVendorPrefer(cfg), local: localOpt }));
     const picked = res.chosen || res.ranked.find(c => !c.refused) || res.ranked[0];
     if (!picked) return null;
     const vendor = picked.vendor;
@@ -5401,7 +5404,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const brief = buildRebaseBrief({ impl: a, conflicts, ownPr, basePrs, testCfg, gateFailure });
     const id = `${vendor}_${sanitizeModel(entry.id)}_${hex(3).slice(0, 5)}`;
     const front = db.prepare('SELECT COALESCE(MIN(priority), 1) - 1 n FROM agents WHERE delegator = ?').get(a.delegator).n;
-    const auto = vendor === 'local' ? null : JSON.stringify({ mode: 'cheapest', tier: 1, allowTier: true });
+    const auto = vendor === 'local' ? null : JSON.stringify({ mode: 'cheapest', tier: 1, allowTier: !hasVendorPrefer(cfg) });
     agents.create({
       id, delegator: a.delegator, vendor, model: entry.id, repo: a.repo, base: a.base, branch: a.branch,
       brief, title: `Rebase: ${a.title}`.slice(0, 72), role: 'rebaser', depends_on: a.id, start_from: a.branch,
@@ -5998,7 +6001,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       hard,
       mode: opts?.mode || 'rule',
       difficulty: opts?.difficulty || 'normal',
-      allowTier: Boolean(opts?.allowTier ?? true),
+      allowTier: Boolean(opts?.allowTier ?? !hasVendorPrefer(cfg)),
       effort: opts?.effort ?? null,
       only: room.room,
       exclude: [a.vendor],
@@ -6371,7 +6374,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
 
   function rankLocalReview(cfg, opts = {}) {
-    return rankVendors(balanceOpts({ cfg, ...localReviewOpts, review: true, waitForReserve: true, ...opts }));
+    return rankVendors(balanceOpts({ cfg, ...localReviewOpts, allowTier: !hasVendorPrefer(cfg), review: true, waitForReserve: true, ...opts }));
   }
 
   function rankReturningReviewer(cfg, a, room, ignoreFit = false) {
@@ -6469,11 +6472,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
     const own = cfg.vendors[a.vendor]?.models || [];
     const floor = preferOf(cfg) === 'cheap' ? 1 : 2;
-    const cap = maxTier(cfg);
+    const vendorCaps = hasVendorPrefer(cfg);
     const implTier = own.find(m => m.id === a.model)?.tier ?? 0;
-    const tier = Math.min(cap, Math.max(floor, implTier));
+    const wantedTier = Math.max(floor, implTier);
+    const tier = vendorCaps ? clampVendorTier(cfg, wantedTier) : Math.min(maxTier(cfg), wantedTier);
     const hard = tier >= 3;
-    const fitting = (v) => reviewModels(cfg.vendors[v]?.models || [], tier);
+    const fitting = (v) => {
+      const entries = cfg.vendors[v]?.models || [];
+      return reviewModels(vendorCaps && !want.allowTier ? entries.filter(m => m.tier <= maxTier(cfg, v)) : entries, tier);
+    };
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
     const rank = (exclude) => rankVendors(balanceOpts({
       cfg, tier, hard, exclude, review: true, exactTier: false,
@@ -6488,12 +6495,19 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (!vendor) throw new Error(`No vendor has model ${want.model}`);
       const entry = want.model ? findModel(cfg, vendor, want.model) : withRoom(vendor) || fitting(vendor)[0];
       if (!entry) throw new Error(`No models for ${vendor}`);
-      return { vendor, entry };
+      if (!vendorCaps || want.allowTier || entry.tier <= maxTier(cfg, vendor)) return { vendor, entry };
     }
     const other = rank([a.vendor]);
     if (other) return { vendor: other.vendor, entry: findModel(cfg, other.vendor, other.model) };
+    if (vendorCaps) {
+      const all = rankVendors(balanceOpts({ cfg, tier, hard, review: true, exactTier: false, tieOrder: [a.vendor, ...vendorsAfter(cfg, a.vendor)] }));
+      const pick = all.chosen || all.ranked[0];
+      if (!pick) throw new Error('No enabled vendor has a matching reviewer model');
+      return { vendor: pick.vendor, entry: pick.entry };
+    }
     // Never above the prefer cap: same vendor first, then any other enabled vendor with a model under it,
     // else the lowest-tier model of this vendor (said in the note).
+    const cap = maxTier(cfg);
     const under = own.filter(m => m.tier <= cap);
     if (!under.length) {
       const alt = Object.keys(cfg.vendors).filter(v => v !== a.vendor && !isDisabled(cfg, v))
@@ -7138,6 +7152,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return judge.DELEGATOR;
   }
   const improveEvent = (text, data = null) => { improveDelegator(); emit(judge.DELEGATOR, null, 'proposal', text, now(), data); };
+  /** Worker models the dashboard can offer within each enabled vendor's tier cap. */
+  function improveModels() {
+    const cfg = models();
+    return [...new Set([...enabledVendors(cfg), 'local'])].filter(v => !isDisabled(cfg, v))
+      .map(vendor => ({ vendor, models: [...new Set(cfg.vendors[vendor].models.filter(m => m.tier <= maxTier(cfg, vendor)).map(m => m.id))] }))
+      .filter(v => v.models.length);
+  }
   /**
    * A measured agent: drawn for judging (flagged, or the random share), then a batch may be due. Then the local
    * triage (`screen`: not for a backfill's old agents), which may queue it too.
@@ -7254,7 +7275,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       return;
     }
     const p = judge.workerEnded(db, id, state);
-    if (p) improveEvent(p.state === 'watching' ? `proposal ${p.id} watching: its fix ${id} merged; ${judge.VERIFY_AFTER} judged agents without a recurrence verify it` : `proposal ${p.id} open again: its fix ${id} ended ${state} without merging`, { proposal: p.id, state: p.state, worker: id });
+    if (!p) return;
+    const message = {
+      watching: `its fix ${id} merged; ${judge.VERIFY_AFTER} judged agents without a recurrence verify it`,
+      approved: `worker lost: ${id} killed before reporting`,
+      open: `its fix ${id} ended ${state} without merging`,
+    };
+    improveEvent(`proposal ${p.id} ${p.state === 'open' ? 'open again' : p.state}: ${message[p.state]}`, { proposal: p.id, state: p.state, worker: id });
   }
   /** `hauptling improve submit FILE` from a Score worker: checked against its batch, stored, the worker closed. */
   async function improveSubmit(who, { scores: sub }) {
@@ -7284,23 +7311,27 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     setTimeout(() => later(`close ${a.id}`, async () => { const cur = agentRow(a.id); if (cur && !A.settled(cur)) await cleanup(cur, 'closed'); }), scoreCloseMs).unref?.();
     return { recorded: r.scores, proposals: r.events, note: 'Accepted. End your turn: you are done.' };
   }
-  /** `hauptling improve approve <p>`: one worker on the proposal's target repo, model by rule from its difficulty. */
-  async function improveApprove({ proposal }) {
-    const before = judge.proposalRow(db, String(proposal))?.state;
-    const p = judge.approve(db, String(proposal));
-    let r;
-    try {
-      const { evidence } = judge.showProposal(db, p.id);
-      const vendors = [...new Set(evidence.map(e => e.vendor)).values()].filter(Boolean);
-      const routing = judge.decisionRoutingBrief(db, p);
-      r = await spawn({ delegator: improveDelegator(), repo: p.target, brief: judge.improveBrief(p, evidence, vendors, routing), title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', allowTier: true });
-    } catch (e) {
-      db.prepare("UPDATE proposals SET state = ?, updated_at = ? WHERE id = ? AND state = 'approved'").run(before, now(), p.id);
-      throw e;
-    }
-    judge.setWorker(db, p.id, r.id);
-    improveEvent(`proposal ${p.id} approved: ${r.id} (${r.vendor} ${r.model}) works on ${p.target}`, { proposal: p.id, state: 'approved', worker: r.id });
-    return { proposal: p.id, worker: r.id, vendor: r.vendor, model: r.model, state: A.shown(r) };
+  /** `hauptling improve approve <p>`: one worker on the target repo, with rule defaults and optional spawn overrides. */
+  async function improveApprove({ proposal, vendor, model, effort }) {
+    const p = judge.showProposal(db, String(proposal));
+    const vendors = [...new Set(p.evidence.map(e => e.vendor))].filter(Boolean);
+    const routing = judge.decisionRoutingBrief(db, p);
+    const opts = await withDifficulty({
+      repo: p.target, brief: judge.improveBrief(p, p.evidence, vendors, routing),
+      title: `Improve: ${p.title}`.slice(0, 72), mode: 'rule', difficulty: p.difficulty, host: 'hub', vendor, model, effort,
+    });
+    await readPlanSlots();
+    const { d, id } = tx(db, () => {
+      judge.approve(db, p.id);
+      const spawned = spawnRows({ ...opts, delegator: improveDelegator() });
+      judge.setWorker(db, p.id, spawned.id);
+      return spawned;
+    });
+    const started = await startQueued(d);
+    const r = agentRow(mail.resolve(db, id));
+    improveEvent(`proposal ${p.id} approved: ${r.id} (${r.vendor} ${r.model}) works on ${p.target}`,
+      { proposal: p.id, state: 'approved', worker: r.id, vendor: r.vendor, model: r.model });
+    return { proposal: p.id, worker: r.id, vendor: r.vendor, model: r.model, state: A.shown(r, { started: started.includes(r.id) }) };
   }
   function improveReject({ proposal }) {
     const p = judge.reject(db, String(proposal));
@@ -7323,7 +7354,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (prior) return ['queued', 'running'].includes(tests.row(prior)?.state);
     const fails = failed.report.failures || [];
     const files = fails.map(f => String(f.loc || '').replace(/:\d+(:\d+)?$/, '')).filter(Boolean);
-    const selector = fails.length && files.length === fails.length && files.every(isRepoRelPath) ? [...new Set(files)].join(' ') : '';
+    // Stored reports cap the failure list, so some failing files may be missing even when every listed file is valid.
+    const allLocated = fails.length > 0 && files.length === fails.length && files.every(isRepoRelPath);
+    const selector = allLocated && fails.length >= failed.report.failed ? [...new Set(files)].join(' ') : '';
     const job = tests.request({ agent: a.id, requester: 'hauptling', sha: failed.report.sha || a.sha, purpose: 'rerun', selector });
     kvSet(db, `rerun-of:${failed.id}`, job.id);
     kvSet(db, `rerun:${job.id}`, failed.id);
@@ -7490,7 +7523,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       rows = take();
     }
     if (!rows.length && !untilEvent) kvSet(db, `wait_timeouts:${d}`, Number(kvGet(db, `wait_timeouts:${d}`) || 0) + 1);
-    return { events: rows.map(r => ({ kind: r.kind, agent: r.agent, text: r.text, at: r.at, ...(r.data ? (() => { try { return { data: JSON.parse(r.data) }; } catch { return {}; } })() : {}) })) };
+    return { events: rows.map(r => ({
+      kind: r.kind, agent: r.agent, text: r.text, at: r.at,
+      ...(r.data === null ? {} : { data: json(r.data, null) }),
+    })) };
   }
 
   /** What `wait` handed this delegator, per event kind: events, bytes as printed, and the wake-ups each kind caused. */
@@ -8576,7 +8612,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // Part B: proposals, the judge's settings and its submissions.
     'improve.list': (a) => judge.listProposals(db, { state: a.state }),
     'improve.proposal': ({ proposal }) => judge.showProposal(db, String(proposal)),
-    'improve.approve': (a) => improveApprove(a),
+    'improve.approve': improveApprove,
+    'improve.models': improveModels,
     'improve.reject': (a) => improveReject(a),
     'improve.set': (a) => { const r = judge.setSettings(db, a); later('score batches', scoreKick); return r; },
     'improve.settings': () => judge.settings(db),
@@ -8612,7 +8649,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     'signin.end': ({ slot, vendor }) => { kvDel(db, `signin:${signinOf(slot, vendor)}:${vendor}`); return { ok: true }; },
     'dashboard.token': ({ rotate = false }) => ({ token: dashToken(db, { rotate }), url: publicUrl }),
     'gpu.pause': tests.gpu.pause, 'gpu.resume': tests.gpu.resume, 'gpu.status': tests.gpu.status, 'test.scale': tests.scale,
-    'models.prefer': ({ value }) => (value ? savePrefer(value) : preferOf(models())),
+    'models.prefer': ({ value, vendor, clear = false }) => {
+      if (clear && (!vendor || value !== undefined)) throw new Error('Use models prefer --vendor V --clear without a value');
+      if (!vendor) return value ? savePrefer(value) : preferOf(models());
+      const cfg = models();
+      if (vendor === 'local' || !Object.hasOwn(cfg.vendors, vendor)) throw new Error(`Unknown paid vendor "${vendor}"`);
+      if (clear || value !== undefined) return saveVendorPreference(vendor, clear ? null : value);
+      return vendorPreferOf(cfg, vendor);
+    },
     'vendor.enable': vendorEnable,
     'slots.get': () => slots(),
     // `src/update.mjs`, just before it restarts the broker (the events are stored, so they outlive it).

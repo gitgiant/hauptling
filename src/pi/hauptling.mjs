@@ -10,9 +10,9 @@ import { StringDecoder } from 'node:string_decoder';
 import { fullTestCommand, fullTestReason } from '../guard.mjs';
 import { askUser, submitReport } from '../worker-actions.mjs';
 import {
-  ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, createReadTracker, createSerialReadTracker,
-  formatReadMany, hookRaw, isTruncatedRead, normalizePath, normalizeRange, parseHookOutput, createTurnBudgetTracker, createTurnCheckpoint, createEarlyTestTracker,
-  unchangedMessage, usagePayload, wrap,
+  ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, conflictEditMismatchNudge, createReadTracker, createSerialReadTracker,
+  formatReadMany, hasConflictMarkerText, hasConflictMarkersInEdit, hookRaw, isEditTextMismatch, isTruncatedRead, normalizePath, normalizeRange,
+  parseHookOutput, createTurnBudgetTracker, createTurnCheckpoint, createEarlyTestTracker, unchangedMessage, usagePayload, wrap,
 } from './worker.mjs';
 
 const BIN = process.env.HAUPTLING_BIN || 'hauptling';
@@ -62,6 +62,44 @@ export async function fileSig(file) {
     if (!st.isFile()) return null;
     return `${st.ino}:${st.mtimeMs}:${st.size}`;
   } catch { return null; }
+}
+
+/** True when `file` is a regular file containing Git conflict marker lines (bounded to `maxBytes`). */
+export async function fileHasConflictMarkers(file, { maxBytes = DEFAULT_SCAN_BYTES, chunkBytes = READ_CHUNK_BYTES } = {}) {
+  let fh = null;
+  try {
+    const st = await fsStat(file);
+    if (!st.isFile() || st.size === 0) return false;
+    const flags = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
+    fh = await fsOpen(file, flags);
+    const fst = await fh.stat();
+    if (!fst.isFile() || fst.size === 0) return false;
+    const limit = Math.min(fst.size, maxBytes);
+    const buf = Buffer.allocUnsafe(Math.min(chunkBytes, limit));
+    const decoder = new StringDecoder('utf8');
+    let scanned = 0;
+    let carry = '';
+    while (scanned < limit) {
+      const toRead = Math.min(buf.length, limit - scanned);
+      const { bytesRead } = await fh.read(buf, 0, toRead, scanned);
+      if (bytesRead === 0) break;
+      scanned += bytesRead;
+      const chunk = carry + decoder.write(buf.subarray(0, bytesRead));
+      const lastNl = chunk.lastIndexOf('\n');
+      if (lastNl !== -1) {
+        if (hasConflictMarkerText(chunk.slice(0, lastNl + 1))) return true;
+        carry = chunk.slice(lastNl + 1);
+      } else {
+        carry = chunk;
+      }
+    }
+    const tail = carry + decoder.end();
+    return Boolean(tail) && hasConflictMarkerText(tail);
+  } catch {
+    return false;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
 }
 
 /**
@@ -197,6 +235,7 @@ export function detectCodegraph(env = process.env, home = homedir()) {
  */
 export function hauptlingExtension(pi, {
   run = runCli, now = Date.now, readRange = null, readFile = null, stat = fileSig,
+  hasConflictMarkers = fileHasConflictMarkers,
   readManyMax = READ_MANY_MAX, hasCodegraph = detectCodegraph(),
   turnBudget = Number(process.env.HAUPTLING_LOCAL_TURNS) || 120,
 } = {}) {
@@ -230,9 +269,12 @@ export function hauptlingExtension(pi, {
     event, tool, cwd: ctx?.cwd ?? null, model: ctx?.model?.id ?? null,
     sessionId: ctx?.sessionManager?.getSessionId?.() ?? null, sessionFile: ctx?.sessionManager?.getSessionFile?.() ?? null,
   });
-  const hook = async (piEvent, ctx, tool = null) => {
+  const hook = async (piEvent, ctx, tool = null, bash = null) => {
     const event = HOOK_EVENT[piEvent];
-    return parseHookOutput(await run(['hook', 'local', event], JSON.stringify(raw(event, ctx, tool))));
+    return parseHookOutput(await run(['hook', 'local', event], JSON.stringify({
+      ...raw(event, ctx, tool),
+      ...(bash ? { tool_use_id: bash.toolCallId, tool_input: bash.input } : {}),
+    })));
   };
   const reportUsage = async (ctx, force = false) => {
     if (!force && now() - lastUsage < USAGE_EVERY_MS) return;
@@ -305,7 +347,7 @@ export function hauptlingExtension(pi, {
       const blocked = commandGuard(e?.input?.command, ctx?.cwd);
       if (blocked) return { block: true, reason: blocked };
     }
-    const r = await hook('tool_call', ctx, e?.toolName);
+    const r = await hook('tool_call', ctx, e?.toolName, e?.toolName === 'bash' ? e : null);
     return r?.block ? { block: true, reason: String(r.block) } : undefined;
   });
   pi.on('tool_result', async (e, ctx) => {
@@ -313,10 +355,15 @@ export function hauptlingExtension(pi, {
     const earlyTestNudge = earlyTests.onToolResult({ toolName: name, input: e?.input, isError: e?.isError });
     const cwd = ctx?.cwd || '/';
     let deduped = null;
+    let conflictEditNudge = null;
     if (e?.input?.path) {
       const file = normalizePath(e.input.path, cwd);
       if (e.isError) {
         if (name === 'read') reads.invalidate(file);
+        else if (name === 'edit' && isEditTextMismatch(e?.content)) {
+          const fileHasMarkers = hasConflictMarkersInEdit(e.input) ? false : Boolean(await Promise.resolve(hasConflictMarkers(file)).catch(() => false));
+          conflictEditNudge = conflictEditMismatchNudge({ toolName: name, input: e.input, isError: true, content: e.content, fileHasMarkers });
+        }
       } else if (name === 'edit' || name === 'write') {
         reads.invalidate(file);
       } else if (name === 'read') {
@@ -326,10 +373,13 @@ export function hauptlingExtension(pi, {
         if (prev) deduped = [{ type: 'text', text: unchangedMessage(e.input.path, label, prev.turn) }];
         else if (sig != null && !isTruncatedRead(e?.content, e?.details)) reads.record(file, key, Math.max(1, turn), sig);
       }
+    } else if (e?.isError && name === 'edit') {
+      conflictEditNudge = conflictEditMismatchNudge({ toolName: name, input: e.input, isError: true, content: e.content });
     }
-    const r = await hook('tool_result', ctx, name);
+    const r = await hook('tool_result', ctx, name, name === 'bash' ? e : null);
     const base = deduped ?? e?.content ?? [];
-    if (r?.context || earlyTestNudge) return { content: [...base, { type: 'text', text: `\n${wrap([r?.context, earlyTestNudge].filter(Boolean).join('\n'))}` }] };
+    const notes = [r?.context, earlyTestNudge, conflictEditNudge].filter(Boolean);
+    if (notes.length) return { content: [...base, { type: 'text', text: `\n${wrap(notes.join('\n'))}` }] };
     return deduped ? { content: deduped } : undefined;
   });
   pi.on('turn_end', (e, ctx) => {

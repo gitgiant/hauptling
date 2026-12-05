@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
 import { createCore } from '../src/core.mjs';
+import { reportFixtureFileAt } from './report-fixture.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
@@ -49,7 +50,7 @@ async function setup(config = { pushToMain: true, host: ['npm', 'run', 'test:mod
     gitAuthEnv: async () => ({ GIT_CONFIG_COUNT: '1' }), prFind: async () => null,
     prCreate: async (slug) => ({ url: `https://github.com/${slug}/pull/5`, number: 5 }), requiredChecks: async () => [],
     prMerge: async () => {}, prAutoMerge: async () => {}, prView: async () => ({ state: 'MERGED', headRefOid: 'abc1234def', statusCheckRollup: [] }),
-    fileAt: async () => { throw new Error('HTTP 404'); }, ...gh,
+    fileAt: reportFixtureFileAt, ...gh,
   };
   const settings = staticSettings({ flakyRerun: false, hostTests: ['gitgiant/demo'] });
   const clones = tempClones();
@@ -142,7 +143,7 @@ test('repo not allowed: container job only, and the delegator is told once how t
 });
 
 test('"host" on the base branch counts even when the branch drops it (a worker cannot skip the suite)', async () => {
-  const g = await setup({ pushToMain: true }, { gh: { fileAt: async () => JSON.stringify({ host: ['npm', 'run', 'test:mod'] }) } });
+  const g = await setup({ pushToMain: true }, { gh: { fileAt: async () => JSON.stringify({ reportNeedsTest: false, host: ['npm', 'run', 'test:mod'] }) } });
   await g.report();
   assert.deepEqual(g.tests().map(t => t.on_host), [0, 1]);
 });

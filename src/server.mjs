@@ -112,6 +112,33 @@ export const usageReadings = (db) => {
     .filter(r => !seen.has(`${r.vendor}:${r.window}`) && seen.add(`${r.vendor}:${r.window}`)).slice(0, 30);
 };
 
+/**
+ * docker0 can appear after the broker started (Docker or WSL restarted under it, PRD "Decided (2026-12-04)"): while it
+ * has no IPv4 address, `listen` hasn't run, so it is re-checked every `intervalMs`. `listen(addr)` binds the broker
+ * there; when it rejects or throws, the error goes to `onError` and the next check retries. Once bound, the re-checks
+ * stop. Returns a function that stops them. docker0 present at the first check binds without ever leaving a timer
+ * running (the first `listen` may still be in flight, so checks in between are skipped, not doubled).
+ */
+export function watchDocker0({ networkInterfaces, listen, onError = () => {}, intervalMs = 10e3 }) {
+  const address = () => networkInterfaces().docker0?.find(a => a.family === 'IPv4')?.address;
+  let timer = null;
+  let bound = false;
+  let pending = false;
+  const stop = () => { if (timer) clearInterval(timer); timer = null; };
+  const attempt = () => {
+    const addr = address();
+    if (!addr || bound || pending) return;
+    pending = true;
+    Promise.resolve().then(() => listen(addr)).then(
+      () => { bound = true; pending = false; stop(); },
+      (e) => { pending = false; onError(e); }, // keep the timer: the next check retries
+    );
+  };
+  attempt();
+  if (!bound) { timer = setInterval(attempt, intervalMs); timer.unref(); }
+  return stop;
+}
+
 /** Runs the broker in this process (normally started detached by `ensureBroker`). */
 export async function runBroker({ port = BROKER_PORT } = {}) {
   mkdirSync(home(), { recursive: true, mode: 0o700 });
@@ -198,19 +225,30 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   recovery.then(() => dash.terms.restoreSizes()).catch(e => log(`terminal sizes: ${e.message}`)); // nobody is watching yet
   const handler = brokerHandler({ core, hub, dash, local, adminToken, log, recovery });
   // 127.0.0.1 for you; the docker0 bridge address for the egress proxy's relay (containers never reach it directly).
-  const docker0 = networkInterfaces().docker0?.find(a => a.family === 'IPv4')?.address;
   const servers = [];
-  for (const addr of ['127.0.0.1', ...(docker0 ? [docker0] : [])]) {
-    const server = createServer((req, res) => listening.then(() => handler(req, res)));
-    server.requestTimeout = 0;
-    server.headersTimeout = 30e3;
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, addr, resolve); })
-      .catch((e) => { for (const s of servers) s.close(); log(`broker ${process.pid} not started: ${e.message}`); throw e; });
-    servers.push(server);
-  }
+  const server = createServer((req, res) => listening.then(() => handler(req, res)));
+  server.requestTimeout = 0;
+  server.headersTimeout = 30e3;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); })
+    .catch((e) => { server.close(); log(`broker ${process.pid} not started: ${e.message}`); throw e; });
+  servers.push(server);
   writeFileSync(brokerFile(), JSON.stringify({ port, pid: process.pid, adminToken, runnerToken, startedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
   chmodSync(brokerFile(), 0o600);
-  log(`broker ${process.pid} listening on 127.0.0.1${docker0 ? ` and ${docker0}` : ''}:${port}`);
+  log(`broker ${process.pid} listening on 127.0.0.1:${port}`);
+  // docker0 may not exist yet (Docker or WSL restarted under the broker): bind it whenever it appears (PRD
+  // "Decided (2026-12-04)"). It joins `servers`, so a failed start closes it like the others; a normal stop ends the
+  // process, which closes it too.
+  watchDocker0({
+    networkInterfaces,
+    listen: (addr) => {
+      const s = createServer((req, res) => listening.then(() => handler(req, res)));
+      s.requestTimeout = 0;
+      s.headersTimeout = 30e3;
+      return new Promise((resolve, reject) => { s.once('error', reject); s.listen(port, addr, resolve); })
+        .then(() => { servers.push(s); log(`broker ${process.pid} now also listening on ${addr}:${port}`); });
+    },
+    onError: (e) => log(`broker ${process.pid} docker0 listen failed: ${e.message}`),
+  });
   bound();
   await recovery;
   setInterval(() => core.poll().catch(e => log(`poll: ${e.message}`)), 60e3).unref();

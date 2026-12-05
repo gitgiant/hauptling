@@ -40,7 +40,7 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
   handoff <text|--file F>                  store a handoff note
   spawn --brief FILE [--check '<argv json>' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard] [--force-vendor]
                                            --brief: file path; --difficulty: easy, normal or hard
-        [--repo R] [--base B] [--title T] [--allow-tier] [--effort low|medium|high|…] [--test-writer [--test-writer-vendor V] [--test-writer-model M]]
+        [--repo R] [--base B] [--title T] [--allow-tier] [--effort N] [--test-writer] [--test-writer-vendor V] [--test-writer-model M]
         [--host H] [--gpu] [--review [--review-vendor V] [--review-model M]]   --host: run it on H (overrides the delegator's);
         --force-vendor: keep a pinned vendor even in its reserve; --gpu: only on a host with a GPU; --review: review this task even with the delegator's review off
                                            --check: repeat a JSON argv array; the gate runs each beside the suite, failing on start point and passing on head
@@ -53,6 +53,15 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            retry only a killed or failed task; --brief: file path; --model: model id
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
+  improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json]
+        | improve approve PROPOSAL [--vendor V] [--model M] [--effort E] | improve reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill
+        | improve candidates [--since D] [--question Q]   quality improvement system: measure agent performance, review proposals, submit scores
+  local stats | local add NAME URL [--type llama.cpp|ollama] [--workers N] [--key-stdin] [--no-key] [--json]
+        | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]
+        | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list
+        | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local set JOB on|off
+        | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH   local models (llama.cpp router on the tailnet)
+  flow run SCRIPT [--fresh] [--id ID] [--sample N] [--items FILE] | flow status ID | flow exec ID SCRIPT [--sample N] [--items FILE]   automated flow scripts
 Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers, the broker runs the rest):
   goal start --spec FILE | --issue N [--repo R] [--base B] [--max 3] [--approve-plan] [--approve-amendments] [--budget B] [--planner-model M]
                                            B: $20 or 5M / 500k tokens (API keys; a bare number is refused), or usage-window points per vendor:
@@ -76,6 +85,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   status [AGENT] [--all]                   agents of the current delegator (or just AGENT)
   models                                   models.json table (suggest mode reasons over this)
   models prefer [cheap|balanced|best|local]   show or set the highest tier workers may use (spawn --allow-tier overrides)
+  models prefer [cheap|balanced|best] --vendor V   show or set one vendor's cap (--clear inherits the global preference)
   local add NAME URL [--type T] [--workers N] [--key-stdin]   add a local endpoint (type: llama.cpp|ollama|lmstudio|openai; key read from stdin)
   local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]   edit an endpoint or its key (stored in ~/.hauptling/secrets.json)
   local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N]   configure a model on an endpoint
@@ -106,7 +116,8 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
                                            --since: also look through agents ended since D not looked through yet
   improve list [--state S|all]             fix proposals from judged transcripts, most seen first (default: not closed)
   improve show PROPOSAL                    a proposal: failure, cause, suggested change, evidence, its fixing worker
-  improve approve PROPOSAL | reject PROPOSAL   approve: one \`Improve:\` worker on its target repo; reject: closed
+  improve approve PROPOSAL [--vendor V] [--model M] [--effort E]   approve: one \`Improve:\` worker on its target repo
+  improve reject PROPOSAL                     close a proposal
   improve set [--sample N] [--cap Npt] [--repo R]   judge N% of unflagged agents (20), ≤ N points per judge vendor a
                                            day (10pt), Score workers' repo (gitgiant/hauptling); no options: show them
   improve submit FILE                      (Score workers) the scores and proposals for your batch
@@ -187,11 +198,11 @@ const splitCount = (p) => (p.merged_at && p.before_fix != null && p.since_fix !=
 /** `improve list` as text. */
 export function improveListText(list) {
   if (!list.length) return 'No proposals.';
-  return list.map(p => `${p.id}  ${p.state.padEnd(9)} ${splitCount(p) || `${String(p.count).padStart(3)}×`}  ${p.rubric.padEnd(10)} ${p.difficulty.padEnd(6)} → ${p.target}${p.worker ? ` (${p.worker})` : ''}  ${p.title}`).join('\n');
+  return list.map(p => `${p.id}  ${p.state.padEnd(9)} ${splitCount(p) || `${String(p.count).padStart(3)}×`}  ${p.rubric.padEnd(10)} ${p.difficulty.padEnd(6)} → ${p.target}${p.worker ? ` (${p.worker})` : p.state === 'approved' ? ' (worker lost)' : ''}  ${p.title}`).join('\n');
 }
 /** `improve show PROPOSAL` as text. */
 export function proposalText(p) {
-  return [`${p.id}: ${p.title}  [${p.state}, ${splitCount(p) || `seen ${p.count}×`}]`, `  rubric ${p.rubric}, ${p.role || '?'} on ${p.repo || '?'}; fix → ${p.target} (${p.difficulty})${p.worker ? `, worker ${p.worker}` : ''}${p.merged_at ? `, merged ${p.merged_at}` : ''}`,
+  return [`${p.id}: ${p.title}  [${p.state}, ${splitCount(p) || `seen ${p.count}×`}]`, `  rubric ${p.rubric}, ${p.role || '?'} on ${p.repo || '?'}; fix → ${p.target} (${p.difficulty})${p.worker ? `, worker ${p.worker}` : p.state === 'approved' ? ', worker lost' : ''}${p.merged_at ? `, merged ${p.merged_at}` : ''}`,
     `  failure: ${p.failure_mode}`, `  cause: ${p.cause}`, `  suggested: ${p.suggested}`, 'Evidence:', ...p.evidence.map(e => `  ${e.agent}: ${e.excerpt}`)].join('\n');
 }
 /** `improve show` as text. */
@@ -348,7 +359,7 @@ async function main() {
       return out(`Handoff stored for ${r.delegator}. \`hauptling resume\` shows it after this state, which Hauptling keeps itself (your note needs only decisions and next steps):\n${r.state}\nStart the next CLI and run \`hauptling resume\`.`);
     }
     case 'spawn': {
-      if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier N] [--effort N] [--gpu] [--test-writer [VENDOR]] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
+      if (args.help) return out('spawn --brief FILE [--check \'<argv json>\' …] [--vendor V] [--model M | --mode cheapest|rule] [--difficulty easy|normal|hard|1|2|3] [--force-vendor] [--allow-tier] [--effort N] [--gpu] [--test-writer] [--test-writer-vendor V] [--test-writer-model M] [--review] [--review-vendor V] [--review-model M] [--repo R] [--base B] [--title T] [--host H] [--delegator ID] [--print] [--no-gate] [--no-automerge]');
       if (!args.brief) throw new Error('--brief FILE is required');
       const parsedBrief = parseSpawnBrief(readFileSync(args.brief, 'utf8'));
       const briefOptions = spawnBriefOptions(parsedBrief, args);
@@ -413,7 +424,7 @@ async function main() {
       return out(`${r.allowed}: allowed at ${String(r.sha).slice(0, 8)}; its merge goes on.`);
     }
     case 'improve': {
-      if (args.help) return out('improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json] | improve approve|reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill | improve candidates [--since D] [--question Q]');
+      if (args.help) return out('improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json] | improve approve PROPOSAL [--vendor V] [--model M] [--effort E] | improve reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill | improve candidates [--since D] [--question Q]');
       const sub = args._[0] || 'stats';
       if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured, turn measures filled for ${r.filled}.`); }
       if (sub === 'show') {
@@ -430,7 +441,7 @@ async function main() {
       if (sub === 'list') { const r = await call('improve.list', { state: args.state }); return out(args.json ? r : improveListText(r)); }
       if (sub === 'approve') {
         if (!args._[1]) throw new Error('improve approve PROPOSAL');
-        const r = await call('improve.approve', { proposal: args._[1] });
+        const r = await call('improve.approve', { proposal: args._[1], vendor: args.vendor, model: args.model, effort: args.effort });
         return out(`${r.proposal} approved: ${r.worker} (${r.vendor} ${r.model}) ${r.state}.`);
       }
       if (sub === 'reject') {
@@ -471,7 +482,11 @@ async function main() {
       return out(board(agents, { hosts: satellites.length > 0 }));
     }
     case 'models': {
-      if (args._[0] === 'prefer') return out(`prefer: ${await call('models.prefer', { value: args._[1] })}`);
+      if (args._[0] === 'prefer') {
+        const vendor = args.vendor;
+        const value = await call('models.prefer', { value: args._[1], vendor, clear: args.clear });
+        return out(vendor ? `${vendor} prefer: ${value ?? 'global'}` : `prefer: ${value}`);
+      }
       const { loadModels, table } = await import('../src/models.mjs');
       const cfg = loadModels();
       out(table(cfg));
@@ -1230,17 +1245,21 @@ async function stuckReport(call) {
  */
 export async function runHook(vendor, event, raw, call, { env = process.env, cwd = process.cwd(), onError = (m) => console.error(m) } = {}) {
   const { hookInput, hookOutput, sizeHint, pathGuard } = await import('../src/vendors.mjs');
-  const { guardCommand } = await import('../src/guard.mjs');
+  const { focusedTestCommand, guardCommand } = await import('../src/guard.mjs');
   const ev = event || raw?.hook_event_name;
   const input = hookInput(vendor, raw || {});
-  const commandGuard = (vendor === 'guard' || (vendor === 'claude' && ev === 'PreToolUse')) ? guardCommand(input.command, { cwd: input.cwd || cwd }) : null;
-  const commandBlock = vendor === 'claude' ? commandGuard?.reason : commandGuard;
+  const before = ev === 'GuardCommand' || ev === 'PreToolUse';
+  const toolUseId = raw?.tool_use_id;
+  const commandGuard = before && (vendor === 'guard' || vendor === 'claude') ? guardCommand(input.command, { cwd: input.cwd || cwd }) : null;
+  const commandBlock = commandGuard?.reason;
   const guard = pathGuard(vendor, ev, raw, { cwd });
   if (input.subagent) {
     return (commandBlock || guard) ? hookOutput(vendor, ev, { block: commandBlock || guard }) : null;
   }
   // tmux: a `delegator run` CLI's session, so the broker can keep that delegator's transcript (PRD "Self-improvement loop").
-  const r = await call('hook', { vendor, event: ev, ...input, ...(commandGuard ? { guardRule: commandGuard.rule, guardReason: commandGuard.reason } : {}), ...(env.HAUPTLING_DELEGATOR_SESSION ? { tmux: env.HAUPTLING_DELEGATOR_SESSION } : {}) }).catch((e) => {
+  const testCommand = vendor === 'local' ? raw?.tool_input?.command : input.command;
+  const testStart = before && !guard && !commandGuard && toolUseId && focusedTestCommand(testCommand, input.cwd || cwd);
+  const r = await call('hook', { vendor, event: ev, ...input, ...(toolUseId ? { toolUseId } : {}), ...(testStart ? { testStart, cwd: input.cwd || cwd } : {}), ...(commandGuard ? { guardRule: commandGuard.rule, guardReason: commandGuard.reason } : {}), ...(env.HAUPTLING_DELEGATOR_SESSION ? { tmux: env.HAUPTLING_DELEGATOR_SESSION } : {}) }).catch((e) => {
     if (!guard && !commandGuard) throw e;
     onError(`hauptling hook: ${e.message}`);
     return {};

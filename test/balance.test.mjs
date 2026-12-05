@@ -4,10 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
-import { createCore } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import * as keyStore from '../src/keys.mjs';
-import { loadModels } from '../src/models.mjs';
+import { loadModels, nextVendor } from '../src/models.mjs';
 import { slotPlan } from '../src/docker.mjs';
 import { cliArgs } from '../src/cliargs.mjs';
 import {
@@ -23,6 +23,37 @@ const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
 const isoAfter = (ms) => new Date(NOW + ms).toISOString();
 const H = 3600e3;
 const D = 24 * H;
+
+test('vendor caps filter higher tiers, with fallback to the highest enabled cap', () => {
+  const models = { ...cfg, prefer: 'cheap', vendorPrefer: { claude: 'cheap', codex: 'balanced', agy: 'best' } };
+  const balanced = rankVendors({ cfg: models, difficulty: 'normal' });
+  assert.deepEqual([...new Set(balanced.ranked.map(c => c.vendor))], ['codex', 'agy']);
+  assert.equal(balanced.chosen.entry.tier, 2, 'an override can raise the global cap');
+  const hard = rankVendors({ cfg: models, difficulty: 'hard' });
+  assert.equal(hard.chosen.vendor, 'agy');
+  assert.equal(hard.chosen.entry.tier, 3);
+
+  const disabled = { ...models, vendors: { ...models.vendors, agy: { ...models.vendors.agy, enabled: false } } };
+  const fallback = rankVendors({ cfg: disabled, difficulty: 'hard' });
+  assert.deepEqual([fallback.tier, fallback.chosen.vendor, fallback.chosen.entry.tier], [2, 'codex', 2]);
+  assert.deepEqual(fallback.ranked.map(c => c.vendor), ['codex']);
+  assert.equal(rankVendors({ cfg: disabled, difficulty: 'hard', allowTier: true }).tier, 3);
+  const db = openDb(':memory:');
+  assert.equal(nextVendor(db, models, { tier: 2 }), 'codex');
+  assert.equal(nextVendor(db, models, { tier: 2 }), 'agy');
+  assert.equal(nextVendor(db, disabled, { tier: 3 }), 'codex');
+  db.close();
+});
+
+test('empty vendor caps preserve legacy ranking, and local routing retains its global rule', () => {
+  const legacy = { ...cfg, prefer: 'balanced' };
+  assert.deepEqual(rankVendors({ cfg: { ...legacy, vendorPrefer: {} }, difficulty: 'hard', now: NOW }),
+    rankVendors({ cfg: legacy, difficulty: 'hard', now: NOW }));
+  const local = { ...cfg, prefer: 'local', vendorPrefer: { codex: 'best' } };
+  const result = rankVendors({ cfg: local, difficulty: 'hard', local: { free: false, reason: 'busy' } });
+  assert.equal(result.chosen.vendor, 'local');
+  assert.equal(result.chosen.queued, true);
+});
 
 // ---------- Pure scoring table (no broker) ----------
 

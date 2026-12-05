@@ -46,8 +46,7 @@ function hasSelector(args) {
   return false;
 }
 
-/** Shared full-suite guard for pi and CLI hooks. Return the command label if refused. */
-export function fullTestCommand(command, cwd = process.cwd()) {
+function* testCommands(command, cwd, firstOnly = false) {
   let config;
   try { config = detect(cwd); } catch {}
   const test = config?.test;
@@ -67,11 +66,23 @@ export function fullTestCommand(command, cwd = process.cwd()) {
     const argv = withoutOutputOptions(words);
     for (const candidate of candidates) {
       if (!candidate.every((arg, i) => argv[i] === arg)) continue;
-      if (!hasSelector(argv.slice(candidate.length))) return (primary.length ? primary : candidate).join(' ');
+      yield { focused: hasSelector(argv.slice(candidate.length)), label: (primary.length ? primary : candidate).join(' ') };
       break;
     }
+    if (firstOnly) return;
   }
   return null;
+}
+
+/** Shared full-suite guard for pi and CLI hooks. Return the command label if refused. */
+export function fullTestCommand(command, cwd = process.cwd()) {
+  for (const test of testCommands(command, cwd)) if (!test.focused) return test.label;
+  return null;
+}
+
+/** Only record a test that starts the shell invocation, so its starting HEAD applies. */
+export function focusedTestCommand(command, cwd = process.cwd()) {
+  return testCommands(command, cwd, true).next().value?.focused === true;
 }
 
 /** Explain how to scope the refused command. */

@@ -127,6 +127,8 @@ export function countLabel(p) {
 export function proposalDetail(h, p, { act, open }) {
   const link = (id, known) => (known ? h('button', { type: 'button', class: 'imp-link mono', onclick: () => open(id) }, id) : h('span', { class: 'mono', text: id }));
   const decide = ['open', 'reopened'].includes(p.state);
+  const lost = p.state === 'approved' && !p.worker;
+  let choice = {};
   const split = p.merged_at && p.before_fix != null && p.since_fix != null;
   return h('div', { class: 'imp-detail' },
     h('dl', {},
@@ -134,12 +136,18 @@ export function proposalDetail(h, p, { act, open }) {
       h('dt', { text: 'Cause' }), h('dd', { text: p.cause }),
       h('dt', { text: 'Suggested change' }), h('dd', { text: p.suggested }),
       h('dt', { text: 'Target' }), h('dd', {}, h('span', { class: 'mono', text: p.target }), ` · ${p.difficulty} · ${p.rubric}${p.role ? ` · role ${p.role}` : ''}${p.repo ? ` on ${p.repo}` : ''}`),
-      p.worker ? [h('dt', { text: 'Fix' }), h('dd', {}, link(p.worker, p.worker_known), p.merged_at ? ` merged ${p.merged_at.slice(0, 10)}` : '')] : null),
+      p.worker ? [h('dt', { text: 'Fix' }), h('dd', {}, link(p.worker, p.worker_known), p.merged_at ? ` merged ${p.merged_at.slice(0, 10)}` : '')]
+        : lost ? [h('dt', { text: 'Fix' }), h('dd', { text: 'worker lost' })] : null),
     h('h4', { text: split ? `Evidence (${p.evidence.length}: ${countLabel(p)})` : `Evidence (${p.evidence.length})` }),
     h('ul', { class: 'imp-evidence' }, p.evidence.map(e => h('li', {}, link(e.agent, e.known), h('span', { text: ` ${e.excerpt}` })))),
-    decide ? h('div', { class: 'imp-actions' },
-      h('button', { type: 'button', class: 'primary', title: `Spawns an Improve: worker on ${p.target}`, onclick: () => act('improve.approve', { proposal: p.id }, `${p.id} approved`) }, 'Approve'),
-      h('button', { type: 'button', class: 'danger', onclick: () => confirm(`Reject ${p.id}?`) && act('improve.reject', { proposal: p.id }, `${p.id} rejected`) }, 'Reject')) : null);
+    decide || lost ? h('div', { class: 'imp-actions' },
+      h('select', { 'aria-label': 'Worker vendor and model', onchange: (e) => { choice = e.target.value ? JSON.parse(e.target.value) : {}; } },
+        h('option', { value: '', selected: true, text: 'auto' }),
+        (p.worker_models || []).map(({ vendor, models }) => h('optgroup', { label: vendor },
+          h('option', { value: JSON.stringify({ vendor }), text: `${vendor} · auto` }),
+          models.map(model => h('option', { value: JSON.stringify({ vendor, model }), text: model }))))),
+      h('button', { type: 'button', class: 'primary', title: `Spawns an Improve: worker on ${p.target}`, onclick: () => act('improve.approve', { proposal: p.id, ...choice }, `${p.id} approved`) }, 'Approve'),
+      decide ? h('button', { type: 'button', class: 'danger', onclick: () => confirm(`Reject ${p.id}?`) && act('improve.reject', { proposal: p.id }, `${p.id} rejected`) }, 'Reject') : null) : null);
 }
 
 /** A Score/Improve worker's row: what it says, its question's choices, a reply box, and a link to its terminal. */

@@ -5,7 +5,8 @@ import { chmodSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb, kvGet } from '../src/db.mjs';
-import { createCore, STATE_BUDGETS, START_LIMITS } from '../src/core.mjs';
+import { STATE_BUDGETS, START_LIMITS } from '../src/core.mjs';
+import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { createReconciler } from '../src/reconcile.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
@@ -641,4 +642,78 @@ test('no [stuck] for the real reset-wait, paused-endpoint and busy-endpoint stri
     const row = JSON.parse(db.prepare("SELECT stuck FROM agents WHERE id = 'q1'").get().stuck)[0];
     assert.equal(row.noStuck, !quiet, blocker);
   }
+});
+
+// PRD "Stuck timer from gate start": the parked timer starts at the later of report and gate state change.
+test('parked awaiting a gate: queued age does not carry into a recently running gate', async () => {
+  // Gate queued long ago (160 min) but started running only 2 min ago → no [stuck].
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const gateCreatedAt = new Date(now - 160 * MIN); // 160 min ago
+  const gateClaimedAt = new Date(now - 2 * MIN); // 2 min ago
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p1', 'd1', 'claude', 'm', 'r', 'main', 'hl/p1', 'b', 't', 'done', 'abc123', '/hl/work/p1', 'none', 'tok', ?, ?)`).run(new Date(now - 180 * MIN).toISOString(), new Date(now - 180 * MIN).toISOString());
+
+  const gateOf = (id, sha) => (id === 'p1' && sha === 'abc123') ? { state: 'running', created_at: gateCreatedAt.toISOString(), claimed_at: gateClaimedAt.toISOString(), id: 'g1' } : null;
+  const emitted = [];
+  const rec = createReconciler({
+    db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
+    agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
+    busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [],
+    blocker: () => null, heldMerge: () => null, gateOf, gatePending: () => true, delegatorRow: () => ({ gate: 1, automerge: 1 }),
+    github: () => true, clone: { presence: async () => 'missing' },
+  });
+  await rec.reconcile(now);
+  const r2 = await rec.reconcile(now + 16 * MIN); // 120 min budget + 16 min; should NOT emit because claimed_at is recent
+  for (const x of r2.relaunched) await x.run();
+  assert.equal(emitted.length, 0, 'no [stuck]: running gate started only 2 min ago');
+});
+
+test('parked awaiting a gate: gate timestamps older than the report count from the report', async () => {
+  for (const state of ['queued', 'running']) {
+    const db = openDb(':memory:');
+    const now = Date.now();
+    const reported = new Date(now - 10 * MIN).toISOString();
+    const old = new Date(now - 300 * MIN).toISOString(); // past the 120 min budget on its own
+    db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p3', 'd1', 'claude', 'm', 'r', 'main', 'hl/p3', 'b', 't', 'done', 'abc123', '/hl/work/p3', 'none', 'tok', ?, ?)`).run(old, reported);
+    const gate = { id: 'g3', state, created_at: old, claimed_at: state === 'running' ? old : null, timeout_s: 86400 };
+    const emitted = [];
+    const rec = createReconciler({
+      db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
+      agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
+      busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [],
+      blocker: () => null, heldMerge: () => null, gateOf: () => gate, gatePending: () => true, delegatorRow: () => ({ gate: 1, automerge: 1 }),
+      github: () => true, clone: { presence: async () => 'missing' },
+    });
+    await rec.reconcile(now);
+    await rec.reconcile(now + 109 * MIN); // 119 min since the report
+    assert.equal(emitted.length, 0, `${state}: no [stuck] before 120 min from the report`);
+    await rec.reconcile(now + 110 * MIN);
+    assert.deepEqual(emitted.map(e => e[5]?.cause), ['parked awaiting a gate'], state);
+  }
+});
+
+test('parked awaiting a gate: running gate past budget → [stuck]', async () => {
+  // Gate started 100 min ago, budget is 120 min → [stuck] after 20+1 min. Gate running budget (45 min) not yet exceeded.
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const gateCreatedAt = new Date(now - 100 * MIN);
+  const gateClaimedAt = new Date(now - 100 * MIN); // same as created_at (running for 100 min)
+  db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p2', 'd1', 'claude', 'm', 'r', 'main', 'hl/p2', 'b', 't', 'done', 'def456', '/hl/work/p2', 'none', 'tok', ?, ?)`).run(new Date(now - 180 * MIN).toISOString(), new Date(now - 180 * MIN).toISOString());
+
+  const gateOf = (id, sha) => (id === 'p2' && sha === 'def456') ? { state: 'running', created_at: gateCreatedAt.toISOString(), claimed_at: gateClaimedAt.toISOString(), id: 'g2' } : null;
+  const emitted = [];
+  const rec = createReconciler({
+    db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
+    agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
+    busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [],
+    blocker: () => null, heldMerge: () => null, gateOf, gatePending: () => true, delegatorRow: () => ({ gate: 1, automerge: 1 }),
+    github: () => true, clone: { presence: async () => 'missing' },
+  });
+  await rec.reconcile(now);
+  const r2 = await rec.reconcile(now + 21 * MIN); // 120 min budget passed since claimed_at (100 + 21 = 121)
+  for (const x of r2.relaunched) await x.run();
+  assert.equal(emitted.length, 2, 'both [stuck] fired: parked gate past 120 min + gate running past 45 min');
+  const causes = emitted.map(e => e[5]?.cause);
+  assert.ok(causes.includes('parked awaiting a gate'), 'parked awaiting a gate stuck emitted');
+  assert.ok(causes.includes('gate running'), 'gate running stuck emitted');
 });

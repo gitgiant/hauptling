@@ -678,10 +678,11 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     return { proposals: judge.listProposals(db, { state: 'all' }), triage: triage.quality(db), events: events.map(e => ({ ...e, text: mask(e.text) })) };
   }
   /** A proposal with its evidence; `known`: the agent has a row to open (delegators and hosts' agents don't). */
-  function improveProposal(id) {
+  async function improveProposal(id) {
     const p = judge.showProposal(db, id);
     const known = (a) => Boolean(a && agentRow(a));
-    return { ...p, worker_known: known(p.worker), evidence: p.evidence.map(e => ({ ...e, known: known(e.agent) })) };
+    const worker_models = await core.call('improve.models');
+    return { ...p, worker_models, worker_known: known(p.worker), evidence: p.evidence.map(e => ({ ...e, known: known(e.agent) })) };
   }
   const improveTrends = (q) => trends(db, { role: q.role, model: q.model, repo: q.repo, judge: q.judge, days: q.days, hauptlingRepo: judge.settings(db).repo });
 
@@ -701,6 +702,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       const sv = bySummary.get(vendor);
       return {
         vendor,
+        vendorPrefer: sv?.vendorPrefer ?? null,
         enabled: !core.vendorOff(vendor), // off: no new workers (PRD "Disabling a vendor")
         plan: sv?.plan || null,
         reserve: sv?.reserve ?? null,
@@ -915,7 +917,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         if (p === '/dash/improve') { json(res, 200, improvePanel()); return true; }
         if (p === '/dash/improve/trends') { json(res, 200, improveTrends(Object.fromEntries(url.searchParams))); return true; }
         const ip = /^\/dash\/improve\/proposal\/(ip_\w+)$/.exec(p);
-        if (ip) { json(res, 200, improveProposal(ip[1])); return true; }
+        if (ip) { json(res, 200, await improveProposal(ip[1])); return true; }
         if (p === '/dash/hostinfo') { json(res, 200, await hostInfo()); return true; }
         if (p === '/dash/host-stats') {
           const h = url.searchParams.get('host') || null;
