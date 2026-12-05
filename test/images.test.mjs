@@ -1,9 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BUILD_CONTEXT_INPUTS, IMAGE_INPUTS, buildBaseImage, ensureBaseImage, imageFor, pruneWorkerImages, withBuildLock } from '../src/docker.mjs';
+
+test('the Rust template declares the worker base and skips rustup when Cargo and rustc are present', () => {
+  const template = readFileSync(new URL('../docs/templates/hauptling.Dockerfile.rust', import.meta.url), 'utf8');
+  assert.match(template, /^ARG BASE(?:=\S+)?\nFROM \$\{BASE\}$/m);
+  const run = template.slice(template.indexOf('\nRUN ') + '\nRUN '.length);
+  assert.match(run, /^set -eu;/);
+  execFileSync('/bin/sh', ['-n', '-c', run]);
+
+  const dir = mkdtempSync(join(tmpdir(), 'hl-rust-template-'));
+  for (const cmd of ['cargo', 'rustc', 'curl']) {
+    writeFileSync(join(dir, cmd), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  }
+  execFileSync('/bin/sh', ['-c', run], { env: { PATH: `${dir}:/usr/bin:/bin`, CARGO_HOME: join(dir, 'cache') } });
+});
 
 test('worker Dockerfile COPY sources are included in the staged and hashed image inputs', () => {
   const dockerfile = readFileSync(new URL('../docker/worker.Dockerfile', import.meta.url), 'utf8');

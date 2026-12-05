@@ -31,14 +31,13 @@ Test jobs run one per repo by default, up to 3 on the host (`testConcurrency` in
 
 The container merge gate runs the full suite by default. To opt into JavaScript import-graph selection, add `"gateSelect": { "roots": ["src", "test"], "fullOn": ["package.json", "test/fixtures/"] }` to `hauptling.json` on the base branch. Use repo-relative directories in `roots` and files or directory prefixes ending in `/` in `fullOn`. The test command uses `{selector}` to accept the selected test files. The legacy host setting `gateFullOn` is ignored.
 
-Workers run in a fresh container per task. Extra toolchains for a repo: add `hauptling.Dockerfile` at its root:
+Run `hauptling repo check R [--base B] [--timeout S]` before delegating to check a GitHub `owner/name` or a local Git repo. The broker checks out the default branch or the requested branch or tag in a scratch clone and honors its `hauptling.Dockerfile`. The command shows the detected config, its source, and the image's tool versions before install. It then runs one test file when the runner can select it, or the configured test command with a default timeout of 600 seconds.
 
-```dockerfile
-ARG BASE=hauptling-worker
-FROM ${BASE}
-USER root
-RUN apt-get update && apt-get install -y --no-install-recommends cargo
-```
+The check prints the first failure, any hosts blocked by the egress proxy during the run, and a suggested `hauptling.json`. While the proxy logs lack container attribution, the time window can include traffic from other containers. If a needed toolchain is missing, the check gives the relevant template path under `docs/templates/`. It leaves the original repo untouched and exits with status 1 on failure.
+
+Workers run in a fresh container per task. The base image includes CMake, Ninja, Clang, pkg-config, uv and Poetry. For Rust, copy [the Rust template](docs/templates/hauptling.Dockerfile.rust) to `hauptling.Dockerfile` at your repo root. It uses the base's Cargo and rustc when both are present. Otherwise it installs stable Rust with the minimal profile, Clippy and rustfmt.
+
+To cache Cargo registry and git downloads between test jobs, set `"install": ["cargo", "fetch"]` in your `hauptling.json`. Cached jobs set `CARGO_HOME=/deps/cargo` and `UV_CACHE_DIR=/deps/uv` on the per-repo download mount. The Rust toolchain stays in the image.
 
 Containers reach only hosts in `~/.hauptling/egress/allow.txt` (blocked attempts: `~/.hauptling/egress/egress.log`). To update hauptling, use "Check for update" in the dashboard's ⋯ menu or `hauptling update` (on each satellite too): it fast-forwards the checkout to `origin/main`, rebuilds the image if needed and restarts the broker. After updating by hand, run `hauptling image` (also done by setup) and `hauptling broker restart`.
 

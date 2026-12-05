@@ -2,10 +2,11 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync, realpathSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir, availableParallelism, freemem, loadavg, totalmem, networkInterfaces, release, uptime } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
 import { BROKER_PORT, home, shellLine } from './util.mjs';
 import { workerKeyEnv, workerKeyMounts, isConsole } from './keys.mjs';
 import { INSTALL_TIMEOUT_S } from './vendors.mjs';
@@ -20,6 +21,7 @@ import { hostSources, slotSources } from './improve.mjs';
 import { PROBE } from './usage-refresh.mjs';
 import { detectClaudePlan, detectCodexPlan } from './balance.mjs';
 import { hostSettings } from './settings.mjs';
+import { blockedHosts } from './repo-check.mjs';
 
 /*
  * Where workers run: a fresh Docker container per task.
@@ -847,7 +849,7 @@ export async function testSelectionArgs(job, { dir, art, cfg }) {
   return flags;
 }
 
-export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) {
+export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNetwork = ensureNetwork, testImage = imageFor } = {}) {
   const exec = (id, args, opts) => docker(['exec', container(id), ...args], opts);
   const workRoot = join(home(), 'work');
 
@@ -895,6 +897,21 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
   function readReport(art) {
     try { return JSON.parse(readFileSync(join(art, 'report.json'), 'utf8')); } catch { return null; }
   }
+  const egressPath = () => join(home(), 'egress', 'egress.log');
+  async function withCheckEgress(job, report, startedAt, offset = 0) {
+    if (!job.repoCheck) return report;
+    const endedAt = Date.now();
+    const stream = createReadStream(egressPath(), { start: offset });
+    // Read only the part appended since launch. After broker recovery the timestamps still bound the result.
+    try {
+      const lines = createInterface({ input: stream, crlfDelay: Infinity });
+      return { ...report, blockedHosts: await blockedHosts(lines, startedAt, endedAt) };
+    } catch (e) {
+      if (e.code === 'ENOENT') return { ...report, blockedHosts: [] };
+      log(`repo check ${job.id}: egress log: ${e.message}`);
+      return report;
+    }
+  }
   /** The runner's report with host paths; drops the job's checkout. */
   function finished(job, report) {
     const { dir, art } = jobPaths(job);
@@ -934,8 +951,12 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
    * Waits for the job's container (`launch` resolves to its id), reads the report, removes the container.
    * Removal is by id: a later attempt reuses the name.
    */
-  async function collect(job, startedAt, launch) {
-    const { art } = jobPaths(job);
+  async function collect(job, startedAt, launch, { recovering = false } = {}) {
+    const { art, dir } = jobPaths(job);
+    let offset = 0;
+    if (job.repoCheck && !recovering) {
+      try { offset = statSync(egressPath()).size; } catch { /* missing log or unavailable */ }
+    }
     const live = { at: Date.now(), art };
     testRuns.set(job.id, live);
     let id = null;
@@ -950,13 +971,15 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     } catch (e) { error = e; }
     try {
       const report = readReport(art);
-      if (report) return finished(job, report);
+      if (report) return finished(job, await withCheckEgress(job, report, startedAt, offset));
       // Past the hard cap: fail as a timeout, never rerun.
-      if (error.killed) return failed(job, `test container timed out: ${error.message}`, { status: 'timeout' });
-      return failed(job, `test container failed: ${error.message}`, { lost: `container ended without a result: ${error.message}`.slice(0, 200) });
+      const failure = error.killed ? failed(job, `test container timed out: ${error.message}`, { status: 'timeout' })
+        : failed(job, `test container failed: ${error.message}`, { lost: `container ended without a result: ${error.message}`.slice(0, 200) });
+      return await withCheckEgress(job, failure, startedAt, offset);
     } finally {
       await dockerCmd(['rm', '-f', id || testContainer(job.id)]).catch(() => {});
       unregisterSource(job.id);
+      if (job.repoCheck) rmSync(dir, { recursive: true, force: true });
       if (testRuns.get(job.id) === live) testRuns.delete(job.id);
     }
   }
@@ -1121,21 +1144,28 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       rmSync(art, { recursive: true, force: true });
       mkdirSync(art, { recursive: true });
       try {
-        await run(null, ['git', 'clone', '--quiet', '--no-checkout', job.url, dir], { env });
+        const scratch = job.repoCheck ? ['--no-local', ...(job.base ? [`--branch=${job.base}`] : []), '--'] : [];
+        await run(null, ['git', 'clone', '--quiet', '--no-checkout', ...scratch, job.url, dir], { env });
         await run(null, ['git', '-C', dir, 'checkout', '--quiet', '--detach', job.sha]);
-      } catch (e) { return failed(job, `checkout failed: ${e.message}`); }
+      } catch (e) {
+        if (job.repoCheck) rmSync(dir, { recursive: true, force: true });
+        return failed(job, `checkout failed: ${e.message}`);
+      }
       let image;
       try {
-        await ensureNetwork({ log });
-        image = await imageFor(dir, { log });
+        await testNetwork({ log });
+        image = await testImage(dir, { log });
       } catch (e) {
         rmSync(dir, { recursive: true, force: true });
         return failed(job, `image build failed: ${e.message}`, { lost: `image build failed: ${e.message}`.slice(0, 200) });
       }
       const c = config();
-      let cfg = {};
-      try { cfg = detect(dir); } catch { /* unreadable hauptling.json: the runner reports it */ }
-      const extra = await testJobExtras(job, { dir, art, image, cfg });
+      let extra = { shards: 1, docker: [], exec: ['--repo-check'] };
+      if (!job.repoCheck) {
+        let cfg = {};
+        try { cfg = detect(dir); } catch { /* unreadable hauptling.json: the runner reports it */ }
+        extra = await testJobExtras(job, { dir, art, image, cfg });
+      }
       // Shards share one container: its limits grow with their number (stage 3).
       const n = extra.shards;
       const limits = job.gpu ? ['--gpus', 'all', '--memory', scaleMem(c.gpuMemory, n), '--cpus', String(c.gpuCpus * n)] : ['--memory', scaleMem(c.memory, n), '--cpus', String(c.cpus * n)];
@@ -1155,6 +1185,16 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
         writeFileSync(join(art, '.egress-go'), '');
         return cid;
       });
+    },
+
+    /** Preflight in the running test container, and the CLI's acknowledgement after displaying it. */
+    testRepoCheck(job, proceed) {
+      const { art } = jobPaths(job);
+      let preflight;
+      try { preflight = JSON.parse(readFileSync(join(art, 'repo-check.json'), 'utf8')); }
+      catch { return null; }
+      if (proceed) writeFileSync(join(art, 'repo-check-proceed'), '');
+      return preflight;
     },
 
     /**
@@ -1214,13 +1254,13 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
         const [id, status, startedAt] = (await dockerCmd(['inspect', '-f', '{{.Id}} {{.State.Status}} {{.State.StartedAt}}', testContainer(job.id)], { timeout: 20e3 })).stdout.trim().split(' ');
         found = { id, status, startedAt: Date.parse(startedAt) || Date.now() };
       } catch (e) { if (!readReport(art) && !/no such (object|container)/i.test(e.message)) throw e; }
-      if (found && ['running', 'paused', 'restarting'].includes(found.status)) return { collect: () => collect(job, found.startedAt, async () => found.id) };
+      if (found && ['running', 'paused', 'restarting'].includes(found.status)) return { collect: () => collect(job, found.startedAt, async () => found.id, { recovering: true }) };
       if (!readReport(art)) return null;
       return {
         collect: async () => {
-          const report = finished(job, readReport(art));
+          const report = await withCheckEgress(job, readReport(art), found?.startedAt ?? Date.parse(job.claimed_at));
           if (found) await dockerCmd(['rm', '-f', found.id]).catch(() => {});
-          return report;
+          return finished(job, report);
         },
       };
     },

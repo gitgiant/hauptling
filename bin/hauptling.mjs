@@ -12,6 +12,7 @@ import { candidatesText } from '../src/candidates.mjs';
 import { toolSummary } from '../src/improve.mjs';
 import { REVIEW_SEVERITIES } from '../src/reviewbrief.mjs';
 import { parseSpawnBrief, spawnBriefOptions } from '../src/spawn-brief.mjs';
+import { REPO_CHECK_USAGE, repoCheck } from '../src/repo-check.mjs';
 import { spawnSync } from 'node:child_process';
 
 process.env.PATH = withUserBin(process.env.PATH); // the vendor CLIs' home; the broker and its tmux inherit it
@@ -106,6 +107,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   allow AGENT                              merge a report held for protected paths or its size ([protected]; this head only)
   unstick AGENT                            check one agent (start, fields, CLI, screen), repair what it can, say what it did
   test request --sha S [--selector X] [--gpu|--host] [--timeout S] | test wait ID | test get ID | test report ID FILE
+  ${REPO_CHECK_USAGE}        check a GitHub owner/name or local repo in a scratch test container
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
   flaky list [--repo R] | flaky clear [--repo R] [--test T]   gate tests that failed, then passed when rerun (known flaky:
                                            3+ times in 14 days; still rerun, never skipped)
@@ -892,6 +894,13 @@ async function main() {
       const { askUser } = await import('../src/worker-actions.mjs');
       return out(await askUser({ question: text(), choices: args.choice, still: Boolean(args.still) }));
     }
+    case 'repo': {
+      if (args.help) return out(REPO_CHECK_USAGE);
+      const [sub, repo, extra] = args._;
+      if (sub !== 'check' || !repo || extra) throw new Error(REPO_CHECK_USAGE);
+      process.exitCode = await repoCheck({ repo: normalizeRepo(repo), base: args.base, timeout: args.timeout }, { call, out });
+      return;
+    }
     case 'test': {
       if (args.help) return out('test request --sha S [--selector X] [--gpu|--host] [--timeout S] [--repo R] [--artifacts A,…) | test wait|get|report [--timeout S] ID FILE | test scale | test times');
       const [sub, id, file] = args._;
@@ -1010,7 +1019,7 @@ async function main() {
       const { execTests } = await import('../src/runner.mjs');
       const report = await execTests('/work', { selector: args.selector || '', timeout_s: Number(args.timeout || 1800), artifacts: JSON.parse(args.artifacts || '[]'), gpu: Boolean(args.gpu),
         depsReady: Boolean(args.depsReady), treeOut: args.treeOut || null, shards: Number(args.shards || 1), changedFile: args.changed || null, gatePolicy: args.gateSelect ? JSON.parse(args.gateSelect) : null,
-        checks: args.checks ? JSON.parse(args.checks) : null, checkFrom: args.checkFrom || null }, '/artifacts');
+        checks: args.checks ? JSON.parse(args.checks) : null, checkFrom: args.checkFrom || null, repoCheck: Boolean(args.repoCheck) }, '/artifacts');
       writeFileSync('/artifacts/report.json', JSON.stringify(report));
       return;
     }

@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { openDb } from '../src/db.mjs';
 import { staticSettings } from '../src/settings.mjs';
 import { createTestQueue } from '../src/test-queue.mjs';
+import { REPO_CHECK } from '../src/repo-check.mjs';
 
 /** All runner, config and GitHub I/O is faked. Drain the pumps' microtasks before reading their state. */
 const settle = () => new Promise(setImmediate);
@@ -47,6 +48,19 @@ function setup({ settings: raw = {}, configs = {}, gpu = null, resources = null 
   const gpuJob = (o = {}, repoCfg = null) => q.gpuRequest({ agent: 'a1', requester: 'a1', sha: 's1', ...o }, repoCfg).id;
   return { db, q, host, settings, runs, killed, results, rounds, reads, state, states, run, req, own, gpuJob };
 }
+
+test('repo check stays in the container queue and passes its base to the runner', async () => {
+  const s = setup();
+  const id = s.req({ purpose: REPO_CHECK, branch: 'preview', sha: 'HEAD', timeout_s: 600 });
+  assert.equal((await s.q.claim({ wait: 0 })).job, null);
+  await settle();
+  const run = s.run(id);
+  assert.equal(run.job.repoCheck, true);
+  assert.equal(run.job.base, 'preview');
+  assert.equal(run.job.timeout_s, 600);
+  run.done({ blockedHosts: ['example.test'] });
+  assert.deepEqual((await s.q.wait({ id })).report.blockedHosts, ['example.test']);
+});
 
 test('CPU queue: up to testConcurrency at once, one per repo, FIFO; Run now starts one past the limit', async () => {
   const s = setup({ settings: { testConcurrency: 2 } });

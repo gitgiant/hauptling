@@ -1,0 +1,17 @@
+ARG BASE=hauptling-worker
+FROM ${BASE}
+USER root
+
+# Keep the toolchain and rustup proxies on the image when a test job sets CARGO_HOME to /deps/cargo.
+ENV RUSTUP_HOME=${RUSTUP_HOME:-/opt/rustup} CARGO_HOME=/opt/cargo
+ENV PATH=/opt/hauptling-rust/bin:${PATH}
+RUN set -eu; \
+    install -d -m 1777 "$CARGO_HOME"; \
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then \
+        installer=$(mktemp); \
+        trap 'rm -f "$installer"' EXIT; \
+        curl -fsSL https://sh.rustup.rs -o "$installer"; \
+        CARGO_HOME=/opt/hauptling-rust sh "$installer" -y --no-modify-path \
+            --default-toolchain stable --profile minimal --component clippy --component rustfmt; \
+        chmod -R a+rX "$RUSTUP_HOME" /opt/hauptling-rust; \
+    fi
