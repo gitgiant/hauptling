@@ -331,6 +331,12 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
    * A pinned model can use an unknown context. Automatic placement requires a known 48k context.
    * `busy` maps each endpoint to the IDs of workers running or reserved there.
    */
+  /** Whether some endpoint can take a worker model at all: its `jobs.worker` (or the model's own list) allows one. Config-level,
+   * so a queued worker is not kept waiting for an endpoint that would throw at spawn (`jobs.worker: []` on every endpoint). */
+  function workerUsable() {
+    return endpoints().some(ep => workerModels(ep, stateOf(ep.name).models).size > 0);
+  }
+
   function workerReady({ model = null, endpoint = null, busy = new Map(), difficulty = 'normal', maxTier = Infinity } = {}) {
     const eps = endpoints().filter(ep => !endpoint || ep.name === endpoint);
     if (!eps.length) return { reason: endpoint ? `no local endpoint ${endpoint}` : 'no local endpoint' };
@@ -713,6 +719,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
         };
       }),
       off: JOBS.filter(j => !jobOn(j)),
+      worker_usable: workerUsable(),
       triage_stopped: triage.stopped(db),
       decision_triage_stopped: triage.stopped(db, 'decision'),
     };
@@ -848,7 +855,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
     }
   }
 
-  return { start, stop, refresh, check, health, unload, call, systemone, decide, decisionChips, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, withSnapshot, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
+  return { start, stop, refresh, check, health, unload, call, systemone, decide, decisionChips, handle, setPaused, setJob, jobOn, paused, list, discovered, chips, usage, test, api, choose, acquire, workerReady, workerUsable, withSnapshot, waitMs: proxyWaitMs, setWorkers: (fn) => { workersOf = fn; } };
 }
 
 /** `hauptling local list` as text. */

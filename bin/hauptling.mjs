@@ -494,7 +494,7 @@ async function main() {
       // `prefer local` with no usable endpoint says so: tier ≤ 1 tasks go paid at once (PRD 2026-12-04).
       const { localConfig, listText } = await import('../src/local.mjs');
       const r = localConfig(cfg).endpoints.length ? await call('local.list', {}, { autoStart: false }).catch(() => null) : null;
-      const note = localPreferNote(cfg, { workerOn: !r?.off?.includes('worker') });
+      const note = localPreferNote(cfg, { workerOn: !r?.off?.includes('worker'), workerModels: r?.worker_usable !== false });
       if (!localConfig(cfg).endpoints.length) { if (note) out(note); return; }
       const body = r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n');
       // With no usable local, the routing sentence would be wrong: the note says tier ≤ 1 tasks go paid instead.
@@ -548,7 +548,7 @@ async function main() {
         // `prefer local` with no usable endpoint says so: tier ≤ 1 tasks go paid at once (PRD 2026-12-04).
         const { loadModels, localPreferNote } = await import('../src/models.mjs');
         const r = await call('local.list');
-        const note = localPreferNote(loadModels(), { workerOn: !r.off?.includes('worker') });
+        const note = localPreferNote(loadModels(), { workerOn: !r.off?.includes('worker'), workerModels: r.worker_usable !== false });
         const text = L.listText(r);
         return out(note ? `${note}\n${text}` : text);
       }

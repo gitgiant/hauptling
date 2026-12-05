@@ -251,6 +251,9 @@ test('prefer local with no usable endpoint: local is not a candidate and models/
   // Endpoint configured but the worker job is off (`local set worker off`) → not usable.
   assert.equal(localUsable(on, { workerOn: false }), false);
   assert.equal(localPreferNote(on, { workerOn: false }), 'prefer local: local worker job is off, using paid');
+  // Endpoint configured but no endpoint takes worker models (jobs.worker: []) → not usable (review round 2).
+  assert.equal(localUsable(on, { workerModels: false }), false);
+  assert.equal(localPreferNote(on, { workerModels: false }), 'prefer local: no endpoint takes worker models, using paid');
   // Another prefer, or no endpoints and not local-prefer → no note.
   assert.equal(localPreferNote({ ...base, prefer: 'cheap' }), null);
   assert.equal(localPreferNote(loadModels(join(tmpdir(), 'none.json'))), null);

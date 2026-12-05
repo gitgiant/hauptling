@@ -1299,7 +1299,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return { model: pick.id, endpoint: pick.endpoint };
   }
   /** Whether local can take work now: an endpoint is configured, local is enabled and the worker job is on (PRD 2026-12-04). */
-  const localUsableNow = (cfg) => localUsable(cfg, { workerOn: local?.jobOn ? local.jobOn('worker') : true });
+  const localUsableNow = (cfg) => localUsable(cfg, {
+    workerOn: local?.jobOn ? local.jobOn('worker') : true,
+    workerModels: local?.workerUsable ? local.workerUsable() : true,
+  });
   function localCandidate({ queued = true, except = null, reserveRework = true, ...selection } = {}) {
     if (!local?.workerReady || !localUsableNow(models())) return null;
     const r = local.workerReady({ ...selection, busy: localBusy({ queued, except, reserveRework }) });

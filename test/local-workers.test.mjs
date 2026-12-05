@@ -84,6 +84,8 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
     if (rules) m.rules = rules;
     if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } };
     if (flags.noEndpoints) m.local = { endpoints: [] }; // the last endpoint removed from models.json
+    // The local instance reads `cfg` (the same models.json), so the flag edits it in place too.
+    if (flags.noWorkerJobs) for (const e of cfg.local.endpoints) e.jobs = { ...e.jobs, worker: [] };
     if (mutateModels) mutateModels(m);
     return m;
   };
@@ -203,6 +205,20 @@ test('prefer local: a task queued for local starts paid when the last endpoint i
   const moved = s.row((await s.core.call('agent.resolve', { agent: b.id })).id);
   assert.notEqual(moved.vendor, 'local', 'no usable endpoint: b re-ranks to a paid vendor');
   assert.equal(moved.state, 'working', 'b starts paid instead of waiting for local');
+});
+
+test('prefer local: no endpoint takes worker models (jobs.worker: []) → queued local tasks start paid (review round 2)', async () => {
+  const s = await setup({ mutateModels: m => { m.prefer = 'local'; } });
+  const a = await s.easy();
+  await settle();
+  const b = await s.easy();
+  assert.equal(s.row(b.id).state, 'queued', 'the endpoint is busy: b queues for local');
+  s.flags.noWorkerJobs = true; // every healthy endpoint now has jobs.worker: []
+  await s.core.call('kill', { agent: a.id });
+  await settle();
+  const moved = s.row((await s.core.call('agent.resolve', { agent: b.id })).id);
+  assert.notEqual(moved.vendor, 'local', 'no worker model: b re-ranks to a paid vendor instead of queueing local');
+  assert.equal(moved.state, 'working', 'b starts paid');
 });
 
 test('prefer local: a task queued for local starts paid when the worker job is off (review round 1)', async () => {
