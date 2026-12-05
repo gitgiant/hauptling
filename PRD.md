@@ -1830,3 +1830,12 @@ A Haiku reviewer of #304 got the turn and context budget mails, gave no verdict,
 
 - **Decided while building:** The delegator skill asks for “Add an acceptance test for each path” after the brief names the paths. The local worker brief asks the implementer to run each new acceptance test as its path lands. Review facts advise the reviewer when an explicit per-path request has no changed test file.
 - **Unverified live:** After the broker and delegator skill reload, confirm a fresh local brief includes the timing rule and a qualifying diff surfaces the advisory.
+
+## Broker settles stuck reviews and minor partials itself (user, 2026-12-05)
+
+Merges past a stuck review land on the user: the delegator's `hauptling merge` is blocked by Claude Code auto mode, and `merge` refuses a partial report outright (#313 needed three hand runs).
+
+- **Stuck review, nothing blocking:** when a review ends `stuck` after its fix rounds with 0 blocking findings, the broker merges it through the normal gate (`[review-stuck-merged]`, quiet) instead of waking the delegator. Any blocking finding keeps today's `[review-stuck]`.
+- **Partial with only minor gaps:** a `--status partial` report whose last review verdict has 0 blocking findings and whose gate passes is treated as done. Otherwise partial still waits for a reply.
+- Setting `reviewStuck`: `merge-if-no-blocking` (default) | `ask` (today's behaviour).
+- **Unverified live:** needs `hauptling broker restart`; next stuck review with 0 blocking should merge without a delegator action.
