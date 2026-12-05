@@ -251,7 +251,7 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
       const models = await adapterFor(ep.type).listModels(ep, {
         fetch: get, headers: auth(ep), timeoutMs: checkTimeoutMs, ctxCache: st.ctx, instanceCache: st.instances,
       });
-      Object.assign(st, { up: true, error: null, models });
+      Object.assign(st, { up: true, error: null, models, everUp: true });
     } catch (e) {
       Object.assign(st, { up: false, error: e.name === 'TimeoutError' ? `no answer in ${checkTimeoutMs / 1000} s` : (e.cause?.code || e.message) });
     }
@@ -334,10 +334,11 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   /** Whether some endpoint can take a worker model at all: its `jobs.worker` (or the model's own list) allows one. Config-level,
    * so a queued worker is not kept waiting for an endpoint that would throw at spawn (`jobs.worker: []` on every endpoint). */
   function workerUsable() {
-    // Not probed yet (discovery-only, up === null): its models are unknown, so it counts unless its jobs.worker is [].
+    // Models unknown (never probed, or the first probe failed; `everUp` is false): it counts unless its jobs.worker is [].
+    // So a prefer-local task queues for it and only overflows to paid after the 15-min down window (core LOCAL_OVERFLOW_MS).
     return endpoints().some(ep => {
       const st = stateOf(ep.name);
-      if (st.up === null && !st.checkedAt) return !(Array.isArray(ep.jobs?.worker) && ep.jobs.worker.length === 0);
+      if (!st.everUp) return !(Array.isArray(ep.jobs?.worker) && ep.jobs.worker.length === 0);
       return workerModels(ep, st.models).size > 0;
     });
   }

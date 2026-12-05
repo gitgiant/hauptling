@@ -423,3 +423,18 @@ test('workerUsable: an enabled discovery-only endpoint counts before its first p
   const local2 = createLocal({ db, config: () => none, checkMs: 1e9, loadMs: 10 });
   assert.equal(local2.workerUsable(), false);
 });
+
+test('workerUsable: an endpoint whose first probe failed still counts, so queued local work waits for the 15-min overflow (review round 7)', async () => {
+  const { openDb } = await import('../src/db.mjs');
+  const { createLocal } = await import('../src/local.mjs');
+  const db = openDb(':memory:');
+  const ep = { name: 'desk', type: 'ollama', url: 'http://127.0.0.1:9' };
+  const local = createLocal({ db, config: () => ({ vendors: {}, local: { endpoints: [ep] } }), checkMs: 1e9, loadMs: 10 });
+  await local.check(ep);
+  assert.equal(local.list().endpoints[0].up, false);
+  assert.equal(local.workerUsable(), true);
+  const none = { ...ep, jobs: { worker: [] } };
+  const local2 = createLocal({ db, config: () => ({ vendors: {}, local: { endpoints: [none] } }), checkMs: 1e9, loadMs: 10 });
+  await local2.check(none);
+  assert.equal(local2.workerUsable(), false);
+});
