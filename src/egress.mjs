@@ -21,6 +21,8 @@ export function parseAllow(text) {
 // Registry-run second levels under a .us state (k12.ak.us): a wildcard over one spans unrelated registrants.
 const US_SUB = new Set(['k12', 'cc', 'lib', 'state', 'pvt', 'tec', 'dni', 'fed', 'isa', 'kids', 'nsn', 'chtr', 'paroch', 'ci', 'mus']);
 const SUFFIX2 = new Set(['co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'or', 'ne', 'go', 'sch', 'ltd', 'plc', 'nhs', 'mil', 'info', 'biz', 'gob', 'gv', 'ed', 'id', 'ad']);
+// .jp wildcards: only under a Japanese organisation-type second level (example.co.jp); prefecture and city suffixes (ide.kyoto.jp) refused.
+const JP_ORG = new Set(['co', 'or', 'ne', 'ac', 'go', 'ed', 'ad', 'gr', 'lg']);
 export function validateEgress(list) {
   const hosts = [], refused = [];
   for (const raw of Array.isArray(list) ? list : []) {
@@ -31,7 +33,7 @@ export function validateEgress(list) {
     const tld = labels[labels.length - 1], sld = labels[labels.length - 2] || '';
     // No public-suffix list here: refuse what looks like a suffix. co.uk, com.au; ak.us, k12.ak.us (registry sublevels of a .us state); other two-letter second levels directly under a ccTLD; any 2-label .jp wildcard (prefecture suffixes: *.kyoto.jp).
     const usSub = tld === 'us' && sld.length === 2 && (labels.length === 2 || (labels.length === 3 && US_SUB.has(labels[0])) || (labels.length === 4 && labels[1] === 'k12' && US_SUB.has(labels[0])));
-    const suffix = (tld.length === 2 && SUFFIX2.has(sld) && labels.length === 2) || usSub || (tld === 'jp' && labels.length === 2) || (tld.length === 2 && sld.length <= 3 && labels.length === 2);
+    const suffix = (tld.length === 2 && SUFFIX2.has(sld) && labels.length === 2) || usSub || (tld === 'jp' && !(labels.length >= 3 && JP_ORG.has(sld))) || (tld.length === 2 && sld.length <= 3 && labels.length === 2);
     const ok = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(name) && (!wild || (labels.length >= 2 && !suffix));
     if (ok) hosts.push(h); else refused.push(String(raw));
   }
