@@ -11,6 +11,15 @@ export function shortId(id) {
   return i >= 0 && i < s.length - 1 ? s.slice(i + 1) : s;
 }
 
+/** Local branches and direct pushes can be merged without a PR. */
+export function canMergeAgent(agent, delegator) {
+  if (!agent.is.reported || agent.rebaser || agent.gate === 'none') return false;
+  const local = agent.repo.startsWith('/');
+  if (!local && (!delegator || delegator.automerge || (!agent.pr_number && agent.gate !== 'push'))) return false;
+  const passed = agent.test?.purpose === 'gate' && agent.test?.status === 'pass';
+  return passed || agent.gate === 'ci' || delegator?.gate === false;
+}
+
 const EFFORT_RE = /-(low|medium|high)$/i;
 
 /**

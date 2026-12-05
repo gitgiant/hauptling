@@ -82,9 +82,14 @@ export function headline(a, at = Date.now()) {
   if (a.host_state === 'lost') return `Host lost: ${a.host} (offline over 24 h)`;
   if (a.host_state === 'offline') return `Host offline: ${a.host}`;
   if (a.role === 'review') {
-    // An adversarial reviewer (PRD "Software Factory"): its verdict is in its status line.
     if (A.working(a)) return `Reviewing ${a.depends_on}`;
-    if (A.reported(a)) return parked(cap(why || `review of ${a.depends_on} in`));
+    if (A.reported(a)) {
+      if (a.review_verdict === 'approve' || a.review_verdict === 'changes') {
+        const verdict = a.review_verdict === 'approve' ? 'approved' : 'changes requested';
+        return parked(`Review done: ${verdict} for ${a.depends_on}`);
+      }
+      return parked(cap(why || `review of ${a.depends_on} in`));
+    }
     if (A.closed(a)) return `Review ended with ${a.depends_on}`;
   }
   const inReview = a.review_state && a.review_sha === a.sha;
@@ -124,6 +129,7 @@ export function headline(a, at = Date.now()) {
     return a.role === 'tests' ? 'Writing the spec tests' : t?.status === 'pass' ? `Working; last ${kind} passed${score}` : 'Working on it';
   }
   if (A.reported(a)) {
+    if (a.rebaser) return `Conflict with ${a.base}: rebasing (${a.rebaser})`;
     if (a.status === 'gate: waiting for GPU') return parked('Merge gate waiting for the GPU');
     if (a.status?.startsWith('stacked:')) return parked(`Passed; stacked: ${why}`);
     if (a.gate === 'partial') return parked(`Partial: ${pr || 'its branch'} open, not merging; the delegator decides`);
@@ -137,6 +143,8 @@ export function headline(a, at = Date.now()) {
       if (t?.purpose === 'gate') return parked(`Merge gate ${t.status}${score}; the delegator decides`);
     }
     if (a.gate === 'off') return parked(pr ? `Gate off: ${pr} merging or ready to merge` : `Gate off: ready to merge into ${a.base}`);
+    // Ordinary reports record the head and set gate:none when the branch is zero commits ahead.
+    if (!pr && a.gate === 'none' && a.sha) return parked('Done: no changes needed; the delegator closes it');
     return parked(pr ? `Done: ${pr} waiting for review` : 'Done: report sent to the delegator');
   }
   if (A.merged(a)) return `Merged into ${a.base || 'base'}`;
@@ -262,6 +270,15 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
   const offline = (e) => /is offline/.test(e.message);
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
   const agentRow = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  async function mergeFromDashboard(body) {
+    try { return await core.call('merge', body); }
+    catch (e) {
+      if (!e.prConflict) throw e;
+      const { agent, base, pr } = e.prConflict;
+      const running = db.prepare(`SELECT 1 FROM agents WHERE role = 'rebaser' AND depends_on = ? AND ${A.sql.working()} LIMIT 1`).get(agent);
+      return { message: `PR #${pr} conflicts with ${base}; ${running ? 'a rebase is running' : 'rebase requested'}` };
+    }
+  }
   /** Scrubbed title and body for "Report an issue"; preview and send both come through here, so the preview is exactly what is sent. */
   async function reportBody(b) {
     const secrets = [...(report.secrets?.() || []), ...db.prepare('SELECT token FROM agents').all().map(r => r.token),
@@ -476,6 +493,11 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const latestAsk = db.prepare('SELECT id, question, choices, at FROM asks WHERE agent = ? AND answered_at IS NULL ORDER BY id DESC LIMIT 1');
     const oldAliases = db.prepare('SELECT old FROM aliases WHERE new = ?');
     const agentStatus = db.prepare('SELECT text FROM status WHERE identity = ?');
+    const reviewVerdict = db.prepare('SELECT verdict FROM reviews WHERE agent = ? AND reviewer = ? ORDER BY id DESC LIMIT 1');
+    const rebasers = new Map();
+    for (const row of rows) {
+      if (row.role === 'rebaser' && A.working(row)) rebasers.set(row.depends_on, row.id);
+    }
     const buildAgents = () => rows.map(a => {
       // The latest container job, and the agent's latest host job beside it when it is newer or for the same sha.
       const { container: t, host: ht } = queue.latest(a.id);
@@ -500,6 +522,8 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         waits_on: core.planWaits?.(a) ?? null, // a plan task's open dependencies (PRD "Software Factory" part 2)
         map: a.plan ? core.mapPanel?.(a) ?? null : null, // a map task's progress, digest and ledger (part 5)
         status: agentStatus.get(a.id)?.text || null,
+        ...(a.role === 'review' && A.reported(a) ? { review_verdict: reviewVerdict.get(a.depends_on, a.id)?.verdict ?? null } : {}),
+        rebaser: rebasers.get(a.id) ?? null,
         test: testOf(t) || testOf(hostTest),
         host_test: t && hostTest ? testOf(hostTest) : null,
         ask: ask ? { id: ask.id, question: ask.question, choices: JSON.parse(ask.choices), at: ask.at } : null,
@@ -1030,7 +1054,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
             `).get(planId, planId);
             if (isGoalPlan) throw new Error('Use goal.task for a goal plan');
           }
-          const result = await core.call(m[1], body);
+          const result = await (m[1] === 'merge' ? mergeFromDashboard(body) : core.call(m[1], body));
           gpuCache.at = 0;
           tick();
           json(res, 200, { ok: true, result: result ?? null });
