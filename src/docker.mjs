@@ -1142,14 +1142,18 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       return collect(job, Date.now(), async () => {
         await dockerCmd(['rm', '-f', testContainer(job.id)]).catch(() => {});
         // Detached and without --rm, so the container and its result outlive a broker restart.
-        await dockerCmd(['create', '--init', '--name', testContainer(job.id), '--user', uid(), '--network', NET, ...limits,
+        // The command waits for a go file (<=30s) so the container's IP is in the proxy's map before its first request.
+        const gate = 'i=0; while [ ! -e /artifacts/.egress-go ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; rm -f /artifacts/.egress-go; exec "$@"';
+        const created = await dockerCmd(['create', '--init', '--name', testContainer(job.id), '--user', uid(), '--network', NET, ...limits,
           '--label', `hauptling.test=${job.id}`, '-v', `${dir}:/work`, '-v', `${art}:/artifacts`, ...proxyEnv(), ...extra.docker,
-          image, 'hauptling', 'test-exec', ...(job.gpu ? ['--gpu'] : []), '--selector', job.selector || '', '--timeout', String(job.timeout_s || 1800), '--artifacts', JSON.stringify(job.artifacts || []), ...extra.exec],
+          image, 'sh', '-c', gate, 'sh', 'hauptling', 'test-exec', ...(job.gpu ? ['--gpu'] : []), '--selector', job.selector || '', '--timeout', String(job.timeout_s || 1800), '--artifacts', JSON.stringify(job.artifacts || []), ...extra.exec],
         { timeout: hardCapMs(job) });
-        // Registered while created, before `start`: the first install requests already carry the job's id and repo rules.
-        await registerSource(dockerCmd, testContainer(job.id), { id: job.id, repo: job.repo || '', hosts: egress });
-        const { stdout } = await dockerCmd(['start', testContainer(job.id)], { timeout: hardCapMs(job) });
-        return stdout.trim();
+        // A created container has no network IP: start it (held by the gate), register its IP, then release it.
+        const cid = created.stdout.trim() || testContainer(job.id);
+        await dockerCmd(['start', cid], { timeout: hardCapMs(job) });
+        await registerSource(dockerCmd, cid, { id: job.id, repo: job.repo || '', hosts: egress });
+        writeFileSync(join(art, '.egress-go'), '');
+        return cid;
       });
     },
 

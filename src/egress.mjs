@@ -29,9 +29,9 @@ export function validateEgress(list) {
     const labels = name.split('.');
     const wild = h.startsWith('*.');
     const tld = labels[labels.length - 1], sld = labels[labels.length - 2] || '';
-    // No public-suffix list here: refuse what looks like a suffix. co.uk, com.au; ak.us, k12.ak.us (registry sublevels of a .us state); other two-letter second levels directly under a ccTLD.
+    // No public-suffix list here: refuse what looks like a suffix. co.uk, com.au; ak.us, k12.ak.us (registry sublevels of a .us state); other two-letter second levels directly under a ccTLD; any 2-label .jp wildcard (prefecture suffixes: *.kyoto.jp).
     const usSub = tld === 'us' && sld.length === 2 && (labels.length === 2 || (labels.length === 3 && US_SUB.has(labels[0])) || (labels.length === 4 && labels[1] === 'k12' && US_SUB.has(labels[0])));
-    const suffix = (tld.length === 2 && SUFFIX2.has(sld) && labels.length === 2) || usSub || (tld.length === 2 && sld.length <= 3 && labels.length === 2);
+    const suffix = (tld.length === 2 && SUFFIX2.has(sld) && labels.length === 2) || usSub || (tld === 'jp' && labels.length === 2) || (tld.length === 2 && sld.length <= 3 && labels.length === 2);
     const ok = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(name) && (!wild || (labels.length >= 2 && !suffix));
     if (ok) hosts.push(h); else refused.push(String(raw));
   }
