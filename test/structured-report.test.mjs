@@ -1,11 +1,15 @@
 // Structured reports and auto-fix (PRD "Software Factory" part 3, deterministic core).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { runHook } from '../bin/hauptling.mjs';
 import { openDb } from '../src/db.mjs';
 import { createReportTestCore as createCore } from './report-fixture.mjs';
 import * as keyStore from '../src/keys.mjs';
@@ -51,14 +55,14 @@ function fakeGithub(sha) {
   };
 }
 
-async function setup() {
+async function setup(vendor = 'claude') {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub(() => row().sha);
   const clones = tempClones();
   const core = createCore({ db, host, clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => true, models: () => loadModels(join(tmpdir(), 'none.json')), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo' });
-  const { id } = await core.call('spawn', { brief: 'task', vendor: 'claude', mode: 'cheapest' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor, mode: 'cheapest' });
   await settle();
   host.state.dirty = (file) => clones.dirty(id, file);
   db.prepare('DELETE FROM events').run();
@@ -78,6 +82,55 @@ test('a plain report is status done: typed data on [report], gate as before', as
   const ev = s.events().find(e => e.kind === 'report');
   assert.deepEqual([ev.data.status, ev.data.sha, ev.data.commits], ['done', s.clones.head(s.id), 1]);
   assert.equal(s.gateJobs().length, 1);
+});
+
+test('Codex gets recovery instructions from a failed report and can retry with a tracked, ignored note', async (t) => {
+  const s = await setup('codex');
+  const cwd = s.clones.path(s.id);
+  const note = '.hauptling/decisions.md';
+  mkdirSync(join(cwd, '.hauptling'), { recursive: true });
+  writeFileSync(join(cwd, note), 'Keep the old note.\n');
+  writeFileSync(join(cwd, '.gitignore'), `${note}\n`);
+  s.clones.git(s.id, 'add', '-f', '--', '.gitignore', note);
+  s.clones.git(s.id, 'commit', '-m', 'Track a legacy decisions note');
+  assert.equal(s.clones.git(s.id, 'check-ignore', '--no-index', note), note);
+  writeFileSync(join(cwd, note), 'Keep the checkout copy for the PR.\n');
+  writeFileSync(join(cwd, 'README.md'), 'Updated readme.\n');
+
+  const server = createServer(brokerHandler({ core: s.core, dash: { handle: async () => false }, adminToken: 'ADMIN' }));
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const cli = fileURLToPath(new URL('../bin/hauptling.mjs', import.meta.url));
+  const command = 'hauptling report "Updated the readme"';
+  const report = () => promisify(execFile)(process.execPath, [cli, 'report', 'Updated the readme'], {
+    cwd,
+    env: { ...process.env, HAUPTLING_BROKER: `http://127.0.0.1:${server.address().port}`, HAUPTLING_TOKEN: s.row().token },
+  });
+
+  const lock = join(cwd, '.git', 'index.lock');
+  writeFileSync(lock, '');
+  await assert.rejects(report(), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /index\.lock/);
+    assert.match(error.stderr, /retry `hauptling report`/);
+    assert.match(error.stderr, /hauptling ask.*--choice/);
+    return true;
+  });
+  await runHook('codex', 'PostToolUse', {
+    hook_event_name: 'PostToolUse', session_id: 'codex-report', cwd, tool_name: 'exec_command',
+    tool_input: { command }, tool_response: { exit_code: 1 },
+  }, (name, args) => s.core.call(name, args, s.who));
+  assert.equal(s.row().session_id, 'codex-report');
+  assert.equal(s.row().state, 'working');
+  assert.equal(s.events().filter(e => e.kind === 'report-failed').length, 1);
+  assert.equal(s.events().filter(e => e.kind === 'report').length, 0);
+
+  rmSync(lock);
+  assert.match((await report()).stdout, /^Reported\. Committed your leftover changes\./);
+  assert.equal(s.clones.git(s.id, 'ls-files', '--', note), '');
+  assert.equal(readFileSync(join(cwd, note), 'utf8'), 'Keep the checkout copy for the PR.\n');
+  assert.equal(s.clones.git(s.id, 'show', 'HEAD:README.md'), 'Updated readme.');
 });
 
 test('a worker PRD.md change is noted on the report line and still advances to the gate', async () => {
