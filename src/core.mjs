@@ -261,6 +261,7 @@ const ROTATE_CHECK_MS = 5e3;
 const REFRESH_GAP_MS = 30e3;
 const REFRESH_TIMEOUT_MS = 45e3;
 const WORKER_RULES = readFileSync(new URL('../prompts/worker-rules.md', import.meta.url), 'utf8').trim();
+const ACCEPTANCE_TEST_RULE = 'Add and run a new acceptance test as each changed behaviour path lands. Assertion edits alone do not count.';
 
 /**
  * Ordered event reactor pipeline: registered reactors `{ name, fn }` run in registration order on an event object `ev`
@@ -894,6 +895,7 @@ ${a.brief.trim()}${buildsOn(a)}
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch} if you can; anything left uncommitted is committed for you by \`hauptling report\` and \`hauptling test request\`. Do not push (hauptling pushes for you).
+- ${ACCEPTANCE_TEST_RULE}
 - Write and fix your own tests. ${delegatorRow(a.delegator)?.gate ? 'While you iterate, run only the tests for what you changed, with your usual commands. Don\'t run the whole suite before you report: your report runs it (the merge gate), and a failure comes back to you as a message.' : 'Run them with your usual commands.'} \`hauptling test request --sha <HEAD> --selector "<tests>"\` runs them on a clean checkout of that HEAD (--sha is required; it names the commit under test): it returns at once and the result arrives as a message, so keep working or end your turn (don't wait or poll). GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself. Suites hauptling.json lists under "host" (they can't run in a container): \`--host\` runs them on the host, as the merge gate does, if the user allows that repo.${a.start_from ? `
 - Spec tests from a test writer are already committed on your branch (files/suites named "spec"). Make them pass; do not weaken or delete them. If one contradicts the spec, \`hauptling ask\` the user.` : ''}
 ${common} Keep the session open afterwards: CI failures and review notes arrive as messages.`;
@@ -979,7 +981,7 @@ Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch}; do not push.
 - Put decisions and "Unverified live" steps in \`.hauptling/decisions.md\` or your report. Leave \`PRD.md\` to the delegator.
-- Add and run a new acceptance test as each changed behaviour path lands. Assertion edits alone do not count. ${delegatorRow(a.delegator)?.gate ? 'Run focused tests; reporting runs the gate.' : ''}
+- ${ACCEPTANCE_TEST_RULE}${delegatorRow(a.delegator)?.gate ? ' Run focused tests; reporting runs the gate.' : ''}
 - When adding a parallel helper or branch, compare it with sibling functions in this file for auth, cleanup/finally, error handling, and recording.
 - For server tests, guard startup and import its real handler; don't copy it into fixtures.
 - When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.${a.codegraph ? `
