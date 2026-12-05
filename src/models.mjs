@@ -128,13 +128,19 @@ export function clampVendorTier(cfg, tier) {
 /** Whether `prefer` is `local` — tier ≤ 1 goes local-first-and-queue; tier 2+ goes paid capped at 1. */
 export const isLocalPrefer = (cfg) => preferOf(cfg) === 'local';
 
-/** Whether `local` counts as a candidate: the local vendor is enabled and at least one endpoint is configured (PRD 2026-12-04). */
-export const localUsable = (cfg) => !isDisabled(cfg, 'local')
+/** Whether `local` counts as a candidate: the local vendor is enabled, at least one endpoint is configured (PRD 2026-12-04),
+ * and the worker job is on (`local set worker off` turns every endpoint off for workers). */
+export const localUsable = (cfg, { workerOn = true } = {}) => workerOn && !isDisabled(cfg, 'local')
   && Array.isArray(cfg?.local?.endpoints)
   && cfg.local.endpoints.some(e => e?.name && e?.url);
 
 /** The `models`/`local list` note for `prefer local` with nowhere to run: tier ≤ 1 tasks go paid at once, as under `cheap`. */
-export const localPreferNote = (cfg) => (isLocalPrefer(cfg) && !localUsable(cfg) ? 'prefer local: no endpoint, using paid' : null);
+export function localPreferNote(cfg, opts = {}) {
+  if (!isLocalPrefer(cfg) || localUsable(cfg, opts)) return null;
+  if (opts.workerOn === false) return 'prefer local: local worker job is off, using paid';
+  if (isDisabled(cfg, 'local')) return 'prefer local: local is disabled, using paid';
+  return 'prefer local: no endpoint, using paid';
+}
 
 /** Changes the user's override file, keeping everything else in it. */
 function editOverride(override, change) {

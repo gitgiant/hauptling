@@ -244,13 +244,42 @@ test('prefer local with no usable endpoint: local is not a candidate and models/
   const on = { ...base, local: { endpoints: [{ name: 'desk', url: 'http://desk:9931' }] } };
   assert.equal(localUsable(on), true);
   assert.equal(localPreferNote(on), null);
-  // Endpoint configured but local disabled (`vendor disable local`) → not usable, same note.
+  // Endpoint configured but local disabled (`vendor disable local`) → not usable, its own note.
   const off = { ...on, vendors: { ...on.vendors, local: { enabled: false } } };
   assert.equal(localUsable(off), false);
-  assert.equal(localPreferNote(off), 'prefer local: no endpoint, using paid');
+  assert.equal(localPreferNote(off), 'prefer local: local is disabled, using paid');
+  // Endpoint configured but the worker job is off (`local set worker off`) → not usable.
+  assert.equal(localUsable(on, { workerOn: false }), false);
+  assert.equal(localPreferNote(on, { workerOn: false }), 'prefer local: local worker job is off, using paid');
   // Another prefer, or no endpoints and not local-prefer → no note.
   assert.equal(localPreferNote({ ...base, prefer: 'cheap' }), null);
   assert.equal(localPreferNote(loadModels(join(tmpdir(), 'none.json'))), null);
+});
+
+test('models and local list print the paid note through the CLI (no broker needed for models)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/hauptling.mjs', import.meta.url));
+  const run = (home, args) => spawnSync(process.execPath, [bin, ...args], { env: { ...process.env, HAUPTLING_HOME: home, HAUPTLING_AGENT: '' }, encoding: 'utf8', timeout: 20000 });
+  const note = 'prefer local: no endpoint, using paid';
+  // No endpoint configured: the note is printed and no local list follows.
+  const bare = mkdtempSync(join(tmpdir(), 'hl-note-'));
+  writeFileSync(join(bare, 'models.json'), JSON.stringify({ prefer: 'local' }));
+  const a = run(bare, ['models']);
+  assert.match(a.stdout, /prefer: local/);
+  assert.ok(a.stdout.includes(note), a.stdout + a.stderr);
+  assert.ok(!a.stdout.includes('go here first'));
+  // An endpoint with local disabled: the note names the disabled state; no "go here first" routing sentence.
+  const off = mkdtempSync(join(tmpdir(), 'hl-note-'));
+  writeFileSync(join(off, 'models.json'), JSON.stringify({ prefer: 'local', local: { endpoints: [{ name: 'desk', url: 'http://127.0.0.1:9' }] }, vendors: { local: { enabled: false } } }));
+  const b = run(off, ['models']);
+  assert.ok(b.stdout.includes('prefer local: local is disabled, using paid'), b.stdout + b.stderr);
+  assert.ok(!b.stdout.includes('go here first'));
+  // An endpoint present and local enabled: no note.
+  const on = mkdtempSync(join(tmpdir(), 'hl-note-'));
+  writeFileSync(join(on, 'models.json'), JSON.stringify({ prefer: 'local', local: { endpoints: [{ name: 'desk', url: 'http://127.0.0.1:9' }] } }));
+  const d = run(on, ['models']);
+  assert.ok(!d.stdout.includes('prefer local:'), d.stdout + d.stderr);
 });
 
 test('spend line: a window that reset mid-task or had no reading at launch shows no delta', () => {

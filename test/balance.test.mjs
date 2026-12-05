@@ -983,6 +983,13 @@ test('prefer local: with no endpoint configured, or the local vendor disabled, t
   const busy = rankVendors({ cfg: on, readings, now: NOW, difficulty: 'easy', local: { free: false, reason: 'desk runs a1' } });
   assert.equal(busy.chosen.vendor, 'local');
   assert.equal(busy.chosen.queued, true, 'endpoint present: still queues for local when busy');
+  // Endpoints configured but the worker job off (`local set worker off`): caller passes localOk false → paid at once.
+  const jobOff = rankVendors({ cfg: on, readings, now: NOW, difficulty: 'easy', localOk: false, local: { free: false, reason: 'job worker is off' } });
+  assert.notEqual(jobOff.chosen.vendor, 'local');
+  assert.ok(!jobOff.chosen.queued, 'worker job off: paid pick at once, never queued');
+  // Even with a free-looking local, localOk false keeps local out of the candidates.
+  const jobOffFree = rankVendors({ cfg: on, readings, now: NOW, difficulty: 'easy', localOk: false, local: { free: true, model: 'Qwen', endpoint: 'desk' } });
+  assert.notEqual(jobOffFree.chosen.vendor, 'local');
 });
 
 test('prefer local: a free endpoint still runs tier <= 1 work locally, and a reviewer off-local never queues for local', () => {

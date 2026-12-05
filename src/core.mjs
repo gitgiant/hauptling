@@ -11,7 +11,7 @@ import { createTestQueue } from './test-queue.mjs';
 import { createAgents } from './agents.mjs';
 import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
-import { checkTier, clampVendorTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, hasVendorPrefer, isDisabled, launchArgv, loadModels, localFits, maxTier, pick, preferOf, setPrefer, setVendorEnabled, setVendorPrefer, shortModel, shownEffort, tierName, vendorPreferOf, vendorsAfter } from './models.mjs';
+import { checkTier, clampVendorTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, hasVendorPrefer, isDisabled, launchArgv, loadModels, localFits, localUsable, maxTier, pick, preferOf, setPrefer, setVendorEnabled, setVendorPrefer, shortModel, shownEffort, tierName, vendorPreferOf, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
@@ -1298,8 +1298,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!pick) throw new Error('No local worker model within the preference');
     return { model: pick.id, endpoint: pick.endpoint };
   }
+  /** Whether local can take work now: an endpoint is configured, local is enabled and the worker job is on (PRD 2026-12-04). */
+  const localUsableNow = (cfg) => localUsable(cfg, { workerOn: local?.jobOn ? local.jobOn('worker') : true });
   function localCandidate({ queued = true, except = null, reserveRework = true, ...selection } = {}) {
-    if (!local?.workerReady || isDisabled(models(), 'local')) return null;
+    if (!local?.workerReady || !localUsableNow(models())) return null;
     const r = local.workerReady({ ...selection, busy: localBusy({ queued, except, reserveRework }) });
     return r.reason ? null : { free: true, ...r };
   }
@@ -1876,6 +1878,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       signedIn: (v, mod) => planSignedIn(v, mod),
       tieOrder: vendorsAfter(m, kvGet(db, 'rr_vendor')),
       localDownOverflow: kvGet(db, 'local:down-overflow') === '1',
+      localOk: localUsableNow(m),
       ...extra,
     };
   }
@@ -2193,7 +2196,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (!o) return null;
     const where = a.want_host || drow.host;
     const allowLocal = !where || where === 'hub';
-    const off = isUnpinned(a) && vendorOff(a.vendor);
+    // A queued local task whose local can't take work any more (last endpoint removed, worker job off) goes paid,
+    // on any placement, as a fresh paid task would (PRD 2026-12-04).
+    const localGone = a.vendor === 'local' && !localUsableNow(models());
+    const off = isUnpinned(a) && (vendorOff(a.vendor) || localGone);
     // Pinned (non-forced) whose pinned vendor is disabled stays on it (matches `vendor disable` rule for explicit spawns).
     if (disabledPin(a) && !(isStartNow(a) && startNowTarget(a)?.vendor === 'local')) {
       const [place] = placements(a, drow, hubGpu);
@@ -2212,7 +2218,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         return { a, place };
       }
       const why = off
-        ? `${a.vendor} is disabled`
+        ? localGone && !vendorOff('local') ? 'local is not usable now' : `${a.vendor} is disabled`
         : res.moved
           ? res.moved.reason
           : !agentRoomy(a)

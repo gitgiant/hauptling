@@ -492,12 +492,14 @@ async function main() {
       out(table(cfg));
       // Local models (PRD "Local models"): what the broker discovered; without a running broker, the configured endpoints.
       // `prefer local` with no usable endpoint says so: tier ≤ 1 tasks go paid at once (PRD 2026-12-04).
-      const note = localPreferNote(cfg);
       const { localConfig, listText } = await import('../src/local.mjs');
+      const r = localConfig(cfg).endpoints.length ? await call('local.list', {}, { autoStart: false }).catch(() => null) : null;
+      const note = localPreferNote(cfg, { workerOn: !r?.off?.includes('worker') });
       if (!localConfig(cfg).endpoints.length) { if (note) out(note); return; }
-      if (note) out(note);
-      const r = await call('local.list', {}, { autoStart: false }).catch(() => null);
-      return out(`local (pi workers: Qwen tier 1, others tier 0, $0, no usage windows; tier ≤ 1 tasks go here first while an endpoint has free worker slots):\n${r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n')}`);
+      const body = r ? listText(r) : localConfig(cfg).endpoints.map(e => `${e.name}  ${e.url}  (broker not running: models unknown)`).join('\n');
+      // With no usable local, the routing sentence would be wrong: the note says tier ≤ 1 tasks go paid instead.
+      if (note) return out(`${note}\nlocal endpoints:\n${body}`);
+      return out(`local (pi workers: Qwen tier 1, others tier 0, $0, no usage windows; tier ≤ 1 tasks go here first while an endpoint has free worker slots):\n${body}`);
     }
     case 'local': {
       if (args.help) return out('local stats | local add NAME URL [--type llama.cpp|ollama] [--workers N] [--key-stdin] [--no-key] [--json]');
@@ -545,8 +547,9 @@ async function main() {
       if (sub === 'list' || !sub) {
         // `prefer local` with no usable endpoint says so: tier ≤ 1 tasks go paid at once (PRD 2026-12-04).
         const { loadModels, localPreferNote } = await import('../src/models.mjs');
-        const note = localPreferNote(loadModels());
-        const text = L.listText(await call('local.list'));
+        const r = await call('local.list');
+        const note = localPreferNote(loadModels(), { workerOn: !r.off?.includes('worker') });
+        const text = L.listText(r);
         return out(note ? `${note}\n${text}` : text);
       }
       if (sub === 'test') return out(L.testText(await call('local.test', { endpoint: a })));
