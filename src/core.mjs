@@ -228,6 +228,17 @@ const LOCAL_LOST = 2;
 /** ...or once its endpoint was down or paused this long; past the proxy's queue wait it is parked meanwhile. */
 const LOCAL_DOWN_MS = 30 * 60e3;
 const LOCAL_OVERFLOW_MS = 15 * 60e3;
+/**
+ * The mail a worker gets when its gate job fails. The rule that stops an unchanged head being reported again
+ * comes last and is never cut: the head (`summary`) shrinks to fit MAIL_MAX.
+ * @param {{kind: string, job: string, sha: string, summary: string}} f
+ */
+export function gateFailureMail({ kind, job, sha, summary }) {
+  const head = `${kind[0].toUpperCase()}${kind.slice(1)} test job ${job} on ${sha.slice(0, 8)} ${summary}`;
+  const tail = `. \`hauptling test get ${job}\` for details. Fix, commit, then report again. Calling a failure pre-existing needs a base-SHA run of it, recorded in your report; if you can't, report --status partial.`;
+  return head.slice(0, Math.max(0, MAIL_MAX - tail.length)) + tail;
+}
+
 /** The text of an `[escalated]` event whose respawn failed: that one wakes the delegator. */
 const ESCALATE_FAILED = 'could not be escalated';
 /** How a PR reviewer's brief ends (PRD "Lean review rounds"). */
@@ -7005,7 +7016,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       reworkAgent(a.id, 'gate failed');
       digestFailure({ key: a.id, job: failed.id, delegator: a.delegator, agent: a.id, what: `${a.id} ${kind} test job ${failed.id}`, command: `hauptling test get ${failed.id}`, output: () => failureText(failed.report) });
       emit(a.delegator, a.id, 'gate-failed', `${a.id} ${kind} tests ${summary}`, now(), { sha: t.sha, job: failed.id, kind, status: failed.report.status, passed: failed.report.passed, failed: failed.report.failed, tests: (failed.report.failures || []).slice(0, 10).map(f => f.test_id) });
-      await sendMail('hauptling', a.id, `${kind[0].toUpperCase()}${kind.slice(1)} test job ${failed.id} on ${t.sha.slice(0, 8)} ${summary}. \`hauptling test get ${failed.id}\` for details. Fix, commit, then report again.`.slice(0, MAIL_MAX));
+      await sendMail('hauptling', a.id, gateFailureMail({ kind, job: failed.id, sha: t.sha, summary }));
       return;
     }
     const cpu = round.find(x => !x.gpu && !x.on_host);
