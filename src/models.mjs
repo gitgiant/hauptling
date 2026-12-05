@@ -116,6 +116,14 @@ export const maxTier = (cfg) => PREFER[preferOf(cfg)];
 /** Whether `prefer` is `local` — tier ≤ 1 goes local-first-and-queue; tier 2+ goes paid capped at 1. */
 export const isLocalPrefer = (cfg) => preferOf(cfg) === 'local';
 
+/** Whether `local` counts as a candidate: the local vendor is enabled and at least one endpoint is configured (PRD 2026-12-04). */
+export const localUsable = (cfg) => !isDisabled(cfg, 'local')
+  && Array.isArray(cfg?.local?.endpoints)
+  && cfg.local.endpoints.some(e => e?.name && e?.url);
+
+/** The `models`/`local list` note for `prefer local` with nowhere to run: tier ≤ 1 tasks go paid at once, as under `cheap`. */
+export const localPreferNote = (cfg) => (isLocalPrefer(cfg) && !localUsable(cfg) ? 'prefer local: no endpoint, using paid' : null);
+
 /** Changes the user's override file, keeping everything else in it. */
 function editOverride(override, change) {
   const cur = existsSync(override) ? JSON.parse(readFileSync(override, 'utf8') || '{}') : {};
