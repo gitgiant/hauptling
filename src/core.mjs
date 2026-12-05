@@ -4156,9 +4156,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return (await commitFor(a, 'hauptling: auto-fix').catch(reportGitFailed)) ? 'auto-fix committed changes' : null;
   }
 
+  class ReportGitError extends Error {
+    constructor(cause) {
+      super('Git failed while preparing your report. Fix the error below and retry `hauptling report`. If you are still blocked, run `hauptling ask "<describe the Git blocker>" --choice "<proposed next step>"` and end your turn once the question is sent.\n'
+        + cause.message, { cause });
+    }
+  }
+
   function reportGitFailed(error) {
-    throw new Error('Git failed while preparing your report. Fix the error below and retry `hauptling report`. If you are still blocked, run `hauptling ask "<describe the Git blocker>" --choice "<proposed next step>"` and end your turn once the question is sent.\n'
-      + error.message, { cause: error });
+    throw new ReportGitError(error);
   }
 
   /** The broker's report entry: a text over 300 characters is trimmed, and the worker warned on every path (note, question, partial, done). */
@@ -8755,7 +8761,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         callOk(who.agent, name);
         return r;
       } catch (e) {
-        callFailed(who.agent, name, String(e.message).slice(0, 400));
+        const failure = e instanceof ReportGitError ? e.cause : e;
+        callFailed(who.agent, name, String(failure.message).slice(0, 400));
         throw e;
       }
     }

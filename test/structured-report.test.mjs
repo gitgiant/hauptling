@@ -123,7 +123,10 @@ test('Codex gets recovery instructions from a failed report and can retry with a
   }, (name, args) => s.core.call(name, args, s.who));
   assert.equal(s.row().session_id, 'codex-report');
   assert.equal(s.row().state, 'working');
-  assert.equal(s.events().filter(e => e.kind === 'report-failed').length, 1);
+  const failures = s.events().filter(e => e.kind === 'report-failed');
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].text, /index\.lock/);
+  assert.doesNotMatch(failures[0].text, /retry `hauptling report`/);
   assert.equal(s.events().filter(e => e.kind === 'report').length, 0);
 
   rmSync(lock);
