@@ -6475,6 +6475,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       throw new Error('No paid tier 1 model available for local review');
     }
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
+    if (quotaVendor) delete want.allowTier; // a successor never exceeds a vendor's prefer cap, even after a forced reviewer
     const own = cfg.vendors[a.vendor]?.models || [];
     const floor = preferOf(cfg) === 'cheap' ? 1 : 2;
     const vendorCaps = hasVendorPrefer(cfg);
@@ -6489,7 +6490,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
     const rank = (exclude) => rankVendors(balanceOpts({
       cfg, tier, hard, exclude, review: true, exactTier: false,
-      tieOrder: vendorsAfter(cfg, a.vendor),
+      tieOrder: vendorsAfter(cfg, a.vendor), perVendorTier: Boolean(quotaVendor),
     })).chosen;
     if (quotaVendor) {
       const other = rank([quotaVendor, a.vendor]) || rank([quotaVendor]);
