@@ -309,7 +309,7 @@ export function createTestQueue(ctx) {
   async function jobEgress(job) {
     try {
       const base = db.prepare('SELECT a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.id = ?').get(job.id)?.base || '';
-      return await ctx.repoEgress(job.repo, base);
+      return await ctx.repoEgress(job.repo, base, await cachedConfig(job.repo, base));
     } catch (e) { log(`egress ${job.repo}: ${e.message}`); return []; }
   }
   /**
@@ -345,12 +345,24 @@ export function createTestQueue(ctx) {
   /** The repo's own `testConcurrency`; unset: no limit of its own when scaling (the host's resources decide), else 1. */
   const repoLimit = (t) => limits.get(limitKey(t.repo, t.base || ''))?.limit ?? (scaling() ? Infinity : 1);
 
+  /** hauptling.json on the base branch, read at most once a minute per repo and base (shared by limit and egress). */
+  const configs = new Map();
+  function cachedConfig(repo, base) {
+    const key = limitKey(repo, base || '');
+    const c = configs.get(key);
+    if (c && Date.now() - c.at < LIMIT_TTL_MS) return c.p;
+    const p = Promise.resolve(ctx.baseConfig(repo, base));
+    configs.set(key, { p, at: Date.now() });
+    p.catch(() => configs.delete(key));
+    return p;
+  }
+
   /**
    * "testConcurrency" in hauptling.json on the base branch, read host-side: a worker controls its clone (refs
    * included), so that is never asked. Missing or invalid: null (the default applies).
    */
   async function readLimit(repo, base) {
-    const n = (await ctx.baseConfig(repo, base))?.testConcurrency;
+    const n = (await cachedConfig(repo, base))?.testConcurrency;
     return Number.isInteger(n) && n >= 1 ? n : null;
   }
 

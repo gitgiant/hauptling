@@ -3368,7 +3368,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const tests = createTestQueue({
     db, host, log, bus, cfg, agentRow, github, satellite, hub,
     hostAcceptsWork,
-    cloneUrl: (a) => cloneUrl(a), baseConfig: (repo, base) => baseConfig(repo, base), repoEgress: (repo, base) => repoEgress(repo, base), remote: (a, type, body) => remote(a, type, body),
+    cloneUrl: (a) => cloneUrl(a), baseConfig: (repo, base) => baseConfigCached(repo, base), repoEgress: (repo, base, config) => repoEgress(repo, base, config), remote: (a, type, body) => remote(a, type, body),
     result: (t, report) => testDone(t, report),
     roundDue: (a, round) => {
       const q = `${a.id} is on test round ${round}. Keep iterating?`;
@@ -6957,9 +6957,9 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   });
 
   /** The repo's extra egress hosts: "egress" in hauptling.json on the base branch; refused entries are logged. Never throws. */
-  async function repoEgress(repo, base) {
+  async function repoEgress(repo, base, config) {
     try {
-      const raw = (await baseConfig(repo, base))?.egress;
+      const raw = (config !== undefined ? config : await baseConfigCached(repo, base))?.egress;
       if (raw === undefined) return [];
       const { hosts, refused } = validateEgress(raw);
       if (refused.length || !Array.isArray(raw)) log(`egress ${repo}: refused ${Array.isArray(raw) ? refused.map(r => JSON.stringify(r)).join(', ') : 'a value that is not a list'}`);
@@ -6970,6 +6970,18 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** "blocked hosts: …" for agent or test job `id` since `since` (ms) from the egress log, noise left out; '' when none or no log. */
   function blockedFor(id, since) {
     try { return host.egressBlocked?.(id, since) || ''; } catch { return ''; }
+  }
+
+  /** baseConfig for egress and the test limit: one read per repo and base a minute (a failed read is not kept). */
+  const baseConfigMemo = new Map();
+  function baseConfigCached(repo, base) {
+    const key = `${repo}\0${base || ''}`;
+    const c = baseConfigMemo.get(key);
+    if (c && Date.now() - c.at < 60e3) return c.p;
+    const p = baseConfig(repo, base);
+    baseConfigMemo.set(key, { p, at: Date.now() });
+    p.catch(() => baseConfigMemo.delete(key));
+    return p;
   }
 
   /** hauptling.json on the base branch, read host-side (never the worker's clone); null when absent or invalid. */
