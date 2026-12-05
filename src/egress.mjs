@@ -1,6 +1,6 @@
 import { createServer, request as httpRequest } from 'node:http';
 import { connect, createServer as createTcpServer } from 'node:net';
-import { appendFileSync, readFileSync, watchFile } from 'node:fs';
+import { appendFileSync, readFileSync, renameSync, watchFile, writeFileSync } from 'node:fs';
 
 /*
  * Egress proxy, run in the `hauptling-egress` container: the only way out of the internal network.
@@ -14,15 +14,81 @@ export function parseAllow(text) {
   return text.split('\n').map(l => l.replace(/#.*/, '').trim().toLowerCase()).filter(Boolean);
 }
 
-export function allowed(rules, host) {
-  host = String(host).toLowerCase().replace(/\.$/, '');
-  return rules.some(r => (r.startsWith('*.') ? host.endsWith(r.slice(1)) && host.length > r.length - 1 : host === r));
+/**
+ * A repo's `egress` list from hauptling.json (read from the base branch): → { hosts, refused }. Refused: not a string,
+ * bare `*`, a wildcard over a single label or a public suffix (`*.com`, `*.co.uk`), a host with a scheme, path or port.
+ */
+const SUFFIX2 = new Set(['co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'or', 'ne', 'go']);
+export function validateEgress(list) {
+  const hosts = [], refused = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const h = typeof raw === 'string' ? raw.trim().toLowerCase().replace(/\.$/, '') : '';
+    const name = h.startsWith('*.') ? h.slice(2) : h;
+    const labels = name.split('.');
+    const wild = h.startsWith('*.');
+    const suffix = labels.length === 2 && labels[1].length === 2 && SUFFIX2.has(labels[0]); // co.uk, com.au
+    const ok = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(name) && (!wild || (labels.length >= 2 && !suffix));
+    if (ok) hosts.push(h); else refused.push(String(raw));
+  }
+  return { hosts, refused };
 }
 
-export function runEgress({ allow, log, relay, port = 3128, relayPort = 47800 }) {
+/** The container map file: { "<ip>": { id, repo, hosts } } → Map. Unreadable or invalid: empty. */
+export function parseMap(text) {
+  try {
+    const o = JSON.parse(text);
+    return new Map(Object.entries(o && typeof o === 'object' ? o : {}).filter(([, v]) => v && typeof v.id === 'string')
+      .map(([ip, v]) => [ip, { id: v.id, repo: v.repo || '', hosts: validateEgress(v.hosts).hosts }]));
+  } catch { return new Map(); }
+}
+
+/** Adds (or with `entry` null removes) container `ip` / agent or job `id` in the map file, atomically. */
+export function setSource(file, { ip, id, entry }) {
+  let o = {};
+  try { o = JSON.parse(readFileSync(file, 'utf8')) || {}; } catch {}
+  for (const [k, v] of Object.entries(o)) if (k === ip || v?.id === id) delete o[k];
+  if (entry && ip) o[ip] = { id, ...entry };
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(o));
+  renameSync(tmp, file);
+}
+
+/**
+ * "blocked hosts: a.example (12), b.example (1)" from the BLOCK lines of source `id` since `since` (ms), most
+ * blocked first, minus NOISE; '' when none. Lines: "<ISO time> BLOCK <host> <id>".
+ */
+export const NOISE = ['*.oaiusercontent.com', 'lh3.googleusercontent.com', 'www.gstatic.com', '*.datadoghq.com', 'mcp.figma.com', 'cdn.playwright.dev'];
+export function blockedHosts(text, id, since = 0, { top = 10, noise = NOISE } = {}) {
+  const n = new Map();
+  for (const line of String(text).split('\n')) {
+    const [time, verdict, host, who] = line.split(' ');
+    if (verdict !== 'BLOCK' || who !== id || !(Date.parse(time) >= since) || allowed(noise, host)) continue;
+    n.set(host, (n.get(host) || 0) + 1);
+  }
+  const list = [...n].sort((a, b) => b[1] - a[1]).slice(0, top);
+  return list.length ? `blocked hosts: ${list.map(([h, c]) => `${h} (${c})`).join(', ')}${n.size > top ? `, and ${n.size - top} more` : ''}` : '';
+}
+
+const ipOf = (sock) => String(sock?.remoteAddress || '').replace(/^::ffff:/, '');
+
+export function allowed(rules, host, extra = []) {
+  host = String(host).toLowerCase().replace(/\.$/, '');
+  return [...rules, ...extra].some(r => (r.startsWith('*.') ? host.endsWith(r.slice(1)) && host.length > r.length - 1 : host === r));
+}
+
+export function runEgress({ allow, map, log, relay, port = 3128, relayPort = 47800 }) {
   let rules = parseAllow(readFileSync(allow, 'utf8'));
   watchFile(allow, { interval: 2000 }, () => { try { rules = parseAllow(readFileSync(allow, 'utf8')); } catch {} });
-  const note = (verdict, host) => { if (log) try { appendFileSync(log, `${new Date().toISOString()} ${verdict} ${host}\n`); } catch {} };
+  let sources = new Map();
+  const load = () => { try { sources = parseMap(readFileSync(map, 'utf8')); } catch { sources = new Map(); } };
+  if (map) {
+    load();
+    watchFile(map, { interval: 2000 }, load);
+  }
+  // A container that just started may not be in the map yet (the watch polls): an unknown source reloads it first.
+  const who = (sock) => { const ip = ipOf(sock); if (map && !sources.has(ip)) load(); return sources.get(ip); };
+  const ok = (host, sock) => allowed(rules, host, who(sock)?.hosts);
+  const note = (verdict, host, sock) => { if (log) try { appendFileSync(log, `${new Date().toISOString()} ${verdict} ${host}${verdict === 'BLOCK' ? ` ${who(sock)?.id || '-'}` : ''}\n`); } catch {} };
 
   const fail = (host, e) => {
     const line = `${host} ${e?.code || e?.message || 'error'}`;
@@ -53,7 +119,7 @@ export function runEgress({ allow, log, relay, port = 3128, relayPort = 47800 })
     const add = guard(url?.hostname || '-');
     add(req); add(res);
     if (!url) { res.writeHead(400); return res.end('absolute URL required'); }
-    if (!allowed(rules, url.hostname)) { note('BLOCK', url.hostname); res.writeHead(403); return res.end(`hauptling egress: ${url.hostname} is not on the allowlist\n`); }
+    if (!ok(url.hostname, req.socket)) { note('BLOCK', url.hostname, req.socket); res.writeHead(403); return res.end(`hauptling egress: ${url.hostname} is not on the allowlist\n`); }
     const bad = (e) => {
       fail(url.hostname, e);
       if (res.headersSent) return res.destroy(); // mid-body: cut it, so the client can't take it as complete
@@ -77,8 +143,8 @@ export function runEgress({ allow, log, relay, port = 3128, relayPort = 47800 })
     const [host, p] = req.url.split(':');
     const add = guard(host);
     add(sock); // first: a refused client can reset too
-    if (!allowed(rules, host)) {
-      note('BLOCK', host);
+    if (!ok(host, sock)) {
+      note('BLOCK', host, sock);
       sock.end('HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\n\r\nhauptling egress: host not on the allowlist\n');
       return;
     }

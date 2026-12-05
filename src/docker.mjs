@@ -12,6 +12,7 @@ import { INSTALL_TIMEOUT_S } from './vendors.mjs';
 import * as codegraph from './codegraph.mjs';
 import * as depcache from './depcache.mjs';
 import { detect } from './detect.mjs';
+import { blockedHosts, setSource, validateEgress } from './egress.mjs';
 import { gateSelectionConfig } from './affected.mjs';
 import { runHostJob } from './host-runner.mjs';
 import * as sessions from './sessions.mjs';
@@ -518,6 +519,23 @@ export async function pruneWorkerImages(currentTag, { dk = docker, log = () => {
 // ---------- network + egress proxy ----------
 
 /**
+ * The proxy's source map (container IP on `hauptling-int` → agent or test job id, repo, the repo's extra hosts):
+ * written when a worker or test container starts, dropped when it is removed. A failure only costs the
+ * attribution and the repo's hosts, never the start.
+ */
+const mapFile = () => join(home(), 'egress', 'map.json');
+export async function registerSource(dk, name, { id, repo = '', hosts = [] }, file = mapFile()) {
+  try {
+    const { stdout } = await dk(['inspect', '-f', `{{(index .NetworkSettings.Networks "${NET}").IPAddress}}`, name]);
+    const ip = stdout.trim();
+    if (ip) { mkdirSync(dirname(file), { recursive: true }); setSource(file, { ip, id, entry: { repo, hosts: validateEgress(hosts).hosts } }); }
+  } catch { /* no map entry: global rules only */ }
+}
+export function unregisterSource(id, file = mapFile()) {
+  try { if (existsSync(file)) setSource(file, { id, entry: null }); } catch { /* ignore */ }
+}
+
+/**
  * The internal network and the egress proxy. Concurrent callers share one run (two spawns at once used
  * to both recreate the proxy and collide on its name). A running proxy on an older image is kept while
  * worker or test containers use it (replacing it cuts their network); it is updated on the next call
@@ -551,7 +569,7 @@ async function ensureNetworkOnce({ log = () => {}, force = false, dk = docker, b
   try {
     await dk(['run', '-d', '--name', PROXY, '--restart', 'unless-stopped', '--init', '--user', uid(),
       '--add-host', 'host.docker.internal:host-gateway', '-v', `${dir}:/egress`, '--label', 'hauptling=egress',
-      image, 'hauptling', 'egress', '--allow', '/egress/allow.txt', '--log', '/egress/egress.log', '--relay', `host.docker.internal:${BROKER_PORT}`]);
+      image, 'hauptling', 'egress', '--allow', '/egress/allow.txt', '--log', '/egress/egress.log', '--map', '/egress/map.json', '--relay', `host.docker.internal:${BROKER_PORT}`]);
   } catch (e) {
     // Another process (setup, a second broker command) started it first: accept theirs if it runs our image.
     const now = await dk(['inspect', '-f', '{{.State.Running}} {{.Config.Image}}', PROXY]).then(r => r.stdout.trim(), () => '');
@@ -938,6 +956,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       return failed(job, `test container failed: ${error.message}`, { lost: `container ended without a result: ${error.message}`.slice(0, 200) });
     } finally {
       await dockerCmd(['rm', '-f', id || testContainer(job.id)]).catch(() => {});
+      unregisterSource(job.id);
       if (testRuns.get(job.id) === live) testRuns.delete(job.id);
     }
   }
@@ -945,10 +964,12 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
   return {
     kind: 'docker',
     workRoot,
+    /** "blocked hosts: …" from the egress log for agent or test job `id` since `since` (ms); '' when none. */
+    egressBlocked: (id, since) => blockedHosts(tailText(join(home(), 'egress', 'egress.log'), 4e6), id, since),
     run,
     /** Runs argv inside a worker's container, in its clone (/work): the repo's own tools (auto-fix, PRD part 3). */
     workerExec: (id, argv, { timeout = 300e3 } = {}) => docker(['exec', '-w', '/work', container(id), ...argv], { timeout }),
-    async startWorker({ slot, id, dir, vendor, argv, resumeArgv, env, apiKey = false, mcp = { mcpServers: {} }, codegraphCache = null, onStep = () => {}, beforeLaunch = null }) {
+    async startWorker({ slot, id, dir, vendor, repo = '', egress = [], argv, resumeArgv, env, apiKey = false, mcp = { mcpServers: {} }, codegraphCache = null, onStep = () => {}, beforeLaunch = null }) {
       const onBuild = () => onStep('building worker image');
       await ensureBaseImage({ log, onBuild }); // before the network, which would build it unannounced
       await ensureNetwork({ log });
@@ -965,6 +986,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       let credsMask = null;
       if (apiKey && isConsole(vendor)) { credsMask = maskPath(id); writeFileSync(credsMask, '{}', { mode: 0o600 }); }
       await docker(workerRunArgs({ slot, id, dir, vendor, env, apiKey, mcpFile, credsMask, image, limits: c }));
+      await registerSource(docker, container(id), { id, repo, hosts: egress }); // before `prepare` installs through the proxy
       // Also installs the repo's dependencies (through the proxy; a failure is noted in the brief, never fatal).
       await exec(id, ['hauptling', 'prepare', vendor, '/work'], { timeout: (INSTALL_TIMEOUT_S + 120) * 1000 });
       if (codegraphCache) {
@@ -1057,6 +1079,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     async stopWorker(_slot, id, { paused = false } = {}) {
       if (paused) await docker(['unpause', container(id)]).catch(() => {});
       await docker(['rm', '-f', container(id)]).catch(() => {});
+      unregisterSource(id);
       rmSync(mcpPath(id), { force: true });
       rmSync(maskPath(id), { force: true });
     },
@@ -1092,7 +1115,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
      * container that ends without a report (removed, crashed, docker failed) gives an error report with `lost`
      * set: the broker's watchdog reruns those. Each attempt gets its own checkout and artifacts dir.
      */
-    async runTestJob(job, { env = {} } = {}) {
+    async runTestJob(job, { env = {}, egress = [] } = {}) {
       const { dir, art } = jobPaths(job);
       rmSync(dir, { recursive: true, force: true });
       rmSync(art, { recursive: true, force: true });
@@ -1228,7 +1251,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
     setSignins,
 
     /** `gpu pause --now`: stop a running test job's container (the broker has already requeued it). */
-    async killTestJob(id) { await dockerCmd(['rm', '-f', testContainer(id)]).catch(() => {}); },
+    async killTestJob(id) { await dockerCmd(['rm', '-f', testContainer(id)]).catch(() => {}); unregisterSource(id); },
     /** Broker start: remove test containers left from before a restart, except those of the `keep` jobs. */
     async removeTestContainers(keep = []) {
       const lines = (await dockerCmd(['ps', '-a', '--filter', 'label=hauptling.test', '--format', '{{.ID}} {{.Label "hauptling.test"}}'])).stdout.split('\n');

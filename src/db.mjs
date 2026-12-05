@@ -312,6 +312,8 @@ const ADDED_COLUMNS = [
   // Protected paths: what in its reported change breaks the repo's `protect` globs or `maxDiffLines`, JSON
   // {sha, files, lines, max}, or NULL; its merge waits for `hauptling allow` (landing.allowed = that sha).
   ['agents', ['protected TEXT']],
+  // "blocked hosts: a.example (3), …": what the egress proxy refused the worker up to its latest report (noise left out).
+  ['agents', ['blocked TEXT']],
   // Software Factory part 4, goals: delegators.kind 'goal' (no CLI: the broker's goal engine takes its events);
   // agents.difficulty = the spawn's easy|normal|hard (cost estimates); plans.requirements = JSON [{id, text}].
   ['delegators', ['kind TEXT']],

@@ -73,6 +73,20 @@ async function setup(vendor = 'claude') {
   return { db, host, gh, clones, core, d, id, row, who, events, gateJobs };
 }
 
+test('a report carries "blocked hosts" from the egress log (since the agent started) on the event and the card field; none when nothing was blocked', async () => {
+  const s = await setup();
+  const asked = [];
+  s.host.egressBlocked = (id, since) => { asked.push([id, since]); return 'blocked hosts: registry.example (3), x.example (1)'; };
+  await s.core.call('report', { text: 'did it' }, s.who);
+  await settle();
+  const ev = s.events().find(e => e.kind === 'report');
+  assert.match(ev.text, /\n {2}blocked hosts: registry\.example \(3\), x\.example \(1\)/);
+  assert.equal(ev.data.blocked, 'blocked hosts: registry.example (3), x.example (1)');
+  assert.equal(s.row().blocked, ev.data.blocked);
+  assert.equal(asked[0][0], s.id);
+  assert.equal(asked[0][1], Date.parse(s.row().created_at));
+});
+
 test('a plain report is status done: typed data on [report], gate as before', async () => {
   const s = await setup();
   const r = await s.core.call('report', { text: 'did it' }, s.who);

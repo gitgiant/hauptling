@@ -13,6 +13,7 @@ import * as mail from './mail.mjs';
 import * as codegraph from './codegraph.mjs';
 import { checkTier, clampVendorTier, disabledMessage, effortFor, effortRank, enabledVendors, findModel, followUpEffort, hasVendorPrefer, isDisabled, launchArgv, loadModels, localFits, localUsable, maxTier, pick, preferOf, setPrefer, setVendorEnabled, setVendorPrefer, shortModel, shownEffort, tierName, vendorPreferOf, vendorsAfter } from './models.mjs';
 import { canInject } from './vendors.mjs';
+import { validateEgress } from './egress.mjs';
 import { readScreen, screenHash, QUIET_BUDGETS } from './screens.mjs';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -166,7 +167,7 @@ const RUNNER_CALLS = new Set(['test.claim', 'test.report', 'test.heartbeat']);
 /** What a satellite key may call on /api: nothing. It reports through /hub/state and /hub/events (ordered, exactly once). */
 const SATELLITE_CALLS = new Set();
 /** Agent columns a satellite mirrors to the hub (`state` events), plus its status line. */
-const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'container', 'paused_at', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions', 'protected'];
+const MIRROR_FIELDS = ['state', 'unpark', 'slot', 'dir', 'idle', 'sha', 'report', 'pr_url', 'pr_number', 'gate', 'base', 'usage', 'billing', 'usage_start', 'container', 'paused_at', 'start_from', 'ci_note', 'step', 'step_at', 'step_error', 'last_activity_at', 'stuck', 'flow', 'report_status', 'followups', 'questions', 'protected', 'blocked'];
 /** What a satellite's spawn command carries of the hub's agent row. */
 const SPAWN_FIELDS = ['id', 'delegator', 'vendor', 'model', 'repo', 'base', 'branch', 'brief', 'title', 'test_writer', 'role', 'depends_on', 'start_from', 'effort', 'gpu'];
 /** Mirrored columns whose change may free a place, or make a paused worker hold one. */
@@ -3149,7 +3150,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (a.vendor === 'codex') resumeArgv = [args[0], 'resume', ...args.slice(1), a.session_id, ...tail];
       if (a.vendor === 'local') resumeArgv = [...args, '--session', a.session_id, ...tail];
     }
-    return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text), beforeLaunch,
+    const egress = await repoEgress(a.repo, a.base);
+    return { slot: a.slot, id: a.id, dir: a.dir, vendor: a.vendor, repo: a.repo, egress, apiKey: a.billing === 'api', argv, resumeArgv, onStep: (text) => step(a.id, text), beforeLaunch,
       mcp, codegraphCache: cg ? codegraph.cacheDir(a.repo) : null,
       env: { HAUPTLING_AGENT: a.id, HAUPTLING_TOKEN: a.token, HAUPTLING_BROKER: workerUrl,
         ...(process.env.HAUPTLING_MACHINE ? { HAUPTLING_MACHINE: process.env.HAUPTLING_MACHINE } : {}), // its status line's first field
@@ -3366,7 +3368,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   const tests = createTestQueue({
     db, host, log, bus, cfg, agentRow, github, satellite, hub,
     hostAcceptsWork,
-    cloneUrl: (a) => cloneUrl(a), baseConfig: (repo, base) => baseConfig(repo, base), remote: (a, type, body) => remote(a, type, body),
+    cloneUrl: (a) => cloneUrl(a), baseConfig: (repo, base) => baseConfig(repo, base), repoEgress: (repo, base) => repoEgress(repo, base), remote: (a, type, body) => remote(a, type, body),
     result: (t, report) => testDone(t, report),
     roundDue: (a, round) => {
       const q = `${a.id} is on test round ${round}. Keep iterating?`;
@@ -4318,7 +4320,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);
     if (guarded) lines.push(`  needs your OK to merge: ${protectWhy(guarded)}`);
     if (untestedSrc.length) lines.push(`  warning: changed ${formatFiles(untestedSrc)} with no test changes`);
-    emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}), ...(untestedSrc.length ? { untestedSrc: untestedSrc.slice(0, 50) } : {}) });
+    const blocked = blockedFor(a.id, Date.parse(a.created_at));
+    if (blocked) lines.push(`  ${blocked}`);
+    update(a.id, { blocked: blocked || null });
+    emit(a.delegator, a.id, 'report', lines.join('\n'), now(), { status: fields.status, sha, commits: ahead, ...(blocked ? { blocked } : {}), ...(partial && leftoversMap(a) ? { leftovers: true } : {}), ...(fields.followups.length ? { followups: fields.followups } : {}), ...(fixNote ? { fix: fixNote } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}), ...(outside.length ? { outside: outside.slice(0, 50) } : {}), ...(untestedSrc.length ? { untestedSrc: untestedSrc.slice(0, 50) } : {}) });
     if (ahead && a.pr_number && note && github.prEdit) {
       const slug = githubSlug(a.repo);
       if (slug) Promise.resolve(github.prEdit(slug, a.pr_number, prBodyFor(agentRow(a.id), { partial }))).catch(e => log(`pr edit ${a.id}: ${e.message}`));
@@ -6950,6 +6955,22 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     workers: { running: workerCount(), max: maxWorkers(), slots: slots().length, queued: db.prepare(`SELECT COUNT(*) n FROM agents WHERE ${A.sql.queued()} AND host = 'hub'`).get().n },
     tests: tests.counts(),
   });
+
+  /** The repo's extra egress hosts: "egress" in hauptling.json on the base branch; refused entries are logged. Never throws. */
+  async function repoEgress(repo, base) {
+    try {
+      const raw = (await baseConfig(repo, base))?.egress;
+      if (raw === undefined) return [];
+      const { hosts, refused } = validateEgress(raw);
+      if (refused.length || !Array.isArray(raw)) log(`egress ${repo}: refused ${Array.isArray(raw) ? refused.map(r => JSON.stringify(r)).join(', ') : 'a value that is not a list'}`);
+      return hosts;
+    } catch (e) { log(`egress ${repo}: ${e.message}`); return []; }
+  }
+
+  /** "blocked hosts: …" for agent or test job `id` since `since` (ms) from the egress log, noise left out; '' when none or no log. */
+  function blockedFor(id, since) {
+    try { return host.egressBlocked?.(id, since) || ''; } catch { return ''; }
+  }
 
   /** hauptling.json on the base branch, read host-side (never the worker's clone); null when absent or invalid. */
   async function baseConfig(repo, base) {

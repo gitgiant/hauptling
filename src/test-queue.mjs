@@ -305,6 +305,13 @@ export function createTestQueue(ctx) {
       }
     } finally { pumping.gpu = false; }
   }
+  /** The repo's extra egress hosts for a job (hauptling.json on its agent's base branch); never fails the job. */
+  async function jobEgress(job) {
+    try {
+      const base = db.prepare('SELECT a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.id = ?').get(job.id)?.base || '';
+      return await ctx.repoEgress(job.repo, base);
+    } catch (e) { log(`egress ${job.repo}: ${e.message}`); return []; }
+  }
   /**
    * Runs a claimed job to its report; a job cancelled or requeued meanwhile (`gpu pause --now`, the
    * watchdog) has its result discarded. A report marked `lost` (container ended without a result) goes to
@@ -316,7 +323,7 @@ export function createTestQueue(ctx) {
     const abandoned = new Promise(r => { run.abandon = () => r(null); });
     localRuns.set(job.id, run);
     try {
-      const start = collect || (async () => host.runTestJob(job, { env: job.url.startsWith('https://github.com/') ? await github.gitAuthEnv() : {} }));
+      const start = collect || (async () => host.runTestJob(job, { env: job.url.startsWith('https://github.com/') ? await github.gitAuthEnv() : {}, egress: await jobEgress(job) }));
       report = await Promise.race([start(), abandoned]);
     } catch (e) { report = { ...errorReport(job, e.message), lost: String(e.message).slice(0, 200) }; }
     finally { if (localRuns.get(job.id) === run) localRuns.delete(job.id); }
@@ -728,6 +735,12 @@ export function createTestQueue(ctx) {
     if (report.sha !== t.sha) throw new Error(`Report is for ${report.sha}, request was ${t.sha}: rejected`);
     if (!['pass', 'fail', 'error', 'timeout'].includes(report.status)) throw new Error('Bad status');
     report = { ...report, id, notes: report.notes?.slice(0, 300), failures: (report.failures || []).slice(0, 20).map(f => ({ ...f, message: String(f.message || '').slice(0, 300), excerpt: String(f.excerpt || '').split('\n').slice(0, 20).join('\n') })) };
+    // A job that failed to install or gate: the hosts the egress proxy refused it meanwhile (noise left out).
+    if (report.status !== 'pass') {
+      let blocked = '';
+      try { blocked = host.egressBlocked?.(id, Date.parse(t.claimed_at || t.created_at)) || ''; } catch { /* no attachment */ }
+      if (blocked) report = { ...report, blocked, notes: `${report.notes ? `${report.notes} ` : ''}${blocked}` };
+    }
     db.prepare("UPDATE tests SET state = 'done', report = ?, done_at = ? WHERE id = ?").run(JSON.stringify(report), now(), id);
     testSynced(id);
     recordCost(t, report);

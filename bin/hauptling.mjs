@@ -990,7 +990,7 @@ async function main() {
     // ----- internal / setup -----
     case 'hook': return hook(args._[0], args._[1], call);
     case 'prepare': { const { prepare, installDeps } = await import('../src/vendors.mjs'); prepare(args._[0], args._[1]); installDeps(args._[1]); return; }
-    case 'egress': { const { runEgress, keepServing } = await import('../src/egress.mjs'); keepServing(); runEgress({ allow: args.allow, log: args.log, relay: args.relay }); return new Promise(() => {}); }
+    case 'egress': { const { runEgress, keepServing } = await import('../src/egress.mjs'); keepServing(); runEgress({ allow: args.allow, map: args.map, log: args.log, relay: args.relay }); return new Promise(() => {}); }
     case 'runner': {
       if (args._[0] === 'token') {
         const { readBrokerFile } = await import('../src/brokerfile.mjs');

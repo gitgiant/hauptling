@@ -1168,6 +1168,7 @@ function renderDetailHead(a, el) {
     a.ask ? h('div', { class: 'ask' }, h('p', { text: a.ask.question }),
       h('div', { class: 'choices' }, a.ask.choices.map((c, i) => h('button', { class: 'primary', onclick: () => act('answer', { ask: a.ask.id, choice: i }, `Answered: ${c}`) }, c)))) : null,
     a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null,
+    a.blocked ? h('div', { class: 'report blocked', text: a.blocked }) : null,
     mapBlock(h, a.map, { select }),
     a.test?.state === 'running' ? testRunning(a.test) : null,
     a.host_test?.state === 'running' ? testRunning(a.host_test) : null,
@@ -1806,7 +1807,8 @@ async function loadHistory() {
             h('span', { class: 'mono', text: a.repo }),
             a.pr_url ? h('a', { href: a.pr_url, target: '_blank', rel: 'noopener', text: `PR #${a.pr_number}` }) : null,
             h('span', { text: `ended ${clock(a.updated_at)}` })),
-          a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null), localStatsLine(a));
+          a.report ? h('div', { class: 'report' }, h('b', { text: 'Report: ' }), a.report) : null,
+          a.blocked ? h('div', { class: 'report blocked', text: a.blocked }) : null), localStatsLine(a));
         try { det.append(...timelineView(await api.get(`/dash/agent/${encodeURIComponent(a.id)}/events`)).filter(Boolean)); } catch (e) { det.append(h('p', { class: 'empty', text: e.message })); }
       };
       return el;
