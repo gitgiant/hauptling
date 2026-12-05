@@ -1,5 +1,5 @@
 import { bareWindow, noReset, poolOf, THIRD_PARTY, windowLabel, windowPool } from './usage.mjs';
-import { clampVendorTier, enabledVendors, hasVendorPrefer, isDisabled, isLocalPrefer, maxTier } from './models.mjs';
+import { clampVendorTier, enabledVendors, hasVendorPrefer, isDisabled, isLocalPrefer, localUsable, maxTier } from './models.mjs';
 import { DEFAULT_HARD, DEFAULT_RESERVE } from './settings.mjs';
 
 /**
@@ -396,6 +396,7 @@ export function rankVendors({
   localDownOverflow = false,
   localAllowed = true,
   perVendorTier = false,
+  localOk = null, // whether local can take work now; null = from the config alone (see localUsable)
 } = {}) {
   let tier = wantTier ?? pin?.tier ?? neededTier(cfg, { mode, difficulty, allowTier });
   const hard = wantHard != null ? Boolean(wantHard) : (difficulty === 'hard' || (tier != null && tier >= 3));
@@ -404,7 +405,7 @@ export function rankVendors({
   const onlySet = only ? new Set(only) : null;
 
   // Local first (unpinned): when a local endpoint is free and the task's tier is 1 or lower, no scoring.
-  if (!pin?.vendor && local?.free && local.model && tier != null && tier <= 1 && !excluded.has('local')) {
+  if (!pin?.vendor && local?.free && local.model && tier != null && tier <= 1 && !excluded.has('local') && localOk !== false) {
     const chosen = {
       vendor: 'local', model: local.model, endpoint: local.endpoint || null, pool: '',
       billing: 'plan', score: Infinity, inReserve: false, exhausted: false, available: true,
@@ -426,7 +427,9 @@ export function rankVendors({
 
   // Local-prefer, tier ≤ 1, but no local endpoint free: queue for local instead of paid.
   // When local has been down for 15 min (localDownOverflow), fall through to paid vendors as `cheap`.
-  if (cfg?.prefer === 'local' && tier != null && tier <= 1 && localAllowed && !excluded.has('local') && !pin?.vendor && !localDownOverflow) {
+  // With no endpoint configured or the local vendor disabled, local is not a candidate at all (PRD 2026-12-04):
+  // fall through to paid as `cheap` instead of queueing forever (localWatch needs endpoints).
+  if (cfg?.prefer === 'local' && tier != null && tier <= 1 && localAllowed && !excluded.has('local') && !pin?.vendor && !localDownOverflow && (localOk ?? localUsable(cfg))) {
     const waitReason = local?.reason || 'no local endpoint available';
     const queued = { vendor: 'local', model: null, endpoint: null, pool: '',
       billing: 'plan', score: -Infinity, inReserve: false, exhausted: false, available: false,

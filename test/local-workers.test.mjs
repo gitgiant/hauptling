@@ -70,12 +70,12 @@ function fakeFetch(ep) {
   };
 }
 
-async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, extraEndpoints = [], rules, withLocal = true, parkDelayMs, mutateModels } = {}) {
+async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, ctx: 65536 }], endpoint = {}, extraEndpoints = [], rules, withLocal = true, parkDelayMs, mutateModels, withoutEndpoints = false } = {}) {
   const db = openDb(':memory:');
   const host = fakeHost();
   const gh = fakeGithub();
   const ep = { models: found, down: false };
-  const cfg = { local: { endpoints: [{ name: 'desk', url: 'http://desk:9931', ...endpoint }, ...extraEndpoints] } };
+  const cfg = { local: { endpoints: withoutEndpoints ? [] : [{ name: 'desk', url: 'http://desk:9931', ...endpoint }, ...extraEndpoints] } };
   const local = withLocal ? createLocal({ db, config: () => cfg, fetch: fakeFetch(ep) }) : null;
   await local?.refresh();
   const flags = { localOff: false };
@@ -83,6 +83,9 @@ async function setup({ models: found = [{ id: 'Qwen3.6-35B-A3B', loaded: true, c
     const m = { ...loadModels(join(tmpdir(), 'none.json')), ...cfg };
     if (rules) m.rules = rules;
     if (flags.localOff) m.vendors = { ...m.vendors, local: { enabled: false } };
+    if (flags.noEndpoints) m.local = { endpoints: [] }; // the last endpoint removed from models.json
+    // The local instance reads `cfg` (the same models.json), so the flag edits it in place too.
+    if (flags.noWorkerJobs) for (const e of cfg.local.endpoints) e.jobs = { ...e.jobs, worker: [] };
     if (mutateModels) mutateModels(m);
     return m;
   };
@@ -156,6 +159,80 @@ test('prefer local: an easy task with the worker busy queues for local (no paid 
   await core.call('kill', { agent: a.id });
   await settle();
   assert.equal(row(b.id).state, 'working', 'the endpoint is free: the queued one starts');
+});
+
+test('prefer local with no endpoint configured: tier ≤ 1 tasks go paid at once, not queued (PRD 2026-12-04)', async () => {
+  const { row, easy } = await setup({ withoutEndpoints: true, mutateModels: m => { m.prefer = 'local'; } });
+  const a = await easy();
+  assert.notEqual(a.vendor, 'local', 'no endpoint: local is not a candidate, the paid rotation is');
+  await settle();
+  assert.equal(row(a.id).state, 'working', 'the task starts paid at once instead of queueing for local forever');
+});
+
+test('prefer local with every endpoint disabled: tier ≤ 1 tasks go paid at once, not queued (PRD 2026-12-04)', async () => {
+  const s = await setup({ mutateModels: m => { m.prefer = 'local'; } });
+  s.flags.localOff = true; // `hauptling vendor disable local`: endpoints configured but all disabled
+  const a = await s.easy();
+  assert.notEqual(a.vendor, 'local', 'local disabled: local is not a candidate, the paid rotation is');
+  await settle();
+  assert.equal(s.row(a.id).state, 'working', 'the task starts paid at once instead of queueing for local forever');
+});
+
+test('prefer local: a task queued for local re-ranks to paid at its start check when local is disabled (PRD 2026-12-04)', async () => {
+  const s = await setup({ mutateModels: m => { m.prefer = 'local'; } });
+  const a = await s.easy();
+  await settle();
+  const b = await s.easy();
+  assert.equal(b.vendor, 'local');
+  assert.equal(s.row(b.id).state, 'queued', 'the endpoint is busy: b queues for local');
+  s.flags.localOff = true; // local goes away while b waits
+  await s.core.call('kill', { agent: a.id });
+  await settle();
+  const moved = s.row((await s.core.call('agent.resolve', { agent: b.id })).id);
+  assert.notEqual(moved.vendor, 'local', 'b re-ranks at its start check: no endpoint candidate left');
+  assert.equal(moved.state, 'working', 'b starts paid instead of waiting for local');
+});
+
+test('prefer local: a task queued for local starts paid when the last endpoint is removed (review round 1)', async () => {
+  const s = await setup({ mutateModels: m => { m.prefer = 'local'; } });
+  const a = await s.easy();
+  await settle();
+  const b = await s.easy();
+  assert.equal(s.row(b.id).state, 'queued', 'the endpoint is busy: b queues for local');
+  s.flags.noEndpoints = true; // the last endpoint is removed while b waits
+  await s.core.call('kill', { agent: a.id });
+  await settle();
+  const moved = s.row((await s.core.call('agent.resolve', { agent: b.id })).id);
+  assert.notEqual(moved.vendor, 'local', 'no usable endpoint: b re-ranks to a paid vendor');
+  assert.equal(moved.state, 'working', 'b starts paid instead of waiting for local');
+});
+
+test('prefer local: no endpoint takes worker models (jobs.worker: []) → queued local tasks start paid (review round 2)', async () => {
+  const s = await setup({ mutateModels: m => { m.prefer = 'local'; } });
+  const a = await s.easy();
+  await settle();
+  const b = await s.easy();
+  assert.equal(s.row(b.id).state, 'queued', 'the endpoint is busy: b queues for local');
+  s.flags.noWorkerJobs = true; // every healthy endpoint now has jobs.worker: []
+  await s.core.call('kill', { agent: a.id });
+  await settle();
+  const moved = s.row((await s.core.call('agent.resolve', { agent: b.id })).id);
+  assert.notEqual(moved.vendor, 'local', 'no worker model: b re-ranks to a paid vendor instead of queueing local');
+  assert.equal(moved.state, 'working', 'b starts paid');
+});
+
+test('prefer local: a task queued for local starts paid when the worker job is off (review round 1)', async () => {
+  const s = await setup({ mutateModels: m => { m.prefer = 'local'; } });
+  const a = await s.easy();
+  await settle();
+  const b = await s.easy();
+  assert.equal(s.row(b.id).state, 'queued', 'the endpoint is busy: b queues for local');
+  s.local.setJob('worker', false); // `hauptling local set worker off`: endpoints stay up
+  await s.core.call('kill', { agent: a.id });
+  await settle();
+  const moved = s.row((await s.core.call('agent.resolve', { agent: b.id })).id);
+  assert.notEqual(moved.vendor, 'local', 'worker job off: b re-ranks to a paid vendor');
+  assert.equal(moved.state, 'working', 'b starts paid instead of waiting for local');
 });
 
 test('a shared model can use a second endpoint when the first has reserved all slots', async () => {
