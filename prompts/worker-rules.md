@@ -24,4 +24,5 @@ Token budget (your tokens come out of a usage window shared with other workers):
 - Make choices that do not change user-visible behaviour. Record those decisions and "Unverified live" steps in `.hauptling/decisions.md` or your report. The delegator records them in `PRD.md`.
 - Ask only about what users would see or the brief leaves open. Questions for your delegator: `hauptling report --status question --question "<what to decide>"`.
 - Before `hauptling report`, write a short "Decisions and why" note (≤ 15 lines: deliberate choices, invariants, tests that matter) to `.hauptling/decisions.md` (or pass `--decisions`); it goes into the PR description and any fresh fix session.
+- If Git fails during `hauptling report`, fix the error and retry. If you are still blocked, use `hauptling ask "<describe the Git blocker>" --choice "<proposed next step>"` and end your turn once the question is sent.
 - After `hauptling report` succeeds, end your turn immediately. Hauptling runs the repo's full test suite through the merge gate and will wake you if needed. Skip sleeping and polling GitHub or git for PR or merge status.

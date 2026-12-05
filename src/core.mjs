@@ -4175,7 +4175,18 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     } catch (e) {
       return `auto-fix failed: ${shortError(e.message)}`;
     }
-    return (await commitFor(a, 'hauptling: auto-fix')) ? 'auto-fix committed changes' : null;
+    return (await commitFor(a, 'hauptling: auto-fix').catch(reportGitFailed)) ? 'auto-fix committed changes' : null;
+  }
+
+  class ReportGitError extends Error {
+    constructor(cause) {
+      super('Git failed while preparing your report. Fix the error below and retry `hauptling report`. If you are still blocked, run `hauptling ask "<describe the Git blocker>" --choice "<proposed next step>"` and end your turn once the question is sent.\n'
+        + cause.message, { cause });
+    }
+  }
+
+  function reportGitFailed(error) {
+    throw new ReportGitError(error);
   }
 
   /** The broker's report entry: a text over 300 characters is trimmed, and the worker warned on every path (note, question, partial, done). */
@@ -4231,7 +4242,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     labelBrief(a.id, 'yes');
     padCheck(a, 'report', body, sizeId);
     if (a.role === 'rebaser') return reportRebaser(a, body, fields);
-    const committed = await commitFor(a, a.title);
+    const committed = await commitFor(a, a.title).catch(reportGitFailed);
     const fixNote = a.role === 'impl' ? await autoFix(a) : null;
     // Handoff note ("Decisions and why", ≤ 15 lines; PRD "Lean fix rounds"): from the report call or .hauptling/decisions.md.
     let note = normalizeDecisions(decisions);
@@ -4245,8 +4256,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const from = a.stack_base;
       if (await restack(a) === 'conflict') throw new Error(`The tasks your branch builds on have merged into ${a.base}, and moving your commits onto it conflicts: ${restackHow(a, from)}`);
     }
-    const ahead = await clone.ahead(a);
-    const sha = ahead ? await pushBranch(a) : await clone.head(a);
+    const ahead = await clone.ahead(a).catch(reportGitFailed);
+    const sha = await (ahead ? pushBranch(a) : clone.head(a)).catch(reportGitFailed);
     // Drop followups claiming push failed / work is on main when the branch really is at the reported sha.
     if (fields.followups.length) {
       const pushFail = /push failed|push.*fail|push didn't|push was rejected|work is on main|push.*not.*branch/i;
@@ -5461,8 +5472,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (impl && !A.ended(impl)) await wakeImplAfterRebaser(impl, r.id, `Rebaser ${r.id} could not resolve the conflict with ${impl.base}: ${body}`);
       return { sha: null, pushed: false, branch: r.branch, committed: false, status: 'partial', note: 'Handed back to the implementer. You are done; this session will close.' };
     }
-    const committed = await commitFor(r, r.title);
-    const sha = await pushBranch(r);
+    const committed = await commitFor(r, r.title).catch(reportGitFailed);
+    const sha = await pushBranch(r).catch(reportGitFailed);
     update(r.id, { report: body, sha });
     if (impl && !A.ended(impl)) {
       const prev = getRebaseState(impl.id) || {};
@@ -8798,7 +8809,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
         callOk(who.agent, name);
         return r;
       } catch (e) {
-        callFailed(who.agent, name, String(e.message).slice(0, 400));
+        const failure = e instanceof ReportGitError ? e.cause : e;
+        callFailed(who.agent, name, String(failure.message).slice(0, 400));
         throw e;
       }
     }
