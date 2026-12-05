@@ -1062,13 +1062,13 @@ test('local worker spawn: long task brief keeps its ending requirement intact on
   const seenByModel = guardText(finalBrief, guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work'));
   assert.ok(seenByModel.includes(endReq), 'requirement at the end of a 15k-char task survives first read');
 
-  // Near-full task brief (~22,800 chars + worker notes ~23,800 chars): snippets are omitted so the task stays uncut.
+  // Near-full task brief (~22,700 chars + worker notes): snippets are omitted so the task stays uncut and the assembled brief stays <= BRIEF_GUARD_MAX.
   await core.call('kill', { agent: a.id });
   await settle();
   briefs.length = 0;
   execCalls = 0;
   const veryLongReq = 'VERY_LONG_END_REQUIREMENT: never cut this.';
-  const veryLongTask = `# Fix \`src/pi/worker.mjs\`\n${'Detail. '.repeat(2850)}\n${veryLongReq}`;
+  const veryLongTask = `# Fix \`src/pi/worker.mjs\`\n${'Detail. '.repeat(2830)}\n${veryLongReq}`;
   const b = await core.call('spawn', { delegator: d, brief: veryLongTask, mode: 'rule', difficulty: 'easy' });
   assert.equal(b.vendor, 'local');
   await settle();

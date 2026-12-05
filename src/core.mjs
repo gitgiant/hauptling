@@ -966,7 +966,7 @@ Hauptling worker notes: you are ${a.id}. Work only in this clone.`;
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch}; do not push.
 - Put decisions and "Unverified live" steps in \`.hauptling/decisions.md\` or your report. Leave \`PRD.md\` to the delegator.
-- Add and run a new acceptance test as each changed behaviour path lands. Assertion edits alone do not count. \${delegatorRow(a.delegator)?.gate ? 'Run focused tests; reporting runs the gate.' : ''}
+- Add and run a new acceptance test as each changed behaviour path lands. Assertion edits alone do not count. ${delegatorRow(a.delegator)?.gate ? 'Run focused tests; reporting runs the gate.' : ''}
 - When adding a parallel helper or branch, compare it with sibling functions in this file for auth, cleanup/finally, error handling, and recording.
 - For server tests, guard startup and import its real handler; don't copy it into fixtures.
 - When finished: \`hauptling report "<what you did, ≤300 chars>"\` as a command on its own. Blocked on a decision: \`hauptling ask "question" --choice "A" --choice "B"\`, then stop. More: the hauptling-worker skill.${a.codegraph ? `
