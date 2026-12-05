@@ -32,6 +32,8 @@ Then stop. The answer arrives as your next message.
 
 Use the repo's test command with a file or selector for a focused run. The merge gate runs the repo's full test suite.
 
+When changing a default or shared behaviour, search `test/` for callers of the changed symbol or event kind and run every matching test file before reporting.
+
     hauptling test request --selector "<tests>"
 
 It returns at once; the result arrives later as a message. Keep working or stop; don't wait or poll.
