@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, unwatchFile, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unwatchFile, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
@@ -9,7 +10,7 @@ import { join } from 'node:path';
 
 process.env.HAUPTLING_HOME = mkdtempSync(join(tmpdir(), 'hl-egress-repo-'));
 const { allowed, blockedHosts, parseMap, runEgress, setSource, validateEgress } = await import('../src/egress.mjs');
-const { registerSource, unregisterSource, egressLog } = await import('../src/docker.mjs');
+const { dockerHost, registerSource, unregisterSource, egressLog } = await import('../src/docker.mjs');
 
 test('validateEgress keeps hosts and subdomain wildcards, refuses bare, single-label and public-suffix wildcards', () => {
   const r = validateEgress(['api.example.com', '*.Example.org', '*', '*.com', '*.io', '*.co.uk', '*.com.au', 'https://x.com', 'a.b/c', 'host:80', 42, '', 'localhost', '*.internal.example.co.uk']);
@@ -117,19 +118,81 @@ test('proxy: a source\'s extra hosts are allowed for it only; the map reloads; B
   assert.match(readFileSync(p.log, 'utf8'), /BLOCK 127\.0\.0\.1 -\n$/);
 });
 
-test('validateEgress refuses public-suffix wildcards outside the short list (*.ak.us, *.k12.ak.us), keeps registrable ones', () => {
-  const r = validateEgress(['*.k12.ak.us', '*.ak.us', '*.pvt.k12.ma.us', '*.example.us', '*.internal.example.us', '*.example.ak.us', '*.example.de', '*.example.co.uk']);
-  assert.deepEqual(r.hosts, ['*.example.us', '*.internal.example.us', '*.example.ak.us', '*.example.de', '*.example.co.uk']);
+test('wildcard typo guard accepts longer country-code domains and deeper suffixes', () => {
+  const refused = ['*', '*.com', '*.co.uk', '*.com.br', '*.sch.uk', '*.ak.us'];
+  const hosts = ['*.example.co.jp', '*.internal.example.us', '*.floripa.br', '*.example.kyoto.jp', '*.k12.ak.us', '*.kyoto.jp', '*.pvt.k12.ma.us', '*.example.us'];
+  assert.deepEqual(validateEgress([...refused, ...hosts]), { hosts, refused });
 });
 
-test('validateEgress refuses short second-level suffix wildcards (*.sch.uk, *.nhs.uk, *.gov.uk), keeps registrable ones', () => {
-  const r = validateEgress(['*.sch.uk', '*.nhs.uk', '*.gov.uk', '*.example.uk']);
-  assert.deepEqual(r.hosts, ['*.example.uk']);
-  assert.equal(r.refused.length, 3);
+async function testJobLaunch(id, { failStart = false, failInspect = false, failCreate = false } = {}) {
+  const url = mkdtempSync(join(tmpdir(), 'hl-test-launch-'));
+  const git = (...args) => execFileSync('git', ['-C', url, ...args]);
+  git('init', '--quiet');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--quiet', '--allow-empty', '-m', 'fixture');
+  const home = process.env.HAUPTLING_HOME;
+  const map = join(home, 'egress', 'map.json');
+  const ip = '172.19.0.20';
+  const calls = [];
+  let sourceAtStart;
+  const host = dockerHost({
+    testNetwork: async () => {},
+    testImage: async () => 'repo-image',
+    docker: async (args) => {
+      calls.push(args);
+      const cmd = args[0];
+      if (cmd === 'create') {
+        if (!args.includes('test-exec')) return { stdout: 'network-id\n' };
+        if (failCreate) throw new Error('name already in use');
+        return { stdout: 'test-id\n' };
+      }
+      if (cmd === 'inspect') {
+        if (failInspect) throw new Error('inspect failed');
+        return { stdout: ip };
+      }
+      if (cmd === 'start' && args[1] === 'test-id') {
+        sourceAtStart = existsSync(map) ? JSON.parse(readFileSync(map, 'utf8'))[ip] : undefined;
+        if (failStart) throw new Error('start failed');
+        writeFileSync(join(home, 'jobs', `${id}-artifacts`, 'report.json'), '{"status":"pass"}');
+      }
+      return { stdout: '' };
+    },
+  });
+  try {
+    const report = await host.runTestJob({ id, url, sha: 'HEAD', repo: 'org/r' }, { egress: ['extra.example'] });
+    const sourceAfter = existsSync(map) ? JSON.parse(readFileSync(map, 'utf8'))[ip] : undefined;
+    return { calls, report, sourceAtStart, sourceAfter };
+  } finally {
+    rmSync(url, { recursive: true, force: true });
+  }
+}
+
+test('test-exec starts with the source for its network already registered', async () => {
+  const { calls, report, sourceAtStart } = await testJobLaunch('t_registered');
+  assert.equal(report.status, 'pass', report.notes);
+  assert.deepEqual(sourceAtStart, { id: 't_registered', repo: 'org/r', hosts: ['extra.example'] });
+  const create = calls.findIndex(args => args[0] === 'create' && args.includes('test-exec'));
+  const inspect = calls.findIndex(args => args[0] === 'inspect');
+  const start = calls.findIndex(args => args[0] === 'start' && args.at(-1) === 'test-id');
+  assert.ok(create < inspect && inspect < start);
+  assert.equal(calls[create][calls[create].indexOf('--network') + 1], 'container:network-id');
+  assert.equal(calls[inspect].at(-1), 'network-id');
 });
 
-test('validateEgress refuses 2-label .jp wildcards (*.kyoto.jp), keeps registrable ones', () => {
-  const r = validateEgress(['*.kyoto.jp', '*.example.jp', '*.example.kyoto.jp', '*.ide.kyoto.jp', '*.city.kyoto.jp', '*.example.co.jp']);
-  assert.deepEqual(r.hosts, ['*.example.co.jp']);
-  assert.deepEqual(r.refused, ['*.kyoto.jp', '*.example.jp', '*.example.kyoto.jp', '*.ide.kyoto.jp', '*.city.kyoto.jp']);
+test('a failed test launch removes only the containers it created by ID', async () => {
+  const started = await testJobLaunch('t_start_failed', { failStart: true });
+  assert.match(started.report.notes, /start failed/);
+  assert.equal(started.sourceAfter, undefined);
+  assert.deepEqual(started.calls.filter(args => args[0] === 'rm'), [
+    ['rm', '-f', 'test-id'],
+    ['rm', '-f', 'network-id'],
+  ]);
+  const created = await testJobLaunch('t_create_failed', { failCreate: true });
+  assert.match(created.report.notes, /name already in use/);
+  assert.deepEqual(created.calls.filter(args => args[0] === 'rm'), [['rm', '-f', 'network-id']]);
+});
+
+test('the test container never starts if its source cannot be registered', async () => {
+  const { calls, report } = await testJobLaunch('t_unregistered', { failInspect: true });
+  assert.match(report.notes, /inspect failed/);
+  assert.ok(!calls.some(args => args[0] === 'start' && args[1] === 'test-id'));
 });

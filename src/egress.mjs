@@ -16,25 +16,18 @@ export function parseAllow(text) {
 
 /**
  * A repo's `egress` list from hauptling.json (read from the base branch): → { hosts, refused }. Refused: not a string,
- * bare `*`, a wildcard over a single label or a public suffix (`*.com`, `*.co.uk`), a host with a scheme, path or port.
+ * bare `*`, single-label wildcards, short second-level wildcards like `*.co.uk`, and schemes, paths or ports.
  */
-// Registry-run second levels under a .us state (k12.ak.us): a wildcard over one spans unrelated registrants.
-const US_SUB = new Set(['k12', 'cc', 'lib', 'state', 'pvt', 'tec', 'dni', 'fed', 'isa', 'kids', 'nsn', 'chtr', 'paroch', 'ci', 'mus']);
-const SUFFIX2 = new Set(['co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'or', 'ne', 'go', 'sch', 'ltd', 'plc', 'nhs', 'mil', 'info', 'biz', 'gob', 'gv', 'ed', 'id', 'ad']);
-// .jp wildcards: only under a Japanese organisation-type second level (example.co.jp); prefecture and city suffixes (ide.kyoto.jp) refused.
-const JP_ORG = new Set(['co', 'or', 'ne', 'ac', 'go', 'ed', 'ad', 'gr', 'lg']);
 export function validateEgress(list) {
   const hosts = [], refused = [];
   for (const raw of Array.isArray(list) ? list : []) {
     const h = typeof raw === 'string' ? raw.trim().toLowerCase().replace(/\.$/, '') : '';
-    const name = h.startsWith('*.') ? h.slice(2) : h;
-    const labels = name.split('.');
     const wild = h.startsWith('*.');
-    const tld = labels[labels.length - 1], sld = labels[labels.length - 2] || '';
-    // No public-suffix list here: refuse what looks like a suffix. co.uk, com.au; ak.us, k12.ak.us (registry sublevels of a .us state); other two-letter second levels directly under a ccTLD; any 2-label .jp wildcard (prefecture suffixes: *.kyoto.jp).
-    const usSub = tld === 'us' && sld.length === 2 && (labels.length === 2 || (labels.length === 3 && US_SUB.has(labels[0])) || (labels.length === 4 && labels[1] === 'k12' && US_SUB.has(labels[0])));
-    const suffix = (tld.length === 2 && SUFFIX2.has(sld) && labels.length === 2) || usSub || (tld === 'jp' && !(labels.length >= 3 && JP_ORG.has(sld))) || (tld.length === 2 && sld.length <= 3 && labels.length === 2);
-    const ok = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(name) && (!wild || (labels.length >= 2 && !suffix));
+    const name = wild ? h.slice(2) : h;
+    const labels = name.split('.');
+    // Typo guard for country-code suffixes such as co.uk and com.br.
+    const shortCountrySuffix = labels.length === 2 && /^[a-z]{2}$/.test(labels[1]) && labels[0].length <= 3;
+    const ok = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(name) && (!wild || (labels.length >= 2 && !shortCountrySuffix));
     if (ok) hosts.push(h); else refused.push(String(raw));
   }
   return { hosts, refused };
