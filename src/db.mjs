@@ -294,7 +294,7 @@ const ADDED_COLUMNS = [
   ['delegators', ['review INTEGER NOT NULL DEFAULT 0', "review_order TEXT NOT NULL DEFAULT 'after-gate'", 'fix_rounds INTEGER NOT NULL DEFAULT 3']],
   // On an implementer: review = 1 when its spawn asked for one (else the delegator's setting); review_with = JSON
   // {vendor, model} for its reviewer; reviewer = its reviewer's id; review_state 'reviewing' | 'approved' | 'changes' |
-  // 'stuck' for review_sha; review_round numbers the rounds; review_fixes counts changes requested since the last block.
+  // 'stuck' | 'minor-settled' for review_sha; review_round numbers the rounds; review_fixes counts changes requested since the last block.
   ['agents', ['review INTEGER', 'review_with TEXT', 'reviewer TEXT', 'review_state TEXT', 'review_sha TEXT', 'review_round INTEGER NOT NULL DEFAULT 0', 'review_fixes INTEGER NOT NULL DEFAULT 0']],
   // Software Factory part 2, plans and stacking: plan = its plans.id, task = its task name there. stack = JSON
   // {task: sha}, the dependency heads it started from (still unmerged then); stack_base = the commit its own work starts

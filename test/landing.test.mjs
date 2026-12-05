@@ -13,7 +13,7 @@ Object.assign(process.env, { GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@lo
 
 /** A reported GitHub agent with a PR, no mode chosen yet, gate and auto-merge on, no review, no holds. */
 const F = { trigger: 'report', awaiting: true, stands: true, brought: false, paused: false, mode: null, github: true, pushToMain: false, pr: true, gate: true, automerge: true, review: null, round: 'none', clear: false, deps: [], protect: false };
-const rv = (order, x = {}) => ({ order, approved: false, requested: false, stuck: false, ...x });
+const rv = (order, x = {}) => ({ order, approved: false, settled: false, requested: false, stuck: false, ...x });
 
 const TABLE = [
   ['not awaiting a merge', {}, { awaiting: false }, 'stop'],
@@ -64,6 +64,7 @@ test('decide: [ready] says what just finished (D7)', () => {
   assert.equal(ready({ mode: 'tests', round: 'passed' }), ' (gate tests passed)');
   assert.equal(ready({ mode: 'push', round: 'passed' }), ' (gate tests passed)');
   assert.equal(ready({ mode: 'ci', trigger: 'review' }), ' (review approved)');
+  assert.equal(ready({ mode: 'ci', trigger: 'review', review: rv('parallel', { settled: true }) }), '');
   assert.equal(ready({ mode: 'ci', trigger: 'allow' }), '');
   assert.equal(ready({ mode: 'off' }), '');
 });
@@ -278,6 +279,7 @@ function harness({ agent = {}, delegator = {}, round = [{ report: { status: 'pas
     toast() {}, setStatus() {}, sendMail: async () => {}, delegatorRow: () => ({ gate: 1, automerge: 1, ...delegator }),
     awaitingMerge: () => true, reportStands: () => true, slug: (a) => (a.repo.includes('/') ? a.repo : null), repoConfig: async () => ({}), stackedNote: () => '',
     reviewOf: () => null, approved: () => false, requestReview: async () => {}, gateRound: () => round, requestGate: async () => {}, openDeps: () => [],
+    minorReviewSettled: () => false, partialReviewClear: () => false, noteReviewStuckMerged: () => {},
     protectOf: () => null, protectWhy: () => '', releasePlan() {}, reportHeld: async () => false, headMoved: async () => 'moved', unreadNote: () => null, emitUnread() {},
     cleanup: async () => {}, reworkAgent() {}, rebaseReported: async () => null, gateResult: async () => {}, testGet: ({ id }) => ({ id, sha: 's1', report: { status: 'pass' } }),
     poll: async () => calls.push('poll'), mailMax: 1000, statusMax: 200, publicUrl: '',

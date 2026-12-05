@@ -13,6 +13,7 @@ import { createReportTestCore as createCore } from './report-fixture.mjs';
 import { brokerHandler } from '../src/server.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { loadModels } from '../src/models.mjs';
+import { staticSettings } from '../src/settings.mjs';
 import * as D from '../src/decisions.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
 
@@ -64,7 +65,8 @@ async function setup(review = { review: true }, overrides = null, mkLocal = null
   if (overrides) { file = join(mkdtempSync(join(tmpdir(), 'hl-review-')), 'models.json'); writeFileSync(file, JSON.stringify(overrides)); }
   const clones = tempClones();
   const local = mkLocal?.(db) ?? null;
-  const core = createCore({ db, host, clone: clones.clone, local, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(file), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  const settings = staticSettings();
+  const core = createCore({ db, host, settings, clone: clones.clone, local, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, notify: () => false, models: () => loadModels(file), saveVendor: () => { throw new Error('tests never write models.json'); }, workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
   const { id: d } = await core.call('delegator.start', { repo: 'gitgiant/demo', ...review });
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const as = (id) => core.authenticate(row(id).token, 'ADMIN');
@@ -77,10 +79,11 @@ async function setup(review = { review: true }, overrides = null, mkLocal = null
     await settle();
     return id;
   };
-  return { db, host, gh, clones, core, d, row, as, claim, pass, kinds, spawnImpl, local };
+  return { db, host, gh, clones, core, d, row, as, claim, pass, kinds, spawnImpl, local, settings };
 }
 
 const findings = [{ file: 'src/x.mjs', line: 3, severity: 'blocking', text: 'Off by one in the loop bound' }];
+const minor = [{ file: 'src/x.mjs', line: 8, severity: 'minor', text: 'Rename the loop counter' }];
 
 test('a Claude Bash review changes retry is acknowledged once per round and head', async (t) => {
   const s = await setup();
@@ -210,6 +213,65 @@ test('fix rounds used up: the task is held with [review-stuck] for the delegator
   await core.call('merge', { agent: id });
   assert.deepEqual(gh.log.filter(l => l[0] === 'merge'), [['merge', 5]]);
 });
+
+test('last review with only minor findings goes through the gate and records the merged findings quietly', async () => {
+  const s = await setup({ review: true, fixRounds: 0, reviewOrder: 'before-gate' });
+  const id = await s.spawnImpl();
+  await s.core.call('report', { text: 'done' }, s.as(id)); await settle();
+  await s.core.call('review.submit', { verdict: 'changes', findings: minor }, s.as(s.row(id).reviewer)); await settle();
+  assert.equal(s.row(id).review_state, 'minor-settled');
+  assert.ok(!s.kinds().includes('review-stuck'));
+  assert.ok(!s.kinds().includes('review-stuck-merged'));
+  assert.ok(!s.gh.log.some(([kind]) => kind === 'merge'));
+
+  await s.pass(await s.claim()); await settle();
+  assert.deepEqual(s.gh.log.filter(([kind]) => kind === 'merge'), [['merge', 5]]);
+  const event = s.db.prepare("SELECT text, quiet FROM events WHERE kind = 'review-stuck-merged'").get();
+  assert.equal(event.quiet, 1);
+  assert.match(event.text, /src\/x\.mjs:8.*Rename the loop counter/);
+});
+
+test('reviewStuck ask leaves a minor-only review stuck', async () => {
+  const s = await setup({ review: true, fixRounds: 0 });
+  s.settings.set({ reviewStuck: 'ask' });
+  const id = await s.spawnImpl();
+  await s.core.call('report', { text: 'done' }, s.as(id)); await settle();
+  await s.pass(await s.claim()); await settle();
+  await s.core.call('review.submit', { verdict: 'changes', findings: minor }, s.as(s.row(id).reviewer)); await settle();
+  assert.equal(s.row(id).review_state, 'stuck');
+  assert.ok(s.kinds().includes('review-stuck'));
+  assert.ok(!s.gh.log.some(([kind]) => kind === 'merge'));
+});
+
+for (const { name, automerge, auto, issues, moveHead, beforeGate, merges } of [
+  { name: 'automatic', automerge: true, issues: minor, merges: true },
+  { name: 'manual', automerge: false, issues: minor, merges: true },
+  { name: 'rule', automerge: false, auto: true, issues: minor, merges: true },
+  { name: 'blocking finding', automerge: true, issues: findings, merges: false },
+  { name: 'different head', automerge: true, issues: minor, moveHead: true, merges: false },
+  { name: 'no gate pass', automerge: true, issues: minor, beforeGate: true, merges: false },
+]) {
+  test(`partial report after review (${name})`, async () => {
+    const s = await setup({ review: true, automerge, reviewOrder: beforeGate ? 'before-gate' : 'after-gate' });
+    const id = await s.spawnImpl();
+    await s.core.call('report', { text: 'done' }, s.as(id)); await settle();
+    if (!beforeGate) { await s.pass(await s.claim()); await settle(); }
+    await s.core.call('review.submit', { verdict: 'changes', findings: issues }, s.as(s.row(id).reviewer)); await settle();
+    if (moveHead) s.clones.commit(id);
+    await s.core.call('report', { text: 'The finding is still open', status: 'partial' }, s.as(id)); await settle();
+    if (merges && !automerge) await s.core.call('merge', { agent: id, auto });
+    if (merges) {
+      assert.deepEqual(s.gh.log.filter(([kind]) => kind === 'merge'), [['merge', 5]]);
+      assert.equal(s.row(id).report_status, 'done');
+      assert.ok(s.kinds().includes('partial-merged'));
+    } else {
+      assert.equal(s.row(id).gate, 'partial');
+      await assert.rejects(s.core.call('merge', { agent: id }), /reported partial work/);
+      await assert.rejects(s.core.call('merge', { agent: id, auto: true }), /reported partial work/);
+      assert.ok(!s.gh.log.some(([kind]) => kind === 'merge'));
+    }
+  });
+}
 
 // Review order (before-gate, parallel, after-gate): the decision table in landing.test.mjs.
 

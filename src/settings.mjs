@@ -114,6 +114,7 @@ export const SCHEMA = {
   contextPct: { default: 60, check: number(0, 100, { above: true }), doc: 'A `delegator run` delegator rotates at this % of its context' },
   localTurns: { default: 120, check: integer(1), doc: 'A local (pi) worker is escalated past this many turns per round' },
   localFixRounds: { default: 2, check: integer(0), doc: 'A local implementer whose review still requests changes after this many fix rounds is handed to a paid worker (whatever fix-rounds says)' },
+  reviewStuck: { default: 'merge-if-no-blocking', check: oneOf('merge-if-no-blocking', 'ask'), doc: 'After the last review fix round, continue toward merge if only minor findings remain, or always ask' },
   reviewTurns: { default: 15, check: integer(1), doc: 'A reviewer is mailed for its verdict after this many turns of a round' },
   reviewGrace: { default: 5, check: integer(1), doc: 'A reviewer that has had its budget mail is replaced after this many more turns without a verdict' },
   reviewContextK: { default: 100, check: number(0, Infinity, { above: true }), doc: '…and once its context passes this many thousand tokens' },

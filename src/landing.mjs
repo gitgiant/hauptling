@@ -80,12 +80,13 @@ export function landingStore(db) {
  *   brought: boolean,
  *   paused: boolean,
  *   mode: null|'push'|'ci'|'tests'|'off'|'partial'|'none',
+ *   acceptPartial: boolean,
  *   github: boolean,
  *   pushToMain: boolean,
  *   pr: boolean,
  *   gate: boolean,
  *   automerge: boolean,
- *   review: null|{ order: 'before-gate'|'parallel'|'after-gate', approved: boolean, requested: boolean, stuck: boolean },
+ *   review: null|{ order: 'before-gate'|'parallel'|'after-gate', approved: boolean, settled: boolean, requested: boolean, stuck: boolean },
  *   round: 'none'|'running'|'failed'|'passed',
  *   clear: boolean,
  *   deps: string[],
@@ -102,8 +103,15 @@ export function landingStore(db) {
 
 /** How the agent is gated: GitHub's checks, Hauptling's tests, nothing, or null (not chosen yet). */
 export function gateKind(f) {
+  if (f.acceptPartial) return 'tests';
   if (f.mode === 'push') return f.gate ? 'tests' : 'off';
   return ['ci', 'tests', 'off'].includes(f.mode) ? f.mode : null;
+}
+
+function gateRoundStatus(round) {
+  if (!round.length) return 'none';
+  if (round.some(x => x.report && x.report.status !== 'pass')) return 'failed';
+  return round.every(x => x.report) ? 'passed' : 'running';
 }
 
 /**
@@ -120,7 +128,8 @@ export function decide(f) {
   if (f.brought) return { step: 'stop', why: 'brought back: it merges after its next report' };
   if (f.paused) return { step: 'defer' };
   const kind = gateKind(f);
-  const review = f.review && !f.review.approved ? f.review : null;
+  const review = f.review && !f.review.approved && !f.review.settled && !f.acceptPartial ? f.review : null;
+  if (f.acceptPartial && f.github && !f.pr) return { step: 'open-pr' };
   // Before the gate: pushToMain, the PR, a review that runs first or beside it, then the gate mode.
   if (f.mode == null || (f.mode === 'push' && f.round === 'none')) {
     if (f.mode == null && f.github && f.pushToMain) return { step: 'mode-push' };
@@ -146,7 +155,7 @@ export function decide(f) {
   if (f.clear && kind !== 'ci') return { step: 'clear' };
   if (f.deps.length) return { step: 'wait-deps' };
   if (f.protect) return { step: 'wait-protect' };
-  if (!f.automerge) return { step: 'ready', suffix: kind === 'tests' ? ' (gate tests passed)' : kind === 'ci' && f.trigger === 'review' ? ' (review approved)' : '' };
+  if (!f.automerge) return { step: 'ready', suffix: kind === 'tests' ? ' (gate tests passed)' : kind === 'ci' && f.trigger === 'review' && !f.review?.settled ? ' (review approved)' : '' };
   if (!f.github && kind === 'tests') return { step: 'announce' };
   return { step: 'merge', auto: true };
 }
@@ -155,7 +164,7 @@ export function decide(f) {
 function decideManual(f) {
   if (!f.stands) return { step: 'refuse', why: 'not-reported' };
   if (f.brought) return { step: 'refuse', why: 'brought' };
-  if (f.mode === 'partial') return { step: 'refuse', why: 'partial' };
+  if (f.mode === 'partial' && !f.acceptPartial) return { step: 'refuse', why: 'partial' };
   if (f.deps.length) return { step: 'refuse', why: 'stacked' };
   if (f.github && !f.pr && f.mode !== 'push') return { step: 'refuse', why: 'no-pr' };
   if (f.gate && f.mode !== 'ci' && f.round !== 'passed') return { step: 'refuse', why: 'no-gate-pass' };
@@ -229,7 +238,8 @@ const MAX_STEPS = 12;
  * ctx: db, log, now(), emit(delegator, agent, kind, text, at?, data?), toast(id, opts), setStatus(id, text),
  * sendMail(from, to, text), update(id, fields), agentRow(id), delegatorRow(id), A (agent checks),
  * awaitingMerge(a), reportStands(a), slug(a) (GitHub owner/name or null), github, repoConfig(a), stackedNote(a),
- * reviewOf(a), approved(a), requestReview(a), gateRound(id, sha), requestGate(a), openDeps(a), protectOf(a),
+ * reviewOf(a), approved(a), minorReviewSettled(a), requestReview(a), partialReviewClear(a), noteReviewStuckMerged(a),
+ * gateRound(id, sha), requestGate(a), openDeps(a), protectOf(a),
  * protectWhy(p), releasePlan(plan), reportHeld(a), headMoved(a, head), unreadNote(a), emitUnread(a, note),
  * cleanup(a, state), reworkAgent(id, why), rebaseReported(a), gateResult(a, t, report), testGet({id}), poll(),
  * targets (mergeTargets), mailMax, statusMax, publicUrl.
@@ -239,6 +249,7 @@ export function createLanding(ctx) {
   const store = landingStore(db);
   db.prepare('UPDATE landing SET merging_since = NULL WHERE merging_since IS NOT NULL').run(); // died with the last process
   const status = (id, text) => ctx.setStatus(id, String(text).slice(0, ctx.statusMax));
+  const canLandPartial = (a, roundStatus = gateRoundStatus(ctx.gateRound(a.id, a.sha))) => roundStatus === 'passed' && ctx.partialReviewClear(a);
 
   /** @returns {Facts} `memo.pushToMain`: the repo's opt-in, read by `advance` before a mode is chosen. */
   function facts(a, trigger, memo) {
@@ -249,23 +260,28 @@ export function createLanding(ctx) {
     const rv = ctx.reviewOf(a);
     const atHead = a.review_sha === a.sha;
     const round = ctx.gateRound(a.id, a.sha);
-    const asked = row.gated === a.sha; // this report's gate jobs: earlier rounds on the same head don't count
+    const partial = a.gate === 'partial';
+    // A partial report can reuse a completed gate for the same commit. Other reports start a fresh round.
+    const asked = partial || row.gated === a.sha || trigger === 'merge' || trigger === 'rule';
+    const roundStatus = asked ? gateRoundStatus(round) : 'none';
+    const acceptPartial = partial && canLandPartial(a, roundStatus);
     const p = ctx.protectOf(a);
     return {
       trigger,
-      awaiting: !A.ended(a) && ctx.awaitingMerge(a),
+      awaiting: !A.ended(a) && ctx.awaitingMerge(a, acceptPartial),
       stands: ctx.reportStands(a) && !A.paused(a),
       brought: Boolean(row.held),
       paused: A.paused(a) || A.restarting(a),
       mode: a.gate ?? null,
+      acceptPartial,
       github,
       pushToMain: Boolean(memo.pushToMain),
       pr: Boolean(a.pr_number),
       gate: Boolean(d.gate),
       automerge: Boolean(d.automerge),
       baseNote: baseFailureNote(round),
-      review: rv ? { order: rv.order, approved: ctx.approved(a), requested: atHead && ['reviewing', 'stuck'].includes(a.review_state), stuck: atHead && a.review_state === 'stuck' } : null,
-      round: !round.length || (!asked && trigger !== 'merge' && trigger !== 'rule') ? 'none' : round.some(x => x.report && x.report.status !== 'pass') ? 'failed' : round.every(x => x.report) ? 'passed' : 'running',
+      review: rv ? { order: rv.order, approved: ctx.approved(a), settled: ctx.minorReviewSettled(a), requested: atHead && ['reviewing', 'stuck'].includes(a.review_state), stuck: atHead && a.review_state === 'stuck' } : null,
+      round: roundStatus,
       clear: Boolean(a.plan && a.role === 'impl' && a.sha && row.cleared !== a.sha),
       deps: a.plan ? ctx.openDeps(a) : [],
       protect: Boolean(p && p.sha === a.sha && row.allowed !== a.sha),
@@ -318,7 +334,10 @@ export function createLanding(ctx) {
         }
         return { step: 'wait-protect' };
       }
-      case 'ready': emitReady(a, `${s.suffix}${f.baseNote}`); return { step: 'ready' };
+      case 'ready':
+        if (f.acceptPartial) status(a.id, 'ready: gate passed and review has no blocking findings');
+        emitReady(a, `${s.suffix}${f.baseNote}`);
+        return { step: 'ready' };
       case 'announce':
         emit(a.delegator, a.id, 'gate-passed', `${a.id} tests passed${f.baseNote}; run \`hauptling merge ${a.id}\` to merge ${a.branch} into ${a.base}`, now(), { sha: a.sha, local: true });
         return { step: 'announce' };
@@ -378,7 +397,9 @@ export function createLanding(ctx) {
    * does). Returns null, or the failure details (the delegator is told).
    */
   async function merge(a) {
-    a = agentRow(a.id) || a;
+    const current = agentRow(a.id) || a;
+    if (a.gate === 'partial' && (current.gate !== a.gate || current.sha !== a.sha)) return { failed: 'the partial report changed before merge' };
+    a = current;
     if (store.merging(a.id)) throw new Error(`${a.id} already has a merge in progress`);
     store.set(a.id, { merging_since: now() });
     try { return await mergeAt(a); }
@@ -399,6 +420,10 @@ export function createLanding(ctx) {
       await failed(a, r.failed, r);
       return { failed: r.failed, prConflict: target === 'github' && r.conflict };
     }
+    if (a.gate === 'partial') {
+      update(a.id, { gate: 'tests', report_status: 'done' });
+      emit(a.delegator, a.id, 'partial-merged', `${a.id} merged: the partial report was treated as done after the gate passed with no blocking review findings.`, now(), { sha: a.sha });
+    }
     if (r.merged) {
       const note = ctx.unreadNote(a);
       const resolvedBy = ctx.conflictResolvedBy?.(a.id) || null;
@@ -406,6 +431,7 @@ export function createLanding(ctx) {
       const mergedText = r.merged + (resolvedBy ? ` (conflict resolved by ${resolvedBy})` : '')
         + (a.gate === 'push' ? baseFailureNote(ctx.gateRound(a.id, a.sha)) : '');
       emit(a.delegator, a.id, 'merged', mergedText, now(), { sha: a.sha, base: a.base, ...(resolvedBy ? { resolvedBy } : {}), ...(a.plan ? { plan: a.plan, task: a.task } : {}) });
+      ctx.noteReviewStuckMerged(a);
       ctx.mainRun?.(a, r.sha);
       ctx.emitUnread(a, note);
     }
@@ -424,5 +450,5 @@ export function createLanding(ctx) {
     }
   }
 
-  return { advance, resume, store, merging: store.merging, held: (id) => store.get(id).held, cleared: (id) => store.get(id).cleared };
+  return { advance, resume, canLandPartial, store, merging: store.merging, held: (id) => store.get(id).held, cleared: (id) => store.get(id).cleared };
 }

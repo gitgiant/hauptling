@@ -707,6 +707,8 @@ test('headlines for part 3: a question to the delegator, a partial report, a mer
   assert.equal(headline({ state: 'blocked', report_status: 'question', status: 'question: Which table?' }), 'Asked its delegator: Which table?');
   assert.equal(headline({ state: 'done', gate: 'partial', pr_number: 7 }), 'Partial: PR #7 open, not merging; the delegator decides');
   assert.equal(headline({ state: 'done', gate: 'tests', status: 'held: touches protected .github/ci.yml' }), 'Passed; needs your OK to merge: touches protected .github/ci.yml');
+  assert.equal(headline({ state: 'done', gate: 'partial', status: 'ready: gate passed and review has no blocking findings' }), 'Ready to merge: gate passed and review has no blocking findings');
+  assert.equal(headline({ state: 'done', sha: 'abc', review_sha: 'abc', review_state: 'minor-settled' }), 'Minor review findings remain; continuing to the merge gate');
 });
 
 test('Recent: the board sends ended goals and completed plans only from the last 24 h, with their end time', async () => {
