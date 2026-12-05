@@ -259,6 +259,20 @@ test('pi bash guard blocks pushes and unscoped full-suite tests, while allowing 
   assert.equal(calls.length, 3, 'only allowed commands reach the hook');
 });
 
+test('pi bash guard refuses suite-wide path arguments and npm shorthand, not only bare test commands', async () => {
+  const { pi, fire } = fakePi();
+  hauptlingExtension(pi, { run: async () => '{}' });
+  const invoke = (command) => fire('tool_call', { toolName: 'bash', input: { command } });
+
+  for (const command of ['node --test test/*.test.mjs', 'node --test test/', 'npm test -- test/*.test.mjs', 'npm t', 'npm test 2>&1 | grep -m1 not ok']) {
+    const blocked = await invoke(command);
+    assert.equal(blocked?.block, true, command);
+    assert.match(blocked.reason, /full test suite|hauptling report/, command);
+  }
+  assert.equal(await invoke('node --test test/pi-worker.test.mjs'), undefined);
+  assert.equal(await invoke('node --test test/pi-worker.test.mjs 2>&1 | grep -m1 -A 15 "^not ok"'), undefined);
+});
+
 test('pi forwards the focused Bash call and its matching result to the test recorder', async () => {
   const { pi, fire } = fakePi();
   const hooks = [];

@@ -7,7 +7,7 @@ import { open as fsOpen, stat as fsStat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { fullTestCommand, fullTestReason } from '../guard.mjs';
+import { PUSH_REASON, fullTestCommand, fullTestReason, pushCommand } from '../guard.mjs';
 import { askUser, submitReport } from '../worker-actions.mjs';
 import {
   ASK_SCHEMA, HOOK_EVENT, READ_MANY_MAX, READ_MANY_SCHEMA, REPORT_SCHEMA, conflictEditMismatchNudge, createReadTracker, createSerialReadTracker,
@@ -246,15 +246,7 @@ export function hauptlingExtension(pi, {
   let turnCalls = [];
   const commandGuard = (command, cwd) => {
     const text = String(command ?? '');
-    // Shell operators delimit commands; inspect each command's leading words so
-    // prose such as `echo 'git push'` does not trigger the guard.
-    const parts = text.split(/(?:&&|\|\||[;\n]|\|(?!=))/);
-    for (const part of parts) {
-      const s = part.trim().replace(/^(?:\([^)]*\)|\{[^}]*\})\s*/, '');
-      if (/^(?:\w+=\S*\s+)*git\s+(?:-C\s+\S+\s+)?(?:-[^\s]+\s+)*push(?:\s|$)/.test(s)) {
-        return 'Do not push from a worker; use `hauptling report` so the broker can commit and push.';
-      }
-    }
+    if (pushCommand(text)) return PUSH_REASON;
     const test = fullTestCommand(text, cwd);
     return test ? fullTestReason(test) : null;
   };
