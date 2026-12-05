@@ -1810,3 +1810,13 @@ Hauptling is a factory for other repos, but every task so far ran on Hauptling i
 - **Unverified live:** rebuild the worker image and restart the broker after merge, then try full and focused pytest commands in a non-Node worker checkout.
 - **First real run elsewhere:** after both, one small task on a non-Node repo to prove the path.
 - **Unverified live:** a worker on a non-Node repo: the guard refuses its full `pytest` (or similar) run and allows a focused one; a repo without `gateSelect` gates on the full suite.
+
+## Replace a reviewer that runs past its budget (user, 2026-12-04)
+
+A Haiku reviewer of #304 got the turn and context budget mails, gave no verdict, rewrote the task on its own branch, then sat at a prompt; the PR waited an hour for a person to merge it.
+
+- **Rule:** once a reviewer has had its budget mail ("give your verdict now", turns or context) in a round, it gets `reviewGrace` more turns (config, default 5). No verdict by then, or it goes blocked/parked (prompt on screen, stuck, idle without verdict) after that mail: the broker kills it and starts a successor reviewer.
+- **Successor:** a vendor other than the implementer's and the replaced reviewer's when one has headroom (else another model of the same vendor), within that vendor's `prefer` cap; fresh session with the round's brief (as a replaced reviewer's successor today). Event `[review-replaced]` (quiet), naming old and new reviewer and why.
+- **Once per round:** a successor that also runs past its budget without a verdict ends in `[review-stuck]` (wakes the delegator), not another replacement.
+- A reviewer that commits or pushes its own branch is outside its job; not policed here.
+- **Unverified live:** needs `hauptling broker restart`. Then a reviewer past its budget plus 5 turns without a verdict is killed, `[review-replaced]` names a successor on another vendor, and the successor's verdict merges the PR.
