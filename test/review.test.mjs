@@ -289,6 +289,7 @@ test('review facts flag explicit per-path test requests when no test file change
     { name: 'existing suite requested only', instructions: 'Run the existing tests for both paths.' },
     { name: 'test file changed', instructions: request, testChanged: true },
     { name: 'tests requested and absent', instructions: request, flagged: true },
+    { name: 'delegator skill wording', instructions: '- Add an acceptance test for each path.', flagged: true },
   ]) {
     await t.test(name, async () => {
       const { core, row, as, claim, pass, spawnImpl, clones } = await setup();
