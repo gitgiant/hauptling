@@ -65,6 +65,25 @@ test('Claude Bash hook resolves the repo test command in the tool working direct
   assert.equal(events[1].guardRule, undefined);
 });
 
+test('Bash hook denies a worker git push and points it at hauptling report', async (t) => {
+  const dir = makeClone(t, '# Ship a fix\n');
+  const events = [];
+  const invoke = (command) => runHook('claude', 'PreToolUse', {
+    cwd: dir,
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    tool_input: { command },
+  }, async (_method, event) => { events.push(event); return {}; });
+
+  const push = await invoke('git push origin hl/w1');
+  assert.equal(push?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(push.hookSpecificOutput.permissionDecisionReason, /hauptling report/);
+  assert.equal(events[0].guardRule, 'push');
+
+  assert.equal(await invoke("echo 'never git push'"), null);
+  assert.equal(events[1].guardRule, undefined);
+});
+
 test('parseBriefAllowedPaths extracts explicit restrictions and ignores prose / informational lists', () => {
   // Plan task scope line with "(and tests for them)"
   assert.deepEqual(

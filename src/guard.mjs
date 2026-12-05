@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { detect, fill } from './detect.mjs';
 
-const TEST_FALLBACKS = [['npm', 'test'], ['npm', 'run', 'test'], ['node', '--test'], ['hauptling', 'test', 'run']];
+const TEST_FALLBACKS = [['npm', 'test'], ['npm', 't'], ['npm', 'run', 'test'], ['node', '--test'], ['hauptling', 'test', 'run']];
 const SELECTOR = /^(?:-k|-m|-t|--test-name-pattern|--test-skip-pattern|--testNamePattern|--testPathPattern|--testPathPatterns|--runTestsByPath|--selector|-run|-bench|--filter)(?:=|$)/;
 const OUTPUT_OPTION = /^(?:--junitxml|--outputFile|--reporter|--test-reporter|--test-reporter-destination)(?:=|$)/;
 const VALUE_OPTION = /^(?:-c|-n|-o|-p|--maxfail|--tb|--color|--rootdir|--test-concurrency|--test-timeout)$/;
@@ -46,6 +46,15 @@ function hasSelector(args) {
   return false;
 }
 
+/**
+ * True when an argument names many files instead of one: a glob (`test/*.test.mjs`, `./...`) or a directory
+ * (`test/`). Such a run covers the whole suite for every runner, so it is not a focused run even though it
+ * carries a path.
+ */
+function isBroadPath(arg) {
+  return /[*?\[\]]/.test(arg) || arg.endsWith('/') || /\/\.\.\.?$/.test(arg);
+}
+
 function* testCommands(command, cwd, firstOnly = false) {
   let config;
   try { config = detect(cwd); } catch {}
@@ -66,7 +75,8 @@ function* testCommands(command, cwd, firstOnly = false) {
     const argv = withoutOutputOptions(words);
     for (const candidate of candidates) {
       if (!candidate.every((arg, i) => argv[i] === arg)) continue;
-      yield { focused: hasSelector(argv.slice(candidate.length)), label: (primary.length ? primary : candidate).join(' ') };
+      const args = argv.slice(candidate.length);
+      yield { focused: hasSelector(args) && !args.some(isBroadPath), label: (primary.length ? primary : candidate).join(' ') };
       break;
     }
     if (firstOnly) return;
@@ -85,6 +95,22 @@ export function focusedTestCommand(command, cwd = process.cwd()) {
   return testCommands(command, cwd, true).next().value?.focused === true;
 }
 
+/**
+ * True when a shell command pushes to a remote: the leading words are `git push` (shell operators split it into
+ * separate commands, so prose such as `echo 'git push'` never matches). Workers never push: the broker pushes
+ * the branch on `hauptling report`.
+ */
+export function pushCommand(command) {
+  const parts = String(command ?? '').split(/(?:&&|\|\||[;\n]|\|(?!=))/);
+  return parts.some((part) => {
+    const s = part.trim().replace(/^(?:\([^)]*\)|\{[^}]*\})\s*/, '');
+    return /^(?:\w+=\S*\s+)*git\s+(?:-C\s+\S+\s+)?(?:-[^\s]+\s+)*push(?:\s|$)/.test(s);
+  });
+}
+
+/** Why a worker's `git push` is refused. */
+export const PUSH_REASON = 'Do not push from a worker; use `hauptling report` so the broker can commit and push.';
+
 /** Explain how to scope the refused command. */
 export function fullTestReason(label) {
   return `Refusing to run the repo's full test suite (${label}). Add a file or selector for a focused run, or use \`hauptling test request\`.`;
@@ -96,6 +122,7 @@ export function guardCommand(command, { cwd, now = Date.now(), stateFile = join(
   const sleep = /\bsleep\s+(\d+(?:\.\d+)?)/g;
   for (const m of s.matchAll(sleep)) if (+m[1] >= 20) return { rule: 'sleep', reason: `Refusing sleep ${m[1]}s; use a predicate wait or end the turn.` };
   if (/\b(?:while|until)\b[\s\S]{0,300}\bsleep\b|\bsleep\b[\s\S]{0,300}\b(?:while|until)\b/.test(s)) return { rule: 'sleep', reason: 'Refusing a sleep loop; use a predicate wait or end the turn.' };
+  if (pushCommand(s)) return { rule: 'push', reason: PUSH_REASON };
   const test = fullTestCommand(s, cwd);
   if (test) return { rule: 'full-test', reason: fullTestReason(test) };
   const paths = [];

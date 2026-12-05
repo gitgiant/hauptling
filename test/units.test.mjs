@@ -12,7 +12,7 @@ import { reportSpendLine, spendLine, spendMark } from '../src/usage.mjs';
 import { detect, fill } from '../src/detect.mjs';
 import { parseJunit } from '../src/junit.mjs';
 import { hookOutput, managedFiles, prepare, sizeHint } from '../src/vendors.mjs';
-import { guardCommand } from '../src/guard.mjs';
+import { guardCommand, pushCommand } from '../src/guard.mjs';
 import { toastXml } from '../src/platform/toast.mjs';
 import { collectArtifacts, execTests, heartbeat } from '../src/runner.mjs';
 
@@ -101,6 +101,36 @@ test('worker guard matcher refuses full tests, long sleeps, sleep loops, and rep
   assert.equal(guardCommand('cat /tmp/run.output', { now: 1000, stateFile }), null);
   assert.equal(guardCommand('tail -n 5 /tmp/run.output', { now: 2000, stateFile })?.rule, 'repeat-output');
   assert.equal(guardCommand('cat /tmp/run.output', { now: 32_000, stateFile }), null);
+});
+
+test('worker guard refuses pushes and suite-wide path arguments, not only bare test commands', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-guard-scope-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'test'));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'node --test test/*.test.mjs' } }));
+  const guard = (command) => guardCommand(command, { cwd: dir });
+
+  // A push from a worker fails on auth: only `hauptling report` can push.
+  for (const command of ['git push', 'git push origin main', 'cd /work && git push', 'git -C /work push origin HEAD:main', 'git push --force-with-lease']) {
+    const blocked = guard(command);
+    assert.equal(blocked?.rule, 'push', command);
+    assert.match(blocked.reason, /hauptling report/);
+  }
+  assert.equal(pushCommand("echo 'do not git push'"), false);
+  assert.equal(guard("echo 'do not git push'"), null);
+  assert.equal(guard('git status'), null);
+  assert.equal(guard('git commit -m "wip"'), null);
+
+  // Path arguments that name many files still run the whole suite.
+  for (const command of ['node --test test/*.test.mjs', 'node --test test/', 'npm test -- test/*.test.mjs', 'node --test test/**/*.test.mjs']) {
+    const blocked = guard(command);
+    assert.equal(blocked?.rule, 'full-test', command);
+    assert.match(blocked.reason, /Add a file or selector for a focused run/);
+  }
+  assert.equal(guard('node --test test/a.test.mjs'), null);
+  assert.equal(guard('node --test --test-name-pattern=a test/a.test.mjs'), null);
+  // `npm t` is npm's shorthand for the suite.
+  assert.equal(guard('npm t')?.rule, 'full-test');
 });
 
 test('worker guard uses detected Python and Node commands and allows focused runs', (t) => {

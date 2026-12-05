@@ -32,6 +32,8 @@ Then stop. The answer arrives as your next message.
 
 Use the repo's test command with a file or selector for a focused run. The merge gate runs the repo's full test suite.
 
+Name the file you changed: a glob or a directory argument (`test/*.test.mjs`, `test/`) is still the repo's full test suite. Never `git push`: only `hauptling report` can push.
+
 When changing a default or shared behaviour, search `test/` for callers of the changed symbol or event kind and run every matching test file before reporting.
 
     hauptling test request --sha "$(git rev-parse HEAD)" --selector "<tests>"
