@@ -48,6 +48,12 @@ test('test-rerun-no-edit: the same test command 3 times with no edit between', a
   assert.deepEqual(l.detect(transcript([sh('git status'), sh('git status'), sh('git status')])), [], 'not a test command');
 });
 
+test('codex-impl-full-suite flags a Codex implementer running npm test without a selector, and no other vendor or file-scoped run', async () => {
+  const { 'codex-impl-full-suite': l } = await byId();
+  assert.equal(l.detect({ ...transcript([sh('npm test > /tmp/x.log 2>&1'), sh('npm test -- --test-concurrency=8'), sh('npm test -- test/review.test.mjs'), sh('node --test test/a.test.mjs')]), vendor: 'codex' }).length, 2);
+  assert.equal(l.detect({ ...transcript([sh('npm test')]), vendor: 'claude' }).length, 0);
+});
+
 test('review-full-suite flags npm test for reviewers across normalized vendor command names only', async () => {
   const { 'review-full-suite': l } = await byId();
   for (const vendor of ['claude', 'codex']) {
