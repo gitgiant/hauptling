@@ -1244,7 +1244,7 @@ async function stuckReport(call) {
  * to the broker, and returns the vendor-specific JSON payload (or null when nothing should be printed).
  */
 export async function runHook(vendor, event, raw, call, { env = process.env, cwd = process.cwd(), onError = (m) => console.error(m) } = {}) {
-  const { hookInput, hookOutput, sizeHint, pathGuard } = await import('../src/vendors.mjs');
+  const { hookInput, hookOutput, sizeHint, pathGuard, readSizeGuard } = await import('../src/vendors.mjs');
   const { focusedTestCommand, guardCommand } = await import('../src/guard.mjs');
   const ev = event || raw?.hook_event_name;
   const input = hookInput(vendor, raw || {});
@@ -1252,7 +1252,7 @@ export async function runHook(vendor, event, raw, call, { env = process.env, cwd
   const toolUseId = raw?.tool_use_id;
   const commandGuard = before && (vendor === 'guard' || vendor === 'claude') ? guardCommand(input.command, { cwd: input.cwd || cwd }) : null;
   const commandBlock = commandGuard?.reason;
-  const guard = pathGuard(vendor, ev, raw, { cwd });
+  const guard = pathGuard(vendor, ev, raw, { cwd }) || readSizeGuard(vendor, ev, raw, { cwd });
   if (input.subagent) {
     return (commandBlock || guard) ? hookOutput(vendor, ev, { block: commandBlock || guard }) : null;
   }

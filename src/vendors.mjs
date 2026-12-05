@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -513,6 +513,23 @@ export function sizeHint(vendor, event, raw) {
   const chars = JSON.stringify(raw?.tool_response ?? '').length;
   if (chars <= BIG_RESULT) return null;
   return `Your last tool output was ${chars} chars. Next time use grep -n to find lines, then sed -n a,bp or tail/head with a small range.`;
+}
+
+/**
+ * PreToolUse block for a paid worker's whole-file `Read` of a file over BIG_RESULT bytes: the dump fills the context
+ * before the sizeHint can warn about it (ip_69dfd5). A read with offset or limit passes; null otherwise.
+ * @returns {string|null}
+ */
+export function readSizeGuard(vendor, event, raw, { cwd = null } = {}) {
+  if (vendor !== 'claude' || event !== 'PreToolUse' || raw?.tool_name !== 'Read') return null;
+  const input = raw?.tool_input;
+  if (typeof input?.file_path !== 'string' || !input.file_path.trim() || input.offset != null || input.limit != null) return null;
+  const baseDir = raw?.cwd || cwd;
+  if (!baseDir || !findBriefRoot(baseDir)) return null;
+  let size;
+  try { size = statSync(resolve(baseDir, input.file_path)).size; } catch { return null; }
+  if (size <= BIG_RESULT) return null;
+  return `Blocked: ${input.file_path} is ${size} bytes; a whole-file read this size floods the context. Read a range (Read with offset and limit), or grep -n first to find the lines.`;
 }
 
 /** Events at which a vendor can receive injected text (mail is only claimed there). */
