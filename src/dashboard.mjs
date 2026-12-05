@@ -132,8 +132,8 @@ export function headline(a, at = Date.now()) {
     if (a.rebaser) return `Conflict with ${a.base}: rebasing (${a.rebaser})`;
     if (a.status === 'gate: waiting for GPU') return parked('Merge gate waiting for the GPU');
     if (a.status?.startsWith('stacked:')) return parked(`Passed; stacked: ${why}`);
-    if (a.gate === 'partial') return parked(`Partial: ${pr || 'its branch'} open, not merging; the delegator decides`);
     if (a.status?.startsWith('held:')) return parked(`Passed; needs your OK to merge: ${why}`);
+    if (a.gate === 'partial') return parked(a.status?.startsWith('ready:') ? `Ready to merge: ${why}` : `Partial: ${pr || 'its branch'} open, not merging; the delegator decides`);
     if (inReview && a.review_state === 'stuck') return parked('Review still requests changes after its fix rounds; the delegator decides');
     if (inReview && a.review_state === 'reviewing' && !pending) return parked(`Being reviewed${a.reviewer ? ` by ${a.reviewer}` : ''}${a.status?.startsWith('gate passed') ? ' (gate passed)' : ''}`);
     if (a.gate === 'ci') return parked(`${pr} open, waiting for CI to merge`);
@@ -143,6 +143,7 @@ export function headline(a, at = Date.now()) {
       if (t?.purpose === 'gate') return parked(`Merge gate ${t.status}${score}; the delegator decides`);
     }
     if (a.gate === 'off') return parked(pr ? `Gate off: ${pr} merging or ready to merge` : `Gate off: ready to merge into ${a.base}`);
+    if (inReview && a.review_state === 'minor-settled') return parked('Minor review findings remain; continuing to the merge gate');
     // Ordinary reports record the head and set gate:none when the branch is zero commits ahead.
     if (!pr && a.gate === 'none' && a.sha) return parked('Done: no changes needed; the delegator closes it');
     return parked(pr ? `Done: ${pr} waiting for review` : 'Done: report sent to the delegator');

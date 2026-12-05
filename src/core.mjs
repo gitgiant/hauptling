@@ -194,6 +194,7 @@ const QUIET_KINDS = new Set([
   'merged-unread',
   'parked',
   'paused',
+  'partial-merged',
   'plan-cancelled',
   'plan-started',
   'proposal',
@@ -210,6 +211,7 @@ const QUIET_KINDS = new Set([
   'review-handoff',
   'review-replaced',
   'review-requested',
+  'review-stuck-merged',
   'review-turns',
   'scored',
   'test-rounds',
@@ -3814,7 +3816,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   /** Its report's gate and merge may go on: reported, or woken by a peer since. */
   const reportStands = (a) => A.reported(a) || Boolean(peerWoken(a.id));
   /** Reported, its gate and merge still to come: `done`, `parked`, or paused from either. */
-  const awaitingMerge = (a) => (reportStands(a) || A.pausedReported(a)) && a.gate !== 'none' && a.gate !== 'partial';
+  const awaitingMerge = (a, acceptPartial = false) => (reportStands(a) || A.pausedReported(a)) && a.gate !== 'none' && (a.gate !== 'partial' || acceptPartial);
 
   /**
    * A reported worker is given more to do by someone with authority over it (mail from the delegator or you,
@@ -4290,7 +4292,8 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     markLocalRound(agentRow(a.id));
     agents.report(a.id, { report: body, sha, idle: 0, gate: !ahead ? 'none' : partial ? 'partial' : null, report_status: fields.status, followups: fields.followups.length ? JSON.stringify(fields.followups) : null, questions: null });
     setStatus(a.id, `${partial ? 'partial' : 'done'}: ${a.title}`.slice(0, STATUS_MAX));
-    const lines = [`${a.id}${partial ? ' (partial: not merging)' : ''}${touchedPrd ? ' (touched PRD.md)' : ''}: ${body}`, `  spent: ${reportSpend(agentRow(a.id))}`];
+    const partialNote = !partial ? '' : ahead && landing.canLandPartial(agentRow(a.id)) ? ' (partial: gate passed, no blocking review findings)' : ' (partial: not merging)';
+    const lines = [`${a.id}${partialNote}${touchedPrd ? ' (touched PRD.md)' : ''}: ${body}`, `  spent: ${reportSpend(agentRow(a.id))}`];
     if (fixNote) lines.push(`  ${fixNote}`);
     if (outside.length) lines.push(`  touched outside its plan paths: ${outside.slice(0, 8).join(', ')}${outside.length > 8 ? ` and ${outside.length - 8} more` : ''}`);
     if (fields.followups.length) lines.push(`  followups: ${fields.followups.join(' | ')}`);
@@ -4301,7 +4304,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const slug = githubSlug(a.repo);
       if (slug) Promise.resolve(github.prEdit(slug, a.pr_number, prBodyFor(agentRow(a.id), { partial }))).catch(e => log(`pr edit ${a.id}: ${e.message}`));
     }
-    if (ahead && partial) openPr(agentRow(a.id)).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
+    if (ahead && partial) openPr(agentRow(a.id)).then(() => advanceReport(a.id, 'report')).catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else if (ahead) advanceReport(a.id, 'report').catch(e => { emit(a.delegator, a.id, 'gate-error', `${a.id}: ${e.message}`); });
     else update(a.id, { gate: 'none' });
     const warning = untestedSrc.length ? `Warning: changed ${formatFiles(untestedSrc)} with no test changes. Auto-merge will hold until you add or update a behaviour test and report again.` : null;
@@ -4323,7 +4326,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return { status: 'question', note: 'Question sent to your delegator. End your turn now; the answer arrives as your next message.' };
   }
 
-  /** A partial report's PR (GitHub repos): opened for review and discussion, never gated or merged from this report. */
+  /** A partial report's PR (GitHub repos), for review and discussion or landing with an existing gate pass. */
   async function openPr(a) {
     const slug = githubSlug(a.repo);
     if (!slug || a.gate === 'push') return null;
@@ -4346,9 +4349,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     db, log, now, emit, update, agentRow, A, github, publicUrl,
     mailMax: MAIL_MAX, statusMax: STATUS_MAX,
     toast: (id, o) => toast(id, o), setStatus: (id, text) => setStatus(id, text), sendMail: (...x) => sendMail(...x),
-    delegatorRow: (id) => delegatorRow(id), awaitingMerge: (a) => awaitingMerge(a), reportStands: (a) => reportStands(a),
+    delegatorRow: (id) => delegatorRow(id), awaitingMerge: (a, acceptPartial) => awaitingMerge(a, acceptPartial), reportStands: (a) => reportStands(a),
     slug: (a) => githubSlug(a.repo), repoConfig: (a) => repoConfig(a), stackedNote: (a) => stackedNote(a), prBody: (a) => prBodyFor(a),
-    reviewOf: (a) => reviewOf(a), approved: (a) => approved(a), requestReview: (a) => requestReview(a),
+    reviewOf: (a) => reviewOf(a), approved: (a) => approved(a), minorReviewSettled: (a) => minorReviewSettled(a), requestReview: (a) => requestReview(a),
+    partialReviewClear: (a) => partialReviewClear(a), noteReviewStuckMerged: (a) => noteReviewStuckMerged(a),
     gateRound: (id, sha) => tests.gateRound(id, sha), requestGate, openDeps: (a) => openDeps(a),
     protectOf: (a) => protectOf(a), protectWhy: (p) => protectWhy(p), releasePlan: (plan) => releasePlan(plan),
     reportHeld: (a) => reportHeld(a), headMoved: (a, head) => headMoved(a, head), unreadNote: (a) => unreadNote(a),
@@ -5581,7 +5585,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       }
       return { reviewer: r.id, round: a.review_round || 1, state, verdict: null };
     }
-    if (a.review_state === 'approved' || a.review_state === 'changes' || a.review_state === 'stuck') {
+    if (['approved', 'changes', 'stuck', 'minor-settled'].includes(a.review_state)) {
       const verdict = a.review_state === 'approved' ? 'approve' : 'changes';
       const rev = (a.review_round
         ? db.prepare('SELECT reviewer, round, verdict, summary, findings FROM reviews WHERE agent = ? AND round = ? ORDER BY id DESC LIMIT 1').get(a.id, a.review_round)
@@ -6132,6 +6136,24 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     return { order: REVIEW_ORDERS.includes(d.review_order) ? d.review_order : 'after-gate', rounds: Math.max(0, Number(d.fix_rounds ?? 3)) };
   }
   const approved = (a) => a.review_state === 'approved' && a.review_sha === a.sha;
+  const minorReviewSettled = (a) => a.review_state === 'minor-settled' && a.review_sha === a.sha;
+
+  function latestVerdict(a) {
+    const rev = db.prepare('SELECT reviewer, round, sha, findings FROM reviews WHERE agent = ? ORDER BY id DESC LIMIT 1').get(a.id);
+    return rev && rev.sha === a.sha ? { ...rev, findings: JSON.parse(rev.findings || '[]') } : null;
+  }
+
+  function partialReviewClear(a) {
+    const rev = latestVerdict(a);
+    return rev && !rev.findings.some(f => f.severity === 'blocking');
+  }
+
+  function noteReviewStuckMerged(a) {
+    if (!minorReviewSettled(a)) return;
+    const rev = latestVerdict(a);
+    if (!rev) return;
+    emit(a.delegator, a.id, 'review-stuck-merged', `${a.id} merged after review round ${rev.round} with minor findings still open:\n${rev.findings.map(findingLine).join('\n')}`, now(), rev);
+  }
 
   /**
    * Reviews the implementer's reported head: its reviewer (spawned on the first round, kept for later ones) is given
@@ -6139,7 +6161,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    */
   async function requestReview(a, quotaVendor = null) {
     a = agentRow(a.id);
-    if (['reviewing', 'stuck'].includes(a.review_state) && a.review_sha === a.sha) return;
+    if (['reviewing', 'stuck', 'minor-settled'].includes(a.review_state) && a.review_sha === a.sha) return;
     const round = (a.review_round || 0) + 1;
     let r = a.reviewer ? agentRow(a.reviewer) : null;
     if (r && A.settled(r)) r = null;
@@ -6715,6 +6737,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const repeatBlocker = a.vendor === 'local' && prevVerdict?.round === rev.round - 1
       && list.some(f => f.still && f.severity === 'blocking');
     if (rv && (repeatBlocker || fixes > limit)) {
+      if (cfg().reviewStuck === 'merge-if-no-blocking' && !list.some(f => f.severity === 'blocking')) {
+        update(a.id, { review_state: 'minor-settled', review_fixes: 0 });
+        if (agentRow(a.id).sha === rev.sha) await landing.advance(a.id, 'review');
+        return { recorded: 'changes', note: 'Recorded. Only minor findings remain, so the task continues toward merge. End your turn.' };
+      }
       const reason = repeatBlocker
         ? 'still requests changes because a blocking finding remains open from the previous round'
         : `still requests changes after ${limit} fix round(s)`;
@@ -8283,6 +8310,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
             await cleanup(current, state, { resumeQueue: false });
             const message = state === 'merged' ? `merged: ${a.pr_url}${resolvedBy ? ` (conflict resolved by ${resolvedBy})` : ''}` : 'PR closed without merge';
             emit(a.delegator, a.id, state, `${a.id} ${message}`, now(), { ...(resolvedBy ? { resolvedBy } : {}) });
+            if (state === 'merged') noteReviewStuckMerged(current);
             emitUnread(a, note);
           });
           continue;
