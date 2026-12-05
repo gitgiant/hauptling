@@ -26,7 +26,10 @@ export function validateEgress(list) {
     const name = h.startsWith('*.') ? h.slice(2) : h;
     const labels = name.split('.');
     const wild = h.startsWith('*.');
-    const suffix = labels.length === 2 && labels[1].length === 2 && SUFFIX2.has(labels[0]); // co.uk, com.au
+    const tld = labels[labels.length - 1], sld = labels[labels.length - 2] || '';
+    // No public-suffix list here: refuse what looks like a suffix. co.uk, com.au; ak.us, k12.ak.us (any `.us` wildcard
+    // deeper than one label under it); other two-letter second levels directly under a ccTLD.
+    const suffix = (tld.length === 2 && SUFFIX2.has(sld) && labels.length === 2) || (tld === 'us' && labels.length > 2) || (tld.length === 2 && sld.length === 2 && labels.length === 2);
     const ok = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(name) && (!wild || (labels.length >= 2 && !suffix));
     if (ok) hosts.push(h); else refused.push(String(raw));
   }
@@ -86,7 +89,10 @@ export function runEgress({ allow, map, log, relay, port = 3128, relayPort = 478
     watchFile(map, { interval: 2000 }, load);
   }
   // A container that just started may not be in the map yet (the watch polls): an unknown source reloads it first.
-  const who = (sock) => { const ip = ipOf(sock); if (map && !sources.has(ip)) load(); return sources.get(ip); };
+  // A reused IP must not keep the previous container's rules: the map is re-read whenever its file changed (checked per call).
+  let stamp = '';
+  const fresh = () => { try { const st = statSync(map); const s = `${st.mtimeMs}:${st.size}`; if (s !== stamp) { stamp = s; load(); } } catch { /* keep */ } };
+  const who = (sock) => { const ip = ipOf(sock); if (map) { fresh(); if (!sources.has(ip)) load(); } return sources.get(ip); };
   const ok = (host, sock) => allowed(rules, host, who(sock)?.hosts);
   const note = (verdict, host, sock) => { if (log) try { appendFileSync(log, `${new Date().toISOString()} ${verdict} ${host}${verdict === 'BLOCK' ? ` ${who(sock)?.id || '-'}` : ''}\n`); } catch {} };
 

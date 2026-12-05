@@ -116,3 +116,8 @@ test('proxy: a source\'s extra hosts are allowed for it only; the map reloads; B
   assert.equal(await connectVia(p.port, `127.0.0.1:${p.upPort}`), 403);
   assert.match(readFileSync(p.log, 'utf8'), /BLOCK 127\.0\.0\.1 -\n$/);
 });
+
+test('validateEgress refuses public-suffix wildcards outside the short list (*.ak.us, *.k12.ak.us), keeps registrable ones', () => {
+  const r = validateEgress(['*.k12.ak.us', '*.ak.us', '*.pvt.k12.ma.us', '*.example.us', '*.example.de', '*.example.co.uk']);
+  assert.deepEqual(r.hosts, ['*.example.us', '*.example.de', '*.example.co.uk']);
+});

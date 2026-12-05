@@ -459,7 +459,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
     const testOf = (t) => {
       if (!t) return null;
       const r = t.report ? JSON.parse(t.report) : null;
-      return { id: t.id, state: t.state, gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), purpose: t.purpose, status: r?.status || null, passed: r?.passed ?? null, failed: r?.failed ?? null, at: t.done_at || t.created_at,
+      return { id: t.id, state: t.state, gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), purpose: t.purpose, status: r?.status || null, passed: r?.passed ?? null, failed: r?.failed ?? null, blocked: r?.blocked || null, at: t.done_at || t.created_at,
         timing: r?.reused ? `not run again: ${r.reused} passed on this commit` : timingText(testTiming(t, r)) || null,
         position: t.state === 'queued' ? ((t.on_host ? hostLine : t.gpu ? gpuLine : tq.line).indexOf(t.id) + 1 || null) : null, retry: retryLabel(t),
         ...(t.state === 'running' ? live(t) : {}) };

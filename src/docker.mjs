@@ -1146,6 +1146,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
           '--label', `hauptling.test=${job.id}`, '-v', `${dir}:/work`, '-v', `${art}:/artifacts`, ...proxyEnv(), ...extra.docker,
           image, 'hauptling', 'test-exec', ...(job.gpu ? ['--gpu'] : []), '--selector', job.selector || '', '--timeout', String(job.timeout_s || 1800), '--artifacts', JSON.stringify(job.artifacts || []), ...extra.exec],
         { timeout: hardCapMs(job) });
+        await registerSource(dockerCmd, testContainer(job.id), { id: job.id, repo: job.repo || '', hosts: egress });
         return stdout.trim();
       });
     },
@@ -1257,6 +1258,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker } = {}) 
       const lines = (await dockerCmd(['ps', '-a', '--filter', 'label=hauptling.test', '--format', '{{.ID}} {{.Label "hauptling.test"}}'])).stdout.split('\n');
       const ids = lines.map(l => l.trim().split(' ')).filter(([id, job]) => id && !keep.includes(job)).map(([id]) => id);
       if (ids.length) await dockerCmd(['rm', '-f', ...ids]);
+      for (const [id, job] of lines.map(l => l.trim().split(' ')).filter(([id, job]) => id && !keep.includes(job))) unregisterSource(job);
     },
     gpuAvailable, gpuFreeMB, gpuUtil, gpuInfo, sysInfo,
     wslMemory,

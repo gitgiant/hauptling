@@ -888,7 +888,7 @@ function testChip(t) {
   const label = testLabel(t);
   if (t.state === 'running') return h('span', { class: 'chip run', title: testProgress(t).tip }, `${label} `, progressBar(t));
   if (!t.status) return h('span', { class: 'chip run', text: `${label} ${t.state}` });
-  return h('span', { class: `chip ${t.status}`, title: `${t.id} ${clock(t.at)}${t.timing ? `\n${t.timing}` : ''}`, text: `${label} ${t.status} ${t.passed ?? 0}/${(t.passed ?? 0) + (t.failed ?? 0)}` });
+  return h('span', { class: `chip ${t.status}`, title: `${t.id} ${clock(t.at)}${t.timing ? `\n${t.timing}` : ''}${t.blocked ? `\n${t.blocked}` : ''}`, text: `${label} ${t.status} ${t.passed ?? 0}/${(t.passed ?? 0) + (t.failed ?? 0)}` });
 }
 
 /** Agent detail: the running test job's bar and its latest output line. */
