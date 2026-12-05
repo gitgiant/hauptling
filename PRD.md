@@ -1849,3 +1849,12 @@ The next repos use Rust, Python and C. Today the image has Node, Python 3 and bu
 - **First-failure hints per runner:** worker rules name the focused run and first-failure read for the repo's runner (pytest `-x -q`, `cargo test <name>`, `ctest -R … --output-on-failure`), not only node:test.
 - **`hauptling repo check R`:** clones R into a scratch container with the image `imageFor` picks, prints what `detect` found, runs install and one focused test (or the suite with a timeout), reports blocked egress hosts from that run, and prints a suggested `hauptling.json` and, if the toolchain is missing, the Rust/C `hauptling.Dockerfile` template. Writes nothing to the repo.
 - **Unverified live:** `hauptling image`, then `repo check` on one Rust, one Python (uv) and one C repo; a small task in each gates green.
+
+## Repo egress hosts and blocked-host reports (user, 2026-12-05)
+
+A repo should be able to list the hosts it needs, and blocked hosts should be reported in the worker's report.
+
+- **Repo list:** `hauptling.json` `"egress": ["host", "*.host", …]`, read from the base branch (like `testConcurrency`), so a worker cannot grant itself a host on its own branch. Refused entries (logged, rest kept): bare `*`, wildcards over a public suffix or a single label (`*.com`, `*.io`). Applies to that repo's worker and test containers only, on top of the global allowlist.
+- **Per container:** the egress proxy learns which container is asking by source IP on `hauptling-int`. The broker writes a map (container IP → agent id, repo, extra hosts) when it starts or removes a worker or test container; the proxy reloads it like the allowlist. Log lines gain the source: `BLOCK <host> <agent|test-job|->`.
+- **Reported:** when a worker reports, and in a failed install/gate result, the broker adds "blocked hosts: a.example (12), b.example (1)" from that agent's (or job's) BLOCK lines since it started, and the `[report]` event and the dashboard card show it. Vendor CLI noise (hosts a CLI contacts on its own, e.g. image CDNs and telemetry) is listed once in a known-noise set and left out of reports.
+- **Unverified live:** after image + proxy rollout (`hauptling setup --no-host --no-login`), a test repo listing a host can reach it and another repo cannot; a worker hitting a blocked host sees it in its `[report]`.
