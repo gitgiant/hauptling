@@ -4234,7 +4234,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           }
           if (!testRow) {
             const focused = dirtyCode.length ? 'Commit the code changes, then run a focused test of the changed code' : 'Run a focused test of the changed code';
-            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. ${focused}, or use \`hauptling test request --selector <test files>\`. Report again after the test runs.`);
+            // Recovery for the report check (improve ip_5556be): the exact committed-head test request, and the warning that
+            // rerunning the suite locally and reading its output leaves the broker's record unchanged.
+            const recovery = head ? `\`hauptling test request --sha ${head} --selector <test files>\`` : '`hauptling test request --selector <test files>`';
+            throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. ${focused}, or have the broker record one with ${recovery}. Test output from running the suite yourself is not a record: the broker only records a completed \`hauptling test request\`, so rerunning the tests locally leaves this refusal unchanged. Report again after the test request completes.`);
           }
         }
       }
