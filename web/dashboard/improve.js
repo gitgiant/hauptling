@@ -19,10 +19,13 @@ export function improveWorkers(board) {
 
 export const waitingCount = (board) => improveWorkers(board).filter(needsYou).length;
 
-/** Proposals of one state ('active': all but verified and rejected), most evidence first, then latest. */
+/** Sort rank by state: open and reopened need a decision, so they come first; then approved, watching, verified, rejected. */
+const STATE_RANK = { open: 0, reopened: 0, approved: 1, watching: 2, verified: 3, rejected: 4 };
+
+/** Proposals of one state ('active': all but verified and rejected): by state rank, then most evidence first, then latest. */
 export function inbox(proposals, filter = 'active') {
   return proposals.filter(p => (filter === 'active' ? !['verified', 'rejected'].includes(p.state) : p.state === filter))
-    .sort((a, b) => b.count - a.count || (a.updated_at < b.updated_at ? 1 : -1));
+    .sort((a, b) => (STATE_RANK[a.state] ?? 9) - (STATE_RANK[b.state] ?? 9) || b.count - a.count || (a.updated_at < b.updated_at ? 1 : -1));
 }
 
 /** The state chips: [{key, n}], 'active' first, then every state. */

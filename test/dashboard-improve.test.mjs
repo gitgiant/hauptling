@@ -99,7 +99,10 @@ test('chart layout: points mid-bucket, markers at their merge time, outside the 
 test('inbox sorted by evidence count; the loop\'s workers, those needing someone first', () => {
   const p = (id, count, state) => ({ id, count, state, updated_at: day(1) });
   const list = [p('a', 1, 'open'), p('b', 5, 'watching'), p('c', 9, 'rejected'), p('d', 3, 'reopened')];
-  assert.deepEqual(inbox(list).map(x => x.id), ['b', 'd', 'a']);
+  assert.deepEqual(inbox(list).map(x => x.id), ['d', 'a', 'b']);
+  // State rank first: open beats approved with more evidence; reopened ranks with open; approved above watching.
+  const s = [p('w', 9, 'watching'), p('ap', 7, 'approved'), p('o', 1, 'open'), p('re', 2, 'reopened')];
+  assert.deepEqual(inbox(s).map(x => x.id), ['re', 'o', 'ap', 'w']);
   assert.deepEqual(inbox(list, 'rejected').map(x => x.id), ['c']);
   assert.equal(stateCounts(list)[0].n, 3);
   const a = (id, over) => {
