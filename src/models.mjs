@@ -138,7 +138,7 @@ export const localUsable = (cfg, { workerOn = true, workerModels = true } = {}) 
 export function localPreferNote(cfg, opts = {}) {
   if (!isLocalPrefer(cfg) || localUsable(cfg, opts)) return null;
   // PRD 2026-12-04: no endpoint, or every endpoint disabled (local vendor off), gives the same line. Then the worker job, then worker models.
-  if (isDisabled(cfg, 'local') || !cfg.local?.endpoints?.some(e => e?.name && e?.url)) return 'prefer local: no endpoint, using paid';
+  if (isDisabled(cfg, 'local') || !Array.isArray(cfg.local?.endpoints) || !cfg.local.endpoints.some(e => e?.name && e?.url)) return 'prefer local: no endpoint, using paid';
   if (opts.workerOn === false) return 'prefer local: local worker job is off, using paid';
   return 'prefer local: no endpoint takes worker models, using paid';
 }

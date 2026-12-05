@@ -286,6 +286,12 @@ test('models and local list print the paid note through the CLI (no broker neede
   writeFileSync(join(on, 'models.json'), JSON.stringify({ prefer: 'local', local: { endpoints: [{ name: 'desk', url: 'http://127.0.0.1:9' }] } }));
   const d = run(on, ['models']);
   assert.ok(!d.stdout.includes('prefer local:'), d.stdout + d.stderr);
+  // A non-array endpoints value does not crash (review round 6).
+  const bad = mkdtempSync(join(tmpdir(), 'hl-note-'));
+  writeFileSync(join(bad, 'models.json'), JSON.stringify({ prefer: 'local', local: { endpoints: 'desk' } }));
+  const m = run(bad, ['models']);
+  assert.ok(m.stdout.includes(note), m.stdout + m.stderr);
+  assert.equal(m.status, 0, m.stdout + m.stderr);
 });
 
 test('spend line: a window that reset mid-task or had no reading at launch shows no delta', () => {
@@ -404,4 +410,16 @@ test('local command parseArgs accepts --help', () => {
   // local parses its own args with parseArgs (not cliArgs), so --help must be in its bool list
   assert.deepEqual(parseArgs(['--help'], { bool: ['key-stdin', 'no-key', 'json', 'help'] }), { _: [], help: true });
   assert.deepEqual(parseArgs(['--help', '--json'], { bool: ['key-stdin', 'no-key', 'json', 'help'] }), { _: [], help: true, json: true });
+});
+
+test('workerUsable: an enabled discovery-only endpoint counts before its first probe; jobs.worker: [] does not (review round 6)', async () => {
+  const { openDb } = await import('../src/db.mjs');
+  const { createLocal } = await import('../src/local.mjs');
+  const db = openDb(':memory:');
+  const cfg = { vendors: {}, local: { endpoints: [{ name: 'desk', url: 'http://127.0.0.1:9' }] } };
+  const local = createLocal({ db, config: () => cfg, checkMs: 1e9, loadMs: 10 });
+  assert.equal(local.workerUsable(), true);
+  const none = { vendors: {}, local: { endpoints: [{ name: 'desk', url: 'http://127.0.0.1:9', jobs: { worker: [] } }] } };
+  const local2 = createLocal({ db, config: () => none, checkMs: 1e9, loadMs: 10 });
+  assert.equal(local2.workerUsable(), false);
 });

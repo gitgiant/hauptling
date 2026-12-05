@@ -334,7 +334,12 @@ export function createLocal({ db, config, log = () => {}, fetch: get = globalThi
   /** Whether some endpoint can take a worker model at all: its `jobs.worker` (or the model's own list) allows one. Config-level,
    * so a queued worker is not kept waiting for an endpoint that would throw at spawn (`jobs.worker: []` on every endpoint). */
   function workerUsable() {
-    return endpoints().some(ep => workerModels(ep, stateOf(ep.name).models).size > 0);
+    // Not probed yet (discovery-only, up === null): its models are unknown, so it counts unless its jobs.worker is [].
+    return endpoints().some(ep => {
+      const st = stateOf(ep.name);
+      if (st.up === null && !st.checkedAt) return !(Array.isArray(ep.jobs?.worker) && ep.jobs.worker.length === 0);
+      return workerModels(ep, st.models).size > 0;
+    });
   }
 
   function workerReady({ model = null, endpoint = null, busy = new Map(), difficulty = 'normal', maxTier = Infinity } = {}) {
