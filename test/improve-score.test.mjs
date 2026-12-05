@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb } from '../src/db.mjs';
@@ -11,6 +12,7 @@ import { loadModels } from '../src/models.mjs';
 import { settle, tempClones } from './clone-fixture.mjs';
 import * as judge from '../src/judge.mjs';
 import { slotSources } from '../src/improve.mjs';
+import { runHook } from '../bin/hauptling.mjs';
 
 // Self-improvement loop, part B, in the broker: a due batch starts a Score worker on another vendor (claude ↔ agy
 // with codex off), its files are written, its submission is checked and stored, proposals are approved into
@@ -96,6 +98,50 @@ test('a full batch of claude agents starts one agy Score worker on the Hauptling
   await core.call('improve.set', { cap: 10 });
   await settle(4);
   assert.equal(scorers().length, 1);
+});
+
+test('Score brief commands expose bounded Claude transcript previews and batch excerpts by citation', async (t) => {
+  const { root, core, ended, scorers, written } = await setup();
+  const ids = ended(judge.BATCH);
+  const extra = Array.from({ length: 40 }, (_, i) => JSON.stringify({
+    type: 'assistant',
+    sessionId: 's1',
+    message: { id: `extra-${i}`, content: [{ type: 'text', text: `Step ${i} 🧪\n[999] within a message\n${'x'.repeat(1500)}` }] },
+  }));
+  writeFileSync(join(root, 'transcripts', ids[0], 'claude/projects/-work/s1.jsonl'), [CLAUDE.trimEnd(), ...extra].join('\n'));
+  await core.call('improve.set', {});
+  await settle(6);
+
+  const cwd = mkdtempSync(join(tmpdir(), 'score-excerpts-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, '.hauptling/score'), { recursive: true });
+  writeFileSync(join(cwd, '.hauptling/brief.md'), scorers()[0].brief);
+  const file = `${ids[0]}.md`;
+  for (const name of [file, `${file}.index`]) writeFileSync(join(cwd, '.hauptling/score', name), written.get(name));
+  const transcript = `.hauptling/score/${file}`;
+  const [indexCommand, excerptCommand] = [...scorers()[0].brief.matchAll(/^```sh\n([\s\S]*?)^```/gm)]
+    .map(([, script]) => script.replace('agent-id.md', file));
+  const hook = (event, tool, input, response) => runHook('claude', event, {
+    hook_event_name: event, cwd, tool_name: tool, tool_input: input, tool_response: response,
+  }, async () => ({}));
+  const blocked = await hook('PreToolUse', 'Read', { file_path: transcript });
+  assert.equal(blocked.hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(await hook('PreToolUse', 'Read', { file_path: `${transcript}.index`, offset: 1, limit: 50 }), null);
+
+  const index = execFileSync('bash', ['-c', indexCommand], { cwd, encoding: 'utf8' });
+  assert.match(index, /^2\t\d+\t\d+\t\[2\] read Read:/m);
+  assert.match(index, /^11\t\d+\t\d+\t\[11\] assistant: Step 0 🧪 \[999\] within a message/m);
+  assert.match(index, /^status\t\d+\t\d+\t… \d+ entries left out …$/m);
+  assert.doesNotMatch(index, /^(25|999)\t/m);
+  assert.ok(index.trimEnd().split('\n').every(row => row.split('\t')[3].length <= 96));
+
+  const command = excerptCommand.replace('header 12 42', '2 11 50 4');
+  assert.equal(await hook('PreToolUse', 'Bash', { command }), null);
+  const stdout = execFileSync('bash', ['-c', command], { cwd, encoding: 'utf8' });
+  const batch = /^\[2\] read Read: [^\n]+\n(\[11\] assistant: Step 0 🧪\n\[999\] within a message\nx+)\n(\[50\] assistant: Step 39 🧪\n\[999\] within a message\nx+)\n$/.exec(stdout);
+  assert.ok(batch, 'the command prints only the first three selected entries');
+  assert.deepEqual(batch.slice(1).map(excerpt => excerpt.length), [600, 600]);
+  assert.equal(await hook('PostToolUse', 'Bash', { command }, { stdout, stderr: '', interrupted: false }), null);
 });
 
 test('submit stores scores and opens a proposal whose lost worker can be replaced with a chosen model', async () => {
@@ -265,6 +311,10 @@ test('long transcripts reach the judge with a local summary; a sampled miss too 
   const [s] = scorers();
   assert.deepEqual(jobs, ['summary']);
   assert.match(written.get(`${ids[0]}.md`), /summarised by local model qwen[\s\S]*Read x again[\s\S]*step 49 /);
+  const index = written.get(`${ids[0]}.md.index`);
+  assert.match(index, /^summary\t\d+\t\d+\t\(Entries \[0\]/m);
+  assert.match(index, /^49\t\d+\t\d+\t\[49\] assistant: step 49 /m);
+  assert.doesNotMatch(index, /^2\t/m, 'summary citations are not indexed as verbatim entries');
   // 29 sampled agents already judged, all misses; this batch's sampled one is the 30th.
   const at = new Date().toISOString();
   const tri = db.prepare("INSERT INTO triage (agent, rubric, failed, note, model, at) VALUES (?, 'code', 0, '', 'qwen', ?)");
