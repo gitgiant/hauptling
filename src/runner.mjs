@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, cpSync, existsSync, globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { buildGraph, gateSelectionConfig, listCode, selectTests } from './affected.mjs';
 import { detect, fill } from './detect.mjs';
 import { markComplete, pythonEnv, treeDirs } from './depcache.mjs';
 import { parseJunit } from './junit.mjs';
+import { repoCheckFailure, repoCheckPreflight } from './repo-check.mjs';
 
 /*
  * Deterministic test execution (no LLM), inside a fresh test container (`hauptling test-exec`), or on the host
@@ -234,27 +236,56 @@ export function gateSelect(dir, changedFile, { roots, fullOn }) {
   return { selected: r.selected, ...(r.tests.length ? { selector: r.tests.join(' ') } : {}) };
 }
 
-async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false, host = false, depsReady = false, treeOut = null, shards = 1, changedFile = null, gatePolicy = null }, out, progress) {
+async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], gpu = false, host = false, depsReady = false, treeOut = null, shards = 1, changedFile = null, gatePolicy = null, repoCheck = false }, out, progress) {
   const log = join(out, 'test.log');
   const t0 = Date.now();
   const base = { passed: 0, failed: 0, skipped: 0, failures: [], artifacts: [], log_path: log };
-  const cfg = detect(dir);
+  let cfg;
+  try { cfg = detect(dir); }
+  catch (e) {
+    if (!repoCheck) throw e;
+    cfg = { error: e.message.slice(0, 300) };
+  }
+  if (repoCheck) {
+    for (const key of ['install', 'test']) {
+      if (cfg[key] != null && (!Array.isArray(cfg[key]) || !cfg[key].length || cfg[key].some(arg => typeof arg !== 'string'))) {
+        cfg = { error: `"${key}" must be an argv array in hauptling.json` };
+        break;
+      }
+    }
+    const preflight = { ...repoCheckPreflight(dir, cfg), error: cfg.error };
+    writeFileSync(join(out, 'repo-check.json'), JSON.stringify(preflight));
+    // Keep the preflight visible to the caller before running any checkout command.
+    const proceed = join(out, 'repo-check-proceed');
+    const deadline = Date.now() + 60e3;
+    while (!existsSync(proceed) && Date.now() < deadline) await delay(100);
+    if (!existsSync(proceed)) return { ...base, status: 'error', duration_s: 0, notes: 'repo check preflight was not acknowledged' };
+    if (cfg.error) return { ...base, status: 'error', duration_s: 0, notes: cfg.error };
+    selector = preflight.selector;
+  }
   // Python installs into a user base in the checkout (cacheable; Ubuntu's pip refuses system installs). Containers only.
   const env = cfg.deps === 'python' && !host ? pythonEnv(dir) : {};
   const step = async (argv, timeout) => run(argv, { cwd: dir, timeout, log, env, onData: progress.take });
   const finish = (report) => ({ ...report, artifacts: artifacts.length ? collectArtifacts(dir, artifacts, out) : [] });
   const testArgv = host ? cfg.host : gpu ? cfg.gpu : cfg.test;
-  if (!testArgv) {
-    const notes = host ? 'No "host": [argv] command in hauptling.json' : gpu ? 'No "gpu": [argv] command in hauptling.json' : 'No test command detected; add hauptling.json with "test": [argv]';
-    return { ...base, status: 'error', duration_s: 0, notes };
-  }
   let r, install_s = 0;
+  const noTests = () => {
+    const notes = host ? 'No "host": [argv] command in hauptling.json' : gpu ? 'No "gpu": [argv] command in hauptling.json' : 'No test command detected; add hauptling.json with "test": [argv]';
+    return { ...base, status: 'error', duration_s: install_s, notes };
+  };
+  if (!testArgv && !repoCheck) return noTests();
   if (depsReady) base.deps = 'cached';
   else if (cfg.install) {
     progress.step('install');
     r = await step(cfg.install, 900);
     install_s = (Date.now() - t0) / 1000;
-    if (r.code !== 0) return { ...base, status: 'error', duration_s: install_s, install_s, test_s: 0, notes: `install failed (${cfg.install.join(' ')}): ${r.out.trim().split('\n').pop()}`.slice(0, 300) };
+    if (r.code !== 0) {
+      const status = repoCheck && r.timedOut ? 'timeout' : 'error';
+      const details = repoCheck ? repoCheckFailure(cfg.install, r) : null;
+      return { ...base, status, duration_s: install_s, install_s, test_s: 0,
+        notes: `install failed (${cfg.install.join(' ')}): ${r.out.trim().split('\n').pop()}`.slice(0, 300),
+        ...(details ? { checkFailure: `Install: ${details.failure}`, missingTools: details.missing } : {}) };
+    }
     // Saved before any test runs, so nothing a test writes ends up in the cache (PRD "Faster test loop", stage 2).
     if (treeOut) {
       const dirs = treeDirs(dir, cfg);
@@ -262,6 +293,7 @@ async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], 
       if (c?.code === 0) { markComplete(treeOut, dirs); base.deps = 'saved'; }
     }
   }
+  if (!testArgv) return noTests();
   if (!selector && changedFile && !gpu && !host) {
     let picked;
     if (gatePolicy) {
@@ -305,13 +337,17 @@ async function runTests(dir, { selector = '', timeout_s = 1800, artifacts = [], 
   // Where the job's time went (PRD "Faster test loop"): the broker adds the wait in the queue and the clone.
   Object.assign(base, { install_s, test_s: Math.max(0, duration_s - install_s) });
   if (r.timedOut) return finish({ ...base, status: 'timeout', duration_s, notes: `timed out after ${timeout_s}s` });
+  const details = repoCheck && r.code !== 0 ? repoCheckFailure(argv, r) : null;
+  if (details) base.missingTools = details.missing;
   const junitPath = cfg.junit ? cfg.junit.replaceAll('{junit}', junit) : null;
   const resolved = junitPath && !isAbsolute(junitPath) ? join(dir, junitPath) : junitPath;
   if (resolved && existsSync(resolved)) {
     const j = parseJunit(readFileSync(resolved, 'utf8'), { log: r.out });
     const status = r.code === 0 && j.failed === 0 ? 'pass' : j.failed ? 'fail' : 'error';
+    if (details && !j.failed) base.checkFailure = details.failure;
     return finish({ ...base, ...j, status, duration_s, notes: status === 'error' ? `exit ${r.code} with no failing tests in JUnit` : `${cfg.source}: ${argv.join(' ')}`.slice(0, 300) });
   }
   const tail = r.out.trim().split('\n').slice(-20).join('\n');
+  if (details) base.checkFailure = details.failure;
   return finish({ ...base, status: r.code === 0 ? 'pass' : 'fail', duration_s, failures: r.code === 0 ? [] : [{ test_id: argv.join(' '), loc: '', message: `exit code ${r.code}`, excerpt: tail }], notes: 'no JUnit output; result from exit code' });
 }

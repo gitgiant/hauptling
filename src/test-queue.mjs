@@ -9,6 +9,7 @@ import { kvDel, kvGet, kvSet, tx } from './db.mjs';
 import * as A from './agents.mjs';
 import { hex, now, testTiming } from './util.mjs';
 import { testLimits } from './settings.mjs';
+import { REPO_CHECK } from './repo-check.mjs';
 
 /** A queued job may start: its agent (if any) is neither paused nor restarting. `q` is the tests row's alias. */
 export const ELIGIBLE = `NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = q.agent AND ${A.sql.pausedOrRestarting('a')})`;
@@ -316,14 +317,24 @@ export function createTestQueue(ctx) {
     const abandoned = new Promise(r => { run.abandon = () => r(null); });
     localRuns.set(job.id, run);
     try {
-      const start = collect || (async () => host.runTestJob(job, { env: job.url.startsWith('https://github.com/') ? await github.gitAuthEnv() : {} }));
+      const start = collect || (async () => {
+        let env = {};
+        if (job.url.startsWith('https://github.com/')) {
+          try { env = await github.gitAuthEnv(); }
+          catch (e) {
+            if (!job.repoCheck) throw e;
+            env = { GIT_TERMINAL_PROMPT: '0' };
+          }
+        }
+        return host.runTestJob(job, { env });
+      });
       report = await Promise.race([start(), abandoned]);
     } catch (e) { report = { ...errorReport(job, e.message), lost: String(e.message).slice(0, 200) }; }
     finally { if (localRuns.get(job.id) === run) localRuns.delete(job.id); }
     if (run.lost) { await run.lost; report = null; } // the watchdog took it: wait until it is requeued or failed
     const row = db.prepare('SELECT state, claimed_at FROM tests WHERE id = ?').get(job.id);
     if (report && row.state === 'running' && row.claimed_at === job.claimed_at) {
-      if (report.lost) await runnerLost(job.id, job.claimed_at, report.lost).catch(e => log(`test watchdog ${job.id}: ${e.message}`));
+      if (report.lost && !job.repoCheck) await runnerLost(job.id, job.claimed_at, report.lost).catch(e => log(`test watchdog ${job.id}: ${e.message}`));
       else await testReport({ id: job.id, report }).catch(e => log(`test report ${job.id}: ${e.message}`));
     }
     // A finished job frees RAM and cores for either queue.
@@ -406,7 +417,7 @@ export function createTestQueue(ctx) {
   async function runnerLost(id, claimedAt, reason) {
     const t = db.prepare('SELECT * FROM tests WHERE id = ?').get(id);
     if (t?.state !== 'running' || t.claimed_at !== claimedAt) return;
-    const max = watchCfg().retries + 1;
+    const max = t.purpose === REPO_CHECK ? 1 : watchCfg().retries + 1;
     // Its runJob (if still waiting) holds off until the row is requeued or failed: no late result, and the
     // GPU queue doesn't move on to another job while the container is being removed.
     const run = localRuns.get(id);
@@ -598,11 +609,12 @@ export function createTestQueue(ctx) {
     return requestTest({ ...args, gpu: true, gpuMemMB: cfg?.gpuMemMB ?? null });
   }
   /** The oldest queued CPU job whose repo runs fewer CPU jobs than its limit. */
-  function nextCpuJob() {
+  function nextCpuJob({ external = false } = {}) {
     const running = db.prepare("SELECT COUNT(*) n FROM tests WHERE state = 'running' AND gpu = 0 AND host = 'hub' AND on_host = 0 AND repo = ?");
     const queue = db.prepare(`SELECT q.*, a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.state = 'queued' AND q.gpu = 0 AND q.host = 'hub' AND q.on_host = 0 AND ${ELIGIBLE} ORDER BY (q.purpose = 'main'), q.created_at, q.rowid`).all();  // a full run on main waits behind the gates
     const at = Date.now();
     for (const t of queue) {
+      if (external && t.purpose === REPO_CHECK) continue;
       if (running.get(t.repo).n >= repoLimit(t)) continue;
       if (fits(t, at)) return t;
       // No room for it: smaller jobs behind it may go first, until it has waited long enough.
@@ -664,8 +676,8 @@ export function createTestQueue(ctx) {
   }
 
   /** Claims the oldest queued job of a queue (CPU: skipping repos at their limit). */
-  const grab = (gpu) => tx(db, () => {
-    const t = gpu ? nextGpuJob() : nextCpuJob();
+  const grab = (gpu, options) => tx(db, () => {
+    const t = gpu ? nextGpuJob() : nextCpuJob(options);
     if (!t) return null;
     t.claimed_at = now();
     db.prepare("UPDATE tests SET state = 'running', claimed_at = ? WHERE id = ?").run(t.claimed_at, t.id);
@@ -681,7 +693,7 @@ export function createTestQueue(ctx) {
     const select = a && t.requester === t.agent && t.purpose !== 'gate' && !t.selector && !t.gpu && !t.on_host && a.base ? { base: a.base } : gate;
     const shards = shardsFor(t);
     const checks = t.purpose === 'gate' ? json(kvGet(db, `checks:${t.id}`), null) : null;
-    return { id: t.id, repo: t.repo, url: ctx.cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), ...(select ? { select } : {}), ...(shards > 1 ? { shards } : {}), ...(checks ? { checks: checks.checks, checkFrom: checks.from } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
+    return { id: t.id, repo: t.repo, url: ctx.cloneUrl(a || { repo: t.repo }), sha: t.sha, selector: t.selector, timeout_s: t.timeout_s, artifacts: JSON.parse(t.artifacts), gpu: Boolean(t.gpu), ...(t.on_host ? { host: true } : {}), ...(select ? { select } : {}), ...(shards > 1 ? { shards } : {}), ...(checks ? { checks: checks.checks, checkFrom: checks.from } : {}), ...(t.purpose === REPO_CHECK ? { repoCheck: true, base: t.branch } : {}), claimed_at: t.claimed_at, attempt: t.attempt || 1 };
   }
 
   /** A full suite slower than this (median, a sharded run counted as its time × shards) is split into shards. */
@@ -692,10 +704,10 @@ export function createTestQueue(ctx) {
    * most `testShards` (default 4). The runner ignores it when the repo declares no "shard" command.
    */
   function shardsFor(t) {
-    if (t.selector || t.on_host || !scaling()) return 1;
+    if (t.selector || t.on_host || t.purpose === REPO_CHECK || !scaling()) return 1;
     const max = cfg().testShards;
     if (!(max > 1)) return 1;
-    const times = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND on_host = 0 AND state = 'done' AND report IS NOT NULL AND (selector IS NULL OR selector = '') ORDER BY done_at DESC LIMIT 20").all(t.repo, t.gpu ? 1 : 0)
+    const times = db.prepare("SELECT report FROM tests WHERE repo = ? AND gpu = ? AND purpose != ? AND on_host = 0 AND state = 'done' AND report IS NOT NULL AND (selector IS NULL OR selector = '') ORDER BY done_at DESC LIMIT 20").all(t.repo, t.gpu ? 1 : 0, REPO_CHECK)
       .map(x => { try { const r = JSON.parse(x.report); return ['pass', 'fail'].includes(r.status) && !r.reused && Number(r.test_s) > 0 ? Number(r.test_s) * (Number(r.shards) || 1) : null; } catch { return null; } });
     const mid = median(times);
     if (mid == null || mid <= SHARD_OVER_S) return 1;
@@ -711,7 +723,7 @@ export function createTestQueue(ctx) {
       if (loading) await loading;
       // GPU: the same gate as the broker's own queue (gpu pause, `gpuConcurrency`, free VRAM).
       if (gpu && !(await gpuReady())) return null;
-      return grab(gpu);
+      return grab(gpu, { external: true });
     };
     let t = await next();
     if (!t && wait > 0) {
@@ -730,7 +742,7 @@ export function createTestQueue(ctx) {
     report = { ...report, id, notes: report.notes?.slice(0, 300), failures: (report.failures || []).slice(0, 20).map(f => ({ ...f, message: String(f.message || '').slice(0, 300), excerpt: String(f.excerpt || '').split('\n').slice(0, 20).join('\n') })) };
     db.prepare("UPDATE tests SET state = 'done', report = ?, done_at = ? WHERE id = ?").run(JSON.stringify(report), now(), id);
     testSynced(id);
-    recordCost(t, report);
+    if (t.purpose !== REPO_CHECK) recordCost(t, report);
     if (t.gpu) gpuEnded(id, report.status);
     kvDel(db, `gpu:need:${id}`);
     kvDel(db, `gpu:wait:${id}`);
@@ -815,7 +827,12 @@ export function createTestQueue(ctx) {
   async function testWait({ id, timeout = 540 }) {
     const done = () => db.prepare('SELECT state FROM tests WHERE id = ?').get(id)?.state === 'done';
     if (!db.prepare('SELECT 1 FROM tests WHERE id = ?').get(id)) throw new Error(`No test ${id}`);
-    if (!done()) await new Promise(r => { const timer = setTimeout(r, timeout * 1000); bus.once(`test:${id}`, () => { clearTimeout(timer); r(); }); });
+    if (!done()) await new Promise(r => {
+      const event = `test:${id}`;
+      const finish = () => { clearTimeout(timer); bus.off(event, finish); r(); };
+      const timer = setTimeout(finish, timeout * 1000);
+      bus.once(event, finish);
+    });
     return done() ? testGet({ id }) : { id, state: 'pending', note: 'Still running; wait again.' };
   }
 
@@ -833,6 +850,10 @@ export function createTestQueue(ctx) {
       const job = jobFor(t);
       const found = !t.on_host && await host.adoptTestJob?.(job).catch(e => { log(`adopt test ${t.id}: ${e.message}`); return null; });
       if (found) { adopted.push({ job, collect: found.collect }); continue; }
+      if (job.repoCheck) {
+        await testReport({ id: t.id, report: errorReport(t, 'repo check interrupted by broker restart') });
+        continue;
+      }
       db.prepare("UPDATE tests SET state = 'queued', claimed_at = NULL WHERE id = ?").run(t.id);
       testSynced(t.id);
       requeued++;
