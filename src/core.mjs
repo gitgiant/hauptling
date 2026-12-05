@@ -41,6 +41,7 @@ import * as candidates from './candidates.mjs';
 import { decide } from './decide.mjs';
 import { brokerAsk, calibrate, labelDecision } from './decisions.mjs';
 import { failureDigest, failureText } from './digest.mjs';
+import { safeJsonStringify } from './event-data.mjs';
 import { buildRebaseBrief, resolveConflictText } from './rebasebrief.mjs';
 import { trends } from './trends.mjs';
 import { BATCH_RULES, DIFF_CAP, REVIEW_SEVERITIES, diffBlock } from './reviewbrief.mjs';
@@ -441,7 +442,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   eventPipe.react('insert', (ev) => {
     if (ev.delegator === judge.DELEGATOR) ev.quiet = true; // the self-improvement loop's workers: for the dashboard, no CLI to wake
     const ins = db.prepare('INSERT INTO events (delegator, agent, kind, text, at, quiet, data) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(ev.delegator, ev.agent, ev.kind, ev.line.slice(0, ev.kind === 'failure-digest' ? 1200 : 600), ev.at, ev.quiet ? 1 : 0, ev.data == null ? null : JSON.stringify(ev.data).slice(0, 4000));
+      .run(ev.delegator, ev.agent, ev.kind, ev.line.slice(0, ev.kind === 'failure-digest' ? 1200 : 600), ev.at, ev.quiet ? 1 : 0, safeJsonStringify(ev.data));
     ev.id = Number(ins.lastInsertRowid);
   });
   eventPipe.react('wake-log', (ev) => {
@@ -7528,7 +7529,10 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       rows = take();
     }
     if (!rows.length && !untilEvent) kvSet(db, `wait_timeouts:${d}`, Number(kvGet(db, `wait_timeouts:${d}`) || 0) + 1);
-    return { events: rows.map(r => ({ kind: r.kind, agent: r.agent, text: r.text, at: r.at, ...(r.data ? { data: JSON.parse(r.data) } : {}) })) };
+    return { events: rows.map(r => ({
+      kind: r.kind, agent: r.agent, text: r.text, at: r.at,
+      ...(r.data === null ? {} : { data: json(r.data, null) }),
+    })) };
   }
 
   /** What `wait` handed this delegator, per event kind: events, bytes as printed, and the wake-ups each kind caused. */
