@@ -1351,6 +1351,33 @@ test('report refusal names the committed-head test request (local)', async () =>
   assertRecoveryGuidance(err, 'local', sha);
 });
 
+test('report refusal uses a HEAD placeholder when the head is unknown or code is uncommitted', async () => {
+  // The CLI requires --sha; a pre-commit or unknown head must not be named as if it were the recorded commit
+  // (review round 1, minor): the placeholder tells the worker to name the head after committing.
+  for (const mode of ['dirty', 'no-head']) {
+    const { core, db, clones, gh } = setup({ work: () => false });
+    gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+    await core.call('delegator.start', { repo: 'gitgiant/demo' });
+    const { id } = await core.call('spawn', { brief: 'task', vendor: 'codex', mode: 'cheapest' });
+    await settle();
+    const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+    const who = core.authenticate(agent.token, 'ADMIN');
+    clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+    if (mode === 'dirty') {
+      const { writeFileSync, mkdirSync } = await import('node:fs');
+      const dir = clones.path(agent.id);
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      writeFileSync(join(dir, 'src', 'dirty.mjs'), 'uncommitted code\n');
+    } else {
+      clones.clone.head = async () => { throw new Error('no head'); };
+    }
+    const err = await core.call('report', { text: 'done' }, who).then(() => null, e => e);
+    assert.ok(err, mode);
+    assert.match(err.message, /--sha <HEAD \(git rev-parse HEAD\)>/, mode);
+    assert.doesNotMatch(err.message, /--sha [0-9a-f]{7,}/, mode);
+  }
+});
+
 test('report --status done allows when a test ran at the current head', async () => {
   const { core, db, clones, gh } = setup({ work: () => false });
   gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });

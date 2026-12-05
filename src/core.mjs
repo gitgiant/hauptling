@@ -894,7 +894,7 @@ ${a.brief.trim()}${buildsOn(a)}
 ---
 Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 - Work only in this clone. Commit your work on ${a.branch} if you can; anything left uncommitted is committed for you by \`hauptling report\` and \`hauptling test request\`. Do not push (hauptling pushes for you).
-- Write and fix your own tests. ${delegatorRow(a.delegator)?.gate ? 'While you iterate, run only the tests for what you changed, with your usual commands. Don\'t run the whole suite before you report: your report runs it (the merge gate), and a failure comes back to you as a message.' : 'Run them with your usual commands.'} \`hauptling test request --selector "<tests>"\` runs them on a clean checkout of your HEAD: it returns at once and the result arrives as a message, so keep working or end your turn (don't wait or poll). GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself. Suites hauptling.json lists under "host" (they can't run in a container): \`--host\` runs them on the host, as the merge gate does, if the user allows that repo.${a.start_from ? `
+- Write and fix your own tests. ${delegatorRow(a.delegator)?.gate ? 'While you iterate, run only the tests for what you changed, with your usual commands. Don\'t run the whole suite before you report: your report runs it (the merge gate), and a failure comes back to you as a message.' : 'Run them with your usual commands.'} \`hauptling test request --sha <HEAD> --selector "<tests>"\` runs them on a clean checkout of that HEAD (--sha is required; it names the commit under test): it returns at once and the result arrives as a message, so keep working or end your turn (don't wait or poll). GPU tests: add \`--gpu\` (runs the repo's hauptling.json "gpu" command on the shared GPU, one job at a time; it may queue for a while). You have no GPU yourself. Suites hauptling.json lists under "host" (they can't run in a container): \`--host\` runs them on the host, as the merge gate does, if the user allows that repo.${a.start_from ? `
 - Spec tests from a test writer are already committed on your branch (files/suites named "spec"). Make them pass; do not weaken or delete them. If one contradicts the spec, \`hauptling ask\` the user.` : ''}
 ${common} Keep the session open afterwards: CI failures and review notes arrive as messages.`;
   }
@@ -4235,8 +4235,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           if (!testRow) {
             const focused = dirtyCode.length ? 'Commit the code changes, then run a focused test of the changed code' : 'Run a focused test of the changed code';
             // Recovery for the report check (improve ip_5556be): the exact committed-head test request, and the warning that
-            // rerunning the suite locally and reading its output leaves the broker's record unchanged.
-            const recovery = head ? `\`hauptling test request --sha ${head} --selector <test files>\`` : '`hauptling test request --selector <test files>`';
+            // rerunning the suite locally and reading its output leaves the broker's record unchanged. With uncommitted code
+            // the head moves when the worker commits (and with no head at all), so name the sha as a placeholder instead.
+            const recovery = head && !dirtyCode.length
+              ? `\`hauptling test request --sha ${head} --selector <test files>\``
+              : '`hauptling test request --sha <HEAD (git rev-parse HEAD)> --selector <test files>`';
             throw new Error(`Branch changed ${codeFiles.length} code file(s) without a test: ${codeFiles.slice(0, 10).join(', ')}${codeFiles.length > 10 ? ` and ${codeFiles.length - 10} more` : ''}. ${focused}, or have the broker record one with ${recovery}. Test output from running the suite yourself is not a record: the broker only records a completed \`hauptling test request\`, so rerunning the tests locally leaves this refusal unchanged. Report again after the test request completes.`);
           }
         }
