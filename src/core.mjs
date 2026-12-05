@@ -8162,12 +8162,17 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     changing.add(r.id);
     try {
       const key = `review-replaced:${impl.id}`;
+      let stuck = false;
       if (json(kvGet(db, key), {}).round === round) { // the successor ran over too: the delegator decides
         update(impl.id, { review_state: 'stuck', review_fixes: 0 });
+        stuck = true;
         setStatus(impl.id, `blocked: review ${r.id} ran past its budget`.slice(0, STATUS_MAX));
         emit(impl.delegator, impl.id, 'review-stuck', `${impl.id} stuck: review: ${r.id}, the replacement reviewer, ${reason}. Not merging. Reply to ${impl.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${impl.id}\` to merge it as it is, or kill it.`, now(), { reviewer: r.id, round, reason });
       } else kvSet(db, key, JSON.stringify({ round: round + 1, old: r.id, reason, announced: false })); // the successor's round: requestReview counts one on
-      await cleanup(agentRow(r.id) || r, 'killed', { quotaVendor: r.vendor }).catch(e => log(`replace reviewer ${r.id}: ${e.message}`));
+      try { await cleanup(agentRow(r.id) || r, 'killed', { quotaVendor: r.vendor }); } catch (e) {
+        log(`replace reviewer ${r.id}: ${e.message}`);
+        if (stuck) update(impl.id, { review_state: 'reviewing' }); // the reviewer is still attached: the next poll tries again
+      }
     } finally { changing.delete(r.id); }
   }
   async function reviewBudgets() {
@@ -8185,6 +8190,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const tell = async (flag, mailText, eventText, data) => {
         st = { ...st, [flag]: true };
         if (st.base == null && turns != null) st.base = turns;
+        if (!st.mailedAt) st.mailedAt = now();
         kvSet(db, key, JSON.stringify(st));
         await sendMail('hauptling', r.id, `${mailText} Give your verdict now with what you have: ${how}.`);
         emit(r.delegator, r.depends_on || r.id, 'review-turns', `${r.id} ${eventText}: told to give its verdict now`, now(), { reviewer: r.id, round, ...data });
@@ -8194,9 +8200,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const turns = file ? improve.turnCount(file, { since: st.since }) : null;
       if (r.role === 'review' && (st.mailed || st.context)) {
         if (!A.working(r)) { await replaceReviewer(r, round, 'went blocked after the budget mail'); continue; }
-        if (st.base == null && turns != null) { st.base = turns; kvSet(db, key, JSON.stringify(st)); }
         const grace = reviewGrace();
+        if (st.base == null && st.turns != null) st.base = st.turns; // a turn mail from before `base` existed
+        if (!st.mailedAt) { st.mailedAt = now(); kvSet(db, key, JSON.stringify(st)); }
         if (st.base != null && turns != null && turns >= st.base + grace) { await replaceReviewer(r, round, `no verdict ${grace} turns after the budget mail`); continue; }
+        // No turn count to go by (no transcript yet, or a vendor without one): the grace is 2 minutes a turn.
+        if ((st.base == null || turns == null) && Date.now() - Date.parse(st.mailedAt) >= grace * 120e3) { await replaceReviewer(r, round, `no verdict ${grace * 2} minutes after the budget mail`); continue; }
       }
       if (!A.working(r)) continue;
       const tokens = liveContext(r);

@@ -290,6 +290,7 @@ test('review grace: a reviewer giving no verdict within reviewGrace turns of the
   assert.notEqual(row(next).vendor, 'claude', 'not the implementer\'s nor the replaced reviewer\'s vendor');
   const [ev] = events('review-replaced');
   assert.ok(ev, 'review-replaced event');
+  assert.equal(ev.quiet, 1, 'the replacement event is quiet');
   assert.match(ev.text, new RegExp(`${rid} replaced by ${next}.*no verdict 3 turns after the budget mail`));
   assert.equal(JSON.parse(ev.data || '{}').old ?? rid, rid);
   assert.equal(row(id).review_state, 'reviewing');
@@ -330,4 +331,19 @@ test('review grace: a successor that also overruns ends in review-stuck, not ano
   assert.equal(events('review-stuck').length, 1);
   assert.equal(row(id).review_state, 'stuck');
   assert.equal(row(id).reviewer, null);
+});
+
+test('review grace: without a turn count (no transcript) the grace is minutes after the budget mail', async (t) => {
+  const { db, core, row, host, id, rid, events } = await overrunSetup(t);
+  host.transcriptSources = undefined; // a vendor with no transcripts: turns stay unknown
+  const key = `review-turns:${rid}`;
+  const st = JSON.parse(db.prepare('SELECT value FROM kv WHERE key = ?').get(key).value);
+  db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(JSON.stringify({ ...st, base: null, turns: null, mailedAt: new Date(Date.now() - 2 * 60e3).toISOString() }), key);
+  await core.poll();
+  assert.equal(row(rid).state, 'working', 'inside the grace');
+  db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(JSON.stringify({ ...st, base: null, turns: null, mailedAt: new Date(Date.now() - 7 * 60e3).toISOString() }), key);
+  await core.poll();
+  assert.equal(row(rid).state, 'killed');
+  assert.match(events('review-replaced')[0]?.text || (await waitFor(() => events('review-replaced')[0]?.text, 'announcement')), /no verdict 6 minutes after the budget mail/);
+  assert.equal(row(id).review_state, 'reviewing');
 });
