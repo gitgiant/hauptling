@@ -395,6 +395,7 @@ export function rankVendors({
   waitForReserve = false,
   localDownOverflow = false,
   localAllowed = true,
+  perVendorTier = false,
 } = {}) {
   let tier = wantTier ?? pin?.tier ?? neededTier(cfg, { mode, difficulty, allowTier });
   const hard = wantHard != null ? Boolean(wantHard) : (difficulty === 'hard' || (tier != null && tier >= 3));
@@ -439,14 +440,16 @@ export function rankVendors({
   const capped = !allowTier && hasVendorPrefer(cfg);
   if (capped && tier != null) tier = clampVendorTier(cfg, tier);
   const enabled = enabledVendors(cfg).filter(v => !excluded.has(v) && (!onlySet || onlySet.has(v))
-    && (!capped || tier == null || maxTier(cfg, v) >= tier));
+    && (!capped || tier == null || perVendorTier || maxTier(cfg, v) >= tier));
   const order = Array.isArray(tieOrder) && tieOrder.length ? tieOrder : enabled;
   const tieRank = (v) => { const i = order.indexOf(v); return i < 0 ? order.length + enabled.indexOf(v) : i; };
 
+  const wantTierClamped = tier;
   const has3pReadings = readings.some(r => r.vendor === 'agy' && windowPool(r.window) === THIRD_PARTY);
   const specs = [];
 
   for (const vendor of enabled) {
+    const tier = perVendorTier && capped && wantTierClamped != null ? Math.min(wantTierClamped, maxTier(cfg, vendor)) : wantTierClamped;
     const pools = [''];
     if (vendor === 'agy') {
       const gem = modelForVendor(cfg, 'agy', { tier, pool: '', hard, hardList, mode, allowTier, review, preferEffort: effort, exactTier });
