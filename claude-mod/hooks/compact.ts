@@ -72,9 +72,9 @@ export async function compactWhenIdle($: $, since: number): Promise<void> {
   }
 }
 
-/** The hooks: the tool's call stores its instructions; the main turn's end starts the compaction. */
+/** The hooks: the tool's run (`tool.run` answers a plugin's own registered tool) stores its instructions; the main turn's end starts the compaction. */
 export function registerCompact(on: On): void {
-  on('tool.call', { tool: TOOL }, ($, e) => {
+  on('tool.run', { tool: TOOL }, ($, e) => {
     const refused = requestCompact(e.input.instructions)
     if (refused !== null) return { deny: refused }
     return { result: 'Compacting after this turn.' }
