@@ -306,6 +306,13 @@ export function createTestQueue(ctx) {
       }
     } finally { pumping.gpu = false; }
   }
+  /** The repo's extra egress hosts for a job (hauptling.json on its agent's base branch); never fails the job. */
+  async function jobEgress(job) {
+    try {
+      const base = db.prepare('SELECT a.base FROM tests q LEFT JOIN agents a ON a.id = q.agent WHERE q.id = ?').get(job.id)?.base || '';
+      return await ctx.repoEgress(job.repo, base, await cachedConfig(job.repo, base));
+    } catch (e) { log(`egress ${job.repo}: ${e.message}`); return []; }
+  }
   /**
    * Runs a claimed job to its report; a job cancelled or requeued meanwhile (`gpu pause --now`, the
    * watchdog) has its result discarded. A report marked `lost` (container ended without a result) goes to
@@ -326,7 +333,7 @@ export function createTestQueue(ctx) {
             env = { GIT_TERMINAL_PROMPT: '0' };
           }
         }
-        return host.runTestJob(job, { env });
+        return host.runTestJob(job, { env, egress: await jobEgress(job) });
       });
       report = await Promise.race([start(), abandoned]);
     } catch (e) { report = { ...errorReport(job, e.message), lost: String(e.message).slice(0, 200) }; }
@@ -349,12 +356,24 @@ export function createTestQueue(ctx) {
   /** The repo's own `testConcurrency`; unset: no limit of its own when scaling (the host's resources decide), else 1. */
   const repoLimit = (t) => limits.get(limitKey(t.repo, t.base || ''))?.limit ?? (scaling() ? Infinity : 1);
 
+  /** hauptling.json on the base branch, read at most once a minute per repo and base (shared by limit and egress). */
+  const configs = new Map();
+  function cachedConfig(repo, base) {
+    const key = limitKey(repo, base || '');
+    const c = configs.get(key);
+    if (c && Date.now() - c.at < LIMIT_TTL_MS) return c.p;
+    const p = Promise.resolve(ctx.baseConfig(repo, base));
+    configs.set(key, { p, at: Date.now() });
+    p.catch(() => configs.delete(key));
+    return p;
+  }
+
   /**
    * "testConcurrency" in hauptling.json on the base branch, read host-side: a worker controls its clone (refs
    * included), so that is never asked. Missing or invalid: null (the default applies).
    */
   async function readLimit(repo, base) {
-    const n = (await ctx.baseConfig(repo, base))?.testConcurrency;
+    const n = (await cachedConfig(repo, base))?.testConcurrency;
     return Number.isInteger(n) && n >= 1 ? n : null;
   }
 
@@ -740,6 +759,12 @@ export function createTestQueue(ctx) {
     if (report.sha !== t.sha) throw new Error(`Report is for ${report.sha}, request was ${t.sha}: rejected`);
     if (!['pass', 'fail', 'error', 'timeout'].includes(report.status)) throw new Error('Bad status');
     report = { ...report, id, notes: report.notes?.slice(0, 300), failures: (report.failures || []).slice(0, 20).map(f => ({ ...f, message: String(f.message || '').slice(0, 300), excerpt: String(f.excerpt || '').split('\n').slice(0, 20).join('\n') })) };
+    // A job that failed to install or gate: the hosts the egress proxy refused it meanwhile (noise left out).
+    if (report.status !== 'pass') {
+      let blocked = '';
+      try { blocked = host.egressBlocked?.(id, Date.parse(t.claimed_at || t.created_at)) || ''; } catch { /* no attachment */ }
+      if (blocked) report = { ...report, blocked, notes: `${report.notes ? `${report.notes} ` : ''}${blocked}` };
+    }
     db.prepare("UPDATE tests SET state = 'done', report = ?, done_at = ? WHERE id = ?").run(JSON.stringify(report), now(), id);
     testSynced(id);
     if (t.purpose !== REPO_CHECK) recordCost(t, report);

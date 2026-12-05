@@ -2,6 +2,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir, availableParallelism, freemem, loadavg, totalmem, networkInterfaces, release, uptime } from 'node:os';
@@ -13,6 +14,7 @@ import { INSTALL_TIMEOUT_S } from './vendors.mjs';
 import * as codegraph from './codegraph.mjs';
 import * as depcache from './depcache.mjs';
 import { detect } from './detect.mjs';
+import { blockedHosts, setSource, validateEgress } from './egress.mjs';
 import { gateSelectionConfig } from './affected.mjs';
 import { runHostJob } from './host-runner.mjs';
 import * as sessions from './sessions.mjs';
@@ -20,7 +22,7 @@ import { hostSources, slotSources } from './improve.mjs';
 import { PROBE } from './usage-refresh.mjs';
 import { detectClaudePlan, detectCodexPlan } from './balance.mjs';
 import { hostSettings } from './settings.mjs';
-import { blockedHosts } from './repo-check.mjs';
+import { blockedHosts as checkBlockedHosts } from './repo-check.mjs';
 
 /*
  * Where workers run: a fresh Docker container per task.
@@ -519,6 +521,24 @@ export async function pruneWorkerImages(currentTag, { dk = docker, log = () => {
 
 // ---------- network + egress proxy ----------
 
+/** The proxy's source map associates an IP on `hauptling-int` with a worker or test job. */
+const mapFile = () => join(home(), 'egress', 'map.json');
+async function recordSource(dk, containerId, { id, repo = '', hosts = [] }, file = mapFile()) {
+  const { stdout } = await dk(['inspect', '-f', `{{(index .NetworkSettings.Networks "${NET}").IPAddress}}`, containerId]);
+  const ip = stdout.trim();
+  if (!isIP(ip)) throw new Error(`no ${NET} IP for container ${containerId}`);
+  mkdirSync(dirname(file), { recursive: true });
+  setSource(file, { ip, id, entry: { repo, hosts: validateEgress(hosts).hosts } });
+}
+
+/** Worker startup can continue with global rules if registering its source fails. */
+export async function registerSource(dk, name, source, file) {
+  try { await recordSource(dk, name, source, file); } catch { /* no map entry: global rules only */ }
+}
+export function unregisterSource(id, file = mapFile()) {
+  try { if (existsSync(file)) setSource(file, { id, entry: null }); } catch { /* ignore */ }
+}
+
 /**
  * The internal network and the egress proxy. Concurrent callers share one run (two spawns at once used
  * to both recreate the proxy and collide on its name). A running proxy on an older image is kept while
@@ -553,7 +573,7 @@ async function ensureNetworkOnce({ log = () => {}, force = false, dk = docker, b
   try {
     await dk(['run', '-d', '--name', PROXY, '--restart', 'unless-stopped', '--init', '--user', uid(),
       '--add-host', 'host.docker.internal:host-gateway', '-v', `${dir}:/egress`, '--label', 'hauptling=egress',
-      image, 'hauptling', 'egress', '--allow', '/egress/allow.txt', '--log', '/egress/egress.log', '--relay', `host.docker.internal:${BROKER_PORT}`]);
+      image, 'hauptling', 'egress', '--allow', '/egress/allow.txt', '--log', '/egress/egress.log', '--map', '/egress/map.json', '--relay', `host.docker.internal:${BROKER_PORT}`]);
   } catch (e) {
     // Another process (setup, a second broker command) started it first: accept theirs if it runs our image.
     const now = await dk(['inspect', '-f', '{{.State.Running}} {{.Config.Image}}', PROXY]).then(r => r.stdout.trim(), () => '');
@@ -887,7 +907,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
     // Read only the part appended since launch. After broker recovery the timestamps still bound the result.
     try {
       const lines = createInterface({ input: stream, crlfDelay: Infinity });
-      return { ...report, blockedHosts: await blockedHosts(lines, startedAt, endedAt) };
+      return { ...report, blockedHosts: await checkBlockedHosts(lines, startedAt, endedAt) };
     } catch (e) {
       if (e.code === 'ENOENT') return { ...report, blockedHosts: [] };
       log(`repo check ${job.id}: egress log: ${e.message}`);
@@ -929,8 +949,21 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
     return { docker, exec, shards };
   }
 
+  async function removeTestRun(jobId, run) {
+    if (run.id) await dockerCmd(['rm', '-f', run.id]).catch(() => {});
+    if (run.source && (!testRuns.has(jobId) || testRuns.get(jobId) === run)) unregisterSource(jobId);
+    if (run.networkId) await dockerCmd(['rm', '-f', run.networkId]).catch(() => {});
+  }
+
+  async function createTestContainer(args, timeout) {
+    const { stdout } = await dockerCmd(['create', ...args], { timeout });
+    const id = stdout.trim();
+    if (!id) throw new Error('docker create returned no container ID');
+    return id;
+  }
+
   /**
-   * Waits for the job's container (`launch` resolves to its id), reads the report, removes the container.
+   * Waits for the job, reads its report and removes the containers recorded during launch.
    * Removal is by id: a later attempt reuses the name.
    */
   async function collect(job, startedAt, launch, { recovering = false } = {}) {
@@ -941,10 +974,10 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
     }
     const live = { at: Date.now(), art };
     testRuns.set(job.id, live);
-    let id = null;
     let error = null;
     try {
-      id = await launch();
+      await launch(live);
+      const { id } = live;
       const { stdout } = await dockerCmd(['wait', id], { timeout: Math.max(30e3, startedAt + hardCapMs(job) - Date.now()) });
       if (!readReport(art)) {
         const logs = await dockerCmd(['logs', '--tail', '5', id]).then(r => `${r.stdout}${r.stderr || ''}`.trim(), () => '');
@@ -959,19 +992,23 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
         : failed(job, `test container failed: ${error.message}`, { lost: `container ended without a result: ${error.message}`.slice(0, 200) });
       return await withCheckEgress(job, failure, startedAt, offset);
     } finally {
-      await dockerCmd(['rm', '-f', id || testContainer(job.id)]).catch(() => {});
-      if (job.repoCheck) rmSync(dir, { recursive: true, force: true });
-      if (testRuns.get(job.id) === live) testRuns.delete(job.id);
+      await removeTestRun(job.id, live);
+      if (testRuns.get(job.id) === live) {
+        if (job.repoCheck) rmSync(dir, { recursive: true, force: true });
+        testRuns.delete(job.id);
+      }
     }
   }
 
   return {
     kind: 'docker',
     workRoot,
+    /** "blocked hosts: …" from the egress log for agent or test job `id` since `since` (ms); '' when none. */
+    egressBlocked: (id, since) => blockedHosts(tailText(join(home(), 'egress', 'egress.log'), 4e6), id, since),
     run,
     /** Runs argv inside a worker's container, in its clone (/work): the repo's own tools (auto-fix, PRD part 3). */
     workerExec: (id, argv, { timeout = 300e3 } = {}) => docker(['exec', '-w', '/work', container(id), ...argv], { timeout }),
-    async startWorker({ slot, id, dir, vendor, argv, resumeArgv, env, apiKey = false, mcp = { mcpServers: {} }, codegraphCache = null, onStep = () => {}, beforeLaunch = null }) {
+    async startWorker({ slot, id, dir, vendor, repo = '', egress = [], argv, resumeArgv, env, apiKey = false, mcp = { mcpServers: {} }, codegraphCache = null, onStep = () => {}, beforeLaunch = null }) {
       const onBuild = () => onStep('building worker image');
       await ensureBaseImage({ log, onBuild }); // before the network, which would build it unannounced
       await ensureNetwork({ log });
@@ -988,6 +1025,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
       let credsMask = null;
       if (apiKey && isConsole(vendor)) { credsMask = maskPath(id); writeFileSync(credsMask, '{}', { mode: 0o600 }); }
       await docker(workerRunArgs({ slot, id, dir, vendor, env, apiKey, mcpFile, credsMask, image, limits: c }));
+      await registerSource(docker, container(id), { id, repo, hosts: egress }); // before `prepare` installs through the proxy
       // Also installs the repo's dependencies (through the proxy; a failure is noted in the brief, never fatal).
       await exec(id, ['hauptling', 'prepare', vendor, '/work'], { timeout: (INSTALL_TIMEOUT_S + 120) * 1000 });
       if (codegraphCache) {
@@ -1080,6 +1118,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
     async stopWorker(_slot, id, { paused = false } = {}) {
       if (paused) await docker(['unpause', container(id)]).catch(() => {});
       await docker(['rm', '-f', container(id)]).catch(() => {});
+      unregisterSource(id);
       rmSync(mcpPath(id), { force: true });
       rmSync(maskPath(id), { force: true });
     },
@@ -1115,7 +1154,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
      * container that ends without a report (removed, crashed, docker failed) gives an error report with `lost`
      * set: the broker's watchdog reruns those. Each attempt gets its own checkout and artifacts dir.
      */
-    async runTestJob(job, { env = {} } = {}) {
+    async runTestJob(job, { env = {}, egress = [] } = {}) {
       const { dir, art } = jobPaths(job);
       rmSync(dir, { recursive: true, force: true });
       rmSync(art, { recursive: true, force: true });
@@ -1146,14 +1185,23 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
       // Shards share one container: its limits grow with their number (stage 3).
       const n = extra.shards;
       const limits = job.gpu ? ['--gpus', 'all', '--memory', scaleMem(c.gpuMemory, n), '--cpus', String(c.gpuCpus * n)] : ['--memory', scaleMem(c.memory, n), '--cpus', String(c.cpus * n)];
-      return collect(job, Date.now(), async () => {
-        await dockerCmd(['rm', '-f', testContainer(job.id)]).catch(() => {});
-        // Detached and without --rm, so the container and its result outlive a broker restart.
-        const { stdout } = await dockerCmd(['run', '-d', '--init', '--name', testContainer(job.id), '--user', uid(), '--network', NET, ...limits,
-          '--label', `hauptling.test=${job.id}`, '-v', `${dir}:/work`, '-v', `${art}:/artifacts`, ...proxyEnv(), ...extra.docker,
-          image, 'hauptling', 'test-exec', ...(job.gpu ? ['--gpu'] : []), '--selector', job.selector || '', '--timeout', String(job.timeout_s || 1800), '--artifacts', JSON.stringify(job.artifacts || []), ...extra.exec],
-        { timeout: hardCapMs(job) });
-        return stdout.trim();
+      return collect(job, Date.now(), async (live) => {
+        const timeout = hardCapMs(job);
+        const label = `hauptling.test=${job.id}`;
+        // Docker assigns a bridge IP at start. A trusted sleeping container holds the test's network namespace.
+        live.networkId = await createTestContainer(['--init', '--user', uid(), '--network', NET, '--label', label,
+          '--label', 'hauptling=test-network', '--entrypoint', '/bin/sleep', await baseImageTagAsync(), 'infinity'], timeout);
+        await dockerCmd(['start', live.networkId], { timeout });
+        // Detached and without --rm, so both containers and the result outlive a broker restart.
+        live.id = await createTestContainer([
+          '--init', '--name', testContainer(job.id), '--user', uid(),
+          '--network', `container:${live.networkId}`, ...limits, '--label', label,
+          '-v', `${dir}:/work`, '-v', `${art}:/artifacts`, ...proxyEnv(), ...extra.docker,
+          image, 'hauptling', 'test-exec', ...(job.gpu ? ['--gpu'] : []), '--selector', job.selector || '', '--timeout', String(job.timeout_s || 1800), '--artifacts', JSON.stringify(job.artifacts || []), ...extra.exec,
+        ], timeout);
+        await recordSource(dockerCmd, live.networkId, { id: job.id, repo: job.repo, hosts: egress });
+        live.source = true;
+        await dockerCmd(['start', live.id], { timeout });
       });
     },
 
@@ -1221,15 +1269,15 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
       const { art } = jobPaths(job);
       let found = null;
       try {
-        const [id, status, startedAt] = (await dockerCmd(['inspect', '-f', '{{.Id}} {{.State.Status}} {{.State.StartedAt}}', testContainer(job.id)], { timeout: 20e3 })).stdout.trim().split(' ');
-        found = { id, status, startedAt: Date.parse(startedAt) || Date.now() };
+        const [id, status, startedAt, mode] = (await dockerCmd(['inspect', '-f', '{{.Id}} {{.State.Status}} {{.State.StartedAt}} {{.HostConfig.NetworkMode}}', testContainer(job.id)], { timeout: 20e3 })).stdout.trim().split(' ');
+        found = { id, status, startedAt: Date.parse(startedAt) || Date.now(), source: true, networkId: mode?.startsWith('container:') ? mode.slice(10) : null };
       } catch (e) { if (!readReport(art) && !/no such (object|container)/i.test(e.message)) throw e; }
-      if (found && ['running', 'paused', 'restarting'].includes(found.status)) return { collect: () => collect(job, found.startedAt, async () => found.id, { recovering: true }) };
+      if (found && ['running', 'paused', 'restarting'].includes(found.status)) return { collect: () => collect(job, found.startedAt, async (live) => Object.assign(live, found), { recovering: true }) };
       if (!readReport(art)) return null;
       return {
         collect: async () => {
           const report = await withCheckEgress(job, readReport(art), found?.startedAt ?? Date.parse(job.claimed_at));
-          if (found) await dockerCmd(['rm', '-f', found.id]).catch(() => {});
+          if (found) await removeTestRun(job.id, found);
           return finished(job, report);
         },
       };
@@ -1268,12 +1316,17 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
     setSignins,
 
     /** `gpu pause --now`: stop a running test job's container (the broker has already requeued it). */
-    async killTestJob(id) { await dockerCmd(['rm', '-f', testContainer(id)]).catch(() => {}); },
+    async killTestJob(id) { await dockerCmd(['rm', '-f', testContainer(id)]).catch(() => {}); unregisterSource(id); },
     /** Broker start: remove test containers left from before a restart, except those of the `keep` jobs. */
     async removeTestContainers(keep = []) {
-      const lines = (await dockerCmd(['ps', '-a', '--filter', 'label=hauptling.test', '--format', '{{.ID}} {{.Label "hauptling.test"}}'])).stdout.split('\n');
-      const ids = lines.map(l => l.trim().split(' ')).filter(([id, job]) => id && !keep.includes(job)).map(([id]) => id);
-      if (ids.length) await dockerCmd(['rm', '-f', ...ids]);
+      const format = '{{.ID}} {{.Label "hauptling.test"}} {{.Label "hauptling"}}';
+      const { stdout } = await dockerCmd(['ps', '-a', '--filter', 'label=hauptling.test', '--format', format]);
+      const orphaned = stdout.split('\n').map(line => line.trim().split(' ')).filter(([id, job]) => id && !keep.includes(job));
+      const tests = orphaned.filter(([, , kind]) => kind !== 'test-network').map(([id]) => id);
+      const networks = orphaned.filter(([, , kind]) => kind === 'test-network').map(([id]) => id);
+      if (tests.length) await dockerCmd(['rm', '-f', ...tests]);
+      for (const job of new Set(orphaned.map(([, job]) => job))) unregisterSource(job);
+      if (networks.length) await dockerCmd(['rm', '-f', ...networks]);
     },
     gpuAvailable, gpuFreeMB, gpuUtil, gpuInfo, sysInfo,
     wslMemory,
@@ -1288,6 +1341,7 @@ export function dockerHost({ log = () => {}, docker: dockerCmd = docker, testNet
       const mine = new Map();
       for (const line of ps.split('\n')) {
         const [name, state, agent, test, own] = line.split('\t');
+        if (own === 'test-network') continue;
         const kind = agent ? 'worker' : test ? 'test job' : own === 'egress' ? 'egress proxy' : name?.startsWith('hauptling-usage-') ? 'usage probe' : null;
         if (kind) mine.set(name, { name, kind, id: agent || test || null, state });
       }

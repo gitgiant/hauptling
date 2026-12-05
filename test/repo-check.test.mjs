@@ -105,7 +105,10 @@ test('repo check uses the scratch test job, selected image and real test runner'
         if (args.at(-1) === 'container-id') removed = true;
         return {};
       }
-      if (args[0] === 'run') {
+      if (args[0] === 'create' && !args.includes('test-exec')) return { stdout: 'network-id\n' };
+      if (args[0] === 'start') return { stdout: '' };
+      if (args[0] === 'inspect') return { stdout: '172.19.0.20\n' };
+      if (args[0] === 'create') {
         assert.deepEqual(args.slice(args.indexOf('custom-image'), args.indexOf('custom-image') + 3), ['custom-image', 'hauptling', 'test-exec']);
         assert.ok(args.includes('--repo-check'));
         assert.equal(args[args.indexOf('--timeout') + 1], '12');
