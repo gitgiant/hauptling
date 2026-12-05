@@ -129,7 +129,7 @@ test('validateEgress refuses short second-level suffix wildcards (*.sch.uk, *.nh
 });
 
 test('validateEgress refuses 2-label .jp wildcards (*.kyoto.jp), keeps registrable ones', () => {
-  const r = validateEgress(['*.kyoto.jp', '*.example.jp', '*.example.kyoto.jp']);
-  assert.deepEqual(r.hosts, ['*.example.kyoto.jp']);
-  assert.deepEqual(r.refused, ['*.kyoto.jp', '*.example.jp']);
+  const r = validateEgress(['*.kyoto.jp', '*.example.jp', '*.example.kyoto.jp', '*.ide.kyoto.jp', '*.city.kyoto.jp', '*.example.co.jp']);
+  assert.deepEqual(r.hosts, ['*.example.co.jp']);
+  assert.deepEqual(r.refused, ['*.kyoto.jp', '*.example.jp', '*.example.kyoto.jp', '*.ide.kyoto.jp', '*.city.kyoto.jp']);
 });
