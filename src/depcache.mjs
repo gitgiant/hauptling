@@ -4,7 +4,7 @@ import { join, posix } from 'node:path';
 
 /*
  * Dependency cache for test jobs (PRD "Faster test loop", stage 2). Per repo on the host:
- *   <root>/dl/                 download caches (npm, pnpm store, yarn, pip, Go modules), mounted at /deps
+ *   <root>/dl/                 download caches (npm, pnpm store, yarn, pip, uv, Go modules, Cargo), mounted at /deps
  *   <root>/trees/<key>/tree/   an installed tree, copied into a job's checkout before its container starts
  *   <root>/trees/<key>/complete.json   written last: only a complete tree is used
  * On a miss the runner installs, then copies the trees into /tree-out (a staging dir) before the tests run; the
@@ -18,8 +18,16 @@ const MAX_DEPTH = 6;
 
 export const PY_BASE = '.hauptling-py';
 export const TREES_KEPT = 3;
-/** Download caches, inside the container (mounted from <root>/dl). Not cargo: CARGO_HOME also holds the toolchain. */
-export const DL_ENV = { npm_config_cache: '/deps/npm', npm_config_store_dir: '/deps/pnpm', YARN_CACHE_FOLDER: '/deps/yarn', PIP_CACHE_DIR: '/deps/pip', GOMODCACHE: '/deps/go' };
+/** Download caches inside the container (mounted from <root>/dl). Rustup keeps toolchains in RUSTUP_HOME. */
+export const DL_ENV = {
+  npm_config_cache: '/deps/npm',
+  npm_config_store_dir: '/deps/pnpm',
+  YARN_CACHE_FOLDER: '/deps/yarn',
+  PIP_CACHE_DIR: '/deps/pip',
+  UV_CACHE_DIR: '/deps/uv',
+  GOMODCACHE: '/deps/go',
+  CARGO_HOME: '/deps/cargo',
+};
 
 /** Python installs go to a user base inside the checkout, so they can be cached (Ubuntu's pip refuses system installs). */
 export function pythonEnv(work = '/work', path = process.env.PATH || '') {

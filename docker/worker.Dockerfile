@@ -2,11 +2,33 @@
 # Build context (assembled by `hauptling image build`): hauptling/ (this package) and agy (binary or stub).
 FROM ubuntu:24.04
 ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl gnupg git tmux less procps python3 python3-pip python3-venv build-essential ripgrep fd-find \
+RUN set -eu; \
+    set -- ca-certificates curl gnupg git tmux less procps python3 python3-pip python3-venv build-essential ripgrep fd-find; \
+    if ! command -v cmake >/dev/null; then set -- "$@" cmake; fi; \
+    if ! command -v ninja >/dev/null; then set -- "$@" ninja-build; fi; \
+    if ! command -v clang >/dev/null; then set -- "$@" clang; fi; \
+    if ! command -v pkg-config >/dev/null; then set -- "$@" pkg-config; fi; \
+    apt-get update \
+ && apt-get install -y --no-install-recommends "$@" \
  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/*
+ARG UV_VERSION=0.9.13
+ARG POETRY_VERSION=2.2.1
+ENV UV_CACHE_DIR=/opt/uv-cache
+RUN set -eu; \
+    if ! command -v uv >/dev/null; then \
+        installer=$(mktemp); \
+        trap 'rm -f "$installer"' EXIT; \
+        curl -fsSL "https://astral.sh/uv/${UV_VERSION}/install.sh" -o "$installer"; \
+        UV_UNMANAGED_INSTALL=/usr/local/bin sh "$installer"; \
+    fi; \
+    if ! command -v poetry >/dev/null; then \
+        UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
+            uv --no-cache tool install --python /usr/bin/python3 "poetry==${POETRY_VERSION}"; \
+        chmod -R a+rX /opt/uv-tools; \
+    fi; \
+    install -d -m 1777 "$UV_CACHE_DIR"
 # pi (vendor `local`, PRD "Local models" phase 2) is pinned: its extension API and session format are what
 # src/pi/ and src/improve.mjs parsePi were written against. It needs Node >= 22.19 (nodesource's 22.x is newer).
 # Package managers pre-provisioned (no download at first use): corepack's pnpm and yarn, cached in a
