@@ -668,6 +668,30 @@ test('parked awaiting a gate: queued age does not carry into a recently running 
   assert.equal(emitted.length, 0, 'no [stuck]: running gate started only 2 min ago');
 });
 
+test('parked awaiting a gate: gate timestamps older than the report count from the report', async () => {
+  for (const state of ['queued', 'running']) {
+    const db = openDb(':memory:');
+    const now = Date.now();
+    const reported = new Date(now - 10 * MIN).toISOString();
+    const old = new Date(now - 300 * MIN).toISOString(); // past the 120 min budget on its own
+    db.prepare(`INSERT INTO agents (id, delegator, vendor, model, repo, base, branch, brief, title, state, sha, dir, container, token, created_at, updated_at) VALUES ('p3', 'd1', 'claude', 'm', 'r', 'main', 'hl/p3', 'b', 't', 'done', 'abc123', '/hl/work/p3', 'none', 'tok', ?, ?)`).run(old, reported);
+    const gate = { id: 'g3', state, created_at: old, claimed_at: state === 'running' ? old : null, timeout_s: 86400 };
+    const emitted = [];
+    const rec = createReconciler({
+      db, host: { workRoot: '/w', workerContainers: async () => [] }, log: () => {}, emit: (...e) => emitted.push(e),
+      agentRow: (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id), update: () => {}, synced: () => {}, isHeld: () => false,
+      busy: () => false, relaunch: async () => {}, fail: () => {}, startQueued: async () => [],
+      blocker: () => null, heldMerge: () => null, gateOf: () => gate, gatePending: () => true, delegatorRow: () => ({ gate: 1, automerge: 1 }),
+      github: () => true, clone: { presence: async () => 'missing' },
+    });
+    await rec.reconcile(now);
+    await rec.reconcile(now + 109 * MIN); // 119 min since the report
+    assert.equal(emitted.length, 0, `${state}: no [stuck] before 120 min from the report`);
+    await rec.reconcile(now + 110 * MIN);
+    assert.deepEqual(emitted.map(e => e[5]?.cause), ['parked awaiting a gate'], state);
+  }
+});
+
 test('parked awaiting a gate: running gate past budget → [stuck]', async () => {
   // Gate started 100 min ago, budget is 120 min → [stuck] after 20+1 min. Gate running budget (45 min) not yet exceeded.
   const db = openDb(':memory:');
