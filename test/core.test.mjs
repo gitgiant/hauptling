@@ -1310,6 +1310,74 @@ test('report --status done refuses when code changed without a test run', async 
   );
 });
 
+// Improve ip_5556be: the report refusal must hand the worker the exact committed-head test request and
+// stop it treating local test output as a record. Same message for every vendor (the check is vendor-agnostic).
+function assertRecoveryGuidance(err, vendor, sha) {
+  assert.ok(err, `${vendor}: report --status done should be refused`);
+  assert.match(err.message, new RegExp(`hauptling test request --sha ${sha} --selector <test files>`), vendor);
+  assert.match(err.message, /Test output from running the suite yourself is not a record/, vendor);
+  assert.match(err.message, /rerunning the tests locally leaves this refusal unchanged/, vendor);
+}
+
+test('report refusal names the committed-head test request (codex)', async () => {
+  const { core, db, clones, gh } = setup({ work: () => false });
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'codex', mode: 'cheapest' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  const sha = clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  const err = await core.call('report', { text: 'done' }, who).then(() => null, e => e);
+  assertRecoveryGuidance(err, 'codex', sha);
+});
+
+test('report refusal names the committed-head test request (local)', async () => {
+  const db = openDb(':memory:');
+  const host = fakeHost();
+  const clones = tempClones({ work: () => false });
+  host.tip = clones.tip;
+  const gh = fakeGithub();
+  gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+  const local = { endpoints: [{ name: 'desktop', url: 'http://desktop:9931', models: { 'Qwen3.6-35B-A3B': { ctx: 65536 } } }] };
+  const core = createCore({ db, host, settings: staticSettings({ flakyRerun: false }), clone: clones.clone, github: gh, keys: { ...keyStore, getKey: () => null, getBudget: () => null }, models: () => ({ ...loadModels(join(tmpdir(), 'none.json')), local }), workerUrl: 'http://172.0.0.1:47800', runnerToken: 'RUN' });
+  await core.call('delegator.start', { repo: 'gitgiant/demo' });
+  const { id } = await core.call('spawn', { brief: 'task', vendor: 'local', model: 'Qwen3.6-35B-A3B' });
+  await settle();
+  const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const who = core.authenticate(agent.token, 'ADMIN');
+  const sha = clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+  const err = await core.call('report', { text: 'done' }, who).then(() => null, e => e);
+  assertRecoveryGuidance(err, 'local', sha);
+});
+
+test('report refusal uses a HEAD placeholder when the head is unknown or code is uncommitted', async () => {
+  // The CLI requires --sha; a pre-commit or unknown head must not be named as if it were the recorded commit
+  // (review round 1, minor): the placeholder tells the worker to name the head after committing.
+  for (const mode of ['dirty', 'no-head']) {
+    const { core, db, clones, gh } = setup({ work: () => false });
+    gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
+    await core.call('delegator.start', { repo: 'gitgiant/demo' });
+    const { id } = await core.call('spawn', { brief: 'task', vendor: 'codex', mode: 'cheapest' });
+    await settle();
+    const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+    const who = core.authenticate(agent.token, 'ADMIN');
+    clones.commit(agent, { 'src/util.mjs': 'new code\n' }, 'code change');
+    if (mode === 'dirty') {
+      const { writeFileSync, mkdirSync } = await import('node:fs');
+      const dir = clones.path(agent.id);
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      writeFileSync(join(dir, 'src', 'dirty.mjs'), 'uncommitted code\n');
+    } else {
+      clones.clone.head = async () => { throw new Error('no head'); };
+    }
+    const err = await core.call('report', { text: 'done' }, who).then(() => null, e => e);
+    assert.ok(err, mode);
+    assert.match(err.message, /--sha <HEAD \(git rev-parse HEAD\)>/, mode);
+    assert.doesNotMatch(err.message, /--sha [0-9a-f]{7,}/, mode);
+  }
+});
+
 test('report --status done allows when a test ran at the current head', async () => {
   const { core, db, clones, gh } = setup({ work: () => false });
   gh._hauptlingJson = JSON.stringify({ reportNeedsTest: true });
@@ -1343,7 +1411,7 @@ test('report counts a completed focused shell run at its starting commit', async
   const report = () => call('report', { text: 'done' });
 
   const first = clones.commit(agent, { 'src/util.mjs': 'first version\n' });
-  const refusal = /Run a focused test of the changed code, or use `hauptling test request --selector <test files>`/;
+  const refusal = /Run a focused test of the changed code, or have the broker record one with `hauptling test request --sha [0-9a-f]+ --selector <test files>`/;
   await assert.rejects(report(), refusal);
   db.prepare(`INSERT INTO tests (id, agent, requester, repo, sha, timeout_s, round, purpose, state, created_at)
     VALUES ('gate-only', ?, 'hauptling', 'gitgiant/demo', ?, 600, 1, 'gate', 'done', datetime('now'))`).run(id, first);

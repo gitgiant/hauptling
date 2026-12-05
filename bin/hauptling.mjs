@@ -139,7 +139,7 @@ Worker (inside a slot; HAUPTLING_AGENT is set):
                                            merge; question: nothing pushed, your delegator answers by mail. The report
                                            and each followup and question: at most 300 characters, longer is refused
   ask <question> --choice A [--choice B…]  ask the user (notification + answer page); end your turn after
-  test request [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--gpu runs hauptling.json "gpu", --host its "host" on the host)
+  test request --sha S [--selector X] [--gpu|--host] [--timeout S]   the result arrives as mail (--sha names the commit under test, required; --gpu runs hauptling.json "gpu", --host its "host" on the host)
   flow run SCRIPT [--id ID] [--fresh] | flow status [ID] | flow exec ID SCRIPT [--sample N] [--items FILE] | flow help   many calls from a script; only a digest comes back
   decide --noul|--choice|--score "Q" … [TEXT | --file F | --each F.jsonl]   a local decision model's answer (decide --help); exit 3: needs a look
   review facts | review approve [--summary S] | review changes --file FINDINGS.json [--summary S] | review fixup --summary S | review show   (reviewers;
@@ -893,7 +893,7 @@ async function main() {
       return out(await askUser({ question: text(), choices: args.choice, still: Boolean(args.still) }));
     }
     case 'test': {
-      if (args.help) return out('test request [--sha S] [--selector X] [--gpu|--host] [--timeout S] [--repo R] [--artifacts A,…) | test wait|get|report [--timeout S] ID FILE | test scale | test times');
+      if (args.help) return out('test request --sha S [--selector X] [--gpu|--host] [--timeout S] [--repo R] [--artifacts A,…) | test wait|get|report [--timeout S] ID FILE | test scale | test times');
       const [sub, id, file] = args._;
       if (sub === 'scale') {
         const s = await call('test.scale');
