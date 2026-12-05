@@ -49,7 +49,7 @@ test('empty vendor caps preserve legacy ranking, and local routing retains its g
   const legacy = { ...cfg, prefer: 'balanced' };
   assert.deepEqual(rankVendors({ cfg: { ...legacy, vendorPrefer: {} }, difficulty: 'hard', now: NOW }),
     rankVendors({ cfg: legacy, difficulty: 'hard', now: NOW }));
-  const local = { ...cfg, prefer: 'local', vendorPrefer: { codex: 'best' } };
+  const local = { ...cfg, prefer: 'local', vendorPrefer: { codex: 'best' }, local: { endpoints: [{ name: 'desk', url: 'http://127.0.0.1:9' }] } };
   const result = rankVendors({ cfg: local, difficulty: 'hard', local: { free: false, reason: 'busy' } });
   assert.equal(result.chosen.vendor, 'local');
   assert.equal(result.chosen.queued, true);
