@@ -16,6 +16,7 @@
 - Improve ip_1fb4fd: 3 workers found nothing to change, re-approved again (local 25ccb); recommend reject. ip_69dfd5 recurs after fixes.
 - Every vendor's first report bounces for no recorded test (Qwen4, Codex, agy alike); stress `test request` before report in worker rules.
 - User asked: no new local implementation tasks; move improve approvals that land on local to paid (`improve approve P --vendor codex`).
+- Idle Codex workers never get mail (test results, replies stay unseen); 6c8bd fixing. Workaround: `docker exec hl-<agent> tmux send-keys` a line + Enter.
 - Restarting desktop llama.cpp strands pi workers mid-turn; `unstick` misses it: check screens, `hauptling restart`.
 
 ## This machine
