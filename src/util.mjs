@@ -120,3 +120,18 @@ export function timingText(x) {
   const parts = [['queued', x.queue_s], ...(x.setup_s == null ? [['ran', x.run_s]] : [['setup', x.setup_s], ['install', x.install_s], ['tests', x.test_s]])];
   return parts.filter(([, v]) => v != null).map(([k, v]) => `${k} ${secs(v)}`).join(', ');
 }
+
+const SINCE_UNITS = { m: 60e3, h: 3600e3, d: 86400e3, w: 604800e3 };
+
+/**
+ * `--since D` in every command: a date, or a relative span (`90m`, `6h`, `2d`, `1w` — back from `now`).
+ * @returns {Date}
+ * @throws {Error} `--since: not a date: X` when neither.
+ */
+export function parseSince(value, now = Date.now()) {
+  const span = /^(\d+)(m|h|d|w)$/.exec(String(value).trim());
+  if (span) return new Date(now - Number(span[1]) * SINCE_UNITS[span[2]]);
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) throw new Error(`--since: not a date: ${value}`);
+  return date;
+}

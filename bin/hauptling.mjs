@@ -2,7 +2,7 @@
 import { readFileSync, readdirSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { githubSlug, home, parseArgs, testTiming, timingText, withUserBin } from '../src/util.mjs';
+import { githubSlug, home, parseArgs, parseSince, testTiming, timingText, withUserBin } from '../src/util.mjs';
 import { cliArgs, raiseBudget, onOff } from '../src/cliargs.mjs';
 import { budgetLine } from '../src/goals.mjs';
 import { briefWarning, handoffWarning } from '../src/concise.mjs';
@@ -53,9 +53,10 @@ Delegator (host): pass --delegator ID on spawn, wait, status, handoff and resume
                                            retry only a killed or failed task; --brief: file path; --model: model id
                                            tasks may also carry "goal", "acceptance", "notes" (the brief), "covers" (ids from
                                            the plan's "requirements"), "checks" ([argv], must fail before and pass after) and "difficulty"
-  improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json]
+  improve stats [--json] [--since D|span] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json]
         | improve approve PROPOSAL [--vendor V] [--model M] [--effort E] | improve reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill
-        | improve candidates [--since D] [--question Q]   quality improvement system: measure agent performance, review proposals, submit scores
+        | improve candidates [--since D|span] [--question Q]   quality improvement system: measure agent performance, review proposals, submit scores
+                                           --since: a date or a span back from now (90m, 6h, 2d, 1w)
   local stats | local add NAME URL [--type llama.cpp|ollama] [--workers N] [--key-stdin] [--no-key] [--json]
         | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key]
         | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list
@@ -91,7 +92,7 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N]   configure a model on an endpoint
   local rm NAME                            remove a local endpoint and its stored key
   local list | local test [ENDPOINT]       endpoints (up/down/paused), models with context and loaded state; a tiny call's latency
-  local stats [--since D]                 per-task local worker metrics and medians before and after the pi harness
+  local stats [--since D|span]            per-task local worker metrics and medians before and after the pi harness; --since: date or span (90m, 6h, 2d, 1w)
   local pause|unpause [ENDPOINT] | local restart ENDPOINT | local set JOB on|off   restart safely parks workers before stopping the endpoint
   local set triage on|off                  enable or disable local triage calls
   local decisions | local calibrate [--question Q] [--target 0.9]   decision questions: calls, labels, threshold or advisory; fit thresholds
@@ -108,12 +109,12 @@ Goals (unattended: a spec becomes merged PRs; a Claude planner plans and steers,
   host-tests [allow|deny <repo>]           repos whose "host" test command (hauptling.json) runs on this host, unsandboxed, in their gate
   flaky list [--repo R] | flaky clear [--repo R] [--test T]   gate tests that failed, then passed when rerun (known flaky:
                                            3+ times in 14 days; still rerun, never skipped)
-  improve stats [--repo R] [--role R] [--since D]   ended agents' metrics per role × model, flagged ones, lint hits,
-        [--model M] [--judge M] [--days N]   then trends (90 days; scores of one judge model) and merged fixes
+  improve stats [--repo R] [--role R] [--since D|span]   ended agents' metrics per role × model, flagged ones, lint hits,
+        [--model M] [--judge M] [--days N]   then trends (90 days; scores of one judge model) and merged fixes; --since: date or span (90m, 6h, 2d, 1w)
   improve show AGENT                       an ended agent's metrics, outlier flags and transcript lint hits
   improve backfill                         keep and measure ended agents whose transcripts are still in the slots
-  improve candidates [--since D] [--question Q]   turns a decision model suspects of an anti-pattern, per question;
-                                           --since: also look through agents ended since D not looked through yet
+  improve candidates [--since D|span] [--question Q]   turns a decision model suspects of an anti-pattern, per question;
+                                           --since: also look through agents ended since then (date or span: 90m, 6h, 2d, 1w) not looked through yet
   improve list [--state S|all]             fix proposals from judged transcripts, most seen first (default: not closed)
   improve show PROPOSAL                    a proposal: failure, cause, suggested change, evidence, its fixing worker
   improve approve PROPOSAL [--vendor V] [--model M] [--effort E]   approve: one \`Improve:\` worker on its target repo
@@ -424,7 +425,7 @@ async function main() {
       return out(`${r.allowed}: allowed at ${String(r.sha).slice(0, 8)}; its merge goes on.`);
     }
     case 'improve': {
-      if (args.help) return out('improve stats [--json] [--since D] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json] | improve approve PROPOSAL [--vendor V] [--model M] [--effort E] | improve reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill | improve candidates [--since D] [--question Q]');
+      if (args.help) return out('improve stats [--json] [--since D|span] [--role R] [--model M] [--judge M] [--days N] | improve show AGENT|PROPOSAL | improve list [--state S] [--json] | improve approve PROPOSAL [--vendor V] [--model M] [--effort E] | improve reject PROPOSAL | improve set [--sample N] [--cap N] [--repo R] | improve submit SCORES.json | improve backfill | improve candidates [--since D|span] [--question Q]');
       const sub = args._[0] || 'stats';
       if (sub === 'backfill') { const r = await call('improve.backfill', {}); return out(`${r.agents} ended agent(s): ${r.kept} transcript(s) kept, ${r.measured} measured, turn measures filled for ${r.filled}.`); }
       if (sub === 'show') {
@@ -434,8 +435,7 @@ async function main() {
         return out(args.json ? r : improveShowText(r));
       }
       if (sub === 'candidates') {
-        if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
-        const r = await call('improve.candidates', { since: args.since ? new Date(args.since).toISOString() : undefined, question: args.question });
+        const r = await call('improve.candidates', { since: args.since ? parseSince(args.since).toISOString() : undefined, question: args.question });
         return out(args.json ? r : candidatesText(r));
       }
       if (sub === 'list') { const r = await call('improve.list', { state: args.state }); return out(args.json ? r : improveListText(r)); }
@@ -461,9 +461,9 @@ async function main() {
         return out(`${r.recorded} score(s) recorded${r.proposals.length ? `; ${r.proposals.map(p => p.text).join('; ')}` : ''}. ${r.note}`);
       }
       if (sub !== 'stats') throw new Error('improve stats|show|list|approve|reject|set|submit|backfill|candidates (`hauptling help`)');
-      if (args.since && Number.isNaN(Date.parse(args.since))) throw new Error(`--since: not a date: ${args.since}`);
-      const r = await call('improve.stats', { repo: args.repo && normalizeRepo(args.repo), role: args.role, since: args.since ? new Date(args.since).toISOString() : undefined });
-      const t = await call('improve.trends', { repo: args.repo && normalizeRepo(args.repo), role: args.role, model: args.model, judge: args.judge, days: args.since ? Math.max(1, Math.ceil((Date.now() - Date.parse(args.since)) / 86400e3)) : args.days });
+      const sinceAt = args.since ? parseSince(args.since) : null;
+      const r = await call('improve.stats', { repo: args.repo && normalizeRepo(args.repo), role: args.role, since: sinceAt ? sinceAt.toISOString() : undefined });
+      const t = await call('improve.trends', { repo: args.repo && normalizeRepo(args.repo), role: args.role, model: args.model, judge: args.judge, days: sinceAt ? Math.max(1, Math.ceil((Date.now() - sinceAt.getTime()) / 86400e3)) : args.days });
       return out(args.json ? { ...r, trends: t } : [improveStatsText(r), qualityText(r.triage), trendsText(t)].filter(Boolean).join('\n'));
     }
     case 'flaky': {
@@ -639,7 +639,7 @@ async function main() {
         const r = await call('local.label', { id: Number(a), truth: b });
         return out(`${r.question} v${r.version} #${r.id}: answered ${r.answer}, labelled ${r.truth}.`);
       }
-      throw new Error('local add NAME URL [--type T] [--workers N] [--key-stdin] | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key] | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list | local stats [--since D] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local restart ENDPOINT | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
+      throw new Error('local add NAME URL [--type T] [--workers N] [--key-stdin] | local set NAME [--url U] [--type T] [--workers N] [--key-stdin | --no-key] | local model NAME MODEL [--jobs a,b] [--tier N] [--load on|off] [--ctx N] | local rm NAME | local list | local stats [--since D|span] | local test [ENDPOINT] | local pause|unpause [ENDPOINT] | local restart ENDPOINT | local set JOB on|off | local decisions | local calibrate [--question Q] [--target P] | local label ID TRUTH');
     }
     case 'vendor': {
       if (args.help) return out('vendor enable|disable <claude|codex|agy|local>');
