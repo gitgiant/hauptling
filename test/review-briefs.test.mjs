@@ -255,3 +255,95 @@ test('turn budget: the reviewer is mailed once at reviewTurns turns; a new round
   assert.equal(budgetMail().length, 2, 'once in round 2 as well');
   db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run(vendor, rid);
 });
+
+// A reviewer past its budget is replaced (PRD "Replace a reviewer that runs past its budget").
+async function overrunSetup(t) {
+  const s = await reviewed();
+  const dir = mkdtempSync(join(tmpdir(), 'hl-grace-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '-work'));
+  const file = join(dir, '-work', 'sess-1234.jsonl');
+  writeFileSync(file, '');
+  s.host.transcriptSources = () => [{ dir, prefix: 'claude/projects' }];
+  s.settings.set({ reviewTurns: 4, reviewGrace: 3 });
+  s.db.prepare('UPDATE agents SET vendor = ? WHERE id = ?').run('claude', s.rid);
+  await s.core.call('hook', { vendor: 'claude', event: 'SessionStart', sessionId: 'sess-1234' }, s.as(s.rid));
+  let at = Date.now() - 600e3;
+  const more = (n) => { turns(file, n, at); at += n * 1000 + 1000; };
+  const events = (kind) => s.db.prepare('SELECT * FROM events WHERE kind = ?').all(kind);
+  more(4);
+  await s.core.poll();
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM mail WHERE recipient = ? AND text LIKE 'Turn budget%'").get(s.rid).n, 1);
+  return { ...s, more, events, file };
+}
+
+test('review grace: a reviewer giving no verdict within reviewGrace turns of the budget mail is replaced on another vendor', async (t) => {
+  const { db, core, row, id, rid, more, events } = await overrunSetup(t);
+  more(2);
+  await core.poll();
+  assert.equal(row(rid).state, 'working', 'still within the grace');
+  assert.equal(events('review-replaced').length, 0);
+  more(1);
+  await core.poll();
+  assert.equal(row(rid).state, 'killed');
+  const next = await waitFor(() => { const r = row(id).reviewer; return r && r !== rid && row(r)?.state === 'working' && r; }, 'a successor reviewer');
+  assert.notEqual(row(next).vendor, 'claude', 'not the implementer\'s nor the replaced reviewer\'s vendor');
+  const [ev] = events('review-replaced');
+  assert.ok(ev, 'review-replaced event');
+  assert.equal(ev.quiet, 1, 'the replacement event is quiet');
+  assert.match(ev.text, new RegExp(`${rid} replaced by ${next}.*no verdict 3 turns after the budget mail`));
+  assert.equal(JSON.parse(ev.data || '{}').old ?? rid, rid);
+  assert.equal(row(id).review_state, 'reviewing');
+});
+
+test('review grace: a reviewer that blocks after the budget mail is replaced', async (t) => {
+  const { db, core, row, id, rid, events } = await overrunSetup(t);
+  db.prepare("UPDATE agents SET state = 'blocked' WHERE id = ?").run(rid);
+  await core.poll();
+  assert.equal(row(rid).state, 'killed');
+  assert.match(events('review-replaced')[0].text, /went blocked after the budget mail/);
+  await waitFor(() => { const r = row(id).reviewer; return r && r !== rid; }, 'a successor');
+});
+
+test('review grace: a verdict within the grace leaves the reviewer alone', async (t) => {
+  const { core, row, as, id, rid, more, events } = await overrunSetup(t);
+  more(2);
+  await core.poll();
+  await core.call('review.submit', { verdict: 'approve', summary: 'ok' }, as(rid));
+  more(5);
+  await core.poll();
+  assert.equal(events('review-replaced').length, 0);
+  assert.equal(row(id).review_state, 'approved');
+});
+
+test('review grace: a successor that also overruns ends in review-stuck, not another replacement', async (t) => {
+  const { db, core, row, as, id, rid, more, events } = await overrunSetup(t);
+  more(3);
+  await core.poll();
+  const next = await waitFor(() => { const r = row(id).reviewer; return r && r !== rid && row(r)?.state === 'working' && r; }, 'a successor reviewer');
+  // The successor runs on its own session; once it is past its budget mail it is blocked.
+  await core.call('hook', { vendor: row(next).vendor, event: 'SessionStart', sessionId: 'sess-next' }, as(next));
+  const key = `review-turns:${next}`;
+  db.prepare("UPDATE kv SET value = ? WHERE key = ?").run(JSON.stringify({ round: 2, since: null, mailed: true }), key);
+  db.prepare("UPDATE agents SET state = 'blocked' WHERE id = ?").run(next);
+  await core.poll();
+  assert.equal(events('review-replaced').length, 1, 'only one replacement');
+  assert.equal(events('review-stuck').length, 1);
+  assert.equal(row(id).review_state, 'stuck');
+  assert.equal(row(id).reviewer, null);
+});
+
+test('review grace: without a turn count (no transcript) the grace is minutes after the budget mail', async (t) => {
+  const { db, core, row, host, id, rid, events } = await overrunSetup(t);
+  host.transcriptSources = undefined; // a vendor with no transcripts: turns stay unknown
+  const key = `review-turns:${rid}`;
+  const st = JSON.parse(db.prepare('SELECT value FROM kv WHERE key = ?').get(key).value);
+  db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(JSON.stringify({ ...st, base: null, turns: null, mailedAt: new Date(Date.now() - 2 * 60e3).toISOString() }), key);
+  await core.poll();
+  assert.equal(row(rid).state, 'working', 'inside the grace');
+  db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(JSON.stringify({ ...st, base: null, turns: null, mailedAt: new Date(Date.now() - 7 * 60e3).toISOString() }), key);
+  await core.poll();
+  assert.equal(row(rid).state, 'killed');
+  assert.match(events('review-replaced')[0]?.text || (await waitFor(() => events('review-replaced')[0]?.text, 'announcement')), /no verdict 6 minutes after the budget mail/);
+  assert.equal(row(id).review_state, 'reviewing');
+});

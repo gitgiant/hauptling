@@ -115,6 +115,7 @@ export const SCHEMA = {
   localTurns: { default: 120, check: integer(1), doc: 'A local (pi) worker is escalated past this many turns per round' },
   localFixRounds: { default: 2, check: integer(0), doc: 'A local implementer whose review still requests changes after this many fix rounds is handed to a paid worker (whatever fix-rounds says)' },
   reviewTurns: { default: 15, check: integer(1), doc: 'A reviewer is mailed for its verdict after this many turns of a round' },
+  reviewGrace: { default: 5, check: integer(1), doc: 'A reviewer that has had its budget mail is replaced after this many more turns without a verdict' },
   reviewContextK: { default: 100, check: number(0, Infinity, { above: true }), doc: '…and once its context passes this many thousand tokens' },
   fixContextK: { default: 100, check: number(0, Infinity, { above: true }), doc: 'A reported worker woken above this many thousand tokens compacts first' },
   decisionStateLog: { default: true, check: bool, doc: 'Keep the input of each decision call (bounded, the newest 5000 calls) for benchmark replay; false logs no input' },

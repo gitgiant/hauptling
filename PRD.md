@@ -1820,3 +1820,8 @@ A Haiku reviewer of #304 got the turn and context budget mails, gave no verdict,
 - **Once per round:** a successor that also runs past its budget without a verdict ends in `[review-stuck]` (wakes the delegator), not another replacement.
 - A reviewer that commits or pushes its own branch is outside its job; not policed here.
 - **Unverified live:** needs `hauptling broker restart`. Then a reviewer past its budget plus 5 turns without a verdict is killed, `[review-replaced]` names a successor on another vendor, and the successor's verdict merges the PR.
+
+## Acceptance tests for local implementation paths (2026-12-04)
+
+- **Decided while building:** The delegator skill asks for “Add an acceptance test for each path” after the brief names the paths. The local worker brief asks the implementer to run each new acceptance test as its path lands. Review facts advise the reviewer when an explicit per-path request has no changed test file.
+- **Unverified live:** After the broker and delegator skill reload, confirm a fresh local brief includes the timing rule and a qualifying diff surfaces the advisory.

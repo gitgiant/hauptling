@@ -26,7 +26,7 @@ import { isTest, mainRedNote, mainRunOutcome } from './affected.mjs';
 import { SESSION_RE } from './delegators.mjs';
 import { WORKER_MIN_CTX, withLocalVendor, workerLocalEnv } from './local.mjs';
 import { localRelevantContext } from './pi/brief-context.mjs';
-import { MAIL_MAX, STATUS_MAX, bounded, boundedTrim, githubSlug, hex, isFamily, isWorkerVendor, now, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
+import { MAIL_MAX, STATUS_MAX, bounded, boundedTrim, githubSlug, hex, isFamily, isWorkerVendor, now, parseSince, sanitizeModel, testTiming, token, wslPath } from './util.mjs';
 import * as keyStore from './keys.mjs';
 import { createReconciler, startLimit } from './reconcile.mjs';
 import { DONE_WORDS, classifyFailure, ruleFor } from './rules.mjs';
@@ -208,6 +208,7 @@ const QUIET_KINDS = new Set([
   'review-changes',
   'review-fixup',
   'review-handoff',
+  'review-replaced',
   'review-requested',
   'review-turns',
   'scored',
@@ -6127,6 +6128,11 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     a = agentRow(a.id);
     if (fresh) {
       kvSet(db, `review-turns:${r.id}`, JSON.stringify({ round, since: null })); // a new reviewer: its whole session counts
+      const rp = json(kvGet(db, `review-replaced:${a.id}`), null);
+      if (rp && rp.round === round && !rp.announced) {
+        kvSet(db, `review-replaced:${a.id}`, JSON.stringify({ ...rp, announced: true }));
+        emit(a.delegator, a.id, 'review-replaced', `${a.id} review round ${round}: ${rp.old} replaced by ${r.id} (${r.vendor} ${r.model}): ${rp.reason}`, now(), { old: rp.old, reviewer: r.id, round, reason: rp.reason });
+      }
       emit(a.delegator, a.id, 'review-requested', `${a.id} review round ${round} on ${a.sha.slice(0, 8)}: reviewer ${r.id} (${r.vendor} ${r.model}${effortNote(r.model, r.effort)})${r.note ? `; ${r.note}` : ''}`);
       later(`review ${a.id}`, () => startQueued(a.delegator));
       return;
@@ -6470,6 +6476,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       throw new Error('No paid tier 1 model available for local review');
     }
     const want = (() => { try { return JSON.parse(a.review_with || '{}') || {}; } catch { return {}; } })();
+    if (quotaVendor) delete want.allowTier; // a successor never exceeds a vendor's prefer cap, even after a forced reviewer
     const own = cfg.vendors[a.vendor]?.models || [];
     const floor = preferOf(cfg) === 'cheap' ? 1 : 2;
     const vendorCaps = hasVendorPrefer(cfg);
@@ -6484,7 +6491,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     const withRoom = (v) => fitting(v).find(m => roomy(v, m.id));
     const rank = (exclude) => rankVendors(balanceOpts({
       cfg, tier, hard, exclude, review: true, exactTier: false,
-      tieOrder: vendorsAfter(cfg, a.vendor),
+      tieOrder: vendorsAfter(cfg, a.vendor), perVendorTier: Boolean(quotaVendor),
     })).chosen;
     if (quotaVendor) {
       const other = rank([quotaVendor, a.vendor]) || rank([quotaVendor]);
@@ -7059,8 +7066,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   }
   const loadKept = (id, vendor) => { const root = transcriptsRoot(); return root && improve.transcriptRow(db, id) ? improve.loadTranscript(join(root, improve.safeName(id)), vendor) : null; };
   function localStats({ agent, since } = {}) {
-    const from = since == null ? null : new Date(since);
-    if (from && !Number.isFinite(from.getTime())) throw new Error(`--since: not a date: ${since}`);
+    const from = since == null ? null : parseSince(since);
     const rows = agent == null
       ? db.prepare("SELECT * FROM agents WHERE vendor = 'local' AND created_at >= ? ORDER BY created_at, id").all(from?.toISOString() ?? '')
       : db.prepare("SELECT * FROM agents WHERE vendor = 'local' AND id = ?").all(agent);
@@ -7177,7 +7183,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       if (t && !candidates.scanned(db, id, endedAt)) await candidates.scan(db, local, t, { agent: id, endedAt, at: now(), log });
     }).catch(e => log(`lint candidates ${id}: ${e.message}`));
   }
-  /** `improve candidates [--since D]`: with a date, agents ended since then and not looked through are queued. */
+  /** `improve candidates [--since D|span]`: with a date or span, agents ended since then and not looked through are queued. */
   function improveCandidates({ since = null, question = null } = {}) {
     const queued = since && local ? candidates.unscanned(db, since) : [];
     for (const id of queued) candidatesLater(id);
@@ -8138,6 +8144,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
 
   /** Every minute: PR state for done agents (merged → free the slot; CI failure → wake the worker). */
   const reviewTurns = () => cfg().reviewTurns;
+  const reviewGrace = () => cfg().reviewGrace;
   const reviewContextK = () => cfg().reviewContextK;
   /** The context a reviewer's current session holds now, in tokens, from its latest usage reading; null when unknown. */
   function liveContext(r) {
@@ -8152,8 +8159,27 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
    * context passes `reviewContextK` (PRD "Lean review rounds"). kv `review-turns:<reviewer>` =
    * {round, since, mailed, context}; requestReview starts each round's.
    */
+  async function replaceReviewer(r, round, reason) {
+    const impl = agentRow(r.depends_on);
+    if (!impl || changing.has(r.id)) return;
+    changing.add(r.id);
+    try {
+      const key = `review-replaced:${impl.id}`;
+      let stuck = false;
+      if (json(kvGet(db, key), {}).round === round) { // the successor ran over too: the delegator decides
+        update(impl.id, { review_state: 'stuck', review_fixes: 0 });
+        stuck = true;
+        setStatus(impl.id, `blocked: review ${r.id} ran past its budget`.slice(0, STATUS_MAX));
+        emit(impl.delegator, impl.id, 'review-stuck', `${impl.id} stuck: review: ${r.id}, the replacement reviewer, ${reason}. Not merging. Reply to ${impl.id} with what to do (it reports again and is reviewed again), \`hauptling merge ${impl.id}\` to merge it as it is, or kill it.`, now(), { reviewer: r.id, round, reason });
+      } else kvSet(db, key, JSON.stringify({ round: round + 1, old: r.id, reason, announced: false })); // the successor's round: requestReview counts one on
+      try { await cleanup(agentRow(r.id) || r, 'killed', { quotaVendor: r.vendor }); } catch (e) {
+        log(`replace reviewer ${r.id}: ${e.message}`);
+        if (stuck) update(impl.id, { review_state: 'reviewing' }); // the reviewer is still attached: the next poll tries again
+      }
+    } finally { changing.delete(r.id); }
+  }
   async function reviewBudgets() {
-    for (const r of db.prepare(`SELECT * FROM agents WHERE role IN ('review', 'verify') AND ${A.sql.working()} AND host = 'hub' AND session_id IS NOT NULL`).all()) {
+    for (const r of db.prepare(`SELECT * FROM agents WHERE role IN ('review', 'verify') AND (${A.sql.working()} OR ${A.sql.midTask()} OR ${A.sql.parkedBlocked()}) AND host = 'hub' AND session_id IS NOT NULL`).all()) {
       let round = 1, due;
       if (r.role === 'review') { const a = agentRow(r.depends_on); due = a?.reviewer === r.id && a.review_state === 'reviewing'; round = a?.review_round || 1; }
       else due = goalEngine.verifierDue(r);
@@ -8166,10 +8192,25 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       const how = r.role === 'review' ? '`hauptling review approve --summary "…"` or `hauptling review changes --file .hauptling/findings.json --summary "…"`' : '`hauptling goal verdict --file .hauptling/verdict.json`';
       const tell = async (flag, mailText, eventText, data) => {
         st = { ...st, [flag]: true };
+        if (st.base == null && turns != null) st.base = turns;
+        if (!st.mailedAt) st.mailedAt = now();
         kvSet(db, key, JSON.stringify(st));
         await sendMail('hauptling', r.id, `${mailText} Give your verdict now with what you have: ${how}.`);
         emit(r.delegator, r.depends_on || r.id, 'review-turns', `${r.id} ${eventText}: told to give its verdict now`, now(), { reviewer: r.id, round, ...data });
       };
+      // Past its budget mail and gone blocked/parked, or `reviewGrace` turns later still without a verdict: replaced.
+      const file = host.transcriptSources ? improve.liveTranscriptFile({ sources: host.transcriptSources({ slot: r.slot, vendor: r.vendor, id: r.id }), vendor: r.vendor, sessionId: r.session_id }) : null;
+      const turns = file ? improve.turnCount(file, { since: st.since }) : null;
+      if (r.role === 'review' && (st.mailed || st.context)) {
+        if (!A.working(r)) { await replaceReviewer(r, round, 'went blocked after the budget mail'); continue; }
+        const grace = reviewGrace();
+        if (st.base == null && st.turns != null) st.base = st.turns; // a turn mail from before `base` existed
+        if (!st.mailedAt) { st.mailedAt = now(); kvSet(db, key, JSON.stringify(st)); }
+        if (st.base != null && turns != null && turns >= st.base + grace) { await replaceReviewer(r, round, `no verdict ${grace} turns after the budget mail`); continue; }
+        // No turn count to go by (no transcript yet, or a vendor without one): the grace is 2 minutes a turn.
+        if ((st.base == null || turns == null) && Date.now() - Date.parse(st.mailedAt) >= grace * 120e3) { await replaceReviewer(r, round, `no verdict ${grace * 2} minutes after the budget mail`); continue; }
+      }
+      if (!A.working(r)) continue;
       const tokens = liveContext(r);
       const limit = reviewContextK();
       if (!st.context && tokens != null && tokens >= limit * 1000) {
@@ -8178,8 +8219,6 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       }
       if (st.mailed || !host.transcriptSources) continue;
       const budget = reviewTurns();
-      const file = improve.liveTranscriptFile({ sources: host.transcriptSources({ slot: r.slot, vendor: r.vendor, id: r.id }), vendor: r.vendor, sessionId: r.session_id });
-      const turns = file ? improve.turnCount(file, { since: st.since }) : null;
       if (turns == null || turns < budget) continue;
       st.turns = turns;
       await tell('mailed', `Turn budget: ${turns} turns on this ${what} (budget ${budget}).`, `used ${turns} turns on ${of} (budget ${budget})`, { turns, budget });
