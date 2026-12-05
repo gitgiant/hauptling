@@ -16,7 +16,7 @@ const MANIFEST = /^(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-l
 const SKIP = new Set(['node_modules', '.git', '.hauptling-py', '.codegraph', '.venv', 'venv', '__pycache__', 'target', 'dist', 'build']);
 const MAX_DEPTH = 6;
 
-export const PY_BASE = '.hauptling-py';
+const PY_VENV = '.venv';
 export const TREES_KEPT = 3;
 /** Download caches inside the container (mounted from <root>/dl). Rustup keeps toolchains in RUSTUP_HOME. */
 export const DL_ENV = {
@@ -28,12 +28,6 @@ export const DL_ENV = {
   GOMODCACHE: '/deps/go',
   CARGO_HOME: '/deps/cargo',
 };
-
-/** Python installs go to a user base inside the checkout, so they can be cached (Ubuntu's pip refuses system installs). */
-export function pythonEnv(work = '/work', path = process.env.PATH || '') {
-  const base = posix.join(work, PY_BASE);
-  return { PYTHONUSERBASE: base, PIP_USER: '1', PIP_BREAK_SYSTEM_PACKAGES: '1', PATH: `${base}/bin${path ? `:${path}` : ''}` };
-}
 
 /** Repo-relative paths of the manifest files, sorted (dependency and build dirs skipped). */
 export function manifestFiles(dir) {
@@ -70,7 +64,8 @@ export function cacheMode(cfg) {
 /** The cache key: image, install command, cacheDirs and every manifest's path and content. */
 export function depKey(dir, { image, cfg }) {
   const h = createHash('sha256');
-  h.update(JSON.stringify({ image, install: cfg.install, cacheDirs: cfg.cacheDirs ?? null, deps: cfg.deps ?? null }));
+  const cacheDirs = cfg.cacheDirs ?? (cfg.deps === 'python' ? [PY_VENV] : null);
+  h.update(JSON.stringify({ image, install: cfg.install, cacheDirs, deps: cfg.deps ?? null }));
   for (const f of manifestFiles(dir)) { h.update(`\0${f}\0`); h.update(readFileSync(join(dir, f))); }
   return h.digest('hex').slice(0, 20);
 }
@@ -79,7 +74,7 @@ export function depKey(dir, { image, cfg }) {
 export function treeDirs(dir, cfg) {
   const exists = (r) => { try { return statSync(join(dir, r)).isDirectory(); } catch { return false; } };
   if (Array.isArray(cfg.cacheDirs)) return [...new Set(cfg.cacheDirs.map(safeRel).filter(Boolean))].filter(exists);
-  if (cfg.deps === 'python') return exists(PY_BASE) ? [PY_BASE] : [];
+  if (cfg.deps === 'python') return exists(PY_VENV) ? [PY_VENV] : [];
   if (cfg.deps === 'node') {
     return manifestFiles(dir).filter(f => posix.basename(f) === 'package.json')
       .map(f => posix.join(posix.dirname(f), 'node_modules')).filter(exists);
