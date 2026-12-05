@@ -1142,6 +1142,7 @@ test('local worker spawn: long task brief keeps its ending requirement intact on
   const finalBrief = briefs.at(-1);
   assert.ok(finalBrief.length <= BRIEF_GUARD_MAX, `assembled brief (${finalBrief.length}) <= ${BRIEF_GUARD_MAX}`);
   assert.match(finalBrief, /## Likely relevant/, 'still includes budgeted relevant snippets');
+  assert.match(finalBrief, /Run focused tests, then report: the merge gate runs the full suite after it\. Don't run the full suite yourself\./, 'the local brief sends the worker to report, not to run the full suite');
   assert.equal(
     guardContent([{ type: 'text', text: finalBrief }], guardMaxFor('read', { path: '.hauptling/brief.md' }, '/work')),
     null,
