@@ -169,15 +169,23 @@ test('markdown: no test mentions the file → empty selection; a test that refer
   assert.equal(selectTests({ changed: ['docs/x.md'], graph: g2 }).tests.length, 0);
 });
 
-test('markdown plus code: code takes priority, markdown is ignored', () => {
-  const tree = { ...TREE, 'PRD.md': '# Project',
-    'test/a.test.mjs': "import { a } from '../src/a.mjs';\n// PRD.md" };
+test('markdown plus code: the tests that mention a document add to the code\'s tests, once each', () => {
+  const tree = { ...TREE, 'README.md': '# README', 'docs/guide.md': 'guide',
+    'test/guide.test.mjs': "// reads docs/guide.md",
+    'test/leaf.test.mjs': `${TREE['test/leaf.test.mjs']}\n// and guide.md` };
   const g = graphOf(tree);
-  // PRD.md + src/leaf.mjs: only leaf's test (code), test/a (markdown) is ignored
-  const r = selectTests({ changed: ['PRD.md', 'src/leaf.mjs'], graph: g, read: (f) => tree[f] || '' });
-  assert.equal(r.full, false);
-  assert.ok(r.tests.includes('test/leaf.test.mjs'), 'code test included');
-  assert.ok(!r.tests.includes('test/a.test.mjs'), 'markdown-matched test excluded when code present');
+  const read = (f) => tree[f] || '';
+  const unmentioned = selectTests({ changed: ['README.md', 'src/leaf.mjs'], graph: g, read });
+  assert.deepEqual(unmentioned.tests, ['test/leaf.test.mjs']);
+  const mentioned = selectTests({ changed: ['README.md', 'docs/guide.md', 'src/leaf.mjs'], graph: g, read });
+  assert.deepEqual(mentioned.tests, ['test/guide.test.mjs', 'test/leaf.test.mjs']);
+  assert.equal(mentioned.selected, `gate: 2 of ${g.files.filter(f => f.endsWith('.test.mjs')).length} files`);
+});
+
+test('markdown plus code that no test imports: the full suite, even when a test mentions the document', () => {
+  const tree = { 'src/only.mjs': 'export const o = 1;', 'src/user.mjs': "import './only.mjs';", 'test/doc.test.mjs': '// PRD.md' };
+  const r = selectTests({ changed: ['PRD.md', 'src/only.mjs'], graph: graphOf(tree), read: (f) => tree[f] || '' });
+  assert.equal(r.why, 'no test imports the change');
 });
 
 test('a changed test file runs itself; a mix of test and source adds up; a broad file in the mix wins', () => {
