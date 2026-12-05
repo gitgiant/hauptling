@@ -19,7 +19,7 @@ import { planPanel, endedPlans } from './plans.js';
 import { tickTaskGraph } from './taskgraph.js';
 import { inbox, stateCounts, improveWorkers, waitingCount, workerRow, proposalDetail, countLabel, trendsView, triageView } from './improve.js';
 import { isDelegatorSel, delegatorView, terminalKey, delegatorHead, terminalButton, newDelegatorForm, launchSteps, DLG } from './delegators.js';
-import { shortId, modelEffort, branchLabel, billingLabel, costLine, kfmt, money as fmtMoney } from './facts.js';
+import { shortId, canMergeAgent, modelEffort, branchLabel, billingLabel, costLine, kfmt, money as fmtMoney } from './facts.js';
 import { STACKED_QUERY, HANDLE_PX, DRAG_IGNORE, STRIP_PX, STRIP_CLASS, clampRatio, defaultRatio, splitKey, keyRatio, dragSplit, keySplit, readSplit, writeSplit, hiddenAfter, collapseAfterDrag, HEADER_STEPS, stepClasses, pickStep, handleKey, themeToggle } from './layout.js';
 // Text from the store is always set with textContent (h() below), never parsed as HTML.
 
@@ -126,8 +126,6 @@ function vbadge(vendor) {
   const b = vendorBadge(vendor);
   return h('span', { class: `vbadge v-${b.key}`, role: 'img', title: b.label, 'aria-label': b.label, text: b.glyph });
 }
-const isLocal = (a) => a.repo.startsWith('/');
-
 // ---------- theme: dark by default, light on request, remembered per browser ----------
 /** The ⋯ popover's theme and report buttons: one element each, kept across the popover's re-renders. */
 const themeButton = h('button', { id: 'theme', type: 'button', onclick: () => { closeMore(); setTheme(themeToggle(document.documentElement.dataset.theme).next); } });
@@ -1149,9 +1147,6 @@ function renderDetailHead(a, el) {
   if (old && old.value) reply.text.value = old.value;
   const hadFocus = old && document.activeElement === old;
   const dg = state.board?.delegators.find(x => x.id === a.delegator);
-  const passed = a.test?.purpose === 'gate' && a.test?.status === 'pass';
-  // Local repos always merge by hand; GitHub PRs only when the delegator turned auto-merge off.
-  const canMerge = a.is.reported && !a.rebaser && (isLocal(a) || (dg && !dg.automerge)) && (passed || a.gate === 'ci' || (dg && !dg.gate));
   const me = modelEffort(a), br = branchLabel(a), bill = billingLabel(a), cost = costLine(a);
   const wh = waitHeading(a.reset_wait);
   put(head,
@@ -1178,7 +1173,7 @@ function renderDetailHead(a, el) {
     a.host_test?.state === 'running' ? testRunning(a.host_test) : null,
     a.ended ? null : reply,
     a.ended ? null : h('div', { class: 'actions' },
-      canMerge ? h('button', { class: 'primary', onclick: () => act('merge', { agent: a.id }, `${a.id} merged into ${a.base}`) }, `Merge into ${a.base}`) : null,
+      canMergeAgent(a, dg) ? h('button', { class: 'primary', onclick: () => act('merge', { agent: a.id }, r => r?.message || `${a.id} merged into ${a.base}`) }, `Merge into ${a.base}`) : null,
       // Held for protected paths or its size (PRD "Software Factory" part 3): your OK merges this head.
       a.is.reported && a.status?.startsWith('held:') ? h('button', { class: 'primary', title: a.status, onclick: () => act('allow', { agent: a.id }, `${a.id} allowed`) }, 'Allow merge') : null,
       ...resetWaitButtons(a),

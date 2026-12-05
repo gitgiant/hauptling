@@ -9,6 +9,7 @@ import { createCore } from '../src/core.mjs';
 import * as keyStore from '../src/keys.mjs';
 import { createDashboard, dashToken, headline } from '../src/dashboard.mjs';
 import { loadModels } from '../src/models.mjs';
+import { canMergeAgent } from '../web/dashboard/facts.js';
 
 function fakeHost() {
   return {
@@ -423,7 +424,19 @@ test('dashboard shows when a report has no commits over base', async (t) => {
   const result = await s.core.call('report', { text: 'Already fixed upstream' }, s.core.authenticate(token, 'ADMIN'));
   assert.equal(result.pushed, false);
   const { agents } = (await s.req('/dash/board')).json;
-  assert.equal(agents.find(a => a.id === s.id).headline, 'Done: no changes needed; the delegator closes it');
+  const agent = agents.find(a => a.id === s.id);
+  assert.equal(agent.headline, 'Done: no changes needed; the delegator closes it');
+  assert.equal(canMergeAgent(agent, { automerge: false, gate: false }), false);
+  assert.equal(canMergeAgent({ ...agent, repo: '/home/me/demo' }, { gate: false }), false);
+});
+
+test('dashboard Merge button requires a PR except for local branches and direct pushes', () => {
+  const delegator = { automerge: false, gate: false };
+  const agent = { is: { reported: true }, repo: 'gitgiant/demo', gate: 'off' };
+  assert.equal(canMergeAgent(agent, delegator), false);
+  assert.equal(canMergeAgent({ ...agent, pr_number: 7 }, delegator), true);
+  assert.equal(canMergeAgent({ ...agent, repo: '/home/me/demo' }, delegator), true);
+  assert.equal(canMergeAgent({ ...agent, gate: 'push' }, delegator), true);
 });
 
 test('dashboard labels a parked reviewer with its latest verdict', async (t) => {
@@ -440,7 +453,7 @@ test('dashboard labels a parked reviewer with its latest verdict', async (t) => 
   assert.equal(await label(), 'Review done: approved for implementer (parked)');
 });
 
-test('dashboard shows the working rebaser and shortens manual merge conflict errors', async (t) => {
+test('dashboard sends a rebase request instead of failing a conflicting manual merge', async (t) => {
   let mergeable = 'CONFLICTING';
   let mergeError = 'gh pr merge: Pull request #7 is not mergeable: the merge commit cannot be cleanly created.';
   const s = await setup({ github: {
@@ -459,24 +472,32 @@ test('dashboard shows the working rebaser and shortens manual merge conflict err
   const agent = async () => (await s.req('/dash/board')).json.agents.find(a => a.id === s.id);
   const merge = () => s.req('/dash/do/merge', { method: 'POST', headers: { 'x-hauptling': '1' }, body: { agent: s.id } });
 
-  assert.equal((await agent()).rebaser, null);
+  const delegator = { automerge: false, gate: true };
+  assert.equal(canMergeAgent(await agent(), delegator), true);
   rebaserState.run('working');
   const rebasing = await agent();
   assert.equal(rebasing.rebaser, 'rebaser');
   assert.equal(rebasing.headline, 'Conflict with main: rebasing (rebaser)');
+  assert.equal(canMergeAgent(rebasing, delegator), false);
   const running = await merge();
-  assert.equal(running.code, 400);
-  assert.equal(running.json.error, 'PR #7 conflicts with main; a rebase is running');
+  assert.equal(running.code, 200);
+  assert.equal(running.json.result.message, 'PR #7 conflicts with main; a rebase is running');
 
   rebaserState.run('handed-off');
   assert.equal((await agent()).rebaser, null);
   assert.equal((await agent()).headline, 'PR #7 open, waiting for CI to merge');
-  assert.equal((await merge()).json.error, 'PR #7 conflicts with main; rebase requested');
+  const requested = await merge();
+  assert.equal(requested.code, 200);
+  assert.equal(requested.json.result.message, 'PR #7 conflicts with main; rebase requested');
+  const mail = s.db.prepare("SELECT text FROM mail WHERE recipient = ? AND sender = 'hauptling' ORDER BY id DESC LIMIT 1").get(s.id);
+  assert.match(mail.text, /Rebase onto origin\/main/);
 
   report();
   mergeable = 'MERGEABLE';
   mergeError = 'GitHub authentication failed';
-  assert.match((await merge()).json.error, /GitHub authentication failed/);
+  const failure = await merge();
+  assert.equal(failure.code, 400);
+  assert.match(failure.json.error, /GitHub authentication failed/);
 });
 
 test('dashboard: CPU test queue in the header, queue position in the headline, Run now', async () => {

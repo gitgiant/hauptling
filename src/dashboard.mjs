@@ -276,7 +276,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
       if (!e.prConflict) throw e;
       const { agent, base, pr } = e.prConflict;
       const running = db.prepare(`SELECT 1 FROM agents WHERE role = 'rebaser' AND depends_on = ? AND ${A.sql.working()} LIMIT 1`).get(agent);
-      throw new Error(`PR #${pr} conflicts with ${base}; ${running ? 'a rebase is running' : 'rebase requested'}`, { cause: e });
+      return { message: `PR #${pr} conflicts with ${base}; ${running ? 'a rebase is running' : 'rebase requested'}` };
     }
   }
   /** Scrubbed title and body for "Report an issue"; preview and send both come through here, so the preview is exactly what is sent. */
