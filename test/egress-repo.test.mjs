@@ -121,3 +121,9 @@ test('validateEgress refuses public-suffix wildcards outside the short list (*.a
   const r = validateEgress(['*.k12.ak.us', '*.ak.us', '*.pvt.k12.ma.us', '*.example.us', '*.internal.example.us', '*.example.ak.us', '*.example.de', '*.example.co.uk']);
   assert.deepEqual(r.hosts, ['*.example.us', '*.internal.example.us', '*.example.ak.us', '*.example.de', '*.example.co.uk']);
 });
+
+test('validateEgress refuses short second-level suffix wildcards (*.sch.uk, *.nhs.uk, *.gov.uk), keeps registrable ones', () => {
+  const r = validateEgress(['*.sch.uk', '*.nhs.uk', '*.gov.uk', '*.example.uk']);
+  assert.deepEqual(r.hosts, ['*.example.uk']);
+  assert.equal(r.refused.length, 3);
+});
