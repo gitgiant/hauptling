@@ -59,7 +59,7 @@ test('Claude Bash hook resolves the repo test command in the tool working direct
 
   const full = await invoke('pytest');
   assert.equal(full?.hookSpecificOutput?.permissionDecision, 'deny');
-  assert.match(full.hookSpecificOutput.permissionDecisionReason, /python3 -m pytest/);
+  assert.match(full.hookSpecificOutput.permissionDecisionReason, /\.venv\/bin\/python -m pytest/);
   assert.equal(events[0].guardRule, 'full-test');
   assert.equal(await invoke('pytest tests/test_api.py'), null);
   assert.equal(events[1].guardRule, undefined);
