@@ -141,3 +141,15 @@ test('buildRebaseBrief directs rebasers to inspect marker ranges and use a range
   assert.match(brief, /apply a line-range patch anchored to those marker lines/);
   assert.match(brief, /check the resolved hunk and any remaining markers before continuing/);
 });
+
+test('buildRebaseBrief makes rebasers pick test suites from the final base-to-HEAD changed paths, including changed test files', () => {
+  const brief = buildRebaseBrief({
+    impl: { id: 'local_qwen_abc12', title: 'Fix widget', branch: 'hl/local_qwen_abc12', base: 'main' },
+    conflicts: [{ file: 'src/app.mjs', hunks: '@@ lines 1-5 @@\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> work' }],
+  });
+  assert.match(brief, /git diff --name-only origin\/main\.\.\.HEAD/);
+  assert.match(brief, /not just the files that conflicted or the tests you saw first/);
+  assert.match(brief, /Before choosing tests, list every path the branch changes/);
+  assert.match(brief, /include every changed test file in the run/);
+  assert.match(brief, /`report` pushes the branch, so do not push separately/);
+});
