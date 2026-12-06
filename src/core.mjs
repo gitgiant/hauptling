@@ -422,7 +422,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   });
   eventPipe.react('rules', (ev) => {
     // A kill is the user's word: what follows it (a start that failed because its container was stopped) is quiet and ruled by nothing.
-    if (ev.agent && !ev.data?.noRule && killedFor(ev.agent, ev.kind)) { ev.rule = null; ev.quiet = true; return; }
+    if (ev.agent && !ev.data?.noRule && killedFor(ev.agent, ev.kind)) { ev.rule = null; if (A.failedOrExitedKind(ev.kind) || ev.kind === 'stuck') ev.quiet = true; return; }
     const r = ev.agent ? takeRule(ev.delegator, ev.agent, ev.kind, ev.data) : null;
     ev.rule = r;
     if (ev.lostFollowup && !r) {
@@ -500,6 +500,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
   const rulesOn = (delegator) => delegatorRow(delegator)?.rules !== 0;
   /** How often each rule fired for an agent: kv `rules:<id>` = JSON {key: n}. */
   const ruleCounts = (id) => { try { return JSON.parse(kvGet(db, `rules:${id}`) || '{}'); } catch { return {}; } };
+  const killing = new Set();
   /**
    * An agent a rule must leave alone: ended, or with a kill in flight (a `kill` command to its satellite not yet
    * acknowledged: its `[failed]` can reach the hub before the kill's result and mirrored state). The `killed`/`closed`
@@ -507,6 +508,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
    */
   function killedFor(agent, kind) {
     if (kind === 'killed' || kind === 'closed') return false;
+    if (killing.has(agent)) return true;
     const a = agentRow(agent);
     if (!a) return false;
     if (A.ended(a) && !A.merged(a)) return true; // a merged agent still gets its merge/gate events
@@ -8122,10 +8124,13 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
   });
 
   const kill = ({ agent }) => lifecycle(agent, async a => {
-    await cleanup(a, 'killed');
-    const waiting = db.prepare(`SELECT id FROM agents WHERE depends_on = ? AND ${A.sql.waiting()}`).get(a.id);
-    emit(a.delegator, a.id, 'killed', `${a.id} killed${waiting ? `; ${waiting.id} still waits for spec tests (kill it too, or spawn a new test writer)` : ''}`);
-    return { killed: a.id };
+    killing.add(a.id);
+    try {
+      await cleanup(a, 'killed');
+      const waiting = db.prepare(`SELECT id FROM agents WHERE depends_on = ? AND ${A.sql.waiting()}`).get(a.id);
+      emit(a.delegator, a.id, 'killed', `${a.id} killed${waiting ? `; ${waiting.id} still waits for spec tests (kill it too, or spawn a new test writer)` : ''}`);
+      return { killed: a.id };
+    } finally { killing.delete(a.id); }
   });
 
   /** Manual merge, for when auto-merge is off (or local repos): needs a passing gate test unless the gate is off or GitHub's own checks gate it. */

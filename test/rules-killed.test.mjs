@@ -74,3 +74,12 @@ test('a normal hung-start [failed] still respawns', async () => {
   while (count() < 2 && Date.now() < end) await new Promise(r2 => setTimeout(r2, 20));
   assert.equal(count(), 2, 'a fresh agent was spawned (failed before its clone)');
 });
+
+test('non-failure waking events like [dep-lost] on a killed agent still wake the delegator', async () => {
+  const { core, d, add } = await setup();
+  add('k4', 'killed');
+  let woke = 0;
+  core.bus.on(`ev:${d}`, () => { woke++; });
+  core.emit(d, 'k4', 'dep-lost', 'k4 (plan p1, task a) killed; held: b', iso(), { plan: 'p1', task: 'a', state: 'killed', held: [] });
+  assert.equal(woke, 1, 'dep-lost wakes the delegator');
+});
