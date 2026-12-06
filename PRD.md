@@ -1869,3 +1869,4 @@ A satellite running older Hauptling than the hub breaks in ways the hub can't fi
 - **Egress proxy** is not replaced (setup's rule stands: only while no worker or test container runs).
 - **Surfaces.** `hauptling satellite list` and the dashboard Hosts panel show each host's short commit and, when behind, "behind hub", "updating" or the not-updated reason. Config `satellite.autoUpdate: false` turns it off on that satellite.
 - Bootstrapping: hosts running code from before this feature need one manual `git pull && hauptling image && hauptling broker restart`.
+- **Unverified live:** a real satellite updating while a worker runs (fetch, image build, restart hand-over adopting it, "behind hub" → "updating" → current); the Hosts panel commit column in a browser.
