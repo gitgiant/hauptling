@@ -1858,3 +1858,14 @@ A repo should be able to list the hosts it needs, and blocked hosts should be re
 - **Per container:** the egress proxy learns which container is asking by source IP on `hauptling-int`. The broker writes a map (container IP → agent id, repo, extra hosts) when it starts or removes a worker or test container; the proxy reloads it like the allowlist. Log lines gain the source: `BLOCK <host> <agent|test-job|->`.
 - **Reported:** when a worker reports, and in a failed install/gate result, the broker adds "blocked hosts: a.example (12), b.example (1)" from that agent's (or job's) BLOCK lines since it started, and the `[report]` event and the dashboard card show it. Vendor CLI noise (hosts a CLI contacts on its own, e.g. image CDNs and telemetry) is listed once in a known-noise set and left out of reports.
 - **Unverified live:** proxy rolled out 2026-12-05 (#332); a test repo listing a host can reach it and another repo cannot; a worker hitting a blocked host sees it in its `[report]`.
+
+## Satellites update themselves (user, 2026-12-06)
+
+A satellite running older Hauptling than the hub breaks in ways the hub can't fix (it runs its own gates: #8/#9 on `old` hit the free-private-repo 403 fixed on the hub). Nobody can reach a satellite to update it, so it updates itself as soon as it sees the hub is newer (user chose "right away", not "only when idle").
+
+- **Versions.** Each host's Hauptling commit is `git rev-parse HEAD` of the checkout it runs from. The satellite sends it with every heartbeat (`POST /hub/state`); the hub answers with its own (also in `hello`). The hub stores each satellite's commit.
+- **Update.** When the hub's commit differs from its own, the satellite `git fetch`es origin and updates only if its checkout is on the default branch, clean (untracked files ignored) and the hub's commit is a fast-forward of its HEAD (`merge-base --is-ancestor`): `git merge --ff-only <hub commit>`, then `hauptling image`, then a broker restart (the existing hand-over; running workers and test jobs are adopted as on any restart). One update at a time; a failed step logs, is not retried for the same hub commit for an hour, and leaves the old broker running.
+- **Not updated.** Dirty, diverged, on another branch or not a git checkout: no change; the reason is reported with the heartbeat.
+- **Egress proxy** is not replaced (setup's rule stands: only while no worker or test container runs).
+- **Surfaces.** `hauptling satellite list` and the dashboard Hosts panel show each host's short commit and, when behind, "behind hub", "updating" or the not-updated reason. Config `satellite.autoUpdate: false` turns it off on that satellite.
+- Bootstrapping: hosts running code from before this feature need one manual `git pull && hauptling image && hauptling broker restart`.
