@@ -136,6 +136,9 @@ export function writeManagedFiles() {
   for (const [p, c] of Object.entries(managedFiles())) { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, c); }
 }
 
+/** What "Don't show again" on Claude Code's "Teach auto mode" offer writes to .claude.json (claude 2.1.337). */
+export const dismissAutoModeOffer = (state) => ({ ...state, autoModeEnvSetup: { ...state.autoModeEnvSetup, dismissed: true } });
+
 export function prepare(vendor, dir, home = homedir(), { env = process.env, run = spawnSync, mcpPath = PI_MANAGED_MCP } = {}) {
   if (vendor === 'claude') {
     // Containers set CLAUDE_CONFIG_DIR (the slot's credentials dir); .claude.json then lives inside it.
@@ -160,7 +163,7 @@ export function prepare(vendor, dir, home = homedir(), { env = process.env, run 
       st.customApiKeyResponses = { approved: [...new Set([...(r.approved || []), tail])], rejected: (r.rejected || []).filter(x => x !== tail) };
       st.hasCompletedOnboarding = true;
     }
-    writeJson(statePath, st);
+    writeJson(statePath, dismissAutoModeOffer(st));
   } else if (vendor === 'codex') {
     const codexHome = env.CODEX_HOME || join(home, '.codex');
     if (env.OPENAI_API_KEY) {

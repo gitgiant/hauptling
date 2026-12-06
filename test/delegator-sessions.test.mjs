@@ -97,7 +97,7 @@ function rig({ repos, signed = { claude: true, codex: true, agy: false } } = {})
   const db = openDb(':memory:');
   const tmux = fakeTmux();
   const run = fakeRun(repos);
-  const opts = { db, tmux, run, reposDir: join(dir, 'repos'), ensureImage: async () => 'ready', signedIn: (cli) => (signed[cli] ? { ok: true } : { ok: false, why: `${cli} is not signed in on this host` }), detect: () => ({ test: ['npm', 'test'], source: 'auto' }) };
+  const opts = { db, tmux, run, reposDir: join(dir, 'repos'), ensureImage: async () => 'ready', signedIn: (cli) => (signed[cli] ? { ok: true } : { ok: false, why: `${cli} is not signed in on this host` }), detect: () => ({ test: ['npm', 'test'], source: 'auto' }), quietClaude: () => {} };
   const sessions = createDelegatorSessions(opts);
   return { dir, db, tmux, run, sessions, opts, done: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
 }

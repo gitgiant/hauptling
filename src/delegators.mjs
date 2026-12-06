@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve as pathResolve } from 'node:path';
 import { kvGet, kvSet } from './db.mjs';
 import { detect as detectConfig } from './detect.mjs';
 import { VENDORS, githubSlug, home, shellLine } from './util.mjs';
+import { dismissAutoModeOffer } from './vendors.mjs';
 
 /*
  * Delegator sessions on the host (PRD "Delegators on the dashboard"): a vendor CLI running the /delegator skill in
@@ -79,13 +80,29 @@ export function hostSignedIn(cli, { env = process.env, homeDir = homedir(), has 
   return { ok: false, why: `${cli} is not signed in on this host` };
 }
 
+/**
+ * Turns off Claude Code's "Teach auto mode" offer in the host's .claude.json before a delegator session starts. An
+ * unreadable file is left alone (throws); the write replaces it in one step, since a running claude may read it.
+ */
+export function quietHostClaude({ env = process.env, homeDir = homedir() } = {}) {
+  const path = join(env.CLAUDE_CONFIG_DIR || homeDir, '.claude.json');
+  const had = existsSync(path);
+  const state = had ? JSON.parse(readFileSync(path, 'utf8')) : {};
+  if (state.autoModeEnvSetup?.dismissed) return false;
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.hauptling-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(dismissAutoModeOffer(state), null, 2), { mode: had ? statSync(path).mode & 0o777 : 0o600 });
+  renameSync(tmp, path);
+  return true;
+}
+
 const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
 
 /**
  * `db`: for known checkouts (kv `checkout:<owner/name>`) and recent repos. `ensureImage()` resolves to 'built' or
  * 'ready'. Tests pass fakes for `tmux`, `run`, `ensureImage`, `signedIn` and `detect`.
  */
-export function createDelegatorSessions({ db, tmux = hostTmux, run = runCmd, reposDir = join(home(), 'repos'), ensureImage = async () => 'ready', signedIn = (cli) => hostSignedIn(cli), detect = detectConfig, log = () => {}, now = () => Date.now() }) {
+export function createDelegatorSessions({ db, tmux = hostTmux, run = runCmd, reposDir = join(home(), 'repos'), ensureImage = async () => 'ready', signedIn = (cli) => hostSignedIn(cli), detect = detectConfig, quietClaude = quietHostClaude, log = () => {}, now = () => Date.now() }) {
   const launches = new Map(); // launch id → { id, steps, done, error, sid, at }
   let ghCache = { at: -Infinity, repos: [] };
 
@@ -154,8 +171,14 @@ export function createDelegatorSessions({ db, tmux = hostTmux, run = runCmd, rep
     else step('gh signed in');
   }
 
+  const quiet = (cli) => {
+    if (cli !== 'claude') return;
+    try { quietClaude(); } catch (e) { log(`delegator session: could not turn off the auto mode offer: ${e.message}`); }
+  };
+
   /** Starts the CLI in a new session (`remain-on-exit` set in the same tmux command, so a CLI that exits at once leaves its screen). */
   async function newSession(sid, { repo, cli, dir }) {
+    quiet(cli);
     await tmux(['new-session', '-d', '-s', sid, '-x', String(SESSION_SIZE.cols), '-y', String(SESSION_SIZE.rows), '-c', dir, '-e', `${ENV_SESSION}=${sid}`, ...(process.env.PATH ? ['-e', `PATH=${process.env.PATH}`] : []), shellLine(launchLine(cli, repo)), // PATH: a running tmux server keeps its old one
       ';', 'set-option', '-w', '-t', `${sid}:`, 'remain-on-exit', 'on',
       ';', 'set-option', '-t', sid, '@hl_repo', repo, ';', 'set-option', '-t', sid, '@hl_cli', cli, ';', 'set-option', '-t', sid, '@hl_dir', dir]);
@@ -198,6 +221,7 @@ export function createDelegatorSessions({ db, tmux = hostTmux, run = runCmd, rep
     const s = await find(mustSession(sid));
     if (!s) throw new Error(`No delegator session ${sid}`);
     if (!s.cli || !s.repo || !s.dir) throw new Error(`${sid} lacks its @hl_ options; close it and start a new one`);
+    quiet(s.cli);
     await tmux(['respawn-pane', '-k', '-t', `${sid}:`, '-c', s.dir, '-e', `${ENV_SESSION}=${sid}`, shellLine(launchLine(s.cli, s.repo)), ';', 'set-option', '-w', '-t', `${sid}:`, 'remain-on-exit', 'on']);
     log(`delegator session ${sid}: restarted ${s.cli}`);
     return { sid };
