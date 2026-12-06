@@ -1,18 +1,18 @@
-# Handoff — 2026-12-05 (23:00 UTC)
+# Handoff — 2026-12-06
 
 ## State
 - Image, egress proxy and broker current through #332; #334 (Improve inbox: open first, approved green) merged after.
-- Delegator d_5b39bc: no agents, idle. User moved focus to gitgiant/nullpunkt (own delegator, host tmux `dlg-gitgiant-nullpunkt-8f7a`).
+- Delegator d_c46bb0: no agents, idle; broker restarted on #339. User moved focus to gitgiant/nullpunkt (own delegator, host tmux `dlg-gitgiant-nullpunkt-8f7a`).
 - Pending: plain `setup` (host status lines); `host-tests allow gitgiant/hauptling`.
 
 ## Unverified
 - #321: next minor-only stuck review or minor partial should merge with `[review-stuck-merged]`, no delegator action.
 - #316: Merge on a conflicting PR should request a rebase; #309 reviewer replacement past budget. See PRD "Unverified live:".
+- #339: killing a worker mid-start (esp. on a satellite) must not respawn it; watch the next such kill.
 - #331: idle Codex worker now woken for mail (watch next Codex test result/reply).
 - Dashboard views, real TUIs, Docker lifecycle, parking, watchdog, several hosts, Claude CLI mod: PRD "Unverified live:" notes.
 
 ## Open
-- Bug: a worker killed while spawning on `old` came back as a new agent (ff17e → e7d19), duplicating a task. `old` started 0ba46 fine since.
 - Auto mode blocks `hauptling merge` past a review and `repo check` on third-party repos; user runs them (`!`) or adds allow rules.
 - Every vendor's first report bounces for no recorded test (Qwen4, Codex, agy alike); stress `test request` before report in worker rules.
 - ip_1fb4fd (local full-suite tests, git push) now watching after #328 + fix: 0 hits since; reopen only if it recurs. ip_69dfd5 recurs.
