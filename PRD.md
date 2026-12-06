@@ -1870,3 +1870,11 @@ A satellite running older Hauptling than the hub breaks in ways the hub can't fi
 - **Surfaces.** `hauptling satellite list` and the dashboard Hosts panel show each host's short commit and, when behind, "behind hub", "updating" or the not-updated reason. Config `satellite.autoUpdate: false` turns it off on that satellite.
 - Bootstrapping: hosts running code from before this feature need one manual `git pull && hauptling image && hauptling broker restart`.
 - **Unverified live:** a real satellite updating while a worker runs (fetch, image build, restart hand-over adopting it, "behind hub" → "updating" → current); the Hosts panel commit column in a browser.
+
+## Claude's "Teach auto mode" screen never blocks a worker (2026-12-06)
+
+Claude Code 2.1.337 shows "Teach auto mode about your environment?" (Yes / Not now / Don't show again, then a setup screen) on its own, e.g. after a `/compact`. A worker sat on it for 20 min; `unstick` didn't know it (ca7b2, 2026-12-06), and new delegators started from the dashboard hit it too.
+
+- Prevent: `prepare` sets whatever Claude Code state or setting turns the offer off ("Don't show again"), if one exists.
+- Recover: `screens.mjs` recognises both screens as a dismissable notice; the broker and `unstick` press Escape (the offer, "Not now") at once, without counting it as a block, then re-deliver any mail that arrived while it showed.
+- Delegator sessions in Hauptling's tmux (`delegator run`) get the same prevention.
