@@ -346,6 +346,8 @@ const ADDED_COLUMNS = [
   ['agent_metrics', ["fix_wakes TEXT NOT NULL DEFAULT '[]'"]],
   // Paused host (PRD "Host stats and satellite roles" → "Paused host"): no new placements on a paused satellite.
   ['hosts', ['paused INTEGER NOT NULL DEFAULT 0', 'role_pin TEXT']],
+  // Satellites update themselves: the commit each runs, and 'updating' or why it isn't.
+  ['hosts', ['commit_sha TEXT', 'update_note TEXT']],
   ['message_sizes', ['flags TEXT']],
   // Original validated findings when decision matching changes what gets displayed.
   ['reviews', ['submitted_findings TEXT']],

@@ -11,6 +11,11 @@ export const HOST_METRICS = [
   { key: 'vram', label: 'VRAM' },
 ];
 
+/** A host's short commit and, when it is not current, why: "abc1234 · behind hub". */
+export function versionLabel(v) {
+  return v?.short || v?.status ? [v.short, v.status].filter(Boolean).join(' · ') : '–';
+}
+
 /** A role as the badge reads it: `off` is a paused host. Missing role (offline, or not known yet) reads as `–`. */
 export function roleLabel(role) {
   if (!role) return '–';

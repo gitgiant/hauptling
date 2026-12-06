@@ -79,9 +79,10 @@ const REPLY_MAX = 4 << 20;
 /**
  * The satellite's link. `capabilities()` → {vendors: {vendor: [signed-in slots]}, free: {vendor: n}, gpu, maxWorkers, usage}.
  * `onCommand(cmd)` receives hub commands (part 2); `onRpc(op, args)` answers the hub's `rpc`s (part 3: terminal,
- * diff, timeline). Timers and randomness are injectable for tests.
+ * diff, timeline). `updater` (src/self-update.mjs) reports this host's commit and follows the hub's.
+ * Timers and randomness are injectable for tests.
  */
-export function createSatellite({ db, config, capabilities = async () => ({}), onCommand = () => {}, onRpc = async (op) => { throw new Error(`Unknown rpc ${op}`); }, log = () => {}, fetchImpl = fetch, heartbeatMs = 30e3, statsBatchMs = 15e3, minDelayMs = 1e3, maxDelayMs = 60e3, random = Math.random }) {
+export function createSatellite({ db, config, capabilities = async () => ({}), onCommand = () => {}, onRpc = async (op) => { throw new Error(`Unknown rpc ${op}`); }, log = () => {}, fetchImpl = fetch, updater = null, heartbeatMs = 30e3, statsBatchMs = 15e3, minDelayMs = 1e3, maxDelayMs = 60e3, random = Math.random }) {
   const { hub, host, key } = config;
   const headers = { authorization: `Bearer ${key}`, 'x-hauptling-host': host };
   let stopped = false, connected = false, revoked = false;
@@ -189,8 +190,13 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
     return flushingStats;
   }
 
+  /** The hub's commit (heartbeat answer and `hello`): the updater acts on it in the background. */
+  const hubRuns = (commit) => { if (commit) updater?.onHubCommit(commit); };
+
   async function beat() {
-    await post('/hub/state', { capabilities: await capabilities() });
+    const version = updater ? { commit: await updater.commit(), update: updater.note() } : {};
+    const r = await post('/hub/state', { capabilities: await capabilities(), ...version });
+    hubRuns(r.commit);
     await flush();
   }
 
@@ -209,7 +215,7 @@ export function createSatellite({ db, config, capabilities = async () => ({}), o
       first.catch(() => {});
       flushStats().catch(e => log(`satellite: sending stats failed: ${e.message}`));
       for await (const m of sseMessages(res.body)) {
-        if (m.event === 'hello') prune(JSON.parse(m.data).acked);
+        if (m.event === 'hello') { const hello = JSON.parse(m.data); prune(hello.acked); hubRuns(hello.commit); }
         else if (m.event === 'command') { try { command(JSON.parse(m.data)); } catch (e) { log(`satellite: bad command: ${e.message}`); } }
         else if (m.event === 'rpc') { try { rpc(JSON.parse(m.data)); } catch (e) { log(`satellite: bad rpc: ${e.message}`); } }
         else if (m.event === 'revoked') { const why = JSON.parse(m.data).why; if (why === 'revoked') markRevoked(); else log(`satellite: hub closed the link (${why})`); break; }
