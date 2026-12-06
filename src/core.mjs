@@ -509,7 +509,7 @@ export function createCore({ db, host, github, notify = () => false, models: bas
     if (kind === 'killed' || kind === 'closed') return false;
     const a = agentRow(agent);
     if (!a) return false;
-    if (A.ended(a)) return true;
+    if (A.ended(a) && !A.merged(a)) return true; // a merged agent still gets its merge/gate events
     if (!a.host || a.host === 'hub') return false;
     return db.prepare(`SELECT body FROM commands WHERE host = ? AND type = 'kill' AND acked_at IS NULL`).all(a.host)
       .some(c => { try { const b = JSON.parse(c.body); return (typeof b.agent === 'string' ? b.agent : b.agent?.id) === agent; } catch { return false; } });
