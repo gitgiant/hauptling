@@ -56,6 +56,25 @@ export const SCREENS = {
   },
 };
 
+/**
+ * Notices Escape dismisses with nothing lost, per vendor (PRD "Claude's \"Teach auto mode\" screen never blocks a
+ * worker"; wording from claude 2.1.337). `footer` must end the screen: text quoted in a transcript has the input box
+ * under it, and an Escape there would interrupt the turn.
+ */
+export const DISMISSABLE = {
+  claude: [
+    { what: 'auto mode offer', footer: /Enter to confirm\s*·\s*Esc to cancel$/, has: [/Teach auto mode about your environment\?/, /Don['’]t show again/] },
+    { what: 'auto mode setup', footer: /Space to toggle\s*·\s*Esc to cancel$/, has: [/Claude Code reads this project/] },
+  ],
+};
+
+function notice(vendor, screen) {
+  const lines = String(screen || '').split('\n').map(l => l.replace(/[│┃╭╮╰╯─━]/g, ' ').trim()).filter(Boolean);
+  const end = lines.slice(-2).join(' '); // a narrow terminal wraps the footer
+  const all = lines.slice(-25).join(' ').replace(/\s+/g, ' ');
+  return (DISMISSABLE[vendor] || []).find(n => n.footer.test(end) && n.has.every(re => re.test(all)))?.what || null;
+}
+
 /** The last `n` non-empty lines of a screen, joined. */
 export function bottom(screen, n = BOTTOM_LINES) {
   return String(screen || '').split('\n').filter(l => l.trim()).slice(-n).join('\n');
@@ -64,8 +83,11 @@ export function bottom(screen, n = BOTTOM_LINES) {
 /**
  * What the bottom of a screen shows, including whether Codex is waiting at its empty input box.
  * Kinds are checked in PROMPT_NAMES order; the generic permission words count only when no vendor pattern or API error matched.
+ * `dismiss`: a notice to press Escape on at once; it is never a prompt that blocks.
  */
 export function readScreen(vendor, screen, at = Date.now()) {
+  const dismiss = notice(vendor, screen);
+  if (dismiss) return { prompt: null, what: null, apiError: false, background: false, idle: false, resetsAt: null, dismiss };
   const tail = bottom(screen);
   const table = SCREENS[vendor] || {};
   let prompt = Object.keys(PROMPT_NAMES).find(k => (table[k] || []).some(re => re.test(tail))) || null;
@@ -74,7 +96,7 @@ export function readScreen(vendor, screen, at = Date.now()) {
   const background = (table.background || []).some(re => re.test(tail));
   const idle = vendor === 'codex' && !prompt && /^\s*› Ask Codex to do anything\s*$/m.test(bottom(screen, 3))
     && !/esc to interrupt/i.test(bottom(screen, 6));
-  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, apiError, background, idle, resetsAt: prompt === 'limit' ? quotaReset(vendor, tail, at) : null };
+  return { prompt, what: prompt ? PROMPT_NAMES[prompt] : null, apiError, background, idle, resetsAt: prompt === 'limit' ? quotaReset(vendor, tail, at) : null, dismiss: null };
 }
 
 /** The reset shown in a quota notice. Worker containers use UTC when the notice gives only a clock time. */

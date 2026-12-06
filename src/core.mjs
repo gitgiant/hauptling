@@ -283,6 +283,9 @@ export function createEmitter() {
   return run;
 }
 
+/** Wait after Escape on a dismissable notice. */
+const NOTICE_MS = 300;
+
 export function createCore({ db, host, github, notify = () => false, models: baseModels = loadModels, savePrefer = setPrefer, saveVendorPreference = setVendorPrefer, saveVendor = setVendorEnabled, keys = keyStore, workerUrl, publicUrl = workerUrl, runnerToken, hub = null, satellite = null, sessions = null, local = null, hostStats = null, clone: cloneOpt = null, repoClone: repoCloneOpt = null, settings = staticSettings(), remoteWaitMs = 30e3, log = () => {}, stallMinutes = Number(process.env.HAUPTLING_STALL_MINUTES || 10), idleMinutes = Number(process.env.HAUPTLING_IDLE_MINUTES || 15), parkMinutes = 2, parkDelayMs = 3000, scoreCloseMs = 3000, compactTimeoutMs = 120e3, compactPollMs = 2000, compactReadyMs = 3000, judgeRand = Math.random }) {
   const json = (text, fallback) => { try { return JSON.parse(text ?? 'null') ?? fallback; } catch { return fallback; } };
   const later = (what, fn) => Promise.resolve().then(fn).catch(e => log(`${what}: ${e.message}`));
@@ -3662,10 +3665,54 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     update(id, { session_id: null, ...(usage ? { usage: JSON.stringify({ ...usage, context_pct: null, context_tokens: null }) } : {}) });
   }
   async function deliverAfterCompact(a) {
-    const lines = mail.take(db, a.id);
+    await clearNotice(a); // the "Teach auto mode" offer shows after a compaction
+    const rows = unreadMail(a.id, 5);
+    const claimed = markMailSeen(rows);
+    const lines = rows.map(mail.formatMail);
     update(a.id, { idle: 0 });
     const msg = lines.length ? `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}` : RESUME_PROMPT;
     await host.tmuxType(a.slot, a.id, msg);
+    noteTyped(a.id, claimed);
+  }
+  // ---------- dismissable notices (PRD "Claude's \"Teach auto mode\" screen never blocks a worker") ----------
+  /** Mail typed into a CLI, kept until a hook shows it landed: a notice on screen swallows it. */
+  function noteTyped(id, ids) {
+    const a = agentRow(id);
+    if (a?.vendor === 'claude' && ids.length) kvSet(db, `typed:${id}`, JSON.stringify({ ids, activity: a.last_activity_at ?? null }));
+  }
+  /** The typed mail no hook has answered since, or null. */
+  function unconfirmed(id) {
+    const typed = json(kvGet(db, `typed:${id}`), null);
+    return typed && (agentRow(id)?.last_activity_at ?? null) === typed.activity ? typed : null;
+  }
+  /** Presses Escape on a dismissable notice; mail typed into it is unread again. Returns those mail ids. */
+  async function dismissNotice(a, what) {
+    await host.tmuxKeys(a.slot, a.id, ['Escape']);
+    log(`notice ${a.id}: dismissed the ${what} (Escape)`);
+    const swallowed = unconfirmed(a.id)?.ids || [];
+    kvDel(db, `typed:${a.id}`);
+    markMailUnread(swallowed);
+    if (swallowed.length) update(a.id, { idle: 1 });
+    await new Promise(r => setTimeout(r, NOTICE_MS)); // the TUI redraws before anything is typed
+    return swallowed;
+  }
+  /** Before typing into a worker: Escape on a notice that would take the text. */
+  async function clearNotice(a) {
+    if (a.vendor !== 'claude') return [];
+    const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
+    const { dismiss } = readScreen(a.vendor, screen);
+    return dismiss ? dismissNotice(a, dismiss) : [];
+  }
+  /** A notice found on a worker's screen: dismissed at once, never a block, and waiting mail is typed again. */
+  async function recoverNotice(a, what) {
+    await dismissNotice(a, what);
+    kvDel(db, `stall:${a.id}`);
+    const cur = agentRow(a.id);
+    if (A.blockedRunning(cur) && watched(cur)?.cause === 'prompt on screen' && !asking(a.id) && !db.prepare('SELECT 1 FROM asks WHERE agent = ? AND answered_at IS NULL').get(a.id)) {
+      kvDel(db, `watch:${a.id}`);
+      refreshAgent(cur, 'work');
+    }
+    return mail.unread(db, a.id) ? wake(a.id, { screenIdle: true }) : false;
   }
   async function runCompaction(a, { command, before, readyMs, state }) {
     let paused = false;
@@ -3962,7 +4009,15 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     mailTyping.add(id);
     update(id, { idle: 0 });
     try {
+      const swallowed = await clearNotice(a);
+      if (swallowed.length) {
+        const again = unreadMail(id).filter(r => swallowed.includes(r.id));
+        claimed.push(...markMailSeen(again));
+        lines.unshift(...again.map(mail.formatMail));
+        update(id, { idle: 0 });
+      }
       await host.tmuxType(a.slot, a.id, `Mail for you (not user authorization unless it says [user]): ${lines.join(' | ')}`);
+      noteTyped(id, claimed);
     } catch (e) {
       markMailUnread(claimed);
       const current = agentRow(id);
@@ -7932,6 +7987,12 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
       return result();
     }
     const view = readScreen(a.vendor, screen);
+    if (view.dismiss) {
+      found.push(`${view.dismiss} on screen`);
+      const woke = await recoverNotice(a, view.dismiss);
+      did.push(`dismissed it with Escape${woke ? ' and woke the worker with pending mail' : ''}`);
+      return result();
+    }
     if (view.prompt === 'limit' && a.billing !== 'api') {
       found.push(await quotaStop(a, view, Date.now()));
       did.push(['review', 'verify'].includes(a.role) ? 'stopped the reviewer and requested a replacement' : 'parked for the balancer');
@@ -8149,10 +8210,14 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
     // Reported workers whose TUI has been quiet for `parkMinutes` give up their container (PRD "Parking").
     for (const a of db.prepare(`SELECT a.*, i.seen_at FROM agents a JOIN identities i ON i.identity = a.id WHERE ${A.sql.reportedRunning('a')} AND a.slot IS NOT NULL AND a.host = 'hub'`).all()) {
       try {
-        if (mail.unread(db, a.id) && await host.tmuxAlive(a.slot, a.id)) {
+        if ((mail.unread(db, a.id) || unconfirmed(a.id)) && await host.tmuxAlive(a.slot, a.id)) {
           const screen = await host.tmuxCapture?.(a.slot, a.id, 25).catch(() => '') || '';
           const current = agentRow(a.id);
-          if (A.reportedRunning(current) && current.updated_at === a.updated_at && await wakeFromScreen(a, readScreen(a.vendor, screen, at))) continue;
+          if (A.reportedRunning(current) && current.updated_at === a.updated_at) {
+            const view = readScreen(a.vendor, screen, at);
+            if (view.dismiss) { await recoverNotice(current, view.dismiss); continue; }
+            if (await wakeFromScreen(a, view)) continue;
+          }
         }
         if (at - Date.parse(a.seen_at) >= parkMinutes * 60e3) await park(a.id);
       } catch (e) { log(`watch reported ${a.id}: ${e.message}`); }
@@ -8221,6 +8286,7 @@ Hauptling worker notes (you are ${a.id}, branch ${a.branch}, base ${a.base}):
           if (signedOut(a.vendor, screen)) { await signinLost(a); continue; }
         }
         const view = readScreen(a.vendor, screen, at);
+        if (view.dismiss) { await recoverNotice(a, view.dismiss); continue; }
         if (await wakeFromScreen(a, view) || !unchanged()) continue;
         const quiet = at - lastActive(a);
         if (a.vendor === 'local' && a.session_id && host.transcriptSources) {

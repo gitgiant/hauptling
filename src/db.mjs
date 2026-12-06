@@ -450,6 +450,7 @@ export const AGENT_KV_PREFIXES = [
   'stall',
   'stuck',
   'stuck-rule',
+  'typed',
   'watch',
 ];
 export function kvCleanAgent(db, id) {
