@@ -27,4 +27,3 @@
 - Only `hl-w1` has sign-ins; console key spend includes another key's.
 - `.wslconfig` memory change waits for `wsl --shutdown`; GPU jobs wait for 6144 MiB.
 - Dashboards: `https://old.tailff0f31.ts.net/`, this host via Windows tailscale.exe `https://shittylappy.tailff0f31.ts.net`.
-- Vendor reserves: codex 10, agy 10, claude 5 (`~/.hauptling/config.json`).

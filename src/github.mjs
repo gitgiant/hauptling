@@ -37,16 +37,19 @@ export async function prFind(slug, head) {
   return out[0] || null;
 }
 
-/** Required status checks on the base branch; [] when unprotected or none required. */
 /** A file's text on `ref` (default branch when empty); throws when it isn't there. */
 export const fileAt = (slug, path, ref) => gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${slug}/contents/${path}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`], { timeout: 15e3 });
 
+/** gh's error for a branch without protection, or a free private repo (protection unavailable: GitHub answers 403). */
+export const noProtection = (message) => /404|Not Found|not protected|Upgrade to GitHub Pro|make this repository public/i.test(message);
+
+/** Required status checks on the base branch; [] when unprotected, protection is unavailable, or none required. */
 export async function requiredChecks(slug, base) {
   try {
     const r = JSON.parse(await gh(['api', `repos/${slug}/branches/${encodeURIComponent(base)}/protection/required_status_checks`]));
     return [...(r.contexts || []), ...(r.checks || []).map(c => c.context)];
   } catch (e) {
-    if (/404|Not Found|not protected/i.test(e.message)) return [];
+    if (noProtection(e.message)) return [];
     throw e;
   }
 }

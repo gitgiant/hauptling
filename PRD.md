@@ -152,7 +152,7 @@ Hauptling delegates coding tasks to Claude, Codex and agy (Antigravity CLI) agen
 ## Git
 
 - **Default: own branch, PR, auto-merge when checks pass.** Push to main is a per-repo opt-in.
-- Workers never touch GitHub: on `hauptling report` the host broker pushes the branch, opens the PR with your host `gh` login and enables auto-merge. Repos without required checks get a hauptling test job as the gate; the broker merges on pass.
+- Workers never touch GitHub: on `hauptling report` the host broker pushes the branch, opens the PR with your host `gh` login and enables auto-merge. Repos without required checks get a hauptling test job as the gate; the broker merges on pass. A base branch GitHub can't protect (404, or 403 "Upgrade to GitHub Pro" on a free private repo) has no required checks (2026-12-05).
 - Local-only mode: branches, delegator merges when tests pass.
 
 ## Usage and handoff
