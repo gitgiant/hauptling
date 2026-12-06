@@ -769,6 +769,7 @@ export function createDashboard({ db, dbPath, core, host, hub = null, local = nu
         role: roles[h.name] ?? null, pin: h.rolePin ?? null, stats: summarizeSample(hostStats?.latest(h.name)),
         vendors: c.vendors && typeof c.vendors === 'object' ? c.vendors : {}, free: c.free && typeof c.free === 'object' ? c.free : {},
         gpu: c.gpu ?? null, maxWorkers: c.maxWorkers ?? null, workers: live.get(h.name).n, pendingCommands: h.pendingCommands,
+        version: h.version ?? null,
         revoke: `hauptling satellite revoke ${h.name}`,
       };
     });

@@ -310,7 +310,7 @@ async function main() {
           const state = h.revoked ? 'revoked'
             : !h.online ? `offline${h.paused ? ', paused' : ''}${h.offlineSince ? ` since ${h.offlineSince}` : ''}`
             : h.paused ? 'paused' : 'online';
-          return `${h.name.padEnd(16)} ${state.padEnd(10)} ${vendors}${c.gpu ? ', GPU' : ''}; role ${h.revoked ? '-' : h.role}; ${h.agents} agents; last seen ${h.lastSeen || 'never'}`;
+          return `${h.name.padEnd(16)} ${state.padEnd(10)} ${vendors}${c.gpu ? ', GPU' : ''};${h.version?.short ? ` ${h.version.short}` : ' commit unknown'}${h.version?.status ? ` (${h.version.status})` : ''}; role ${h.revoked ? '-' : h.role}; ${h.agents} agents; last seen ${h.lastSeen || 'never'}`;
         }).join('\n'));
       }
       throw new Error('satellite join|list|pause|resume|role|revoke|status');

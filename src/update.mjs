@@ -13,7 +13,7 @@ import { home } from './util.mjs';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MAX_COMMITS = 50;
 
-const gitIn = (root) => (args) => new Promise((resolve, reject) => {
+export const gitIn = (root) => (args) => new Promise((resolve, reject) => {
   // No terminal to answer a password prompt: fail instead of hanging.
   execFile('git', ['-C', root, ...args], { timeout: 120e3, maxBuffer: 8 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
     if (err) reject(new Error(`git ${args[0]}: ${(stderr || err.message).trim()}`)); else resolve(stdout.trimEnd());
@@ -32,7 +32,7 @@ export function runCli(args, { root = ROOT, stdio = 'pipe' } = {}) {
 }
 
 /** `hauptling broker restart`, detached: it outlives the broker it stops. Resolves once it has started. */
-function restartDetached(root) {
+export function restartDetached(root) {
   return new Promise((resolve, reject) => {
     mkdirSync(home(), { recursive: true });
     const out = openSync(join(home(), 'broker.log'), 'a'); // why a restart failed, if it does

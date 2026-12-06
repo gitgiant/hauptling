@@ -8,7 +8,7 @@ import { keyFor, TOUCH_KEYS } from './termkeys.js';
 import { createEndpoints } from './endpoints.js';
 import { testProgress } from './progress.js';
 import { updateView, afterHello } from './update.js';
-import { ROLE_PINS, HOST_METRICS, roleLabel, roleClass, pinButtons, pctText, tempText, historyPoints, hostGauges, switcherRows } from './hostmenu.js';
+import { ROLE_PINS, HOST_METRICS, roleLabel, roleClass, pinButtons, pctText, tempText, historyPoints, hostGauges, switcherRows, versionLabel } from './hostmenu.js';
 import { movable, canDrop, dropSide, keyMove, selectionAllowsCardOpen } from './queue.js';
 import { starting, spinner, wheel, startFailure, tickWheels } from './wheel.js';
 import { newStuck, stuckLines } from './stuck.js';
@@ -1699,13 +1699,14 @@ function renderHosts(hosts) {
   const list = (o) => Object.entries(o || {}).map(([v, x]) => `${v} ${Array.isArray(x) ? x.join(', ') || '–' : x}`).join(' · ') || '–';
   put($('#hosts'),
     h('table', { class: 'grid hosts' },
-      h('thead', {}, h('tr', {}, ['host', 'state', 'role', 'last seen', 'signed in', 'free slots', 'GPU', 'workers', 'CPU', 'GPU %', 'Mem', 'VRAM', ''].map(t => h('th', { text: t })))),
+      h('thead', {}, h('tr', {}, ['host', 'state', 'version', 'role', 'last seen', 'signed in', 'free slots', 'GPU', 'workers', 'CPU', 'GPU %', 'Mem', 'VRAM', ''].map(t => h('th', { text: t })))),
       h('tbody', {}, hosts.map(x => h('tr', {},
         h('td', { class: 'mono', text: x.name }),
         h('td', {
           class: x.revoked ? 'no' : !x.online ? 'no' : x.paused ? 'warn' : 'ok',
           text: x.revoked ? 'revoked' : !x.online ? (x.lost ? 'lost' : x.paused ? 'offline · paused' : 'offline') : x.paused ? 'paused' : 'online',
         }),
+        h('td', { class: x.version?.status ? 'warn' : '', title: x.version?.status ?? '', text: versionLabel(x.version) }),
         h('td', { title: x.pin ? `Pinned ${x.pin}` : 'Automatic', text: x.revoked ? '–' : roleLabel(x.role) }),
         h('td', { title: x.lastSeen ? clock(x.lastSeen) : '', text: x.lastSeen ? `${ago(x.lastSeen)} ago` : 'never' }),
         h('td', { class: 'mono', text: list(x.vendors) }),

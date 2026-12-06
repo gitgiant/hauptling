@@ -37,13 +37,13 @@ const waitFor = async (cond, what, ms = DEADLINE_MS) => {
  * git (test/clone-fixture.mjs); brokers that share one share the origin, as hub and satellites share GitHub.
  */
 async function startBroker(t, name, opts = {}) {
-  const { clock = () => Date.now(), host = {}, github = {}, notify = () => false, joinTo = null, capabilities = CAPS, settings = staticSettings(), clones = tempClones() } = typeof opts === 'function' ? { clock: opts } : opts;
+  const { clock = () => Date.now(), host = {}, github = {}, notify = () => false, joinTo = null, capabilities = CAPS, settings = staticSettings(), clones = tempClones(), commit = null } = typeof opts === 'function' ? { clock: opts } : opts;
   const homeDir = mkdtempSync(join(tmpdir(), `hl-${name}-`));
   const db = openDb(join(homeDir, 'hauptling.db'));
   const logs = [];
   const log = (m) => logs.push(m);
   let core, dash, sat = null, config = null;
-  const hub = createHub({ db, log, clock, emit: (...a) => core.emit(...a), pingMs: 50 });
+  const hub = createHub({ db, log, clock, emit: (...a) => core.emit(...a), pingMs: 50, commit });
   if (joinTo) {
     ({ config } = await joinAs(joinTo, { homeDir }, name));
     sat = createSatellite({ db, config, log, heartbeatMs: 40, minDelayMs: 10, maxDelayMs: 40, capabilities: async () => capabilities, onCommand: (c) => core.command(c), onRpc: (op, args) => dash.remote(op, args) });
@@ -1027,4 +1027,29 @@ test('a paused satellite worker answered on the hub: both stay paused and frozen
   assert.equal(A.restartable(hubRow(id)) && A.frozen(hubRow(id)), true, 'Resume stays on offer');
   await hub.api('unpause', { agent: id });
   await waitFor(() => A.working(hubRow(id)) && A.working(satRow(id)), 'resumed on both');
+});
+
+test('the hub tells satellites its commit (hello and heartbeat), stores theirs and lists it', async (t) => {
+  const hubSha = 'a'.repeat(40), satSha = 'b'.repeat(40);
+  const hub = await startBroker(t, 'hub', { commit: hubSha });
+  const sat = await startBroker(t, 'sat');
+  const { config } = await joinAs(hub, sat);
+  const seen = [];
+  let note = null;
+  const s = link(t, sat, config, { updater: { commit: async () => satSha, note: () => note, onHubCommit: (c) => seen.push(c) } });
+  s.start();
+  const listed = async () => (await hub.api('satellite.list')).result[0];
+  await waitFor(() => seen.length >= 2 && hub.db.prepare('SELECT commit_sha FROM hosts').get().commit_sha, 'the commits cross');
+  assert.ok(seen.every(c => c === hubSha));
+  let h = await listed();
+  assert.equal(h.commit, satSha);
+  assert.deepEqual(h.version, { short: 'bbbbbbb', status: 'behind hub' });
+  for (const why of ['updating', 'dirty']) {
+    note = why;
+    await waitFor(() => hub.db.prepare('SELECT update_note FROM hosts').get().update_note === why, why);
+    h = await listed();
+    assert.equal(h.version.status, why);
+  }
+  const page = (await hub.dashReq('/dash/usage')).json;
+  assert.deepEqual(page.hosts[0].version, { short: 'bbbbbbb', status: 'dirty' });
 });

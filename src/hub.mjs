@@ -33,6 +33,11 @@ export class HubError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
+/** A host's short commit and, when it is not simply current, "updating", why it won't update, or "behind hub". */
+export function hostVersion(runs, note, hubRuns) {
+  return { short: runs ? runs.slice(0, 7) : null, status: note || (runs && hubRuns && runs !== hubRuns ? 'behind hub' : null) };
+}
+
 export function checkHostName(name) {
   const n = String(name || '').toLowerCase();
   if (!HOST_NAME.test(n)) throw new HubError(400, `Host name must be 1–63 of a-z, 0-9, '.', '-', got "${name}"`);
@@ -42,9 +47,10 @@ export function checkHostName(name) {
 
 /**
  * `emit(delegator, agent, kind, text, at)` is core's event writer (it wakes `wait`).
+ * `commit`: the commit this hub runs, told to satellites so they can follow (PRD "Satellites update themselves").
  * `clock` is injectable so tests can move time (offline after 90 s, `[host-lost]` after 24 h).
  */
-export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), pingMs = 15e3 }) {
+export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), pingMs = 15e3, commit = null }) {
   const links = new Map(); // host → open SSE response
   const waiters = new Map(); // command id → resolve
   const rpcs = new Map(); // rpc req id → {host, resolve, reject, timer}
@@ -97,13 +103,15 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
     db.prepare('UPDATE hosts SET last_seen = ?, online = 1, offline_since = NULL, lost_at = NULL WHERE name = ?').run(clock(), name);
   }
 
-  function state(name, { capabilities } = {}) {
+  function state(name, { capabilities, commit: runs, update } = {}) {
     if (capabilities == null || typeof capabilities !== 'object' || Array.isArray(capabilities)) throw new HubError(400, 'capabilities must be an object');
     const json = JSON.stringify(capabilities);
     if (json.length > 16384) throw new HubError(400, 'capabilities too large');
-    db.prepare('UPDATE hosts SET capabilities = ? WHERE name = ?').run(json, name);
+    const sha1 = typeof runs === 'string' && /^[0-9a-f]{40,64}$/.test(runs) ? runs : null;
+    const note = typeof update === 'string' && update ? update.slice(0, 200) : null;
+    db.prepare('UPDATE hosts SET capabilities = ?, commit_sha = ?, update_note = ? WHERE name = ?').run(json, sha1, note, name);
     try { onState(name); } catch (e) { log(`hub ${name} state: ${e.message}`); }
-    return { acked: row(name).last_seq };
+    return { acked: row(name).last_seq, ...(commit ? { commit } : {}) };
   }
 
   /** Takes events in id order, skipping ids already taken (replays); answers the highest id now held. */
@@ -144,7 +152,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
     closeLink(name, 'replaced by a new link');
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
     links.set(name, res);
-    sse(res, 'hello', { host: name, acked: row(name).last_seq });
+    sse(res, 'hello', { host: name, acked: row(name).last_seq, ...(commit ? { commit } : {}) });
     for (const c of pending(name)) sse(res, 'command', c);
     const ping = setInterval(() => res.write(': ping\n\n'), pingMs);
     ping.unref?.();
@@ -290,6 +298,7 @@ export function createHub({ db, emit, log = () => {}, clock = () => Date.now(), 
       name: h.name, online: Boolean(h.online), revoked: !h.key_hash, linked: links.has(h.name), paused: Boolean(h.paused), rolePin: h.role_pin || null,
       lastSeen: iso(h.last_seen), offlineSince: iso(h.offline_since), lost: Boolean(h.lost_at), joinedAt: h.created_at,
       capabilities: h.capabilities ? JSON.parse(h.capabilities) : null,
+      commit: h.commit_sha || null, version: hostVersion(h.commit_sha, h.update_note, commit),
       agents: db.prepare(`SELECT COUNT(*) n FROM agents WHERE host = ? AND ${A.sql.live()}`).get(h.name).n,
       pendingCommands: db.prepare('SELECT COUNT(*) n FROM commands WHERE host = ? AND acked_at IS NULL').get(h.name).n,
     }));

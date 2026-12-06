@@ -27,6 +27,13 @@ const bool = (v) => (typeof v === 'boolean' ? { value: v } : { why: 'not true or
 const oneOf = (...xs) => (v) => (xs.includes(v) ? { value: v } : { why: `not one of ${xs.map(x => JSON.stringify(x)).join(', ')}` });
 /** A Docker memory size: '2560m', '6g', '512k' or bytes. */
 const size = (v) => ((typeof v === 'string' || typeof v === 'number') && /^\d+(\.\d+)?[bkmg]?$/i.test(String(v).trim()) && Number.parseFloat(String(v)) > 0 ? { value: String(v).trim() } : { why: "not a size like '2560m' or '6g'" });
+/** `satellite`: { autoUpdate: boolean }; a missing key takes its default. */
+const satelliteOptions = (v) => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return { why: 'not an object like { "autoUpdate": false }' };
+  const { autoUpdate = true, ...rest } = v;
+  if (typeof autoUpdate !== 'boolean') return { why: 'autoUpdate is not true or false' };
+  return { value: { autoUpdate }, ...(Object.keys(rest).length ? { why: `unknown ${Object.keys(rest).join(', ')} ignored` } : {}) };
+};
 const strings = (v) => {
   if (!Array.isArray(v)) return { why: 'not a list' };
   const ok = v.filter(x => typeof x === 'string');
@@ -89,6 +96,7 @@ export const SCHEMA = {
   maxWorkers: { default: 6, check: integer(1), doc: 'Live workers on this host at most' },
   signins: { default: 1, check: signinCount, doc: 'Sign-ins per vendor: n, or { vendor: n }' },
   workerTerminalInput: { default: false, check: bool, doc: 'Allow dashboard keyboard input to worker terminals' },
+  satellite: { default: { autoUpdate: true }, check: satelliteOptions, doc: 'On a satellite: { autoUpdate: false } stops it updating itself to the hub\'s commit' },
   // GPU
   gpu: { default: true, check: bool, doc: 'false: no GPU jobs on this host' },
   gpuMemory: { default: '6g', check: size, doc: 'Docker memory limit of a GPU test container' },

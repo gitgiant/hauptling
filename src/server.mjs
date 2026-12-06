@@ -9,6 +9,7 @@ import { createDashboard } from './dashboard.mjs';
 import { tailnetUrl } from './dashboard-link.mjs';
 import { createHub } from './hub.mjs';
 import { createSatellite, readSatellite } from './satellite.mjs';
+import { createSelfUpdater, readCommit } from './self-update.mjs';
 import { createHostStats } from './hoststats.mjs';
 import { platform } from './platform/index.mjs';
 import { createDelegatorSessions } from './delegators.mjs';
@@ -162,7 +163,9 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
   // A sign-in session left open after it signed in is closed, so it doesn't hold the sign-in for good.
   const host = { ...docker, hostGit, signingIn: (slot, vendor) => signingIn(slot, vendor, { writtenAt: docker.signinStamp(slot, vendor) }), signedIn, signOut: signOutSlot, stopSignin };
   const base = `http://127.0.0.1:${port}`;
-  const hub = createHub({ db, log, emit: (...a) => core.emit(...a) });
+  // The commit this broker runs, read before anything can move the checkout.
+  const commit = await readCommit();
+  const hub = createHub({ db, log, commit, emit: (...a) => core.emit(...a) });
   // Satellite mode (PRD "Several hosts"): `hauptling satellite join` left a key, so dial the hub, run the agents it
   // places here and send their events up. The link starts once recovery is done.
   const joined = readSatellite();
@@ -176,7 +179,8 @@ export async function runBroker({ port = BROKER_PORT } = {}) {
       return { vendors, free, gpu, maxWorkers: dockerConfig().maxWorkers, usage: usageReadings(db) };
     };
     // rpc: the hub's dashboard asking for one of this host's agents' terminal, diff or timeline (PRD "Part 3").
-    satellite = createSatellite({ db, config: joined, capabilities, onCommand: (c) => core.command(c), onRpc: (op, args) => dash.remote(op, args), log });
+    satellite = createSatellite({ db, config: joined, capabilities, onCommand: (c) => core.command(c), onRpc: (op, args) => dash.remote(op, args), log,
+      updater: createSelfUpdater({ running: commit, log, enabled: () => settings.get().satellite.autoUpdate }) });
   }
   // Delegator CLIs in the host tmux (PRD "Delegators on the dashboard"); the worker image is built if missing.
   const sessions = createDelegatorSessions({ db, log, ensureImage: async () => { let built = false; await ensureBaseImage({ log, onBuild: () => { built = true; } }); return built ? 'built' : 'ready'; } });
